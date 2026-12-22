@@ -173,6 +173,13 @@ static void testFlipLayout()
   CHECK(!cpuComposeBaseSafe(true, true, false));
   CHECK(!cpuComposeBaseSafe(true, false, true));
   CHECK(cpuComposeBaseSafe(true, false, false));
+  // Cursor-forced CPU fallback: even when plan.tryFlip==false (requestUbwc==false) and base != fFlippedSurface
+  // (flippedSurfaceUbwc==false), UBWC companion or 2-plane '&BGA' layout must be rejected by cpuComposeBaseSafe.
+  CHECK(cpuComposeBaseSafe(true, false, false, cpuReadableBaseLayout(kFormatBGRA, 1, false)));
+  CHECK(!cpuComposeBaseSafe(true, false, false, cpuReadableBaseLayout(kFormatBGRA, 1, true)));
+  CHECK(!cpuComposeBaseSafe(true, false, false, cpuReadableBaseLayout(kFormatBGRALossless, 2, false)));
+  CHECK(cpuComposeBaseSafe(true, false, false, cpuReadableBaseLayout(kFormatBGRALossless, 1, false)));
+  CHECK(cpuComposeBaseSafe(false, false, false, false));
   // enabled, '&BGA' with one plane of 4-byte elements: plane 0's offset and rows, as 'BGRA'
   FlipLayout l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, true);
   CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
@@ -1992,9 +1999,12 @@ static void testFencePoll()
 {
     using namespace gopfence;
     CHECK(deadlineControlAvailable(120, 120, true, true));
-    CHECK(!deadlineControlAvailable(120, 60, true, true));   // mode switch rolled back
-    CHECK(!deadlineControlAvailable(60, 120, true, true));
-    CHECK(!deadlineControlAvailable(0, 120, true, true));    // standalone refresh advertisement
+    CHECK(deadlineControlAvailable(144, 144, true, true));
+    CHECK(deadlineControlAvailable(60, 120, true, true));    // publishedHz >= 120 enables deadline control
+    CHECK(deadlineControlAvailable(0, 120, true, true));     // standalone refresh advertisement >= 120
+    CHECK(deadlineControlAvailable(0, 144, true, true));
+    CHECK(!deadlineControlAvailable(120, 60, true, true));   // mode switch rolled back below 120 Hz
+    CHECK(!deadlineControlAvailable(120, 119, true, true));
     CHECK(!deadlineControlAvailable(120, 120, false, true));
     CHECK(!deadlineControlAvailable(120, 120, true, false));
 
@@ -3009,6 +3019,60 @@ static void testFrameInfo()
     CHECK(count == 5 && mask == 0);
 }
 
+static void testWimgMapPolicyAndPr18AndThrottle()
+{
+  // WC (0x400), inhibited (0x100), and write-thru (0x200) must never downgrade to copyback or default.
+  for (uint32_t mode : {kMapWriteCombineCache, kMapInhibitCache, kMapWriteThruCache}) {
+    for (bool wantCached : {false, true}) {
+      const SurfaceMapOptions opts = chooseSurfaceMapOptions(wantCached, mode);
+      CHECK(opts.primaryCache == mode);
+      CHECK(opts.primaryCache != kMapCopybackCache);
+      CHECK(!opts.allowDefaultFallback);
+    }
+  }
+  // Default-mode (0) surfaces must not force kIOMapCopybackCache (pages may carry VM_WIMG_WCOMB).
+  {
+    const SurfaceMapOptions opts = chooseSurfaceMapOptions(true, kMapDefaultCache);
+    CHECK(opts.primaryCache == kMapDefaultCache);
+    CHECK(!opts.allowDefaultFallback);
+  }
+  // Copyback surfaces honor kCopyCachedRead explicitly.
+  {
+    const SurfaceMapOptions opts = chooseSurfaceMapOptions(true, kMapCopybackCache);
+    CHECK(opts.primaryCache == kMapCopybackCache);
+    CHECK(opts.allowDefaultFallback);
+    const SurfaceMapOptions inner = chooseSurfaceMapOptions(true, kMapCopybackInnerCache);
+    CHECK(inner.primaryCache == kMapCopybackCache);
+    CHECK(inner.allowDefaultFallback);
+    const SurfaceMapOptions uncached = chooseSurfaceMapOptions(false, kMapCopybackCache);
+    CHECK(uncached.primaryCache == kMapCopybackCache);
+  }
+  // mapOptionsMayBeCached (shared by surfaceBytes and shotRead).
+  CHECK(mapOptionsMayBeCached(kMapDefaultCache));
+  CHECK(mapOptionsMayBeCached(kMapWriteThruCache));
+  CHECK(mapOptionsMayBeCached(kMapCopybackCache));
+  CHECK(mapOptionsMayBeCached(kMapCopybackInnerCache));
+  CHECK(!mapOptionsMayBeCached(kMapInhibitCache));
+  CHECK(!mapOptionsMayBeCached(kMapWriteCombineCache));
+  // With extra non-cache option bits set (e.g. kIOMapAnywhere | kIOMapReadOnly = 0x1001).
+  CHECK(mapOptionsMayBeCached(0x1001u | kMapDefaultCache));
+  CHECK(mapOptionsMayBeCached(0x1001u | kMapCopybackCache));
+  CHECK(!mapOptionsMayBeCached(0x1001u | kMapWriteCombineCache));
+  CHECK(!mapOptionsMayBeCached(0x1001u | kMapInhibitCache));
+
+  // GopFramebuffer PR #18 (53f49cd, BSD-2-Clause-Patent): protection_bits() advertises 0.
+  CHECK(kProtectionBits == 0u);
+
+  // Hot-path setProperty() throttle: first frame immediate, then once per interval.
+  constexpr uint64_t kOneSec = 24000000ull;
+  CHECK(shouldPublishFrameProperty(1, 100, 0, kOneSec));
+  CHECK(!shouldPublishFrameProperty(2, 100 + kOneSec / 120, 100, kOneSec));
+  CHECK(!shouldPublishFrameProperty(120, 100 + kOneSec - 1, 100, kOneSec));
+  CHECK(shouldPublishFrameProperty(121, 100 + kOneSec, 100, kOneSec));
+  CHECK(!shouldPublishFrameProperty(122, 50, 100, kOneSec));  // clock guard
+  CHECK(!shouldPublishFrameProperty(2, 100 + kOneSec, 0, 0)); // disabled interval
+}
+
 int main()
 {
     testPresentationContent();
@@ -3026,6 +3090,7 @@ int main()
   testPixels();
   testHdrFormats();
     testFlipLayout();
+    testWimgMapPolicyAndPr18AndThrottle();
     testHwCursorAndUbwcLayout();
     testPresentFeedbackTracker();
     testSwapSyncAndHoldFenceCover();

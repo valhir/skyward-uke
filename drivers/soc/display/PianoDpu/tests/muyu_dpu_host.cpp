@@ -77,7 +77,7 @@ struct Sm8635Model {
   uint64_t tablePa = 0x100000000ull;
   uint64_t guardPa = 0x100200000ull;
   bool allWc = true;
-  unsigned fullChecks = 0, cacheModeChecks = 0;
+  unsigned fullChecks = 0, spotChecks = 0, cacheModeChecks = 0;
   uint32_t surfMode = flip::kSurfaceWriteCombined;
   uint64_t physCleanCalls = 0;
   uint64_t aliasCleanCalls = 0;
@@ -389,7 +389,8 @@ struct Sm8635Model {
   }
   uint32_t surfaceCacheMode(void *) { ++cacheModeChecks; return surfMode; }
   flip::CleanPages surfaceAttributes(const uint64_t *, unsigned count) {
-    ++fullChecks;
+    if (count > flip::kCleanSpotCheckPages) ++fullChecks;
+    else ++spotChecks;
     return allWc ? flip::CleanPages{count, 0, 0} : flip::CleanPages{0, count, 0};
   }
   bool surfaceCleanPhysical(const uint64_t *, uint64_t, uint64_t) { ++physCleanCalls; return true; }
@@ -564,25 +565,23 @@ static void testSmmu0x1c00AndFlips(uint32_t periodUs) {
   CHECK(m.irqLive() && m.totalMisses == 0);
   CHECK(f.st.flips == 20 && f.st.maps == 3 && f.st.cleanInits == 3 && f.st.cleanSkips == 17);
   CHECK(m.physCleanCalls == 3);  // only once per new WC backing!
-  // Initial bind performs pre-clean verify() + post-clean TOCTOU verify() (2 walks per slot, 0 on steady-state flips).
-  CHECK(m.fullChecks == 6 && m.cacheModeChecks == 23);
+  // Initial bind performs pre-clean verify() + post-clean TOCTOU verify() (2 full walks per slot);
+  // steady-state flips perform O(1) live pmap spot-checks (no blind trust in static cache mode).
+  CHECK(m.fullChecks == 6 && m.spotChecks == 17 && m.cacheModeChecks == 23);
 
-  // While initialized, steady-state flips skip the full page walk; invalidating triggers full re-verification.
+  // Steady-state live spot-check immediately detects a pmap attribute downgrade (no blind trust).
   m.allWc = false;
   show(20);
-  CHECK(m.fullChecks == 6 && m.physCleanCalls == 3 && f.st.cleanSkips == 18);
-  f.invalidateCleanEpochs();
-  show(20);
-  CHECK(m.fullChecks == 7 && m.physCleanCalls == 4 && f.st.cleanFull == 1);
+  CHECK(m.fullChecks == 6 && m.spotChecks == 18 && m.physCleanCalls == 4 && f.st.cleanFull == 1);
   CHECK(f.st.cleanReasons[unsigned(flip::CleanReason::attributes)] == 1);
   m.allWc = true;
   show(21);
   show(20);
-  // Both surf[0] (invalidated above) and surf[2] (cleared by attributes fallback) re-initialize (2 walks each).
-  CHECK(m.fullChecks == 11 && m.physCleanCalls == 6 && f.st.cleanInits == 5 && f.st.cleanSkips == 18);
+  // surf[0] was cleared by spot-check fallback (re-inits with 2 full walks); surf[2] stayed initialized (spot-check).
+  CHECK(m.fullChecks == 8 && m.spotChecks == 19 && m.physCleanCalls == 5 && f.st.cleanInits == 4 && f.st.cleanSkips == 18);
   f.invalidateCleanEpochs();
   show(22);
-  CHECK(m.fullChecks == 13 && m.physCleanCalls == 7 && f.st.cleanInits == 6);
+  CHECK(m.fullChecks == 10 && m.physCleanCalls == 6 && f.st.cleanInits == 5);
 
   // VblankGate: verify idle countdown turns off kVsyncIntf1
   f.vblankKeepFrames = 2;
@@ -1929,12 +1928,12 @@ static void testConditionalCleanEpoch() {
     CHECK(f.request(r, true) == kPianoDpuFlipShown);
     CHECK(f.st.cleanInits == 2 && m.fullChecks == 4 && m.physCleanCalls == 2 && m.cacheModeChecks == 4);
 
-    // Steady-state flips: 0 page walks, 0 cleans, only O(1) surfaceCacheMode checks.
+    // Steady-state flips: 0 full page walks, 0 cleans, O(1) surfaceCacheMode + live spot-checks.
     for (int i = 0; i < 4; ++i) {
       r = flipReq(&surf[i % 2], &mem[i % 2]);
       CHECK(f.request(r, true) == kPianoDpuFlipShown);
     }
-    CHECK(f.st.cleanSkips == 4 && m.fullChecks == 4 && m.physCleanCalls == 2 && m.cacheModeChecks == 8);
+    CHECK(f.st.cleanSkips == 4 && m.fullChecks == 4 && m.spotChecks == 4 && m.physCleanCalls == 2 && m.cacheModeChecks == 8);
 
     // Non-WC allocation mode triggers fallback (0 page walks) and resets epoch.
     m.surfMode = 0x700;
@@ -1987,17 +1986,15 @@ static void testConditionalCleanEpoch() {
     CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanSkips == 6 && m.fullChecks == 12);
     r = flipReq(&surf[0], &memRebind);
     CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanSkips == 7 && m.fullChecks == 12);
-    // Invalidation forces full page walk (1 walk on non-WC, then 2 walks on recovery).
+    // Live spot-check catches downgraded pmap attributes on steady-state flips without requiring manual invalidation.
     m.allWc = false;
     r = flipReq(&surf[1], &mem[1]);
-    CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanSkips == 8 && m.fullChecks == 12);
-    f.invalidateCleanEpochs();
-    r = flipReq(&surf[1], &mem[1]);
     CHECK(f.request(r, true) == kPianoDpuFlipShown);
-    CHECK(f.st.cleanReasons[unsigned(flip::CleanReason::attributes)] == 1 && m.fullChecks == 13);
+    CHECK(f.st.cleanReasons[unsigned(flip::CleanReason::attributes)] == 1 && !f.cleanEpochs[f.slots.shown].initialized);
+    CHECK(m.fullChecks == 12 && m.physCleanCalls == 10);
     m.allWc = true;
     r = flipReq(&surf[1], &mem[1]);
-    CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanInits == 7 && m.fullChecks == 15);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanInits == 7 && m.fullChecks == 14);
     CHECK(f.st.flips + f.st.reshows == f.st.cleanInits + f.st.cleanSkips + f.st.cleanFull);
     CHECK(m.aliasCleanCalls == 0);
   }
@@ -2292,12 +2289,87 @@ static void testCursorWarmupAndReuseSafety() {
   }
 }
 
+static void testToBootInvalidatesCleanEpochs() {
+  // 1. fillSpotCheckPtes deterministic coverage: small backing and rotating interior pages.
+  {
+    const uint64_t smallPtes[3] = {0x1000, 0x2000, 0x3000};
+    uint64_t out[flip::kCleanSpotCheckPages]{};
+    uint32_t cur = 0;
+    CHECK(flip::fillSpotCheckPtes(smallPtes, 3, cur, out) == 3);
+    CHECK(out[0] == 0x1000 && out[1] == 0x2000 && out[2] == 0x3000);
+
+    uint64_t largePtes[8];
+    for (unsigned i = 0; i < 8; ++i) largePtes[i] = 0x10000ull + i * 0x1000ull;
+    cur = 0;
+    bool seen[8] = {};
+    for (unsigned step = 0; step < 6; ++step) {
+      CHECK(flip::fillSpotCheckPtes(largePtes, 8, cur, out) == flip::kCleanSpotCheckPages);
+      CHECK(out[0] == largePtes[0] && out[1] == largePtes[7]);
+      for (unsigned j = 0; j < flip::kCleanSpotCheckPages; ++j)
+        seen[(out[j] - 0x10000ull) / 0x1000ull] = true;
+    }
+    for (unsigned i = 0; i < 8; ++i) CHECK(seen[i]);
+  }
+
+  // 2. Flipper::toBoot() invalidates clean epochs on transition, on early-return boot state, and when !ready.
+  Sm8635Model m;
+  std::vector<uint64_t> pageBuf;
+  flip::Flipper<Sm8635Model> f(m);
+  Survey s;
+  s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+  surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+  SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+  pageBuf.assign(smmu::kSlotPages, 0);
+  f.pages = pageBuf.data();
+  f.cfg.level = 4;
+  f.cfg.clean = 1;
+  f.cfg.cleanSkip = true;
+  f.cfg.irq = true;
+  CHECK(f.ladder(s, sm, false));
+  CHECK(f.state == flip::State::ready);
+
+  int surf0 = 1, mem0 = 11;
+  PianoDpuFlipRequest req{};
+  req.size = sizeof(req);
+  req.version = kPianoDpuFlipVersion;
+  req.surface = &surf0;
+  req.memory = &mem0;
+  req.rowBytes = kSplashStride;
+  req.width = kPanelWidth;
+  req.height = kPanelHeight;
+  req.format = flip::kFourccBgra;
+  req.planes = 1;
+  CHECK(f.request(req, true) == kPianoDpuFlipShown);
+  const int shownSlot = f.slots.shown;
+  CHECK(shownSlot >= 0 && f.cleanEpochs[shownSlot].initialized);
+
+  PianoDpuFlipRequest bootReq{};
+  bootReq.size = sizeof(bootReq);
+  bootReq.version = kPianoDpuFlipVersion;
+  CHECK(f.request(bootReq, false) == kPianoDpuFlipShown);
+  CHECK(!f.cleanEpochs[shownSlot].initialized);
+
+  // Early-return path when already at boot target must also invalidate epochs.
+  f.cleanEpochs[shownSlot].initialized = true;
+  f.cursorCleanEpochs[0].initialized = true;
+  CHECK(f.request(bootReq, false) == kPianoDpuFlipShown);
+  CHECK(!f.cleanEpochs[shownSlot].initialized);
+  CHECK(!f.cursorCleanEpochs[0].initialized);
+
+  // Non-ready path must also invalidate epochs.
+  f.cleanEpochs[shownSlot].initialized = true;
+  f.state = flip::State::failed;
+  CHECK(f.request(bootReq, false) == kPianoDpuFlipOff);
+  CHECK(!f.cleanEpochs[shownSlot].initialized);
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
   testSmmu0x1c00AndFlips(16667);
   testSmmu0x1c00AndFlips(8333);
   testConditionalCleanEpoch();
+  testToBootInvalidatesCleanEpochs();
   testUnderrunAndDeadIrqFallback();
   testHwCursorAndUbwc4();
   testCursorWarmupAndReuseSafety();

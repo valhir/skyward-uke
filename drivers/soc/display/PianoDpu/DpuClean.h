@@ -57,9 +57,34 @@ inline CleanReason cleanEligibility(uint32_t mode, const CleanPages &pages)
   return pages.allWriteCombined() ? CleanReason::eligible : CleanReason::attributes;
 }
 
+constexpr unsigned kCleanSpotCheckPages = 4u;
+
+// Build a bounded, deterministic rotating sample covering head, tail, and interior pages
+// so steady-state flips verify live pmap attributes in O(1) without trusting static mode alone.
+inline unsigned fillSpotCheckPtes(const uint64_t *ptes, unsigned pageCount, uint32_t &cursor,
+                                  uint64_t out[kCleanSpotCheckPages])
+{
+  if (!ptes || !pageCount) return 0;
+  if (pageCount <= kCleanSpotCheckPages) {
+    for (unsigned i = 0; i < pageCount; ++i) out[i] = ptes[i];
+    return pageCount;
+  }
+  out[0] = ptes[0];
+  out[1] = ptes[pageCount - 1];
+  const unsigned interior = pageCount - 2u;
+  const unsigned stride = interior / 2u ? interior / 2u : 1u;
+  const unsigned a = 1u + (cursor % interior);
+  const unsigned b = 1u + ((cursor + stride) % interior);
+  out[2] = ptes[a];
+  out[3] = ptes[b];
+  cursor = (cursor + 1u) % interior;
+  return kCleanSpotCheckPages;
+}
+
 // One epoch per retained, wired slot. A whole-backing clean covers any later valid subrange.
 struct CleanEpoch {
   bool initialized = false;
+  uint32_t sampleCursor = 0;
 
   enum class Action { initialized, skipped, fallback, refused };
   struct Result {
@@ -86,6 +111,7 @@ struct CleanEpoch {
       }
     }
     initialized = false;
+    sampleCursor = 0;
     return {clean(false) ? Action::fallback : Action::refused, reason};
   }
 };

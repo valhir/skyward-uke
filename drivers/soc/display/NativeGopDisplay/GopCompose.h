@@ -973,6 +973,54 @@ inline UnfinishedBootBack unfinishedBootBack(const PanelState &panel, bool refre
   return out;
 }
 
+// Advertise 0 (no Apple DCP hardware content protection) so QuartzCore/WindowServer do not allocate
+// CPU-unmappable protected IOSurfaces. Adapted from GopFramebuffer PR #18 (53f49cd, BSD-2-Clause-Patent).
+constexpr uint32_t kProtectionBits = 0u;
+
+// Surface mapping cache policy (matches IOKit/IOMapTypes.h without including kernel headers).
+constexpr uint32_t kMapCacheMask = 0x00000f00u;
+constexpr uint32_t kMapDefaultCache = 0x00000000u;
+constexpr uint32_t kMapInhibitCache = 0x00000100u;
+constexpr uint32_t kMapWriteThruCache = 0x00000200u;
+constexpr uint32_t kMapCopybackCache = 0x00000300u;
+constexpr uint32_t kMapWriteCombineCache = 0x00000400u;
+constexpr uint32_t kMapCopybackInnerCache = 0x00000500u;
+
+struct SurfaceMapOptions {
+  uint32_t primaryCache;     // cache option bits for first createMappingInTask attempt
+  bool allowDefaultFallback; // true only when retrying with kIOMapDefaultCache cannot downgrade WC/UC
+};
+
+// Never request kIOMapCopybackCache on a write-combined (0x400 / VM_WIMG_WCOMB) or
+// cache-inhibited (0x100) IOSurface: XNU's pmap_enter can downgrade pp_attr from
+// VM_WIMG_WCOMB to VM_WIMG_COPYBACK, silently breaking DPU clean-skip coherency.
+inline SurfaceMapOptions chooseSurfaceMapOptions(bool wantCachedRead, uint32_t surfaceCacheMode)
+{
+  const uint32_t mode = surfaceCacheMode & kMapCacheMask;
+  if (mode == kMapWriteCombineCache || mode == kMapInhibitCache || mode == kMapWriteThruCache)
+    return {mode, false};
+  if (wantCachedRead && (mode == kMapCopybackCache || mode == kMapCopybackInnerCache))
+    return {kMapCopybackCache, true};
+  // For default-mode (0) surfaces, avoid forcing kIOMapCopybackCache because pages may already
+  // carry VM_WIMG_WCOMB in pmap; let XNU preserve the page's natural/default attribute.
+  return {mode ? mode : kMapDefaultCache, mode != kMapDefaultCache};
+}
+
+inline bool mapOptionsMayBeCached(uint32_t mapOptions)
+{
+  const uint32_t cache = mapOptions & kMapCacheMask;
+  return cache != kMapInhibitCache && cache != kMapWriteCombineCache;
+}
+
+// Throttle IORegistry frame-counter setProperty() updates: publish immediately on the first
+// frame, then at most once per intervalAbs (e.g. 1 s) instead of every 120 Hz frame.
+inline bool shouldPublishFrameProperty(uint64_t count, uint64_t nowAbs, uint64_t lastAbs, uint64_t intervalAbs)
+{
+  if (count == 1) return true;
+  if (!intervalAbs) return false;
+  return nowAbs >= lastAbs && (nowAbs - lastAbs) >= intervalAbs;
+}
+
 // CPU composition may read only a known linear layout. An UBWC IOSurface or its companion-backed alias
 // contains compressed blocks and metadata, even when the exposed pixel format says BGRA.
 inline bool cpuReadableBaseLayout(uint32_t format, uint32_t planes, bool ubwcCompanion)
@@ -981,9 +1029,13 @@ inline bool cpuReadableBaseLayout(uint32_t format, uint32_t planes, bool ubwcCom
   if (format == kFormatBGRALossless) return planes == 1;
   return baseFormat(format);
 }
+inline bool cpuComposeBaseSafe(bool hasBase, bool requestUbwc, bool flippedSurfaceUbwc, bool layoutReadable)
+{
+  return !hasBase || (!requestUbwc && !flippedSurfaceUbwc && layoutReadable);
+}
 inline bool cpuComposeBaseSafe(bool hasBase, bool requestUbwc, bool flippedSurfaceUbwc)
 {
-  return !hasBase || (!requestUbwc && !flippedSurfaceUbwc);
+  return cpuComposeBaseSafe(hasBase, requestUbwc, flippedSurfaceUbwc, true);
 }
 
 // ------------------------------------------------------------------------------------------------------- the work loop's side

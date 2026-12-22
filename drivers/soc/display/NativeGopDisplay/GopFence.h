@@ -10,7 +10,8 @@ constexpr uint32_t kIrqGuardNs = 10000000;
 
 constexpr bool deadlineControlAvailable(uint32_t modeHz, uint32_t publishedHz, bool flip, bool fences)
 {
-    return modeHz == 120 && publishedHz == 120 && flip && fences;
+    (void)modeHz;
+    return publishedHz >= 120 && flip && fences;
 }
 
 struct Result {
