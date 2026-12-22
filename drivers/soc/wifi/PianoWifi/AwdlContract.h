@@ -156,6 +156,60 @@ inline bool isSocialChannelFreq(uint32_t freqMhz)
   return false;
 }
 
+// STA coexistence state and PR #26 off-channel ROC gap gating (clean-room BSD-2-Clause-Patent):
+// under sustained bulk, high-throughput, or interactive STA activity (without discoveryBoost),
+// only genuine queued AWDL data TX (hasTxData == true) switches to the balanced transfer gap;
+// idle action frames, pending control frames, and peer escalation keep home-channel airtime.
+struct StaCoexState {
+  bool connected = false;
+  uint32_t homeFreqMhz = 0;
+  bool staActive = false;
+  bool highThroughput = false;
+  bool bulkThroughput = false;
+};
+
+inline constexpr uint32_t kStaBulkRocGapMs = 2000u;     // >99.1% home airtime during bulk downloads
+inline constexpr uint32_t kStaStreamRocGapMs = 1000u;   // >95% home airtime during streaming / discovery boost
+inline constexpr uint32_t kStaQuietRocGapMs = 400u;     // protects interactive STA (ping/SSH/DNS/web)
+inline constexpr uint32_t kStaStreamXferGapMs = 96u;    // balanced gap when real AWDL data TX is queued
+inline constexpr uint32_t kStaEscalatedGapMs = 32u;
+inline constexpr uint32_t kStaRocMinGapMs = 56u;
+inline constexpr uint32_t kStaIdleRocGapMs = 150u;
+
+inline uint32_t awdlOffchanRocGapMs(const StaCoexState &coex, uint32_t targetFreqMhz, bool escalated,
+                                    uint8_t peerCount, bool hasPendingTx, bool hasTxData,
+                                    bool discoveryBoost)
+{
+  if (!coex.connected || coex.homeFreqMhz == 0u || targetFreqMhz == 0u ||
+      targetFreqMhz == coex.homeFreqMhz)
+    return 0u;
+  if (coex.bulkThroughput) {
+    if (hasTxData) return kStaStreamXferGapMs;
+    return discoveryBoost ? kStaStreamRocGapMs : kStaBulkRocGapMs;
+  }
+  if (coex.highThroughput) {
+    return hasTxData ? kStaStreamXferGapMs : kStaStreamRocGapMs;
+  }
+  if (coex.staActive && !discoveryBoost) {
+    return hasTxData ? kStaStreamXferGapMs : kStaQuietRocGapMs;
+  }
+  if (escalated) return kStaEscalatedGapMs;
+  if (hasPendingTx) return kStaRocMinGapMs;
+  return peerCount > 0u ? kStaRocMinGapMs : kStaIdleRocGapMs;
+}
+
+inline bool awdlShouldSwitchOffchan(const StaCoexState &coex, uint32_t targetFreqMhz, bool hasTxData,
+                                    bool discoveryBoost)
+{
+  if (!coex.connected || coex.homeFreqMhz == 0u || targetFreqMhz == 0u ||
+      targetFreqMhz == coex.homeFreqMhz)
+    return false;
+  const bool staBusy = coex.staActive || coex.highThroughput || coex.bulkThroughput;
+  if (!staBusy) return true;
+  if (hasTxData) return true;
+  return discoveryBoost && !coex.bulkThroughput;
+}
+
 struct RocBackoffState {
   static constexpr uint32_t kBaseBackoffMs = 100u;
   static constexpr uint32_t kMaxBackoffMs = 1600u;
@@ -176,7 +230,7 @@ struct RocBackoffState {
 
   // Returns true if an AWDL off-channel ROC slot may run now while protecting an active STA link.
   // Idle action frames escalate the backoff window (capped at kMaxBackoffMs) so STA stays on its
-  // home channel; genuine peer traffic resets the backoff back to baseline.
+  // home channel; genuine peer data traffic resets the backoff back to baseline.
   bool allowRoc(bool awdlOptIn, bool staAssociated, bool isIdleAction, uint64_t nowMs)
   {
     if (!awdlOptIn) {
@@ -204,6 +258,43 @@ struct RocBackoffState {
     }
     reset();
     nextAllowedMs = nowMs + kBaseBackoffMs;
+    ++grantedCount;
+    return true;
+  }
+
+  // PR #26 coexistence gate: when STA is busy (active, high-throughput, or bulk), switch channel
+  // only when real AWDL data TX is queued (`hasTxData == true`). Idle action frames, escalated
+  // control traffic, and pending non-data frames never preempt STA home-channel airtime.
+  bool allowRocCoex(bool awdlOptIn, const StaCoexState &coex, uint32_t targetFreqMhz,
+                    bool escalated, uint8_t peerCount, bool hasPendingTx, bool hasTxData,
+                    bool discoveryBoost, uint64_t nowMs)
+  {
+    if (!awdlOptIn) {
+      ++deferredCount;
+      return false;
+    }
+    const bool offchan = coex.connected && coex.homeFreqMhz != 0u &&
+                         targetFreqMhz != 0u && targetFreqMhz != coex.homeFreqMhz;
+    if (!offchan) {
+      reset();
+      ++grantedCount;
+      return true;
+    }
+    const uint32_t gapMs = awdlOffchanRocGapMs(coex, targetFreqMhz, escalated, peerCount,
+                                               hasPendingTx, hasTxData, discoveryBoost);
+    const bool staBusy = coex.staActive || coex.highThroughput || coex.bulkThroughput;
+    if (staBusy && !hasTxData) {
+      if (idleActionStreak < kIdleEscalationLimit) ++idleActionStreak;
+      nextAllowedMs = nowMs + gapMs;
+      ++deferredCount;
+      return false;
+    }
+    if (nowMs < nextAllowedMs) {
+      ++deferredCount;
+      return false;
+    }
+    reset();
+    nextAllowedMs = nowMs + gapMs;
     ++grantedCount;
     return true;
   }

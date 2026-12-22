@@ -681,4 +681,246 @@ inline MhiHealth mhiHealth(const MhiIo &io, uint32_t bhiOff)
   return h;
 }
 
+// ----------------------------------------------------------------------------- MHI M3 keepalive across s2idle
+// Clean-room M3/M0 firmware-keepalive state machine (inspired conceptually by UniXNU/Ath12kWifi PR #20;
+// strictly opt-in behind piano-wifi-m3-sleep=1, default 0). Every BAR access is gated on ops.pcieReady()
+// so an unclocked or L2/PME_Turn_Off PCIe0 root complex is never touched. Any error, timeout, dead
+// firmware, or dropped link transitions to kM3Failed so the caller falls back cleanly to cold restart.
+enum MhiM3Status : uint32_t {
+  kM3Awake = 0,
+  kM3Suspended = 1,
+  kM3Failed = 2,
+};
+
+enum MhiM3Error : uint32_t {
+  kM3ErrNone = 0,
+  kM3ErrNotReady,
+  kM3ErrPcieDown,
+  kM3ErrLinkDown,
+  kM3ErrDead,
+  kM3ErrWowEnable,
+  kM3ErrM3Timeout,
+  kM3ErrM0Timeout,
+  kM3ErrWowWake,
+};
+
+inline const char *mhiM3ErrorName(uint32_t err)
+{
+  switch (err) {
+  case kM3ErrNone: return "none";
+  case kM3ErrNotReady: return "MHI not ready";
+  case kM3ErrPcieDown: return "PCIe0 root complex unclocked or inaccessible";
+  case kM3ErrLinkDown: return "endpoint link down (all-ones)";
+  case kM3ErrDead: return "firmware SYSERR or RDDM";
+  case kM3ErrWowEnable: return "WoW suspend handshake failed";
+  case kM3ErrM3Timeout: return "MHI M3 transition timed out";
+  case kM3ErrM0Timeout: return "MHI M0 transition timed out";
+  case kM3ErrWowWake: return "WoW wakeup handshake failed";
+  default: return "unknown M3 error";
+  }
+}
+
+struct MhiM3State {
+  uint32_t status = kM3Awake;
+  uint32_t error = kM3ErrNone;
+  uint32_t enters = 0;
+  uint32_t leaves = 0;
+  uint32_t fallbacks = 0;
+  uint32_t lastEnterMs = 0;
+  uint32_t lastLeaveMs = 0;
+};
+
+struct MhiM3Ops {
+  void *ctx = nullptr;
+  bool (*pcieReady)(void *ctx) = nullptr;           // MUST verify GCC/clock/link before any BAR read/write
+  uint64_t (*nowMs)(void *ctx) = nullptr;
+  void (*delayMs)(void *ctx, uint32_t ms) = nullptr;
+  void (*setIrqEnabled)(void *ctx, bool enabled) = nullptr;
+  int (*wowEnable)(void *ctx) = nullptr;            // optional WMI WoW enable before M3
+  int (*wowWakeup)(void *ctx) = nullptr;            // optional WMI WoW host wakeup after M0
+};
+
+inline bool mhiM3ShouldBypassL2(bool m3OptIn, const MhiM3State &st)
+{
+  return m3OptIn && st.status == kM3Suspended;
+}
+
+inline bool mhiM3Enter(MhiM3State &st, const MhiIo &io, uint32_t bhiOff, const MhiM3Ops &ops,
+                       uint32_t timeoutMs = 500u)
+{
+  if (!io.read || !io.write || !ops.pcieReady) {
+    st.status = kM3Failed;
+    st.error = kM3ErrNotReady;
+    ++st.fallbacks;
+    return false;
+  }
+  if (!ops.pcieReady(ops.ctx)) {
+    st.status = kM3Failed;
+    st.error = kM3ErrPcieDown;
+    ++st.fallbacks;
+    return false;
+  }
+  const MhiHealth pre = mhiHealth(io, bhiOff);
+  if (pre.gone) {
+    st.status = kM3Failed;
+    st.error = kM3ErrLinkDown;
+    ++st.fallbacks;
+    return false;
+  }
+  if (pre.dead()) {
+    st.status = kM3Failed;
+    st.error = kM3ErrDead;
+    ++st.fallbacks;
+    return false;
+  }
+  if (st.status == kM3Suspended) return true;
+  const uint64_t startMs = ops.nowMs ? ops.nowMs(ops.ctx) : 0;
+  if (ops.wowEnable && ops.wowEnable(ops.ctx) != 0) {
+    st.status = kM3Failed;
+    st.error = kM3ErrWowEnable;
+    ++st.fallbacks;
+    return false;
+  }
+  if (!ops.pcieReady(ops.ctx)) {
+    st.status = kM3Failed;
+    st.error = kM3ErrPcieDown;
+    ++st.fallbacks;
+    return false;
+  }
+  if (ops.setIrqEnabled) ops.setIrqEnabled(ops.ctx, false);
+  mhiSetState(io, kStateM3);
+  const uint32_t pollMs = 5u;
+  uint32_t waited = 0u;
+  for (;;) {
+    if (!ops.pcieReady(ops.ctx)) {
+      st.status = kM3Failed;
+      st.error = kM3ErrPcieDown;
+      ++st.fallbacks;
+      return false;
+    }
+    const MhiHealth h = mhiHealth(io, bhiOff);
+    if (h.gone) {
+      st.status = kM3Failed;
+      st.error = kM3ErrLinkDown;
+      ++st.fallbacks;
+      return false;
+    }
+    if (h.dead()) {
+      st.status = kM3Failed;
+      st.error = kM3ErrDead;
+      ++st.fallbacks;
+      return false;
+    }
+    if (h.state == kStateM3) {
+      st.status = kM3Suspended;
+      st.error = kM3ErrNone;
+      ++st.enters;
+      const uint64_t endMs = ops.nowMs ? ops.nowMs(ops.ctx) : startMs;
+      st.lastEnterMs = endMs >= startMs ? uint32_t(endMs - startMs) : 0u;
+      return true;
+    }
+    const uint64_t now = ops.nowMs ? ops.nowMs(ops.ctx) : (startMs + waited);
+    if (now >= startMs + timeoutMs || waited >= timeoutMs) break;
+    if (ops.delayMs) ops.delayMs(ops.ctx, pollMs);
+    waited += pollMs;
+  }
+  // Undo refused/timed-out M3 request while PCIe0 is still accessible.
+  if (ops.pcieReady(ops.ctx)) {
+    mhiSetState(io, kStateM0);
+    if (ops.setIrqEnabled) ops.setIrqEnabled(ops.ctx, true);
+  }
+  st.status = kM3Failed;
+  st.error = kM3ErrM3Timeout;
+  ++st.fallbacks;
+  return false;
+}
+
+inline bool mhiM3Leave(MhiM3State &st, const MhiIo &io, uint32_t bhiOff, uint32_t reglen, const MhiM3Ops &ops,
+                       uint32_t timeoutMs = 500u)
+{
+  if (st.status != kM3Suspended) return st.status == kM3Awake;
+  if (!io.read || !io.write || !ops.pcieReady) {
+    st.status = kM3Failed;
+    st.error = kM3ErrNotReady;
+    ++st.fallbacks;
+    return false;
+  }
+  // Check PCIe0 clock/link BEFORE touching any MHI BAR register (safe against L2/s2idle power loss).
+  if (!ops.pcieReady(ops.ctx)) {
+    st.status = kM3Failed;
+    st.error = kM3ErrPcieDown;
+    ++st.fallbacks;
+    return false;
+  }
+  const uint64_t startMs = ops.nowMs ? ops.nowMs(ops.ctx) : 0;
+  const MhiHealth pre = mhiHealth(io, bhiOff);
+  if (pre.gone) {
+    st.status = kM3Failed;
+    st.error = kM3ErrLinkDown;
+    ++st.fallbacks;
+    return false;
+  }
+  if (pre.dead()) {
+    st.status = kM3Failed;
+    st.error = kM3ErrDead;
+    ++st.fallbacks;
+    return false;
+  }
+  if (pre.state != kStateM0) {
+    if (reglen) (void)mhiDevWake(io, reglen, true);
+    mhiSetState(io, kStateM0);
+    const uint32_t pollMs = 5u;
+    uint32_t waited = 0u;
+    bool reachedM0 = false;
+    for (;;) {
+      if (!ops.pcieReady(ops.ctx)) {
+        st.status = kM3Failed;
+        st.error = kM3ErrPcieDown;
+        ++st.fallbacks;
+        return false;
+      }
+      const MhiHealth h = mhiHealth(io, bhiOff);
+      if (h.gone) {
+        st.status = kM3Failed;
+        st.error = kM3ErrLinkDown;
+        ++st.fallbacks;
+        return false;
+      }
+      if (h.dead()) {
+        st.status = kM3Failed;
+        st.error = kM3ErrDead;
+        ++st.fallbacks;
+        return false;
+      }
+      if (h.state == kStateM0) {
+        reachedM0 = true;
+        break;
+      }
+      const uint64_t now = ops.nowMs ? ops.nowMs(ops.ctx) : (startMs + waited);
+      if (now >= startMs + timeoutMs || waited >= timeoutMs) break;
+      if (ops.delayMs) ops.delayMs(ops.ctx, pollMs);
+      waited += pollMs;
+    }
+    if (!reachedM0) {
+      st.status = kM3Failed;
+      st.error = kM3ErrM0Timeout;
+      ++st.fallbacks;
+      return false;
+    }
+  }
+  if (ops.setIrqEnabled) ops.setIrqEnabled(ops.ctx, true);
+  if (ops.wowWakeup && ops.wowWakeup(ops.ctx) != 0) {
+    st.status = kM3Failed;
+    st.error = kM3ErrWowWake;
+    ++st.fallbacks;
+    return false;
+  }
+  st.status = kM3Awake;
+  st.error = kM3ErrNone;
+  ++st.leaves;
+  const uint64_t endMs = ops.nowMs ? ops.nowMs(ops.ctx) : startMs;
+  st.lastLeaveMs = endMs >= startMs ? uint32_t(endMs - startMs) : 0u;
+  return true;
+}
+
 }  // namespace pianowifi

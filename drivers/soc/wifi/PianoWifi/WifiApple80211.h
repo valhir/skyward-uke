@@ -123,8 +123,90 @@ enum : uint32_t {
   kEvScanDone = 10,
   kEvCountryCodeChanged = 11,
   kEvScanCacheUpdated = 15,
+  kEvRssiChanged = 39,   // 184-byte (0xb8) link quality report (IO80211 __dispatchlqmChangedEvent)
   kEvDriverAvailable = 55,
 };
+
+// Link quality report (BSD event 39, 184 bytes = 0xb8). Clean-room layout from Trogdor 97cf27a:
+// IO80211's __eventRead hands event 39 to __dispatchlqmChangedEvent, which drops payloads shorter
+// than 0xb8 bytes. Verified header offsets:
+//   0x00: rssiValid (u8), 0x04: rssi (s32), 0x08..0x0a: per-core RSSI (s8[3]),
+//   0x0b: snrValid (u8),  0x0c: snr (s16),  0x0e: noiseValid (u8), 0x10: noise (s16),
+//   0x12: ccaValid (u8),  0x13: cca (u8, 0..100%),
+//   0x14..0xb3: counters (zeroed until per-field offsets are verified on macOS 27.3),
+//   0xb4: per-core noise valid (u8, 0 here).
+// Total kernel event size = 24 (header) + 16 (ifname) + 184 = 224 bytes <= MLEN (288).
+constexpr uint32_t kLqmEventBytes = 0xb8u;
+struct LinkQualityEvent {
+  uint8_t rssiValid;        // 0x00
+  uint8_t unused0[3];       // 0x01..0x03
+  int32_t rssi;             // 0x04
+  int8_t perCoreRssi[3];    // 0x08..0x0a
+  uint8_t snrValid;         // 0x0b
+  int16_t snr;              // 0x0c..0x0d
+  uint8_t noiseValid;       // 0x0e
+  uint8_t unused1;          // 0x0f
+  int16_t noise;            // 0x10..0x11
+  uint8_t ccaValid;         // 0x12
+  uint8_t cca;              // 0x13
+  uint8_t counters[0xb4 - 0x14];  // 0x14..0xb3
+  uint8_t perCoreNoiseValid;      // 0xb4
+  uint8_t tail[3];                // 0xb5..0xb7
+};
+static_assert(sizeof(LinkQualityEvent) == kLqmEventBytes, "184-byte (0xb8) LQM event layout");
+static_assert(__builtin_offsetof(LinkQualityEvent, rssi) == 0x04, "LQM rssi offset");
+static_assert(__builtin_offsetof(LinkQualityEvent, perCoreRssi) == 0x08, "LQM per-core rssi offset");
+static_assert(__builtin_offsetof(LinkQualityEvent, snrValid) == 0x0b, "LQM snrValid offset");
+static_assert(__builtin_offsetof(LinkQualityEvent, snr) == 0x0c, "LQM snr offset");
+static_assert(__builtin_offsetof(LinkQualityEvent, noiseValid) == 0x0e, "LQM noiseValid offset");
+static_assert(__builtin_offsetof(LinkQualityEvent, noise) == 0x10, "LQM noise offset");
+static_assert(__builtin_offsetof(LinkQualityEvent, ccaValid) == 0x12, "LQM ccaValid offset");
+static_assert(__builtin_offsetof(LinkQualityEvent, cca) == 0x13, "LQM cca offset");
+static_assert(__builtin_offsetof(LinkQualityEvent, perCoreNoiseValid) == 0xb4, "LQM perCoreNoiseValid offset");
+
+struct LqmMetrics {
+  int32_t rssiDbm = 0;
+  int16_t snrDb = 0;
+  int16_t noiseDbm = -95;
+  uint8_t ccaPercent = 0;
+  bool rssiValid = false;
+  bool snrValid = false;
+  bool noiseValid = false;
+  bool ccaValid = false;
+  uint32_t txRateMbps = 0;
+  uint32_t rxRateMbps = 0;
+  uint32_t txFrames = 0;
+  uint32_t rxFrames = 0;
+  uint32_t txRetries = 0;
+  uint32_t txFailures = 0;
+  uint32_t rxErrors = 0;
+};
+
+inline void fillLinkQualityEvent(LinkQualityEvent &out, const LqmMetrics &m)
+{
+  uint8_t *raw = reinterpret_cast<uint8_t *>(&out);
+  for (uint32_t i = 0; i < sizeof out; ++i) raw[i] = 0;
+  if (m.rssiValid) {
+    out.rssiValid = 1u;
+    out.rssi = m.rssiDbm;
+    const int32_t clamped = m.rssiDbm < -127 ? -127 : (m.rssiDbm > 0 ? 0 : m.rssiDbm);
+    out.perCoreRssi[0] = int8_t(clamped);
+    out.perCoreRssi[1] = int8_t(clamped);
+    out.perCoreRssi[2] = int8_t(clamped);
+  }
+  if (m.snrValid) {
+    out.snrValid = 1u;
+    out.snr = m.snrDb;
+  }
+  if (m.noiseValid) {
+    out.noiseValid = 1u;
+    out.noise = m.noiseDbm;
+  }
+  if (m.ccaValid) {
+    out.ccaValid = 1u;
+    out.cca = m.ccaPercent > 100u ? 100u : m.ccaPercent;
+  }
+}
 
 // Link-changed event4 and GET156: 27.3 airportd/CoreWiFi consume the same 32 bytes.
 struct LinkEvent {
@@ -145,6 +227,7 @@ constexpr uint32_t kBsdEventMaxSize = 288; // MLEN in the pinned 27.3 kernel
 constexpr uint32_t kBsdScanDoneStatus[] = {1, 0}; // diagnostic {version, status}
 static_assert(kBsdEventHeaderSize + kBsdEventNameSize + sizeof(LinkEvent) <= kBsdEventMaxSize, "link kernel event fits");
 static_assert(kBsdEventHeaderSize + kBsdEventNameSize + sizeof(kBsdScanDoneStatus) <= kBsdEventMaxSize, "scan kernel event fits");
+static_assert(kBsdEventHeaderSize + kBsdEventNameSize + sizeof(LinkQualityEvent) <= kBsdEventMaxSize, "LQM event 39 fits");
 
 struct BsdEventPayload {
   const void *data;
@@ -174,13 +257,15 @@ static_assert(kBsdEventHeaderSize + kBsdEventNameSize + sizeof(DriverAvailabilit
               "driver availability kernel event fits");
 
 inline BsdEventPayload bsdEventPayload(uint32_t code, const LinkEvent &link, bool scanStatus, const Power *power = nullptr,
-                                       const DriverAvailability *availability = nullptr)
+                                       const DriverAvailability *availability = nullptr,
+                                       const LinkQualityEvent *lqm = nullptr)
 {
   if (code == kEvLinkChanged) return {&link, sizeof link};
   // POWER_CHANGED keeps the power structure the POWER get answers (24 bytes, well inside the BSD limit). (The v13.1b boot helper's
   // stall once blamed on its absence was the locationd wait: LOCATIOND-SSID.md.)
   if (code == kEvPowerChanged && power) return {power, sizeof *power};
   if (code == kEvDriverAvailable && availability) return {availability, sizeof *availability};
+  if (code == kEvRssiChanged && lqm) return {lqm, sizeof *lqm};
   if (code == kEvScanDone && scanStatus) return {kBsdScanDoneStatus, sizeof kBsdScanDoneStatus};
   return {nullptr, 0};
 }
@@ -683,6 +768,13 @@ struct State {
 inline bool powerEventRequired(const State &s, bool power, bool acceptedSet = false)
 {
   return acceptedSet || s.eventPower != power;
+}
+
+// erhai 8e42b0e: only refresh a background scan list at a cursor boundary so an active
+// SCAN_RESULT reader never loses its place mid-list.
+inline bool shouldRefreshScanList(bool pendingList, const State &s)
+{
+  return pendingList && s.power && !s.cacheCleared && !s.cursor;
 }
 
 // Current GET state and last-notified state are separate: a GET arriving

@@ -64,4 +64,46 @@ int main() {
     assert(c.enqueue(f, 0) == Result::RateLimited);
     assert(c.counters().rateLimited == 1);
   }
+  // PR #26 (Ath12kWifi 40fce60): off-channel switch only when hasTxData is true while STA is busy.
+  {
+    StaCoexState bulk{true, 5180u, true, true, true};
+    assert(awdlOffchanRocGapMs(bulk, 5745u, /*escalated=*/true, /*peerCount=*/2,
+                               /*hasPendingTx=*/true, /*hasTxData=*/false, /*discoveryBoost=*/false) == kStaBulkRocGapMs);
+    assert(awdlOffchanRocGapMs(bulk, 5745u, /*escalated=*/false, /*peerCount=*/2,
+                               /*hasPendingTx=*/false, /*hasTxData=*/false, /*discoveryBoost=*/true) == kStaStreamRocGapMs);
+    assert(awdlOffchanRocGapMs(bulk, 5745u, /*escalated=*/false, /*peerCount=*/2,
+                               /*hasPendingTx=*/true, /*hasTxData=*/true, /*discoveryBoost=*/false) == kStaStreamXferGapMs);
+    assert(!awdlShouldSwitchOffchan(bulk, 5745u, false, false));
+    assert(!awdlShouldSwitchOffchan(bulk, 5745u, false, true));
+    assert(awdlShouldSwitchOffchan(bulk, 5745u, true, false));
+
+    StaCoexState stream{true, 5180u, true, true, false};
+    assert(awdlOffchanRocGapMs(stream, 5745u, true, 1, true, false, false) == kStaStreamRocGapMs);
+    assert(awdlOffchanRocGapMs(stream, 5745u, true, 1, true, true, false) == kStaStreamXferGapMs);
+    assert(!awdlShouldSwitchOffchan(stream, 5745u, false, false));
+    assert(awdlShouldSwitchOffchan(stream, 5745u, false, true));
+    assert(awdlShouldSwitchOffchan(stream, 5745u, true, false));
+
+    StaCoexState active{true, 5180u, true, false, false};
+    assert(awdlOffchanRocGapMs(active, 5745u, true, 1, true, false, false) == kStaQuietRocGapMs);
+    assert(awdlOffchanRocGapMs(active, 5745u, false, 1, true, true, false) == kStaStreamXferGapMs);
+    assert(awdlOffchanRocGapMs(active, 5745u, true, 1, false, false, true) == kStaEscalatedGapMs);
+
+    // Same home channel always returns 0 gap and allows immediately.
+    assert(awdlOffchanRocGapMs(bulk, 5180u, false, 0, false, false, false) == 0u);
+    assert(!awdlShouldSwitchOffchan(bulk, 5180u, true, true));
+
+    RocBackoffState roc;
+    // Disabled opt-in always defers.
+    assert(!roc.allowRocCoex(false, bulk, 5745u, true, 2, true, true, true, 1000));
+    // Idle action / escalated / pending non-data under bulk STA must NOT switch channel.
+    assert(!roc.allowRocCoex(true, bulk, 5745u, true, 2, true, false, false, 1000));
+    assert(roc.nextAllowedMs == 1000u + kStaBulkRocGapMs);
+    // Real AWDL data TX switches immediately once the gap elapses.
+    assert(!roc.allowRocCoex(true, bulk, 5745u, false, 2, true, true, false, 1050));
+    assert(roc.allowRocCoex(true, bulk, 5745u, false, 2, true, true, false, 1000u + kStaBulkRocGapMs));
+    assert(roc.nextAllowedMs == 1000u + kStaBulkRocGapMs + kStaStreamXferGapMs);
+    // Home channel stays permitted regardless of backoff.
+    assert(roc.allowRocCoex(true, bulk, 5180u, false, 0, false, false, false, 1000u + kStaBulkRocGapMs + 1u));
+  }
 }
