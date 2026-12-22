@@ -322,6 +322,7 @@ uint64_t ioSurfaceHeight(const IOSurface *) __asm("__ZNK9IOSurface9getHeightEv")
 uint64_t ioSurfaceBytesPerRow(const IOSurface *) __asm("__ZNK9IOSurface14getBytesPerRowEv");
 uint64_t ioSurfaceBaseOffset(const IOSurface *) __asm("__ZNK9IOSurface13getBaseOffsetEv");
 uint32_t ioSurfacePixelFormat(const IOSurface *) __asm("__ZNK9IOSurface14getPixelFormatEv");
+uint32_t ioSurfaceCacheMode(const IOSurface *) __asm("__ZNK9IOSurface12getCacheModeEv");
 IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
 uint32_t ioSurfacePlaneCount(const IOSurface *) __asm("__ZNK9IOSurface13getPlaneCountEv");
 uint64_t ioSurfacePlaneOffset(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface14getPlaneOffsetEj");
@@ -383,6 +384,9 @@ public:
     IOReturn notify_crc_ready_gated(unsigned int) override;
     IOReturn abort_swap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *, IOMFBSwapCompletionState) override;
     bool are_timings_enabled() const override;
+    // Advertise 0 (no Apple DCP hardware content protection) so QuartzCore/WindowServer do not allocate
+    // CPU-unmappable protected IOSurfaces. Adapted from GopFramebuffer PR #18 (53f49cd, BSD-2-Clause-Patent).
+    uint32_t protection_bits() override;
     IOReturn do_power_state_change_gated() override;
     IOReturn get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *, bool) const override;
 
@@ -404,7 +408,7 @@ private:
     // 239x163 mm, about 340 dpi at 3200x2136). macOS offers its HiDPI ("looks like" half the pixels) modes by the density these give.
     uint32_t fWidthMM, fHeightMM;
     static constexpr uint32_t kColorID = 100, kColorHdrID = 101, kTimingID = 1000;  // AppleParavirtDisplay's IDs of its first color and timing element
-    bool fHdrEnabled = true, fHdrColorActive = false;
+    bool fHdrEnabled = true, fHdrColorActive = false, fRgb10Dirty = false;
 
     bool readFramebuffer();
     bool clean_queue_gated();
@@ -663,6 +667,9 @@ private:
     uint64_t fIdleStops, fTickRuns, fReportNext, fReportStart;
     uint32_t fStatusLog;
     uint64_t fPresented = 0, fPresentedContent = 0, fPresentedFlips = 0, fPresentedCopies = 0;
+    uint64_t fFramePropIntervalAbs = 0;
+    uint64_t fFramesSelectedPublished = 0, fFramesSelectedPublishedAbs = 0;
+    uint64_t fPresentedPublished = 0, fFramesShownPublishedAbs = 0;
     // Damage copies (native-gop-display-damage, default 1, 2026-11-12; docs/drivers/native-gop-display.md §5c): a new frame whose
     // swap carries a dirty region (kSwapDirtyRegion) and whose GPU work was fence-covered recomposes only that region and the cursor's
     // rectangles, not 27 MB. After each such frame kAuditPoints panel pixels outside the region are compared with the new frame; one
@@ -743,6 +750,7 @@ private:
         gopcompose::Overlay overlay{};
         Rect onPanel{};
     };
+    bool hasGpuUbwcCompanion(IOSurface *surface);
     bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false,
                  const gopcompose::BaseGeometry *geometry = nullptr, const CursorFlipInfo *cursor = nullptr,
                  bool cursorOnlyReuse = false);
@@ -1141,6 +1149,10 @@ void NativeGopDisplay::drawBars()
 bool NativeGopDisplay::start(IOService *provider)
 {
     fPresented = fPresentedContent = fPresentedFlips = fPresentedCopies = 0;
+    fFramesSelectedPublished = fFramesSelectedPublishedAbs = 0;
+    fPresentedPublished = 0;
+    fFramesShownPublishedAbs = 0;
+    nanoseconds_to_absolutetime(1000000000ull, &fFramePropIntervalAbs);
     setProperty("frames-shown", uint64_t(0), 64);
     setProperty("frames-shown-definition", "distinct content: DPU target latched or completed framebuffer copy; not full panel scan");
     fStatusLog = 0;
@@ -1527,7 +1539,7 @@ bool NativeGopDisplay::start(IOService *provider)
         oid.oid_version = SYSCTL_OID_VERSION;
         __atomic_store_n(&fGpuFencePollMode, gopfence::Legacy, __ATOMIC_RELEASE);
         sysctl_register_oid(&oid);
-        GOPLOG("120 Hz GPU fence poll: machdep.native_gop_fence_deadline=0 (root writes 0/1)\n");
+        GOPLOG("%u Hz GPU fence poll: machdep.native_gop_fence_deadline=0 (root writes 0/1)\n", fRefreshHz);
     }
     if (!fExternal) {
         auto initOid = [this](struct sysctl_oid &oid, const char *name, int kind, int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *),
@@ -1975,6 +1987,19 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             fCopies?fCopyNs/fCopies/1000:0,fCopyMaxNs/1000,fCopies?fPrepareNs/fCopies/1000:0,
             fCopies?fReadNs/fCopies/1000:0,fCopies?fConvertNs/fCopies/1000:0,fCopies?fWriteNs/fCopies/1000:0};
         qualificationDisplay(&evidence);
+        if (fFrames != fFramesSelectedPublished) {
+            fFramesSelectedPublished = fFrames;
+            fFramesSelectedPublishedAbs = reportNow;
+            setProperty("frames-selected", fFrames, 64);
+        }
+        const uint64_t shownNow = __atomic_load_n(&fPresented, __ATOMIC_ACQUIRE);
+        if (shownNow > fPresentedPublished) {
+            fPresentedPublished = shownNow;
+            fFramesShownPublishedAbs = reportNow;
+            setProperty("frames-shown", shownNow, 64);
+            setProperty("frames-flipped", __atomic_load_n(&fPresentedFlips, __ATOMIC_ACQUIRE), 64);
+            setProperty("frames-copied", __atomic_load_n(&fPresentedCopies, __ATOMIC_ACQUIRE), 64);
+        }
         if (fCopiesSkipped)
             GOPSTATUS("%llu copies skipped for newer ones\n", fCopiesSkipped);
         GOPSTATUS("at most %llu frames in a second\n", fPeakFps);
@@ -2055,6 +2080,17 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
         fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
     }
+    if (!fExternal) {
+        const uint64_t shownNow = __atomic_load_n(&fPresented, __ATOMIC_ACQUIRE);
+        if (shownNow > fPresentedPublished &&
+            gopcompose::shouldPublishFrameProperty(shownNow, reportNow, fFramesShownPublishedAbs, fFramePropIntervalAbs)) {
+            fPresentedPublished = shownNow;
+            fFramesShownPublishedAbs = reportNow;
+            setProperty("frames-shown", shownNow, 64);
+            setProperty("frames-flipped", __atomic_load_n(&fPresentedFlips, __ATOMIC_ACQUIRE), 64);
+            setProperty("frames-copied", __atomic_load_n(&fPresentedCopies, __ATOMIC_ACQUIRE), 64);
+        }
+    }
     const bool rawVsyncClients = !fExternal && vsyncClientsWanted();
     const bool queuedSwap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
     const bool waitingSwap = fWaitingSwap != nullptr;
@@ -2067,7 +2103,8 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     const int32_t idleStopOverride = __atomic_load_n(&fVblIdleStopOverride, __ATOMIC_ACQUIRE);
     const bool idleStop = goprefresh::resolveIdleStop(fFlipMode, fVblIdleStop, idleStopOverride);
     if (!fExternal && fVsyncEvent) {
-        ensureDpuVsync();
+        if (!fDpuVsyncRegistered)
+            ensureDpuVsync();
         if (hasActivity)
             dpuVsyncActivity();
     }
@@ -2207,22 +2244,20 @@ IOService *NativeGopDisplay::lookupDpuForVsync(bool allowThrottle)
 
 void NativeGopDisplay::ensureDpuVsync()
 {
-    if (fExternal || !fDpuVsyncSymbol || !fVsyncEvent)
+    if (fExternal || !fDpuVsyncSymbol || !fVsyncEvent || fDpuVsyncRegistered)
         return;
-    IOService *dpu = lookupDpuForVsync(!fDpuVsyncRegistered);
+    IOService *dpu = lookupDpuForVsync(true);
     if (!dpu)
         return;
     PianoDpuVsyncRequest req{};
     req.size = sizeof(req);
     req.version = kPianoDpuVsyncVersion;
-    req.op = fDpuVsyncRegistered ? kPianoDpuVsyncQuery : kPianoDpuVsyncRegister;
-    req.callback = fDpuVsyncRegistered ? nullptr : &NativeGopDisplay::vsyncIrqCallback;
-    req.context = fDpuVsyncRegistered ? nullptr : this;
+    req.op = kPianoDpuVsyncRegister;
+    req.callback = &NativeGopDisplay::vsyncIrqCallback;
+    req.context = this;
     if (dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
-        if (!fDpuVsyncRegistered) {
-            fDpuVsyncRegistered = true;
-            GOPLOG("hardware vsync subscribed via PianoDpu (irqLive %u)\n", req.irqLive);
-        }
+        fDpuVsyncRegistered = true;
+        GOPLOG("hardware vsync subscribed via PianoDpu (irqLive %u)\n", req.irqLive);
         fHwVsyncLive = req.irqLive != 0;
         if (req.timestampAbs && !__atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&fVsyncAbs, req.timestampAbs, __ATOMIC_RELEASE);
@@ -2937,8 +2972,12 @@ void NativeGopDisplay::program_hardware_gated()
             GOPLOG("first frame (swap %u)%s (at %llu ms)\n", swapID,
                    fExternal ? ": WindowServer draws on the second display" : "; boot console released from the screen", fFirstFrameMs);
         }
-        setProperty("frames-selected", fFrames, 64); // Selection only; presentation is counted by runJob.
         uint64_t now = mach_absolute_time(), second = 0;
+        if (gopcompose::shouldPublishFrameProperty(fFrames, now, fFramesSelectedPublishedAbs, fFramePropIntervalAbs)) {
+            fFramesSelectedPublished = fFrames;
+            fFramesSelectedPublishedAbs = now;
+            setProperty("frames-selected", fFrames, 64); // Selection only; presentation is counted by runJob.
+        }
         fLastFrameTime = now;
         absolutetime_to_nanoseconds(now - fSecondStart, &second);
         if (second >= 1000000000) {
@@ -3057,6 +3096,31 @@ void NativeGopDisplay::clearAnchorCache()
             fAnchorCache[i].memory->release();
         fAnchorCache[i] = AnchorPaSlot{};
     }
+}
+
+bool NativeGopDisplay::hasGpuUbwcCompanion(IOSurface *surface)
+{
+    if (!surface || !fFlipUbwc || !fGpuUbwcSymbol ||
+        __atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE) <= 0)
+        return false;
+    const uint32_t format = ioSurfacePixelFormat(surface);
+    if (format != gopcompose::kFormatBGRALossless && format != gopcompose::kFormatBGRA)
+        return false;
+    IOMemoryDescriptor *surfaceMem = ioSurfaceMemory(surface);
+    if (!surfaceMem)
+        return false;
+    IOService *gpu = ensureGpu(true);
+    if (!gpu)
+        return false;
+    const uint64_t anchorPa = lookupOrWireAnchorPa(surface, surfaceMem);
+    if (!anchorPa)
+        return false;
+    MuyuGpuUbwcQuery q{};
+    q.anchorPa = anchorPa;
+    const bool ok = gpu->callPlatformFunction(fGpuUbwcSymbol, false, &q, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+    if (q.companion)
+        static_cast<OSObject *>(q.companion)->release();
+    return ok && q.found;
 }
 
 // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
@@ -3572,13 +3636,20 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         composeJob.geometry = flipGeometry;
     const bool requestUbwc = !*flipped && (request.flags & kPianoDpuFlipFlagUbwc4);
     const bool flippedSurfaceUbwc = composeBase && composeBase == fFlippedSurface && fFlippedUbwc;
+    const bool composeBaseUbwc = !*flipped && plan.count && composeBase &&
+                                 !requestUbwc && !flippedSurfaceUbwc && hasGpuUbwcCompanion(composeBase);
+    const bool composeBaseLayoutSafe = !composeBase ||
+        gopcompose::cpuReadableBaseLayout(ioSurfacePixelFormat(composeBase),
+                                          ioSurfacePlaneCount(composeBase),
+                                          composeBaseUbwc);
     if (!*flipped && plan.count &&
-        !gopcompose::cpuComposeBaseSafe(composeBase != nullptr, requestUbwc, flippedSurfaceUbwc)) {
+        !gopcompose::cpuComposeBaseSafe(composeBase != nullptr, requestUbwc, flippedSurfaceUbwc,
+                                        composeBaseLayoutSafe)) {
         static unsigned unsafeComposeSkips;
         if (unsafeComposeSkips++ < 8 || unsafeComposeSkips % 100 == 0)
             GOPLOG("CPU composition skipped: base may be UBWC compressed (format %#x planes %u companion/reuse=%u flags=%#x); no CPU read or write was attempted\n",
                    ioSurfacePixelFormat(composeBase), ioSurfacePlaneCount(composeBase),
-                   composeBase == fFlippedSurface && fFlippedUbwc, request.flags);
+                   (composeBase == fFlippedSurface && fFlippedUbwc) || composeBaseUbwc, request.flags);
         gopcompose::abortedJob(fPanel, plan, onPanel);
         return;
     }
@@ -3622,7 +3693,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     // Refresh copies, a reshow without a latch, dropped jobs and failed/partial copies do not count.
     if (!fExternal && (latched || copied) && job.content && job.content != fPresentedContent) {
         fPresentedContent = job.content;
-        ++fPresented;
+        const uint64_t shown = fPresented + 1;
         uint64_t latchAbs = 0;
         if ((*flipped && latched && request.latchTimeAbs) || (copied && plan.bootBack && request.latchTimeAbs)) {
             latchAbs = request.latchTimeAbs;
@@ -3635,10 +3706,11 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             const uint64_t meta = (uint64_t(uint32_t(job.content)) << 2) | (latched ? 2ull : 0ull) | 1ull;
             __atomic_store_n(&fPendingShownMeta, meta, __ATOMIC_RELEASE);
         }
-        if (latched) ++fPresentedFlips; else ++fPresentedCopies;
-        setProperty("frames-shown", fPresented, 64);
-        setProperty("frames-flipped", fPresentedFlips, 64);
-        setProperty("frames-copied", fPresentedCopies, 64);
+        // Publish flips/copies before advancing fPresented so the work-loop thread reads consistent
+        // monotonic totals (single-threaded setProperty prevents out-of-order IORegistry updates).
+        if (latched) __atomic_store_n(&fPresentedFlips, fPresentedFlips + 1, __ATOMIC_RELEASE);
+        else __atomic_store_n(&fPresentedCopies, fPresentedCopies + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&fPresented, shown, __ATOMIC_RELEASE);
     }
 }
 
@@ -3857,7 +3929,17 @@ void NativeGopDisplay::copyLoop()
         const uint64_t wakeNow = mach_absolute_time();
         if (wakeNow > fCopyRequestTime)
             absolutetime_to_nanoseconds(wakeNow - fCopyRequestTime, &waited);
+        const bool rebuildRgb10 = fRgb10Dirty;
+        const bool rgb10Hdr = fHdrColorActive;
+        if (rebuildRgb10)
+            fRgb10Dirty = false;
         IOLockUnlock(fCopyLock);
+        if (rebuildRgb10 && fTables) {
+            for (uint32_t value = 0; value < 1024u; ++value)
+                fTables->rgb10[value] = rgb10Hdr
+                    ? gopcompose::pq10ToByte(value)
+                    : static_cast<uint8_t>((value * 255u + 511u) / 1023u);
+        }
         ERHAI_TRACE(fTrace, kErhaiTraceCopyWake, uint32_t(job.content),
                     waited / 1000ull > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(waited / 1000ull),
                     static_cast<uint32_t>(job.kind) | (job.refresh ? 1u << 8 : 0u) |
@@ -3977,10 +4059,17 @@ void NativeGopDisplay::copyLoop()
 // Any mapping not explicitly marked uncached / write-combine may be CPU-cacheable (including kIOMapDefaultCache on
 // normal IOSurfaces). Since GPU-written IOSurfaces are mapped non-coherent into the SMMU on muyu, DC CIVAC must run
 // before every read unless the mapping is explicitly non-cacheable.
+static_assert(gopcompose::kMapCacheMask == kIOMapCacheMask, "kMapCacheMask drift");
+static_assert(gopcompose::kMapDefaultCache == kIOMapDefaultCache, "kMapDefaultCache drift");
+static_assert(gopcompose::kMapInhibitCache == kIOMapInhibitCache, "kMapInhibitCache drift");
+static_assert(gopcompose::kMapWriteThruCache == kIOMapWriteThruCache, "kMapWriteThruCache drift");
+static_assert(gopcompose::kMapCopybackCache == kIOMapCopybackCache, "kMapCopybackCache drift");
+static_assert(gopcompose::kMapWriteCombineCache == kIOMapWriteCombineCache, "kMapWriteCombineCache drift");
+static_assert(gopcompose::kMapCopybackInnerCache == kIOMapCopybackInnerCache, "kMapCopybackInnerCache drift");
+
 static inline bool mappingMayBeCached(IOMemoryMap *map)
 {
-    const IOOptionBits cache = map->getMapOptions() & kIOMapCacheMask;
-    return cache != kIOMapInhibitCache && cache != kIOMapWriteCombineCache;
+    return map && gopcompose::mapOptionsMayBeCached(map->getMapOptions());
 }
 
 // The kernel address of a surface's memory, mapped once for the next jobs. *cached: the mapping may be CPU-cacheable.
@@ -4009,16 +4098,16 @@ const uint8_t *NativeGopDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescri
     if (how == pianoPrepareReadOnly && fReadOnlyPrepares++ < 4)
         GOPLOG("a %llux%llu surface's memory is prepared read-only by another holder: read through a read-only prepare (%llu so far)\n",
               ioSurfaceWidth(surface), ioSurfaceHeight(surface), fReadOnlyPrepares);
-    IOMemoryMap *map = nullptr;
-    if (fCopyMode & kCopyCachedRead) {   // native-gop-display-copy bit 1: cacheable, invalidated before each read (compose)
-        map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
-        if (!map && !fCachedMapRefused) {
-            fCachedMapRefused = true;
-            GOPLOG("a cacheable mapping of a %llux%llu surface was refused: it is read uncached\n", ioSurfaceWidth(surface),
-                  ioSurfaceHeight(surface));
-        }
+    const uint32_t surfaceCacheMode = surface ? ioSurfaceCacheMode(surface) : gopcompose::kMapDefaultCache;
+    const gopcompose::SurfaceMapOptions mapOpts =
+        gopcompose::chooseSurfaceMapOptions((fCopyMode & kCopyCachedRead) != 0, surfaceCacheMode);
+    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | mapOpts.primaryCache);
+    if (!map && mapOpts.primaryCache == kIOMapCopybackCache && !fCachedMapRefused) {
+        fCachedMapRefused = true;
+        GOPLOG("a cacheable mapping of a %llux%llu surface was refused: it is read uncached\n", ioSurfaceWidth(surface),
+              ioSurfaceHeight(surface));
     }
-    if (!map)
+    if (!map && mapOpts.allowDefaultFallback)
         map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
     if (!map) {
         memory->complete();
@@ -4089,7 +4178,7 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
     if (read->req->oldlen < read->req->oldidx || read->req->oldlen - read->req->oldidx < totalBytes)
         return ENOMEM;
     const auto *bytes = reinterpret_cast<const uint8_t *>(address) + offset;
-    const bool cached = surface && (map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache;
+    const bool cached = surface && mappingMayBeCached(map);
     read->header = GopShotHeader{GOP_SHOT_VERSION, width, height, format,
                                  surface ? GOP_SHOT_FLIP : GOP_SHOT_BOOT, 0};
     int error = SYSCTL_OUT(read->req, &read->header, sizeof read->header);
@@ -4385,7 +4474,11 @@ bool NativeGopDisplay::ensureBuffers()
         GOPLOG("no memory for the row buffers\n");
         return false;
     }
-    fTables->init(fHdrEnabled, fHdrColorActive);
+    IOLockLock(fCopyLock);
+    const bool hdrActive = fHdrColorActive;
+    fRgb10Dirty = false;
+    IOLockUnlock(fCopyLock);
+    fTables->init(fHdrEnabled, hdrActive);
     fLine = line;
     startPool();
     return true;
@@ -5230,13 +5323,15 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
         return kIOReturnBadArgument;
     if (timingID != kTimingID)
         return fDpuModeHz ? kIOReturnUnsupported : kIOReturnBadArgument;
-    fHdrColorActive = (colorID == kColorHdrID);
-    if (fTables) {
-        for (uint32_t value = 0; value < 1024u; ++value) {
-            fTables->rgb10[value] = fHdrColorActive
-                ? gopcompose::pq10ToByte(value)
-                : static_cast<uint8_t>((value * 255u + 511u) / 1023u);
-        }
+    const bool hdrActive = (colorID == kColorHdrID);
+    if (fCopyLock) {
+        IOLockLock(fCopyLock);
+        fHdrColorActive = hdrActive;
+        fRgb10Dirty = true;
+        IOLockUnlock(fCopyLock);
+    } else {
+        fHdrColorActive = hdrActive;
+        fRgb10Dirty = true;
     }
     at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
     at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
@@ -5519,6 +5614,7 @@ IOReturn NativeGopDisplay::do_swap_info_notify_gated(IOMFBNotifyRequest *request
 }
 IOReturn NativeGopDisplay::notify_crc_ready_gated(unsigned int) {return kIOReturnSuccess;}
 bool NativeGopDisplay::are_timings_enabled() const {return false;}
+uint32_t NativeGopDisplay::protection_bits() {return gopcompose::kProtectionBits;}
 
 // UniXNU-piano (2026-11-11): the display's nub, here so the native collection needs no other display kext. IOMobileFramebuffer.framework
 // counts the DisplayPortCount of the AppleParavirtGPU services (it matches the class name) when an /arm-io node is compatible

@@ -677,12 +677,23 @@ class KernelHw {
     c->prepared = true;
     c->references = 1;
     if (cleanPolicy && !cleanSkip) {
-      c->alias = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
-      if (!c->alias) {
-        static bool told;
-        if (!told) note("flip: a cacheable alias of a %llux%llu surface was refused (piano-dpu-clean=%u)", (unsigned long long)r.width,
-                        (unsigned long long)r.height, cleanPolicy);
-        told = true;
+      // Strictly allowlist copyback cache modes before requesting a kIOMapCopybackCache alias:
+      // WC (0x400), inhibited (0x100), write-thru (0x200), and unknown/default (0) must never be
+      // mapped copyback (XNU pmap_enter can downgrade pp_attr from VM_WIMG_WCOMB to VM_WIMG_COPYBACK).
+      uint32_t aliasMode = 0;
+#if PIANO_DPU_IOSURFACE_CACHE_MODE
+      const auto *ios = surface->metaCast("IOSurface");
+      if (ios) aliasMode = ioSurfaceCacheMode(reinterpret_cast<const IOSurface *>(ios)) & kIOMapCacheMask;
+      else if (surface == md && md) aliasMode = flip::kSurfaceWriteCombined;
+#endif
+      if (aliasMode == kIOMapCopybackCache || aliasMode == kIOMapCopybackInnerCache) {
+        c->alias = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+        if (!c->alias) {
+          static bool told;
+          if (!told) note("flip: a cacheable alias of a %llux%llu surface was refused (piano-dpu-clean=%u)", (unsigned long long)r.width,
+                          (unsigned long long)r.height, cleanPolicy);
+          told = true;
+        }
       }
     }
     surface->retain();

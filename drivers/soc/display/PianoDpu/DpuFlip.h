@@ -674,10 +674,15 @@ class Flipper {
     }
   }
 
-  void invalidateCleanEpochs()
+  void resetCleanEpochs()
   {
     for (auto &epoch : cleanEpochs) epoch = {};
     for (auto &epoch : cursorCleanEpochs) epoch = {};
+  }
+
+  void invalidateCleanEpochs()
+  {
+    resetCleanEpochs();
     programmedValid = false;  // timing/power discontinuities also invalidate register assumptions
     programmedCursorValid = false;
     cursorWarmup.reset();
@@ -1574,21 +1579,27 @@ class Flipper {
     r.result = kPianoDpuFlipShown;
     r.latchUs = r.workUs = r.outFlags = 0;
     if (sameTarget(current, Target{}) && programmedValid && sameTarget(programmed, Target{}) && slots.pending < 0 &&
-        currentCursor == CursorTarget{} && programmedCursorValid && programmedCursor == CursorTarget{} && cursorSlots.pending < 0)
+        currentCursor == CursorTarget{} && programmedCursorValid && programmedCursor == CursorTarget{} && cursorSlots.pending < 0) {
+      resetCleanEpochs();  // CPU composition / boot fallback invalidates pinned cache-attribute assumptions
       return r.result;
-    if (state != State::ready) return r.result = kPianoDpuFlipOff;
+    }
+    if (state != State::ready) {
+      invalidateCleanEpochs();
+      return r.result = kPianoDpuFlipOff;
+    }
     cursorSlots.pending = -1;
     const bool wasCursorActive = currentCursor.active;
     const Latch l = flushTo(Target{}, CursorTarget{});
     r.latchUs = l.us;
     if (!l.ok) {
       revert("the flip back to the boot framebuffer did not latch");
+      invalidateCleanEpochs();
       r.result = kPianoDpuFlipLatch;
       return r.result;
     }
     slots.shown = -1;
     cursorSlots.shown = -1;
-    cursorWarmup.reset();
+    invalidateCleanEpochs();
     cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
     if (wasCursorActive) ++st.cursorHides;
     r.latched = 1;
@@ -1825,6 +1836,7 @@ class Flipper {
     }
     if (mismatchCount) {
       ++st.revertMismatchEvents;
+      resetCleanEpochs();
       hw.note("revert: register readback mismatch (%u field(s), %llu total) after flush %#x: retaining all surface mappings and cursor slots",
               mismatchCount, (unsigned long long)st.revertReadbackMismatches, lastFlushMask);
       return;
@@ -1874,16 +1886,27 @@ class Flipper {
       st.cleanCheckUs += hw.nowUs() - start;
       return cleanEligibility(mode, attrs);
     };
+    const auto verifySample = [&] {
+      const uint64_t start = hw.nowUs();
+      uint64_t sample[kCleanSpotCheckPages];
+      const unsigned sampleCount = fillSpotCheckPtes(ptes, slot.pages, epoch.sampleCursor, sample);
+      attrs = sampleCount ? hw.surfaceAttributes(sample, sampleCount) : CleanPages{};
+      st.cleanCheckUs += hw.nowUs() - start;
+      return cleanEligibility(mode, attrs);
+    };
     CleanReason reason = CleanReason::eligible;
     if (cfg.forceFullClean || forceWholeBacking) reason = CleanReason::forced;
     else if (!producerComplete) reason = CleanReason::handoff;
     if (reason == CleanReason::eligible) {
       if (epoch.initialized) {
-        // Retained, wired slot pages and their pmap cache attributes stay pinned until eviction,
-        // rebind, or invalidation; skip the per-flip full-backing page walk on steady-state flips.
+        // Static IOSurface cache mode alone does not detect live pmap pp_attr downgrades
+        // (e.g. from another holder mapping the backing copyback). Spot-check a bounded
+        // rotating sample of live page attributes on every steady-state flip; any mismatch
+        // resets the epoch and falls back to a full clean.
         mode = hw.surfaceCacheMode(slot.cookie);
         if (!mode) reason = CleanReason::unknownMode;
         else if (mode != kSurfaceWriteCombined) reason = CleanReason::mode;
+        else reason = verifySample();
       } else {
         reason = verify();
       }
