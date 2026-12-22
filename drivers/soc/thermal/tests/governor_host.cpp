@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../Governor.h"
+#include "../../../common/power/MuyuTimerRegistry.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 
 using namespace muyu_thermal;
 
@@ -33,7 +35,7 @@ static void profiles() {
     assert(profile(p, false, false) == Profile::Unknown);
     p.valid = true;
     p.percent = 70;
-    check(profile(p, false, false), 100,70,60);
+    check(profile(p, false, false), 100,85,80);
     p.ac = true;
     check(profile(p, false, false), 100,85,80);
     p.high = true;
@@ -309,11 +311,157 @@ static void gov1PrimeAndPowerMode() {
     assert(applyPowerModeGpuCap(kWarmGpuCapLevel, 2) == kWarmGpuCapLevel);
 }
 
+static void batteryCapsAndThermalSafety() {
+    Power p{};
+    p.valid = true;
+    p.ac = false;
+    p.percent = 75;
+    const CpuEpssTargets full{{100, 100, 100}};
+
+    // Unplugged default (Auto) must NOT slash P/X4 to 70%/60%.
+    assert(profile(p, false, false) == Profile::Battery);
+    assert(limitTargets(full, applyPowerMode(profile(p, false, false), int(PowerMode::Auto))) ==
+           (CpuEpssTargets{{100, 85, 80}}));
+    // Explicit kern.muyu_power_mode=1 (Low) and =2 (High) control battery envelope.
+    assert(limitTargets(full, applyPowerMode(profile(p, false, false), int(PowerMode::Low))) ==
+           (CpuEpssTargets{{48, 48, 40}}));
+    assert(limitTargets(full, applyPowerMode(profile(p, false, false), int(PowerMode::High))) ==
+           (CpuEpssTargets{{100, 100, 100}}));
+    // Low-battery hysteresis (<=15% enter, <=18% hold) still forces Low.
+    p.percent = 15;
+    assert(limitTargets(full, profile(p, false, false)) == (CpuEpssTargets{{48, 48, 40}}));
+    p.percent = 18;
+    assert(limitTargets(full, profile(p, false, true)) == (CpuEpssTargets{{48, 48, 40}}));
+    p.percent = 19;
+    assert(limitTargets(full, profile(p, false, true)) == (CpuEpssTargets{{100, 85, 80}}));
+    // Park always overrides power_mode=High.
+    assert(limitTargets(full, applyPowerMode(Profile::Park, int(PowerMode::High))) ==
+           (CpuEpssTargets{{25, 20, 15}}));
+    // Thermal safety bands and hard stages still strictly clamp Battery and High.
+    ThermalGuardState guard{};
+    SmoothThermalState smooth{};
+    const auto warm = sample(920);
+    const auto warmDec = guard.update(warm, 100);
+    const auto warmCaps = smooth.update(warm, warmDec, false);
+    const SmartCpuGovInput burst{100, 65, 100, 15, true, true, true, {}};
+    const auto batWarm = limitTargets(computeSmartDomainCpuPcts(burst, warmCaps), Profile::Battery);
+    assert(batWarm.pct[0] <= 43u && batWarm.pct[1] <= 37u && batWarm.pct[2] <= 30u);
+    const auto emerg = sample(1070);
+    const auto emergDec = guard.update(emerg, 100);
+    const auto emergCaps = smooth.update(emerg, emergDec, true);
+    assert(limitTargets(computeSmartDomainCpuPcts(burst, emergCaps),
+                        applyPowerMode(Profile::Battery, int(PowerMode::High))) ==
+           (CpuEpssTargets{{1, 1, 1}}));
+}
+
+static void lowLiveAndSnapshotAccuracy() {
+    // Transient low-live reads count separately and do not trigger episodes or lowLiveSamples.
+    ClampMonitor m{};
+    m.observe(0, 1478, 902, true, true);
+    m.observe(250, 1478, 902, true, true);
+    assert(m.lowLiveSamples == 0 && m.episodes == 0 && m.transientLowSamples == 2);
+    // Genuine non-transient stuck frequency still counts in both lowLiveSamples and episodes.
+    m.observe(500, 1478, 902, true, false);
+    m.observe(650, 1478, 902, true, false);
+    assert(m.lowLiveSamples == 2 && m.episodes == 1 && m.transientLowSamples == 2);
+
+    // Mock EPSS register window (1 KiB = 256 words).
+    uint32_t regs[256] = {};
+    auto setLut = [&](unsigned idx, uint32_t lval) { regs[0x100u / 4u + idx] = lval; };
+    setLut(0, 19); // 365 MHz
+    setLut(1, 47); // 902 MHz
+    setLut(2, 77); // 1478 MHz
+    setLut(3, 83); // 1594 MHz
+    uint32_t req = 0, live = 0;
+    bool transient = false;
+    unsigned delays = 0;
+
+    // Disabled domain returns false.
+    assert(!sampleEpssDomainSnapshot([&](unsigned w) { return regs[w]; }, 3u, 40u, req, live, transient,
+                                     [&](uint32_t) { ++delays; }));
+    assert(delays == 0);
+
+    // Steady domain matching request skips settle delay.
+    regs[0x000u / 4u] = 1u;
+    regs[0x320u / 4u + 0] = 2u; // 1478 MHz
+    regs[0x020u / 4u] = 77u;    // 1478 MHz
+    assert(sampleEpssDomainSnapshot([&](unsigned w) { return regs[w]; }, 3u, 40u, req, live, transient,
+                                    [&](uint32_t) { ++delays; }));
+    assert(req == 1478u && live == 1478u && !transient && delays == 0);
+
+    // Concurrent request change during settle delay is flagged transient.
+    regs[0x320u / 4u + 0] = 2u; // 1478 MHz
+    regs[0x020u / 4u] = 47u;    // 902 MHz
+    assert(sampleEpssDomainSnapshot([&](unsigned w) { return regs[w]; }, 3u, 40u, req, live, transient,
+                                    [&](uint32_t) {
+                                        ++delays;
+                                        regs[0x320u / 4u + 0] = 3u; // concurrent raise to 1594
+                                        regs[0x020u / 4u] = 83u;
+                                    }));
+    assert(delays == 1 && transient && req == 1594u && live == 1594u);
+
+    // Recently committed PLL ramp still below 80% is flagged transient.
+    regs[0x320u / 4u + 0] = 2u; // 1478 MHz
+    regs[0x020u / 4u] = 47u;    // 902 MHz
+    delays = 0;
+    assert(sampleEpssDomainSnapshot([&](unsigned w) { return regs[w]; }, 3u, 40u, req, live, transient,
+                                    [&](uint32_t) { ++delays; }, 150u, true));
+    assert(delays == 1 && transient && req == 1478u && live == 902u);
+
+    // Persistent stuck live (not recently committed, request unchanged) is NOT transient.
+    delays = 0;
+    assert(sampleEpssDomainSnapshot([&](unsigned w) { return regs[w]; }, 3u, 40u, req, live, transient,
+                                    [&](uint32_t) { ++delays; }, 150u, false));
+    assert(delays == 1 && !transient && req == 1478u && live == 902u);
+}
+
+static void pmicSentinelAndTimerRegistry() {
+    Power p{};
+    assert(p.pmic == kTempInvalidDeci && p.battery == kTempInvalidDeci);
+    assert(kTempInvalidDeci == -2049);
+    assert(!isValidPmicDeci(kTempInvalidDeci));
+    assert(!isValidPmicDeci(kPmicMinDeci - 1));
+    assert(!isValidPmicDeci(kPmicMaxDeci + 1));
+    assert(isValidPmicDeci(kPmicMinDeci));
+    assert(isValidPmicDeci(350));
+    assert(isValidPmicDeci(kPmicMaxDeci));
+    assert(!isValidTempDeci(kTempInvalidDeci));
+    assert(isValidTempDeci(0));
+    assert(isValidTempDeci(444));
+
+    char buf[16] = {};
+    formatDeciOrNA(p.pmic, isValidPmicDeci(p.pmic), buf, sizeof(buf));
+    assert(std::strcmp(buf, "n/a") == 0);
+    formatDeciOrNA(375, isValidPmicDeci(375), buf, sizeof(buf));
+    assert(std::strcmp(buf, "375") == 0);
+    formatDeciOrNA(0, isValidPmicDeci(0), buf, sizeof(buf));
+    assert(std::strcmp(buf, "0") == 0);
+    formatDeciOrNA(-125, isValidPmicDeci(-125), buf, sizeof(buf));
+    assert(std::strcmp(buf, "-125") == 0);
+
+    // Default-enabled timer registry records thermal.gov_loop fires and tracks active flag.
+    struct muyu_timer_registry reg = MUYU_TIMER_REGISTRY_INIT;
+    const int32_t slot = muyu_timer_register(&reg, "thermal.gov_loop", "MuyuThermal",
+                                             250000u, 25000u, false, true);
+    assert(slot >= 0);
+    assert(muyu_timer_record_fire(&reg, slot) == MUYU_TIMER_OK);
+    assert(muyu_timer_record_fire(&reg, slot) == MUYU_TIMER_OK);
+    struct muyu_timer_entry snap{};
+    assert(muyu_timer_get(&reg, slot, &snap) == MUYU_TIMER_OK);
+    assert(snap.fire_count == 2u && snap.active);
+    assert(muyu_timer_set_active(&reg, slot, false) == MUYU_TIMER_OK);
+    assert(muyu_timer_get(&reg, slot, &snap) == MUYU_TIMER_OK);
+    assert(!snap.active && snap.fire_count == 2u);
+}
+
 int main() {
     profiles();
     protection();
     accounting();
     warmupDarkPolicy();
     gov1PrimeAndPowerMode();
+    batteryCapsAndThermalSafety();
+    lowLiveAndSnapshotAccuracy();
+    pmicSentinelAndTimerRegistry();
     std::puts("governor_host: ALL PASSED");
 }

@@ -993,6 +993,30 @@ inline unsigned loadLevel(const Domain &dom, unsigned current, unsigned permille
 }
 
 enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
+enum class CommitResult : uint8_t { Applied = 0, Skipped = 1, Failed = 2 };
+
+// Resolve gov1 loop target and whether FastRequest::Clamp must bypass rate limits and
+// cached nextLevel equality checks (critical throttling, park down-step, drifted HW slots,
+// or sticky live frequency while parked).
+inline unsigned resolveLoopTarget(bool critical, bool dark, unsigned currentLevel,
+                                  unsigned ceilingLevel, unsigned demandLevel,
+                                  bool &useClamp, bool enteringDark = false,
+                                  bool hwSlotAboveTarget = false,
+                                  bool hwLiveAboveTarget = false)
+{
+  if (critical) {
+    useClamp = true;
+    return ceilingLevel;
+  }
+  if (dark) {
+    useClamp = enteringDark || currentLevel > 0u || hwSlotAboveTarget || hwLiveAboveTarget;
+    return 0u;
+  }
+  const unsigned target = currentLevel > ceilingLevel ? ceilingLevel
+                        : (demandLevel > ceilingLevel ? ceilingLevel : demandLevel);
+  useClamp = (currentLevel > ceilingLevel) || hwSlotAboveTarget;
+  return target;
+}
 
 // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the thermal loop.
 struct SchedutilDomain {
@@ -1040,34 +1064,44 @@ struct SchedutilDomain {
   // register write, even when the load sample originated much earlier.
   template <typename Clock>
   int commitFast(const FastChannel &fc, const Domain &dom, unsigned target,
-                 Clock clock, FastRequest request = FastRequest::Demand)
+                 Clock clock, FastRequest request = FastRequest::Demand,
+                 CommitResult *result = nullptr)
   {
-    return commitFastImpl(fc, dom, target, clock, request);
+    return commitFastImpl(fc, dom, target, clock, request, result);
   }
 
   template <typename Clock>
   int commitEpss(const EpssChannel &ep, const Domain &dom, unsigned target,
-                 Clock clock, FastRequest request = FastRequest::Demand)
+                 Clock clock, FastRequest request = FastRequest::Demand,
+                 CommitResult *result = nullptr)
   {
-    return commitFastImpl(ep, dom, target, clock, request);
+    return commitFastImpl(ep, dom, target, clock, request, result);
   }
 
  private:
   template <typename Channel, typename Clock>
   int commitFastImpl(const Channel &ch, const Domain &dom, unsigned target,
-                     Clock clock, FastRequest request)
+                     Clock clock, FastRequest request, CommitResult *result)
   {
+    auto finish = [result](CommitResult r, int rc) {
+      if (result) *result = r;
+      return rc;
+    };
     target = clampLevel(target);
     const unsigned current = __atomic_load_n(&nextLevel, __ATOMIC_RELAXED);
     const bool rising = target > current;
     if ((request == FastRequest::RiseOnly && !rising) ||
         (request == FastRequest::Demand && target == current) ||
-        (request != FastRequest::Clamp && !shouldUpdate(clock(), rising)) ||
-        !levelSet(ch, dom, target)) return -1;
+        (request != FastRequest::Clamp && !shouldUpdate(clock(), rising))) {
+      return finish(CommitResult::Skipped, -1);
+    }
+    if (!levelSet(ch, dom, target)) {
+      return finish(CommitResult::Failed, -1);
+    }
     __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
     __atomic_store_n(&lowSinceAbs, 0ull, __ATOMIC_RELEASE);
-    return int(target);
+    return finish(CommitResult::Applied, int(target));
   }
 };
 
