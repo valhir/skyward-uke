@@ -384,11 +384,32 @@ static void testHfpScoVscRoutingAndFraming()
   std::vector<uint8_t> scoValid(4 + 60, 0x5a);
   scoValid[0] = 0x03; scoValid[1] = 0x01; scoValid[2] = 0x00; scoValid[3] = 60;
   toCtrl.clear();
+  toHost.clear();
   txIn.push(scoEmpty.data(), scoEmpty.size());
   txIn.push(scoTooBig.data(), scoTooBig.size());
   txIn.push(scoValid.data(), scoValid.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u && toCtrl[0] == scoValid && shim.scoTxDropped == 2u);
+  // Each dropped SCO TX frame must return 1 credit via Number_Of_Completed_Packets (0x13) for handle 0x0001.
+  assert(shim.scoCreditsReturned == 2u);
+  const std::vector<uint8_t> expectedNocp2 = {
+      0x04, 0x13, 0x05, 0x01, 0x01, 0x00, 0x01, 0x00,
+      0x04, 0x13, 0x05, 0x01, 0x01, 0x00, 0x01, 0x00,
+  };
+  assert(toHost == expectedNocp2);
+  // When rxBuf cannot hold the synthetic 0x13 event, pullFrame() defers the drop instead of leaking credit.
+  std::vector<uint8_t> filler(ErhaiBtHciShim::kRxBufBytes - 4u, 0x00);
+  assert(shim.enqueueRx(filler.data(), filler.size()));
+  txIn.push(scoEmpty.data(), scoEmpty.size());
+  assert(shim.pullFrame([&](uint8_t *dst, uint32_t max) { return txIn.take(dst, max); }) == 0);
+  assert(shim.scoTxDropped == 2u && shim.scoCreditsReturned == 2u && shim.txPending());
+  // Once rxBuf drains, pullFrame() completes the drop and emits the credit event.
+  shim.drainRx([](const uint8_t *, size_t n) { return n; });
+  assert(shim.pullFrame([&](uint8_t *dst, uint32_t max) { return txIn.take(dst, max); }) == 2);
+  assert(shim.scoTxDropped == 3u && shim.scoCreditsReturned == 3u);
+  std::vector<uint8_t> nocpDeferred;
+  shim.drainRx([&](const uint8_t *p, size_t n) { nocpDeferred.insert(nocpDeferred.end(), p, p + n); return n; });
+  assert((nocpDeferred == std::vector<uint8_t>{0x04, 0x13, 0x05, 0x01, 0x01, 0x00, 0x01, 0x00}));
 
   // RX H4 SCO 0x03 frame passes cleanly byte-by-byte through RxFramer.
   rxOut.clear();

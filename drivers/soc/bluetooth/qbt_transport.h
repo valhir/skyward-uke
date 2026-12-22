@@ -23,6 +23,7 @@ extern volatile uint32_t qbt_bt_lemask;
 /* sm8750-bt-coex-clamp: clamp LE scan duty cycle via BtCoex.h (0x200b/0x2041); 0 off, 1 on.
  * The boot argument sets it; root may change it at run time through machdep.sm8750_bt_coex_clamp. */
 extern volatile uint32_t qbt_bt_coex_clamp;
+void qbt_bt_set_wifi_coex(uint32_t active);
 /* sm8750-bt-le-dedup: force filter_duplicates=1 on LE scan enable (0x200c/0x2042); 0 off, 1 on.
  * The boot argument sets it; root may change it at run time through machdep.sm8750_bt_le_dedup. */
 extern volatile uint32_t qbt_bt_le_dedup;

@@ -64,6 +64,13 @@ static const struct nvt_map map_e_cascade = {
 };
 
 // scratch[0..len) already holds [offset, data...].
+void nvt_invalidate_page(struct nvt_chip *c)
+{
+    if (c) {
+        c->page_valid = 0;
+    }
+}
+
 static int bus_write(struct nvt_chip *c, size_t len)
 {
     if (len > NVT_TRANSFER_LEN + 1) {
@@ -74,7 +81,11 @@ static int bus_write(struct nvt_chip *c, size_t len)
         c->scratch_dirty = track;
     }
     c->scratch[0] |= 0x80;
-    return c->bus->xfer(c->bus->ctx, c->scratch, NULL, len) ? NVT_ERR_BUS : 0;
+    if (c->bus->xfer(c->bus->ctx, c->scratch, NULL, len)) {
+        c->page_valid = 0;
+        return NVT_ERR_BUS;
+    }
+    return 0;
 }
 
 static void delay(struct nvt_chip *c, unsigned ms)
@@ -86,10 +97,28 @@ static void delay(struct nvt_chip *c, unsigned ms)
 
 int nvt_set_page(struct nvt_chip *c, uint32_t addr)
 {
+    const uint32_t page = addr >> 7;
     c->scratch[0] = 0xff;
     c->scratch[1] = (uint8_t)((addr >> 15) & 0xff);
     c->scratch[2] = (uint8_t)((addr >> 7) & 0xff);
-    return bus_write(c, 3);
+    int r = bus_write(c, 3);
+    if (r == 0) {
+        c->cur_page = page;
+        c->page_valid = 1;
+        ++c->page_writes;
+    } else {
+        c->page_valid = 0;
+    }
+    return r;
+}
+
+static int ensure_page(struct nvt_chip *c, uint32_t addr)
+{
+    const uint32_t page = addr >> 7;
+    if (c->page_valid && c->cur_page == page) {
+        return 0;
+    }
+    return nvt_set_page(c, addr);
 }
 
 int nvt_write(struct nvt_chip *c, uint32_t addr, const uint8_t *data, size_t len)
@@ -133,6 +162,7 @@ static int read_at(struct nvt_chip *c, uint32_t offset7, uint8_t *out, size_t le
     }
     c->scratch[0] = (uint8_t)(offset7 & 0x7f);
     if (c->bus->xfer(c->bus->ctx, c->scratch, c->rxbuf, total)) {
+        c->page_valid = 0;
         return NVT_ERR_BUS;
     }
     memcpy(out, c->rxbuf + 2, len);
@@ -329,7 +359,9 @@ static int write_4(struct nvt_chip *c, uint32_t addr, uint32_t v)
 
 static int bootloader_reset(struct nvt_chip *c)
 {
+    nvt_invalidate_page(c);
     int r = nvt_write_byte(c, c->swrst_sif, 0x69);
+    nvt_invalidate_page(c);
     delay(c, 5);
     return r;
 }
@@ -403,6 +435,7 @@ static int check_reset_state(struct nvt_chip *c)
 
 int nvt_identify(struct nvt_chip *c)
 {
+    nvt_invalidate_page(c);
     c->chip_ver_trim = 0x1FB104;
     c->swrst_sif = 0x1FB43E;
     c->hw_crc_len = 3;
@@ -410,6 +443,7 @@ int nvt_identify(struct nvt_chip *c)
     // one engine reset (ENG_RST_ADDR 0x7FFF80 <- 0x5A, then POR delays), and up to five attempts of
     // bootloader reset, page select, a 7-byte address write and the 6-byte id read.
     int r = nvt_write_byte(c, 0x7FFF80, 0x5A);
+    nvt_invalidate_page(c);
     if (r) {
         return r;
     }
@@ -458,6 +492,7 @@ int nvt_identify(struct nvt_chip *c)
 
 void nvt_use_map(struct nvt_chip *c, int nt36532e, int cascade)
 {
+    nvt_invalidate_page(c);
     if (nt36532e) {
         c->map = cascade ? &map_e_cascade : &map_single;
     } else {
@@ -649,7 +684,12 @@ int nvt_read_frame(struct nvt_chip *c, uint8_t *frame)
         if (n > NVT_READ_MAX) {
             n = NVT_READ_MAX;
         }
-        int r = nvt_read(c, c->map->event_buf + (uint32_t)done, frame + 1 + done, n);
+        const uint32_t addr = c->map->event_buf + (uint32_t)done;
+        int r = ensure_page(c, addr);
+        if (r) {
+            return r;
+        }
+        r = read_at(c, addr & 0x7f, frame + 1 + done, n);
         if (r) {
             return r;
         }
@@ -719,6 +759,48 @@ int nvt_set_custom_cmd(struct nvt_chip *c, uint8_t cmd, uint16_t value)
         delay(c, 20);
         uint8_t st = 0xff;
         r = nvt_read(c, c->map->event_buf + NVT_EVENT_HOST_CMD, &st, 1);
+        if (r) {
+            return r;
+        }
+        if (!st) {
+            return 0;
+        }
+    }
+    return NVT_ERR_TIMEOUT;
+}
+
+int nvt_set_custom_cmd_fast(struct nvt_chip *c, uint8_t cmd, uint16_t value)
+{
+    if (!c || !c->map) {
+        return NVT_ERR_PARAM;
+    }
+    const uint32_t mail = c->map->event_buf + NVT_EVENT_HOST_CMD;
+    uint8_t st = 0xff;
+    // Avoid blocking for 35 ms unconditionally: only wait if the mailbox is still busy.
+    for (int pre = 0; pre < 20; ++pre) {
+        int r = ensure_page(c, mail);
+        if (r) {
+            return r;
+        }
+        r = read_at(c, mail & 0x7f, &st, 1);
+        if (r) {
+            return r;
+        }
+        if (!st) {
+            break;
+        }
+        delay(c, 1);
+    }
+    uint8_t b[5] = {0xbf, cmd, 0x00, (uint8_t)value, (uint8_t)(value >> 8)};
+    int r = nvt_write(c, mail, b, sizeof b);
+    if (r) {
+        return r;
+    }
+    // Poll command completion in 1 ms steps instead of sleeping a flat 20 ms per attempt.
+    for (int poll = 0; poll < 25; ++poll) {
+        delay(c, 1);
+        st = 0xff;
+        r = read_at(c, mail & 0x7f, &st, 1);
         if (r) {
             return r;
         }

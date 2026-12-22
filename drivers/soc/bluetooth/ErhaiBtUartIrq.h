@@ -53,12 +53,18 @@ struct ErhaiBtWakeGate {
 
 // Qualcomm GENI UART S_IRQ_EN narrowing and W1C clearing (Linux include/linux/soc/qcom/geni-se.h, qcom_geni_serial.c).
 struct ErhaiBtGeniIrqOps {
-  static constexpr uint32_t kRegSIrqStatus = 0x640u, kRegSIrqEn = 0x644u, kRegSIrqClear = 0x648u,
+  static constexpr uint32_t kRegMIrqStatus = 0x610u, kRegMIrqEn = 0x614u, kRegMIrqClear = 0x618u,
+                            kRegMIrqEnSet = 0x61cu, kRegMIrqEnClear = 0x620u,
+                            kRegSIrqStatus = 0x640u, kRegSIrqEn = 0x644u, kRegSIrqClear = 0x648u,
                             kRegSIrqEnSet = 0x64cu, kRegSIrqEnClear = 0x650u,
-                            kRegRxFifoStatus = 0x804u, kRegSeIrqEn = 0xe1cu;
+                            kRegTxFifoStatus = 0x800u, kRegRxFifoStatus = 0x804u,
+                            kRegTxWatermark = 0x80cu, kRegSeIrqEn = 0xe1cu;
+  static constexpr uint32_t kBitTxCmdDone = 1u << 0, kBitTxFifoWatermark = 1u << 30;
+  static constexpr uint32_t kBitTxIrqs = kBitTxCmdDone | kBitTxFifoWatermark;
   static constexpr uint32_t kBitRxIrqs = (1u << 26) | (1u << 27);
+  static constexpr uint32_t kBitTxWords = (1u << 28) - 1u;
   static constexpr uint32_t kBitRxWords = (1u << 25) - 1u;
-  static constexpr uint32_t kBitSeSIrqOut = 1u << 3;
+  static constexpr uint32_t kBitSeMIrqOut = 1u << 2, kBitSeSIrqOut = 1u << 3;
 
   template <class Rd, class Wr>
   static void maskInIsr(Rd rd, Wr wr)
@@ -98,14 +104,90 @@ struct ErhaiBtGeniIrqOps {
     (void)rd(kRegSeIrqEn);
     return true;
   }
+
+  template <class Rd, class Wr>
+  static void disarmTx(Rd rd, Wr wr, uint32_t &savedMEn, bool &hasSavedM, uint32_t &savedSEn, bool &hasSavedS)
+  {
+    maskInIsr(rd, wr);
+    if (hasSavedM) {
+      const uint32_t cur = rd(kRegMIrqEn);
+      if (const uint32_t d = cur & ~savedMEn) wr(kRegMIrqEnClear, d);
+      if (const uint32_t a = savedMEn & ~cur) wr(kRegMIrqEnSet, a);
+      hasSavedM = false;
+    }
+    if (hasSavedS) {
+      const uint32_t cur = rd(kRegSIrqEn);
+      if (const uint32_t d = cur & ~savedSEn) wr(kRegSIrqEnClear, d);
+      if (const uint32_t a = savedSEn & ~cur) wr(kRegSIrqEnSet, a);
+      hasSavedS = false;
+    }
+  }
+
+  // Arms GENI M_IRQ (TX watermark or M_CMD_DONE) and optionally S_IRQ (RX watermark/last)
+  // before sleeping inside portSend(). Returns false if the condition is already satisfied
+  // so the caller returns immediately without sleeping or busy-waiting.
+  template <class Rd, class Wr>
+  static bool armTx(Rd rd, Wr wr, bool waitingForFifo, uint32_t txDepth, bool rxOn,
+                    uint32_t &savedMEn, bool &hasSavedM, uint32_t &savedSEn, bool &hasSavedS)
+  {
+    const uint32_t wantM = waitingForFifo ? kBitTxFifoWatermark : kBitTxCmdDone;
+    auto readyNow = [&]() -> bool {
+      if (waitingForFifo) {
+        if ((rd(kRegTxFifoStatus) & kBitTxWords) < txDepth) return true;
+      } else {
+        if ((rd(kRegMIrqStatus) & kBitTxCmdDone) != 0u) return true;
+      }
+      return rxOn && (rd(kRegRxFifoStatus) & kBitRxWords) != 0u;
+    };
+    if (readyNow()) return false;
+    const uint32_t curM = rd(kRegMIrqEn);
+    if (!hasSavedM) {
+      savedMEn = curM;
+      hasSavedM = true;
+    }
+    if (const uint32_t d = curM & ~wantM) wr(kRegMIrqEnClear, d);
+    if (const uint32_t a = wantM & ~curM) wr(kRegMIrqEnSet, a);
+    // Clear only stale non-DONE bits when waiting for M_CMD_DONE so we never discard a DONE edge.
+    const uint32_t mClear = waitingForFifo ? (rd(kRegMIrqStatus) & ~kBitTxCmdDone) : (rd(kRegMIrqStatus) & ~kBitTxCmdDone);
+    if (mClear) wr(kRegMIrqClear, mClear);
+    uint32_t seEn = kBitSeMIrqOut;
+    if (rxOn) {
+      const uint32_t curS = rd(kRegSIrqEn);
+      if (!hasSavedS) {
+        savedSEn = curS;
+        hasSavedS = true;
+      }
+      if (const uint32_t d = curS & ~kBitRxIrqs) wr(kRegSIrqEnClear, d);
+      if (const uint32_t a = kBitRxIrqs & ~curS) wr(kRegSIrqEnSet, a);
+      if (const uint32_t st = rd(kRegSIrqStatus)) wr(kRegSIrqClear, st);
+      seEn |= kBitSeSIrqOut;
+    }
+    if (readyNow()) {
+      disarmTx(rd, wr, savedMEn, hasSavedM, savedSEn, hasSavedS);
+      return false;
+    }
+    wr(kRegSeIrqEn, seEn);
+    (void)rd(kRegSeIrqEn);
+    return true;
+  }
 };
 
 #ifdef KERNEL
-static_assert(ErhaiBtGeniIrqOps::kRegSIrqStatus == kSIrqStatus &&
+static_assert(ErhaiBtGeniIrqOps::kRegMIrqStatus == kMIrqStatus &&
+              ErhaiBtGeniIrqOps::kRegMIrqEn == kMIrqEn &&
+              ErhaiBtGeniIrqOps::kRegMIrqClear == kMIrqClear &&
+              ErhaiBtGeniIrqOps::kRegMIrqEnSet == kMIrqEnSet &&
+              ErhaiBtGeniIrqOps::kRegMIrqEnClear == kMIrqEnClear &&
+              ErhaiBtGeniIrqOps::kRegSIrqStatus == kSIrqStatus &&
               ErhaiBtGeniIrqOps::kRegSIrqEn == kSIrqEn &&
               ErhaiBtGeniIrqOps::kRegSIrqClear == kSIrqClear &&
+              ErhaiBtGeniIrqOps::kRegSIrqEnSet == kSIrqEnSet &&
+              ErhaiBtGeniIrqOps::kRegSIrqEnClear == kSIrqEnClear &&
+              ErhaiBtGeniIrqOps::kRegTxFifoStatus == kTxFifoStatus &&
               ErhaiBtGeniIrqOps::kRegRxFifoStatus == kRxFifoStatus &&
+              ErhaiBtGeniIrqOps::kRegTxWatermark == kTxWatermark &&
               ErhaiBtGeniIrqOps::kRegSeIrqEn == kSeIrqEn &&
+              ErhaiBtGeniIrqOps::kBitTxIrqs == (kMCmdDone | kMTxFifoWatermark) &&
               ErhaiBtGeniIrqOps::kBitRxIrqs == (kSRxFifoWatermark | kSRxFifoLast),
               "GENI IRQ register mismatch");
 
@@ -113,10 +195,12 @@ struct ErhaiBtUartIrq {
   IOSimpleLock *lock = nullptr;
   IOLock *wakeLock = nullptr;
   void *wakeEvent = nullptr;
+  volatile uint32_t txWakeEvent = 0;
   uintptr_t seVa = 0;
-  bool attached = false, hasSavedSIrqEn = false;
-  uint32_t savedSIrqEn = 0;
+  bool attached = false, hasSavedSIrqEn = false, hasSavedMIrqEn = false;
+  uint32_t savedSIrqEn = 0, savedMIrqEn = 0;
   uint64_t irqCount = 0;
+  uint64_t txIrqWaits = 0;
   ErhaiBtWakeGate wake;
 
   static uint32_t mmioRd(uintptr_t a)
@@ -150,6 +234,7 @@ struct ErhaiBtUartIrq {
   {
     wake.kick([&] {
       if (wakeEvent) thread_wakeup_prim(static_cast<event_t>(wakeEvent), FALSE, THREAD_AWAKENED);
+      thread_wakeup_prim(reinterpret_cast<event_t>(const_cast<uint32_t *>(&txWakeEvent)), FALSE, THREAD_AWAKENED);
     });
   }
 
@@ -171,13 +256,14 @@ struct ErhaiBtUartIrq {
     if (!lock) return;
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
     if (seVa) {
-      ErhaiBtGeniIrqOps::disarm([&](uint32_t r) { return mmioRd(seVa + r); },
-                                [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); },
-                                savedSIrqEn, hasSavedSIrqEn);
+      ErhaiBtGeniIrqOps::disarmTx([&](uint32_t r) { return mmioRd(seVa + r); },
+                                  [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); },
+                                  savedMIrqEn, hasSavedMIrqEn, savedSIrqEn, hasSavedSIrqEn);
     }
     if (clearVa) {
       seVa = 0;
       hasSavedSIrqEn = false;
+      hasSavedMIrqEn = false;
     }
     IOSimpleLockUnlockEnableInterrupt(lock, s);
   }
@@ -188,12 +274,47 @@ struct ErhaiBtUartIrq {
     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
     seVa = va;
     hasSavedSIrqEn = false;
+    hasSavedMIrqEn = false;
     IOSimpleLockUnlockEnableInterrupt(lock, s);
     if (attached) return kIOReturnSuccess;
     uint64_t router = 0;
     const IOReturn rc = armcpu_spi_attach(kSpiUart14 + 32u, false, onIrq, this, &rb, &router);
     attached = rc == kIOReturnSuccess;
     return rc;
+  }
+
+  // IRQ-driven wait inside portSend() when TX FIFO is full or waiting for M_CMD_DONE.
+  // Returns true if handled via IRQ (caller re-checks status without IODelay(5)), or
+  // false if IRQ is unattached (caller falls back to polled udelay(5)).
+  bool waitTx(bool waitingForFifo, uint32_t txDepth, bool rxOn, uint64_t nowUs, uint64_t deadlineUs)
+  {
+    if (!lock || !attached || !seVa) return false;
+    if (nowUs >= deadlineUs) return true;
+    const uint64_t remUs = deadlineUs - nowUs;
+    const uint64_t sleepUs = remUs < 2000u ? remUs : 2000u;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
+    const uint32_t obs = wake.load();
+    const bool armed = seVa != 0 &&
+                       ErhaiBtGeniIrqOps::armTx([&](uint32_t r) { return mmioRd(seVa + r); },
+                                                [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); },
+                                                waitingForFifo, txDepth, rxOn,
+                                                savedMIrqEn, hasSavedMIrqEn, savedSIrqEn, hasSavedSIrqEn);
+    IOSimpleLockUnlockEnableInterrupt(lock, s);
+    if (!armed) return true;
+    uint64_t deadlineTicks = 0;
+    clock_interval_to_deadline(uint32_t(sleepUs), kMicrosecondScale, &deadlineTicks);
+    const wait_result_t wr = assert_wait_deadline(
+        reinterpret_cast<event_t>(const_cast<uint32_t *>(&txWakeEvent)), THREAD_UNINT, deadlineTicks);
+    if (wr == THREAD_WAITING) {
+      if (wake.load() != obs) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+      } else {
+        thread_block(THREAD_CONTINUE_NULL);
+      }
+    }
+    mask(false);
+    __atomic_add_fetch(&txIrqWaits, 1u, __ATOMIC_RELAXED);
+    return true;
   }
 
   bool sleepIfIdle(bool canSleep, uint32_t obs, bool rxPending)
@@ -223,6 +344,7 @@ struct ErhaiBtUartIrq {
   {
     svc->setProperty("sm8750-bt-irq-active", attached);
     svc->setProperty("sm8750-bt-irq-count", __atomic_load_n(&irqCount, __ATOMIC_RELAXED), 64);
+    svc->setProperty("sm8750-bt-tx-irq-waits", __atomic_load_n(&txIrqWaits, __ATOMIC_RELAXED), 64);
   }
 };
 #endif

@@ -266,6 +266,32 @@ bool drainSpiDmaActive(Read rd, DelayUs delayUs, uint32_t statusReg, uint32_t ac
     return (rd(statusReg) & activeMask) == 0u;
 }
 
+// IRQ-first THP pump policy: when GPIO 54 IRQ is live, wait for the IRQ first (with a 50 ms
+// safety timeout while active rather than a 2 ms poll ceiling) and perform a single direct
+// nvt_read_frame() DMA read instead of redundant nvt_peek_frame_header() pre-reads.
+struct IrqPumpPolicy {
+    static constexpr unsigned kActiveIrqWaitMs = 50u;
+    static constexpr unsigned kDefaultIdleIrqWaitMs = 500u;
+
+    static bool useDirectIrqRead(bool irqLive, bool missDead)
+    {
+        return irqLive && !missDead;
+    }
+
+    static bool shouldWaitBeforeRead(bool irqLive, bool missDead, unsigned lastCounter)
+    {
+        return useDirectIrqRead(irqLive, missDead) && lastCounter != 0xffffffffu;
+    }
+
+    static unsigned irqWaitTimeoutMs(bool active, unsigned idleWaitMs)
+    {
+        if (active) {
+            return idleWaitMs < kActiveIrqWaitMs ? idleWaitMs : kActiveIrqWaitMs;
+        }
+        return idleWaitMs;
+    }
+};
+
 }  // namespace muyutouch
 
 #endif

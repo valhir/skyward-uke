@@ -204,5 +204,64 @@ private:
   uint8_t &byte(uint32_t i) const { return buf[i & (size - 1)]; }
 };
 
+// Backpressure state machine for IOBasicOutputQueue (txflow): stalls the output queue
+// when the TX FrameRing cannot fit the next Ethernet frame and resumes once at least
+// resumeBytes of ring space have drained (hysteresis prevents stall/resume thrashing).
+// verifyUnstalled stays armed until both !queueStalled and !queueActive are observed,
+// closing the lost-resume window between outputPacket() unlocking gNetLock and
+// IOBasicOutputQueue entering kStateOutputStalled.
+struct TxFlowState {
+  uint32_t resumeBytes = 0;
+  bool stalled = false;
+  bool verifyUnstalled = false;
+  uint64_t stalls = 0;
+  uint64_t resumes = 0;
+
+  void reset()
+  {
+    stalled = false;
+    verifyUnstalled = false;
+  }
+  void onStall()
+  {
+    if (!stalled) {
+      stalled = true;
+      ++stalls;
+    }
+    verifyUnstalled = true;
+  }
+  bool shouldResume(uint32_t ringSpace) const { return (stalled || verifyUnstalled) && ringSpace >= resumeBytes; }
+  void onResume()
+  {
+    if (stalled) {
+      stalled = false;
+      ++resumes;
+    }
+    verifyUnstalled = true;
+  }
+  // Reconciles software TX-flow state with IOBasicOutputQueue's actual state bits.
+  // Returns true iff the caller should call service(kServiceAsync).
+  bool reconcile(uint32_t ringSpace, bool linkUp, bool queueStalled, bool queueActive)
+  {
+    if (!linkUp) {
+      const bool need = queueStalled || stalled;
+      stalled = false;
+      verifyUnstalled = queueStalled || queueActive;
+      if (need) ++resumes;
+      return need;
+    }
+    if ((queueStalled || stalled) && ringSpace >= resumeBytes) {
+      stalled = false;
+      verifyUnstalled = true;
+      ++resumes;
+      return true;
+    }
+    if (verifyUnstalled && !queueStalled && !queueActive) {
+      verifyUnstalled = false;
+    }
+    return false;
+  }
+};
+
 }  // namespace ncm
 }  // namespace pianousb

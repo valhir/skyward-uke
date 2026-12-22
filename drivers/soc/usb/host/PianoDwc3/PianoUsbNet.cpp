@@ -19,7 +19,8 @@
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkMedium.h>
-#include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputDropped
+#include <IOKit/network/IOBasicOutputQueue.h>
+#include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputDropped, kIOReturnOutputStall
 #pragma clang diagnostic pop
 #include <libkern/c++/OSString.h>
 #include <kern/thread.h>
@@ -31,14 +32,17 @@
 using namespace pianousb;
 
 namespace {
-constexpr uint32_t kQueueBytes = 64 * 1024;   // each way: about 40 full frames
+constexpr uint32_t kQueueBytes = 256 * 1024;  // each way: ~170 full Ethernet frames
+constexpr uint32_t kTxQueueCapacity = 256;    // IOBasicOutputQueue packet capacity (txflow)
+constexpr uint32_t kTxResumeBytes = 64 * 1024; // resume stalled queue once 64 KiB drains
 constexpr uint32_t kMinWireFrame = 60;        // shorter frames go out zero-padded, as a NIC sends them
 
 IOLock *gNetLock;
 ncm::FrameRing gToHost, gFromHost;
+ncm::TxFlowState gTxFlow;
 const ncm::NetStats *gGadget;
 pianonet::Counters gCount;
-bool gLinkUp, gLinkChanged;     // under gNetLock
+bool gLinkUp, gLinkChanged, gTxResumePending;     // under gNetLock
 uint32_t gLinkBps;
 volatile bool gEnabled;         // the interface is up (enable() .. disable())
 uint8_t *gFrame;                // the receive thread's frame buffer
@@ -57,6 +61,8 @@ class PianoUsbNet : public IOEthernetController {
   IOEthernetInterface *fInterface = nullptr;
   IOWorkLoop *fWorkLoop = nullptr;
   IONetworkMedium *fMedium = nullptr;
+  IONetworkMedium *fMediumSs = nullptr;
+  IOBasicOutputQueue *fTxQueue = nullptr;
 
 protected:
   bool createWorkLoop() override
@@ -64,10 +70,23 @@ protected:
     fWorkLoop = IOWorkLoop::workLoop();
     return fWorkLoop != nullptr;
   }
+  IOOutputQueue *createOutputQueue() override
+  {
+    fTxQueue = IOBasicOutputQueue::withTarget(this, kTxQueueCapacity);
+    return fTxQueue;
+  }
 
 public:
   bool start(IOService *provider) override;
+  void free() override
+  {
+    OSSafeReleaseNULL(fMediumSs);
+    OSSafeReleaseNULL(fMedium);
+    fTxQueue = nullptr;   // owned and released by IONetworkController::free()
+    IOEthernetController::free();
+  }
   IOWorkLoop *getWorkLoop() const override { return fWorkLoop; }
+  IOOutputQueue *getOutputQueue() const override { return fTxQueue; }
   IOReturn getHardwareAddress(IOEthernetAddress *address) override
   {
     for (unsigned i = 0; i < 6; ++i) address->bytes[i] = kNetDeviceMac[i];
@@ -76,15 +95,30 @@ public:
   IOReturn enable(IONetworkInterface *) override
   {
     gEnabled = true;
+    if (fTxQueue) fTxQueue->start();
     return kIOReturnSuccess;
   }
   IOReturn disable(IONetworkInterface *) override
   {
     gEnabled = false;
+    if (fTxQueue) {
+      fTxQueue->stop();
+      fTxQueue->flush();
+    }
     IOLockLock(gNetLock);
     gToHost.clear();
+    gTxFlow.reset();
+    gTxResumePending = false;
     IOLockUnlock(gNetLock);
     return kIOReturnSuccess;
+  }
+  void serviceTxQueue()
+  {
+    if (fTxQueue && gEnabled) fTxQueue->service(IOBasicOutputQueue::kServiceAsync);
+  }
+  UInt32 txQueueState() const
+  {
+    return fTxQueue ? fTxQueue->getState() : 0u;
   }
   // The thread that starts us waited for IOBSD already; the family's own wait would only cost the same check again.
   UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
@@ -97,7 +131,9 @@ public:
 
   void applyLink(bool up, uint32_t bps)
   {
-    setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, up ? fMedium : nullptr, up ? bps : 0);
+    IONetworkMedium *m = (bps >= 1000000000u && fMediumSs) ? fMediumSs : fMedium;
+    const uint64_t reportedBps = (bps >= 1000000000u) ? 5000000000ULL : uint64_t(bps);
+    setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, up ? m : nullptr, up ? reportedBps : 0);
   }
   void deliver(const uint8_t *frame, uint32_t length);
   IOEthernetInterface *interface() const { return fInterface; }
@@ -108,9 +144,11 @@ OSDefineMetaClassAndStructors(PianoUsbNet, IOEthernetController)
 bool PianoUsbNet::start(IOService *provider)
 {
   if (!IOEthernetController::start(provider)) return false;
-  OSDictionary *media = OSDictionary::withCapacity(1);
+  OSDictionary *media = OSDictionary::withCapacity(2);
   fMedium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex), 480 * 1000000ULL);
-  if (!media || !fMedium || !IONetworkMedium::addMedium(media, fMedium) || !publishMediumDictionary(media)) {
+  fMediumSs = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex) | IOMediumType(kIOMediumEthernet5000BaseT), 5000 * 1000000ULL);
+  if (!media || !fMedium || !IONetworkMedium::addMedium(media, fMedium) ||
+      (fMediumSs && !IONetworkMedium::addMedium(media, fMediumSs)) || !publishMediumDictionary(media)) {
     OSSafeReleaseNULL(media);
     IOLog("PianoDwc3: net: cannot publish the medium\n");
     return false;
@@ -128,17 +166,29 @@ bool PianoUsbNet::start(IOService *provider)
   return true;
 }
 
-// From the stack's threads (no output queue). A frame is copied into the queue for the USB thread, or dropped when the queue is
-// full or the Mac does not run the link.
+// Serialized by IOBasicOutputQueue (txflow). When the TX ring fills while linked and enabled,
+// return kIOReturnOutputStall without freeing the mbuf so IOBasicOutputQueue applies backpressure
+// until the USB thread drains below kTxResumeBytes and triggers service(kServiceAsync).
 UInt32 PianoUsbNet::outputPacket(mbuf_t packet, void *)
 {
   const size_t length = mbuf_pkthdr_len(packet);
-  bool queued = false;
-  IOLockLock(gNetLock);
   if (length < ncm::kMinFrame || length > ncm::kMaxFrame) {
+    IOLockLock(gNetLock);
     ++gCount.sendRefused;
-  } else if (gLinkUp && gEnabled &&
-             gToHost.putWith(uint32_t(length), [packet](uint8_t *d, uint32_t off, uint32_t n) { return mbuf_copydata(packet, off, n, d) == 0; })) {
+    IOLockUnlock(gNetLock);
+    freePacket(packet);
+    return kIOReturnOutputDropped;
+  }
+  bool queued = false;
+  bool stall = false;
+  IOLockLock(gNetLock);
+  if (!gLinkUp || !gEnabled) {
+    ++gCount.sendDrops;
+  } else if (!gToHost.fits(uint32_t(length))) {
+    gTxFlow.onStall();
+    gCount.txStalls = gTxFlow.stalls;
+    stall = true;
+  } else if (gToHost.putWith(uint32_t(length), [packet](uint8_t *d, uint32_t off, uint32_t n) { return mbuf_copydata(packet, off, n, d) == 0; })) {
     queued = true;
     ++gCount.sent;
     gCount.sentBytes += length;
@@ -146,6 +196,10 @@ UInt32 PianoUsbNet::outputPacket(mbuf_t packet, void *)
     ++gCount.sendDrops;
   }
   IOLockUnlock(gNetLock);
+  if (stall) {
+    pianonet::usbKick();
+    return kIOReturnOutputStall;
+  }
   freePacket(packet);
   if (queued) pianonet::usbKick();
   return queued ? kIOReturnOutputSuccess : kIOReturnOutputDropped;
@@ -205,10 +259,12 @@ void counts(char *line, unsigned size)
 {
   const ncm::NetStats z = {}, &g = gGadget ? *gGadget : z;
   snprintf(line, size, "link %s, %s %s; to the Mac %llu frames %llu bytes (%u NTBs), from the Mac %llu frames %llu bytes (%u NTBs); "
-           "NTB errors %u%s%s, bad datagrams %u; drops: send %llu (+%llu bad length), receive %u (queue) %llu (no mbuf) %llu (not up)",
+           "NTB errors %u%s%s, bad datagrams %u; drops: send %llu (+%llu bad length), receive %u (queue) %llu (no mbuf) %llu (not up); "
+           "txflow stalls %llu resumes %llu",
            g.alt == 1 ? "up" : "down", bsdName() ? bsdName() : "(no name yet)", gEnabled ? "up" : "down", gCount.sent, gCount.sentBytes,
            g.txNtbs, gCount.received, gCount.receivedBytes, g.rxNtbs, g.ntbErrors, g.lastError ? ", last: " : "",
-           g.lastError ? g.lastError : "", g.badDatagrams, gCount.sendDrops, gCount.sendRefused, g.rxDrops, gCount.receiveDrops, gCount.notUp);
+           g.lastError ? g.lastError : "", g.badDatagrams, gCount.sendDrops, gCount.sendRefused, g.rxDrops, gCount.receiveDrops, gCount.notUp,
+           gCount.txStalls, gCount.txResumes);
 }
 
 // Publishes the controller once IOBSD is up (the family's interface needs BSD), then: link changes and received frames to macOS,
@@ -225,29 +281,53 @@ void netThread(void *arg, wait_result_t)
   uint64_t reported = 0, last[3] = {};
   while (!owner->isInactive()) {
     IOLockLock(gNetLock);
-    if (!gFromHost.used() && !gLinkChanged && !first) {
+    const bool waitShort = gTxFlow.verifyUnstalled && !gTxResumePending && !gLinkChanged;
+    if (!gFromHost.used() && !gLinkChanged && !gTxResumePending && !first) {
       uint64_t deadline = 0;
-      clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+      clock_interval_to_deadline(waitShort ? 2 : 1000, kMillisecondScale, &deadline);
       IOLockSleepDeadline(gNetLock, &gFromHost, deadline, THREAD_UNINT);
     }
     const bool changed = gLinkChanged || first, up = gLinkUp;
+    const bool resumeTx = gTxResumePending;
     const uint32_t bps = gLinkBps;
-    gLinkChanged = first = false;
+    const uint32_t txSpace = gToHost.space();
+    const bool needCheckStall = resumeTx || gTxFlow.verifyUnstalled || gTxFlow.stalled;
+    gLinkChanged = gTxResumePending = first = false;
     IOLockUnlock(gNetLock);
     if (changed && gNet) {
       gNet->applyLink(up, bps);
-      IOLog("PianoDwc3: net: link %s%s\n", up ? "up: the Mac runs the NCM data interface" : "down", up ? (bps > 100000000 ? " (480 Mb/s)" : " (12 Mb/s)") : "");
+      IOLog("PianoDwc3: net: link %s%s\n", up ? "up: the Mac runs the NCM data interface" : "down",
+            up ? (bps >= 1000000000u ? " (5 Gb/s)" : (bps > 100000000 ? " (480 Mb/s)" : " (12 Mb/s)")) : "");
+      // Always kick the output queue on link up/down so a packet stalled across a link bounce never leaks.
+      gNet->serviceTxQueue();
+    }
+    if (gNet && (needCheckStall || changed)) {
+      const UInt32 qState = gNet->txQueueState();
+      const bool qStalled = (qState & IOBasicOutputQueue::kStateOutputStalled) != 0;
+      const bool qActive = (qState & IOBasicOutputQueue::kStateOutputActive) != 0;
+      IOLockLock(gNetLock);
+      const bool doService = gTxFlow.reconcile(gToHost.space(), gLinkUp, qStalled, qActive) || (resumeTx && txSpace >= kTxResumeBytes);
+      gCount.txResumes = gTxFlow.resumes;
+      IOLockUnlock(gNetLock);
+      if (doService) gNet->serviceTxQueue();
     }
     unsigned taken = 0;
+    bool kickedRx = false;
     for (unsigned k = 0; k < 256; ++k, ++taken) {   // a batch, then the link again
       IOLockLock(gNetLock);
+      const uint32_t spaceBefore = gFromHost.space();
       const uint32_t n = gFromHost.get(gFrame, ncm::kMaxFrame);
+      const uint32_t spaceAfter = gFromHost.space();
       IOLockUnlock(gNetLock);
       if (!n) break;
+      if (!kickedRx && spaceBefore < ncm::kNtbMax && spaceAfter >= ncm::kNtbMax) {
+        kickedRx = true;
+        pianonet::usbKick();   // re-arm NTB OUT as soon as a full NTB fits, in parallel with inputPacket()
+      }
       if (gNet) gNet->deliver(gFrame, n);
       else ++gCount.notUp;
     }
-    if (taken) pianonet::usbKick();   // room for the next NTB from the Mac
+    if (taken && !kickedRx) pianonet::usbKick();   // room for the next NTB from the Mac
     if (!named && bsdName()) {
       named = true;
       IOLog("PianoDwc3: net: macOS named the interface %s (en0 is the built-in one: PianoNullEthernet's, or Wi-Fi's with piano-wifi-en0)\n", bsdName());
@@ -277,6 +357,7 @@ bool init(const ncm::NetStats *gadget)
   gFromHost.buf = static_cast<uint8_t *>(IOMallocData(kQueueBytes));
   gFrame = static_cast<uint8_t *>(IOMallocData(ncm::kMaxFrame));
   gToHost.size = gFromHost.size = kQueueBytes;
+  gTxFlow = ncm::TxFlowState{kTxResumeBytes, false, false, 0, 0};
   return gNetLock && gToHost.buf && gFromHost.buf && gFrame;
 }
 
@@ -289,11 +370,24 @@ bool startThread(IOService *owner)
   return true;
 }
 
+bool txPending()
+{
+  if (!gEnabled || !gNetLock) return false;
+  IOLockLock(gNetLock);
+  const bool pending = gLinkUp && gToHost.used() > 0;
+  IOLockUnlock(gNetLock);
+  return pending;
+}
+
 unsigned txNext(uint8_t *dst, unsigned room)
 {
   IOLockLock(gNetLock);
   const uint32_t length = gToHost.peek(), wire = length < kMinWireFrame ? kMinWireFrame : length;
   const uint32_t n = length && wire <= room ? gToHost.get(dst, length) : 0;
+  if (n && gTxFlow.shouldResume(gToHost.space()) && !gTxResumePending) {
+    gTxResumePending = true;
+    IOLockWakeup(gNetLock, &gFromHost, false);
+  }
   IOLockUnlock(gNetLock);
   if (!n) return 0;
   for (uint32_t i = n; i < wire; ++i) dst[i] = 0;
@@ -330,7 +424,16 @@ void link(bool up, uint32_t bitsPerSecond)
   gLinkUp = up;
   gLinkBps = bitsPerSecond;
   gLinkChanged = true;
-  if (!up) { gToHost.clear(); gFromHost.clear(); }   // nothing stale for the next session
+  if (!up) {
+    gToHost.clear();
+    gFromHost.clear();
+    gTxFlow.stalled = false;
+    gTxFlow.verifyUnstalled = true;   // netThread checks kStateOutputStalled on link down
+    gTxResumePending = true;
+  } else {
+    gTxFlow.verifyUnstalled = true;   // netThread ensures stalled queue wakes on link up
+    gTxResumePending = true;
+  }
   IOLockWakeup(gNetLock, &gFromHost, false);
   IOLockUnlock(gNetLock);
 }

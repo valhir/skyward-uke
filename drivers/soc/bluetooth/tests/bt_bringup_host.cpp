@@ -845,6 +845,145 @@ static void testBtEnEgpio()
   checkSafe(bad);
 }
 
+static void testPortSendTxIrqAndFallback()
+{
+  // Dedicated slow-UART mock that genuinely holds TX FIFO full and M_CMD_DONE low until
+  // drained by wait/udelay ticks, exercising both FIFO-watermark and DONE wait paths.
+  struct SlowTxSe {
+    uint64_t us = 0;
+    uint32_t mIrq = 0, txWm = 0, txLen = 0, usedWords = 0, statusReads = 0, udelays = 0;
+    uint32_t fifoBlocks = 0, doneBlocks = 0;
+    uint32_t wmSeenAtStart = 0;
+    bool active = false;
+    std::vector<uint8_t> sent;
+    uint32_t rd(unsigned, uint32_t off)
+    {
+      switch (off) {
+      case kGeniStatus: return active ? kMCmdActive : 0u;
+      case kTxFifoStatus:
+        ++statusReads;
+        return usedWords;
+      case kMIrqStatus: return mIrq;
+      case kRxFifoStatus: return 0u;
+      case kTxWatermark: return txWm;
+      default: return 0u;
+      }
+    }
+    void wr(unsigned, uint32_t off, uint32_t v, const char *)
+    {
+      switch (off) {
+      case kMIrqClear: mIrq &= ~v; break;
+      case kTxWatermark: txWm = v; break;
+      case kUartTxTransLen: txLen = v; break;
+      case kMCmd0:
+        if ((v >> kOpcodeShift) == kUartStartTx) {
+          active = true;
+          wmSeenAtStart = txWm;
+          fifoBlocks = 2u;
+          doneBlocks = 2u;
+          usedWords = 0u;
+          sent.clear();
+        }
+        break;
+      case kTxFifo:
+        for (int b = 0; b < 4 && sent.size() < txLen; ++b) sent.push_back(uint8_t(v >> (8 * b)));
+        ++usedWords;
+        break;
+      default: break;
+      }
+    }
+    void advance()
+    {
+      if (usedWords >= 4u) {
+        if (fifoBlocks > 0u) {
+          --fifoBlocks;
+        }
+        usedWords = 0u;
+      } else if (sent.size() >= txLen && active) {
+        if (doneBlocks > 0u) {
+          --doneBlocks;
+        }
+        if (doneBlocks == 0u) {
+          active = false;
+          mIrq |= kMCmdDone;
+        }
+      }
+    }
+  };
+
+  auto makeHw = [](SlowTxSe &se) {
+    Hw hw;
+    hw.ctx = &se;
+    hw.read = [](void *c, unsigned w, uint32_t off) { return static_cast<SlowTxSe *>(c)->rd(w, off); };
+    hw.write = [](void *c, unsigned w, uint32_t off, uint32_t v, const char *what) { static_cast<SlowTxSe *>(c)->wr(w, off, v, what); };
+    hw.udelay = [](void *c, unsigned d) {
+      auto *s = static_cast<SlowTxSe *>(c);
+      s->us += d;
+      ++s->udelays;
+      s->advance();
+    };
+    hw.msleep = [](void *c, unsigned ms) { static_cast<SlowTxSe *>(c)->us += uint64_t(ms) * 1000; };
+    hw.nowUs = [](void *c) { return static_cast<SlowTxSe *>(c)->us; };
+    return hw;
+  };
+
+  std::vector<uint8_t> payload(64, 0x42);
+
+  // 1. Wired txWait: bursts 4 words per status read, arms & clears watermark, zero udelay(5) spins.
+  {
+    SlowTxSe se;
+    Hw hw = makeHw(se);
+    Port p;
+    p.hw = &hw;
+    p.txDepth = 4u;
+    struct WaitCtx {
+      SlowTxSe *se;
+      unsigned fifoWaits = 0, doneWaits = 0;
+    } wctx{&se};
+    p.txWaitCtx = &wctx;
+    p.txWait = [](void *c, bool waitingForFifo, uint64_t) -> bool {
+      auto *w = static_cast<WaitCtx *>(c);
+      if (waitingForFifo) ++w->fifoWaits;
+      else ++w->doneWaits;
+      w->se->us += 100;
+      w->se->advance();
+      return true;
+    };
+    CHECK(portSend(p, payload.data(), payload.size(), 500) == kBtOk);
+    CHECK(se.sent == payload);
+    CHECK(se.wmSeenAtStart == 2u && se.txWm == 0u);
+    CHECK(se.udelays == 0u && p.txPollWaits == 0u);
+    CHECK(wctx.fifoWaits > 0u && wctx.doneWaits > 0u && p.txIrqWaits == wctx.fifoWaits + wctx.doneWaits);
+    // Burst fill: 16 words in 4-word FIFO needs far fewer status reads than 16 per-word reads.
+    CHECK(se.statusReads <= 8u);
+  }
+
+  // 2. Clean fallback: txWait returns false -> falls back to polled udelay(5).
+  {
+    SlowTxSe se;
+    Hw hw = makeHw(se);
+    Port p;
+    p.hw = &hw;
+    p.txDepth = 4u;
+    p.txWait = [](void *, bool, uint64_t) -> bool { return false; };
+    CHECK(portSend(p, payload.data(), payload.size(), 500) == kBtOk);
+    CHECK(se.sent == payload);
+    CHECK(p.txIrqWaits == 0u && p.txPollWaits > 0u && se.udelays > 0u);
+  }
+
+  // 3. Unwired txWait (nullptr): works identically via polled fallback.
+  {
+    SlowTxSe se;
+    Hw hw = makeHw(se);
+    Port p;
+    p.hw = &hw;
+    p.txDepth = 4u;
+    CHECK(portSend(p, payload.data(), payload.size(), 500) == kBtOk);
+    CHECK(se.sent == payload);
+    CHECK(p.txIrqWaits == 0u && p.txPollWaits > 0u && se.udelays > 0u);
+  }
+}
+
 int main()
 {
   testSuccess(false);
@@ -857,6 +996,7 @@ int main()
   testRawBackpressure();
   testAddress();
   testBtEnEgpio();
+  testPortSendTxIrqAndFallback();
   if (failures) {
     std::printf("bt_bringup_host: %d failure(s)\n", failures);
     return 1;

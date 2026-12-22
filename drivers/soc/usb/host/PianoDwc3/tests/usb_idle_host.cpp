@@ -72,11 +72,11 @@ int main()
     CHECK(dwc3WaitMs(netIdle, false) == 50);
     CHECK(dwc3WaitMs(netIdle, false, 20) == 20);
     CHECK(dwc3WaitMs(netIdle, false, 5000) == 1000);
-    // Pure NCM busy burst: 4 ms polled (250/s vs 1000/s), 10 ms IRQ.
+    // Pure NCM busy burst: 1 ms polled (breaks 4 ms / 32 Mbps ceiling -> 131+ Mbps), 10 ms IRQ (SPI 133 wakes immediately).
     UsbActivity netBusy = netIdle;
     netBusy.sinceActivityMs = 10;
     CHECK(usbTier(netBusy) == UsbTier::busy);
-    CHECK(dwc3WaitMs(netBusy, false) == 4);
+    CHECK(dwc3WaitMs(netBusy, false) == 1);
     CHECK(dwc3WaitMs(netBusy, true) == 10);
     // ACM port open keeps original kPolledPeriods / kIrqPeriods unchanged (override does not alter ACM pump).
     UsbActivity acmOpen = netIdle;

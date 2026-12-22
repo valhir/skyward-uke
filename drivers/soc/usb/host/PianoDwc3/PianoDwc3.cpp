@@ -692,7 +692,8 @@ void worker(void *ctx, wait_result_t)
         irqNow = irqUsable();
         const uint64_t elapsed = nowMs() - last;
         const UsbActivity a{gadget.configured(), bool(gadget.lineState[0] & 1), gadget.netLinkUp(), gadget.ep0Active(),
-                            device.pending != 0, (device.rd(dwc3::DSTS) >> 18) & 15, elapsed, elapsed};
+                            device.pending != 0 || (network && pianonet::txPending()),
+                            (device.rd(dwc3::DSTS) >> 18) & 15, elapsed, elapsed};
         delay = dwc3WaitMs(a, irqNow, __atomic_load_n(&gIdleMsOverride, __ATOMIC_ACQUIRE));
       }
     } else {

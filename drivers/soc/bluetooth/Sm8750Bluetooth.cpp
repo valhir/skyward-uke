@@ -1113,7 +1113,19 @@ void Sm8750Bluetooth::transportResult()
     const bool wasAtt = fUartIrq.attached;
     const IOReturn irc = fUartIrq.bindAndAttach(gWin[kWinSe].va, rb);
     if (!wasAtt) note("bt-irq: spi=%u intid=%u rc=%#x readback=%#x", kSpiUart14, kSpiUart14 + 32u, irc, rb);
+    if (fUartIrq.attached) {
+      gB.port.txWaitCtx = this;
+      gB.port.txWait = [](void *ctx, bool waitingForFifo, uint64_t deadlineUs) -> bool {
+        auto *self = static_cast<Sm8750Bluetooth *>(ctx);
+        return self->fUartIrq.waitTx(waitingForFifo, gB.port.txDepth, gB.port.rxOn, nowUs(), deadlineUs);
+      };
+    } else {
+      gB.port.txWait = nullptr;
+      gB.port.txWaitCtx = nullptr;
+    }
   } else {
+    gB.port.txWait = nullptr;
+    gB.port.txWaitCtx = nullptr;
     fUartIrq.mask(true);
   }
   setProperty("sm8750-bt-irq-active", fUartIrq.attached);
@@ -1344,7 +1356,7 @@ void Sm8750Bluetooth::pump()
     }
   };
   const bool lemask = qbt_bt_lemask == 1;
-  const bool coexClamp = __atomic_load_n(&qbt_bt_coex_clamp, __ATOMIC_RELAXED) == 1u;
+  const bool coexClamp = __atomic_load_n(&qbt_bt_coex_clamp, __ATOMIC_ACQUIRE) == 1u;
   const bool leDedup = __atomic_load_n(&qbt_bt_le_dedup, __ATOMIC_RELAXED) == 1u;
   fShim->enableLeReadyEvents = lemask;
   fShim->coex.setWifiCoex(coexClamp);
@@ -1435,6 +1447,8 @@ void Sm8750Bluetooth::pump()
           formatHex(gStream, p.rawHave, 16, hex, sizeof(hex));
           note("bt-path1: H4 TX failed rxHead(%lu): %s", (unsigned long)p.rawHave, hex);
         }
+        gB.port.txWait = nullptr;
+        gB.port.txWaitCtx = nullptr;
         fUartIrq.mask(true);
         safeOff(gB, gHw, bringupOptions(4, false));
         gB.port.raw = nullptr;
@@ -1784,6 +1798,8 @@ void Sm8750Bluetooth::run()
 
 void Sm8750Bluetooth::tearDownRadio(int err, int powerResult, bool releaseRails)
 {
+  gB.port.txWait = nullptr;
+  gB.port.txWaitCtx = nullptr;
   fUartIrq.mask(true);
   Options offOpts = bringupOptions(gArgs.level, false);
   offOpts.release = offOpts.release || releaseRails;

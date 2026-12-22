@@ -178,6 +178,12 @@ struct Port {
   uint8_t *raw = nullptr;              // the loopback test's capture: raw bytes instead of the decoder
   size_t rawCap = 0, rawHave = 0;
   uint64_t backpressurePolls = 0;
+  // Optional IRQ/FIFO-driven TX waiter: called when TX FIFO is full (waitingForFifo=true) or
+  // while waiting for M_CMD_DONE (waitingForFifo=false). Returns true if it handled waiting
+  // (e.g. slept on SPI 584 M_IRQ / S_IRQ), or false to fall back cleanly to polled udelay(5).
+  bool (*txWait)(void *ctx, bool waitingForFifo, uint64_t deadlineUs) = nullptr;
+  void *txWaitCtx = nullptr;
+  uint64_t txIrqWaits = 0, txPollWaits = 0;
 };
 
 namespace detail {
@@ -305,29 +311,49 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
   if (cancelled(hw)) return kBtCancelled;   // checked before every command too: an ELF download waits only at its end
   if (seRd(p, kGeniStatus) & kMCmdActive) portStopTx(p);
   seWr(p, kMIrqClear, kMCmdDone | kMTxFifoWatermark, "clear the main sequencer's done");
+  // When IRQ-driven TX is wired and the transfer exceeds one FIFO depth, arm a half-FIFO
+  // watermark so M_IRQ wakes us before the transmitter runs dry.
+  const uint32_t txWm = (p.txWait && p.txDepth > 1u && n > size_t(p.txDepth) * 4u)
+                            ? (p.txDepth > 2u ? p.txDepth / 2u : 1u)
+                            : 0u;
+  if (p.txWait) seWr(p, kTxWatermark, txWm, "TX FIFO watermark");
   seWr(p, kUartTxTransLen, uint32_t(n), "UART TX length");
   seWr(p, kMCmd0, kUartStartTx << kOpcodeShift, "main sequencer: START_TX");
   const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
   size_t i = 0;
   while (i < n) {
-    if ((seRd(p, kTxFifoStatus) & kTxWordsMask) < p.txDepth) {
-      const size_t take = n - i < 4 ? n - i : 4;
-      seWr(p, kTxFifo, packWord(b + i, take), "TX FIFO word");
-      i += take;
+    const uint32_t used = seRd(p, kTxFifoStatus) & kTxWordsMask;
+    if (used < p.txDepth) {
+      // Burst-fill all free FIFO slots from a single TX_FIFO_STATUS read.
+      uint32_t room = p.txDepth - used;
+      while (room > 0u && i < n) {
+        const size_t take = n - i < 4 ? n - i : 4;
+        seWr(p, kTxFifo, packWord(b + i, take), "TX FIFO word");
+        i += take;
+        --room;
+      }
       continue;
     }
     if (cancelled(hw)) {
+      if (txWm) seWr(p, kTxWatermark, 0u, "clear TX FIFO watermark");
       portStopTx(p);
       return kBtCancelled;
     }
     if (hw.nowUs(hw.ctx) >= deadline) {
       ++p.txTimeouts;
+      if (txWm) seWr(p, kTxWatermark, 0u, "clear TX FIFO watermark");
       portStopTx(p);
       return kBtTx;
     }
     if (p.rxOn) (void)portPoll(p);
+    if (p.txWait && p.txWait(p.txWaitCtx, true, deadline)) {
+      ++p.txIrqWaits;
+      continue;
+    }
+    ++p.txPollWaits;
     hw.udelay(hw.ctx, 5);
   }
+  if (txWm) seWr(p, kTxWatermark, 0u, "clear TX FIFO watermark");
   while (!(seRd(p, kMIrqStatus) & kMCmdDone)) {
     if (cancelled(hw)) {
       portStopTx(p);
@@ -339,6 +365,11 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
       return kBtTx;
     }
     if (p.rxOn) (void)portPoll(p);
+    if (p.txWait && p.txWait(p.txWaitCtx, false, deadline)) {
+      ++p.txIrqWaits;
+      continue;
+    }
+    ++p.txPollWaits;
     hw.udelay(hw.ctx, 5);
   }
   seWr(p, kMIrqClear, kMCmdDone | kMTxFifoWatermark, "clear the main sequencer's done");

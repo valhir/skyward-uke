@@ -1844,6 +1844,112 @@ static void testClockOffOnSymmetry()
     CHECK(delays == 5u);
 }
 
+static void testSingleDmaIrqPathAndFastCmd()
+{
+    // 1. Verify IrqPumpPolicy: wait IRQ first, 50 ms active safety timeout (no 2 ms storm), fallback on missDead.
+    CHECK(IrqPumpPolicy::useDirectIrqRead(true, false));
+    CHECK(!IrqPumpPolicy::useDirectIrqRead(false, false));
+    CHECK(!IrqPumpPolicy::useDirectIrqRead(true, true));
+    CHECK(!IrqPumpPolicy::shouldWaitBeforeRead(true, false, 0xffffffffu));
+    CHECK(IrqPumpPolicy::shouldWaitBeforeRead(true, false, 100u));
+    CHECK(!IrqPumpPolicy::shouldWaitBeforeRead(true, true, 100u));
+    CHECK(IrqPumpPolicy::irqWaitTimeoutMs(true, 500u) == 50u);
+    CHECK(IrqPumpPolicy::irqWaitTimeoutMs(true, 20u) == 20u);
+    CHECK(IrqPumpPolicy::irqWaitTimeoutMs(false, 500u) == 500u);
+
+    // 2. Verify steady-state nvt_read_frame() executes EXACTLY 1 SPI DMA transfer per frame (0 redundant page writes),
+    //    re-selects the page after another address access / invalidation / bus error, and never breaks THP framing.
+    struct CountedCtx {
+        NvtSilicon sil;
+        unsigned xfers = 0;
+        unsigned pageWrites = 0;
+        unsigned delayMsTotal = 0;
+        bool failNext = false;
+    } cctx;
+    cctx.sil.booted = true;
+    int16_t matrix[NVT_NODES]{};
+    matrix[0] = 1234;
+    cctx.sil.publishThpFrame(matrix, NVT_THP_TYPE_DIFF);
+    struct nvt_bus nbus{
+        &cctx,
+        [](void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) -> int {
+            auto *c = static_cast<CountedCtx *>(ctx);
+            ++c->xfers;
+            if (c->failNext) {
+                c->failNext = false;
+                return -1;
+            }
+            if (!rx && len == 3 && tx[0] == 0xffu) {
+                ++c->pageWrites;
+            }
+            c->sil.csAsserted = true;
+            c->sil.onSpiTransfer(tx, rx, len);
+            c->sil.csAsserted = false;
+            return 0;
+        },
+        [](void *ctx, unsigned ms) {
+            static_cast<CountedCtx *>(ctx)->delayMsTotal += ms;
+        },
+    };
+    std::vector<uint8_t> scratch(NVT_TRANSFER_LEN + 8, 0);
+    std::vector<uint8_t> rxbuf(NVT_READ_MAX + 2, 0);
+    struct nvt_chip chip{};
+    chip.bus = &nbus;
+    chip.scratch = scratch.data();
+    chip.rxbuf = rxbuf.data();
+    nvt_use_map(&chip, 1, 1);
+
+    uint8_t frame[NVT_THP_FRAME_LEN + 1]{};
+    // First frame selects the event_buf page once (2 transfers: page write + 5416B read).
+    CHECK(nvt_read_frame(&chip, frame) == 0);
+    CHECK(nvt_frame_header_valid(frame));
+    CHECK(cctx.xfers == 2u && cctx.pageWrites == 1u && chip.page_writes == 1u);
+
+    // Next 10 frames in steady state: EXACTLY 1 SPI transfer per frame (0 extra page writes!).
+    cctx.xfers = 0;
+    cctx.pageWrites = 0;
+    for (int i = 0; i < 10; ++i) {
+        cctx.sil.publishThpFrame(matrix, NVT_THP_TYPE_DIFF);
+        CHECK(nvt_read_frame(&chip, frame) == 0);
+        CHECK(nvt_frame_header_valid(frame));
+        CHECK(nvt_frame_counter(frame) == cctx.sil.frameCounter);
+    }
+    CHECK(cctx.xfers == 10u && cctx.pageWrites == 0u);
+
+    // Reading another page causes the following nvt_read_frame() to re-select event_buf page once.
+    uint8_t b = 0;
+    CHECK(nvt_read(&chip, 0x1FB12Cu, &b, 1) == 0);
+    cctx.xfers = 0;
+    cctx.pageWrites = 0;
+    CHECK(nvt_read_frame(&chip, frame) == 0);
+    CHECK(cctx.xfers == 2u && cctx.pageWrites == 1u);
+
+    // Explicit invalidation forces a page write on the next frame read.
+    nvt_invalidate_page(&chip);
+    cctx.xfers = 0;
+    cctx.pageWrites = 0;
+    CHECK(nvt_read_frame(&chip, frame) == 0);
+    CHECK(cctx.xfers == 2u && cctx.pageWrites == 1u);
+
+    // Bus error invalidates page cache so the recovery read re-sends the page select.
+    cctx.failNext = true;
+    CHECK(nvt_read_frame(&chip, frame) == NVT_ERR_BUS);
+    CHECK(chip.page_valid == 0);
+    cctx.xfers = 0;
+    cctx.pageWrites = 0;
+    CHECK(nvt_read_frame(&chip, frame) == 0);
+    CHECK(cctx.xfers == 2u && cctx.pageWrites == 1u);
+
+    // 3. Verify nvt_set_custom_cmd_fast() completes in 1 ms per command instead of 55 ms (2 ms vs 110 ms for 2 cmds).
+    cctx.sil.sram[0x11C450] = 0x00;
+    cctx.delayMsTotal = 0;
+    CHECK(nvt_set_custom_cmd_fast(&chip, NVT_CMD_SCAN_MODE, NVT_SCAN_MODE_ACTIVE_DOZE) == 0);
+    CHECK(nvt_set_custom_cmd_fast(&chip, NVT_CMD_HIGH_RESPONSE, 0x0000) == 0);
+    CHECK(cctx.sil.lastCustomCmd == NVT_CMD_HIGH_RESPONSE && cctx.sil.lastCustomVal == 0x0000);
+    CHECK(cctx.delayMsTotal <= 4u);
+    CHECK(nvt_set_custom_cmd_fast(nullptr, NVT_CMD_SCAN_MODE, 0) == NVT_ERR_PARAM);
+}
+
 int main(int argc, char **argv)
 {
     const std::string fwPath = resolveFirmwarePath(argc, argv);
@@ -1852,6 +1958,7 @@ int main(int argc, char **argv)
     testHidAndRouter();
     testPalmDynamicDtAndHelpers();
     testClockOffOnSymmetry();
+    testSingleDmaIrqPathAndFastCmd();
     testEndToEndWithRealFirmware(fwPath.c_str());
     if (gFailures) {
         std::printf("MUYU TOUCH ADVERSARIAL SUITE: %d FAILURE(S)\n", gFailures);
