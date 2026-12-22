@@ -1,6 +1,6 @@
-From 6598a97bb6d1d219f42c98fea604450f61388b9f Mon Sep 17 00:00:00 2001
+From 9f2087874143c69f1028e043fe4813120ec00d99 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
-Date: Tue, 22 Dec 2026 21:36:57 +0800
+Date: Tue, 22 Dec 2026 21:41:56 +0800
 Subject: [PATCH 22/23] fix(a735): PR #91/#98 correctness, 6-pt barrier/sync,
  VSC BO, and default-OFF FB-fetch GMEM
 
@@ -40,12 +40,12 @@ License: BSD-2-Clause-Patent.
  cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  2 +
  cpp/pm4-a740/src/emitter.cpp                  | 17 ++--
  cpp/pm4-a740/src/gmem_a740.cpp                |  2 +-
- cpp/pm4-a740/src/ib_writer.cpp                | 78 ++++++++++++-------
+ cpp/pm4-a740/src/ib_writer.cpp                | 84 ++++++++++++-------
  cpp/pm4-a740/src/sysmem_3d.cpp                |  6 +-
  cpp/pm4-a740/tests/pm4_a740_test.cpp          | 14 +++-
  .../NativeAdrenoMetalV2.mm                    |  3 +-
  rust/native-metal-v2-ffi/src/lib.rs           |  3 +-
- 8 files changed, 81 insertions(+), 44 deletions(-)
+ 8 files changed, 87 insertions(+), 44 deletions(-)
 
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 index 4901b7b..c485f0c 100644
@@ -131,7 +131,7 @@ index c1a82c0..a49ecdb 100644
              if (st != NM_EMIT_OK) return st;
          }
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index e1e1592..7b1e39b 100644
+index e1e1592..854ddff 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
 @@ -39,10 +39,10 @@ uint32_t a735_uche_cache_ways() {
@@ -249,12 +249,18 @@ index e1e1592..7b1e39b 100644
          st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
          if (st != NM_EMIT_OK) return st;
      }
-@@ -1612,14 +1634,14 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1612,14 +1634,20 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
      const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
      const bool is_indirect_read = (resource_hints & 64u) != 0u;
      const bool is_explicit_untracked = (resource_hints & 128u) != 0u;
 -    const bool allow_a740_ubwc_uche = !is_a750() && !sDisableUbwcUcheCoherent;
-+    const bool allow_a740_ubwc_uche = !is_a750_or_a735() && !sDisableUbwcUcheCoherent;
++    static const bool sEnableA735UbwcUcheCoherent = []() {
++        const char *e = getenv("NATIVE_METAL_ENABLE_A735_UBWC_UCHE_COHERENT");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    const bool allow_a740_ubwc_uche =
++        (!is_a750_or_a735() || (is_a735() && sEnableA735UbwcUcheCoherent)) &&
++        !sDisableUbwcUcheCoherent;
      const bool ubwc_ok = ((resource_hints & 2u) == 0u) || allow_a740_ubwc_uche;
      const bool ccu_ok_for_sp =
          !dirty_ccu_or_blit ||
@@ -267,7 +273,7 @@ index e1e1592..7b1e39b 100644
      const bool cs_to_cs_buf =
          fast_sync &&
          sp_buffer_stages &&
-@@ -1633,7 +1655,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1633,7 +1661,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
             (((resource_hints & 16u) != 0u) && !dirty_non_buf))) ||
           (!sDisableCsTexUche &&
            ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
@@ -276,7 +282,7 @@ index e1e1592..7b1e39b 100644
      if (cs_to_cs_buf) {
          if (log_fast_sync_enabled()) {
              record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, false, false, true);
-@@ -1690,12 +1712,12 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1690,12 +1718,12 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
      // when NM_DIRTY_BLIT_CACHE is set (e.g. deferred A2D clear-only pass).
      const bool is_heap_aliased = (resource_hints & 8u) != 0u;
      const bool color_multi_mrt_incoherent =
@@ -291,7 +297,7 @@ index e1e1592..7b1e39b 100644
          g_fs_ccu_saved.fetch_add(1u, std::memory_order_relaxed);
          g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
          if (barrier_wfi_done_) {
-@@ -1736,7 +1758,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1736,7 +1764,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          (dst_stages == 0u) || ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u);
      const bool dst_wants_ccu_depth =
          (dst_stages == 0u) || ((dst_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u);
@@ -300,7 +306,7 @@ index e1e1592..7b1e39b 100644
      const bool ccu_inv_color_needed =
          invalidate_reads && clean_ccu &&
          (fast_ccu
-@@ -1778,7 +1800,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1778,7 +1806,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          eff_clean_ccu && has_dirty_blit && !barrier_ccu_flushed_ &&
          (!fast_ccu ||
           is_explicit_untracked ||
@@ -309,7 +315,7 @@ index e1e1592..7b1e39b 100644
                ? (src_stages == 0u || dst_has_non_ccu || (src_stages & NM_STAGE_BLIT) != 0u)
                : (dst_has_non_ccu_color && (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u))) ||
           ccu_inv_color_needed ||
-@@ -1799,10 +1821,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1799,10 +1827,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          ((flush_writes &&
            (!fast_sync ||
             (fast_ccu
@@ -322,7 +328,7 @@ index e1e1592..7b1e39b 100644
      if (log_fast_sync_enabled()) {
          record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, want_ccu_clean, want_uche_clean, false);
      }
-@@ -1819,7 +1841,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1819,7 +1847,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
      const bool want_ccu_inv = !indirect_read_only && (want_ccu_inv_color || want_ccu_inv_depth);
      const bool want_uche_inv =
          !indirect_read_only &&
@@ -331,7 +337,7 @@ index e1e1592..7b1e39b 100644
          (did_clean || !barrier_uche_invalidated_);
      if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
          return maybe_emit_bv_wait_for_br(dst_stages);
-@@ -1860,7 +1882,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1860,7 +1888,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          }
      }
      const bool a740_clean_only =
@@ -340,7 +346,7 @@ index e1e1592..7b1e39b 100644
          (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u;
      if (want_uche_clean) {
          if (!emitted_resolve_clean && has_dirty_blit && (!fast_ccu || src_stages == 0u)) {
-@@ -1880,7 +1902,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1880,7 +1908,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                  g_fs_d_uche_clean_cs_tex.fetch_add(1u, std::memory_order_relaxed);
              }
          }
@@ -349,7 +355,7 @@ index e1e1592..7b1e39b 100644
              // Mesa freedreno_gpu_event.h:113 (A7XX): FD_CACHE_CLEAN -> CACHE_CLEAN (0x31),
              // writing dirty UCHE lines back to DDR without invalidating L2 UCHE.
              NmEmitStatus st = emit_ev(CACHE_CLEAN);
-@@ -1915,7 +1937,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1915,7 +1943,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          const bool split_clean_inv =
              sSplitAllBarriers
                  ? (did_clean && need_inv)
@@ -358,7 +364,7 @@ index e1e1592..7b1e39b 100644
          if (split_clean_inv) {
              NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
              if (st != NM_EMIT_OK) return st;
-@@ -1969,7 +1991,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1969,7 +1997,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          if (want_uche_clean) {
              barrier_uche_flushed_ = true;
              dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
@@ -367,7 +373,7 @@ index e1e1592..7b1e39b 100644
                  dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
              }
          }
-@@ -2089,7 +2111,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+@@ -2089,7 +2117,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
              return e && e[0] != '\0' && e[0] != '0';
          }();
          const bool split_clean_inv =
@@ -376,7 +382,7 @@ index e1e1592..7b1e39b 100644
  
          NmEmitStatus st = NM_EMIT_OK;
          if (clean_color) {
-@@ -2193,7 +2215,7 @@ NmEmitStatus IbWriter::emit_a740_safe_uche_invalidate() {
+@@ -2193,7 +2221,7 @@ NmEmitStatus IbWriter::emit_a740_safe_uche_invalidate() {
          const uint32_t w0 = static_cast<uint32_t>(ev0.value);
          return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
      };
@@ -385,7 +391,7 @@ index e1e1592..7b1e39b 100644
          NmEmitStatus st = emit_ev(CACHE_CLEAN);
          if (st != NM_EMIT_OK) return st;
          st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-@@ -2400,7 +2422,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2400,7 +2428,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
      //    CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR, so skip those 4 redundant packets + first
      //    WFI while keeping LRZ_CACHE_INVALIDATE + SP_UPDATE_CNTL + single WFI!
      const bool fast_prologue =
@@ -394,7 +400,7 @@ index e1e1592..7b1e39b 100644
          (batch_.segments.size() == 1u);
      NmEmitStatus st = NM_EMIT_OK;
      if (!fast_prologue) {
-@@ -2794,7 +2816,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+@@ -2794,7 +2822,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
      // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
      if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
          state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||

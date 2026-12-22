@@ -1,6 +1,6 @@
-From d46b4b2649585951a607461c3d3d57535d469ec9 Mon Sep 17 00:00:00 2001
+From 75559149b27e216cf872f463fa8e6de3230b7565 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
-Date: Tue, 22 Dec 2026 21:37:19 +0800
+Date: Tue, 22 Dec 2026 21:41:56 +0800
 Subject: [PATCH 23/23] fix(render,air): disable fake XR10, zero reused RTs,
  sampler/blit/AIR fixes, bump v124-z31
 
@@ -14,16 +14,16 @@ Fix root-cause rendering defects (traffic lights / Liquid Glass P0-P2):
     (opt-out A/B kill-switch: NM_V2_ALLOW_UNSAFE_SKIP_ZERO=1).
   - Route <32K px MTLHeap RTs through UBWC4 (GPU-timeline zero-init without
     CPU-vs-GPU aliasing race) unless NM_V2_ALLOW_UNSAFE_SKIP_ZERO=1.
-- 3D depthPlane subview: copy UBWC4 metadata onto subTex and reject
-  depthPlane > 0 on UBWC4 textures lacking per-plane flag layout.
+- 3D depthPlane subview: delegate single-mip UBWC4 to _newUbwc3dSliceView:
+  and for multi-mip UBWC4 compute validated pixel+flag offsets and call
+  nm_v2_resource_set_ubwc_explicit() (rejecting level > 0 without mip layout).
 - MTLCompareFunctionNever: unconditionally set sp.compare_enable=1 so
   sample_compare returns 0.0 (matching Snapintosh_air2ir3 a8xx_sampler.c:16-20).
 - NM_CMD_BLIT_COPY_TEXTURE: force src_srgb=false and dst_srgb=false for
   bitwise-exact copy (no implicit sRGB<->linear conversion).
 - descriptors_a740.cpp: force min_lod=max_lod=0 for unnormalized_coords=1 and
-  clamp mip_none LODs to [0, 0.25] with min_lod <= max_lod
+  sanitize NaN->0.0f and clamp mip_none LODs to [0, 0.25] with min_lod <= max_lod
   (matching Snapintosh_air2ir3 a8xx_sampler.c:89-91).
-- GENERATE_MIPMAPS: fix bilinear GRAS_A2D_SRC_XMAX/YMAX off-by-1 (src_w/src_h).
 - air_to_nir.cpp: preserve _rtz/_rte rounding suffix on f32->f16 conversion
   (nir_f2f16_rtz / nir_f2f16_rtne) and widen <32-bit smooth/noperspective
   varyings to 32-bit load + narrow, matching the flat varying path.
@@ -32,12 +32,12 @@ Fix root-cause rendering defects (traffic lights / Liquid Glass P0-P2):
 
 License: BSD-2-Clause-Patent (MIT-derived semantics attributed inline).
 ---
- cpp/air-to-nir/src/air_to_nir.cpp             | 29 ++++++-
- cpp/air-to-nir/src/air_to_nir_cabi.cpp        |  2 +-
- cpp/pm4-a740/src/descriptors_a740.cpp         | 12 ++-
- cpp/pm4-a740/src/emitter.cpp                  |  7 +-
- .../NativeAdrenoMetalV2.mm                    | 75 ++++++++++++++-----
- 5 files changed, 98 insertions(+), 27 deletions(-)
+ cpp/air-to-nir/src/air_to_nir.cpp             |  29 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   2 +-
+ cpp/pm4-a740/src/descriptors_a740.cpp         |  16 +-
+ cpp/pm4-a740/src/emitter.cpp                  |   3 +
+ .../NativeAdrenoMetalV2.mm                    | 267 +++++++++++++-----
+ 5 files changed, 247 insertions(+), 70 deletions(-)
 
 diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
 index 360e292..0985ea9 100644
@@ -105,10 +105,18 @@ index d1deab7..cfa13e0 100644
                            "i" + std::to_string(w128_w4i);
          if (force_fine_deriv) tag += "-finederiv";
 diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
-index 9ebe7e1..c4670c3 100644
+index 9ebe7e1..d8d02f7 100644
 --- a/cpp/pm4-a740/src/descriptors_a740.cpp
 +++ b/cpp/pm4-a740/src/descriptors_a740.cpp
-@@ -1446,8 +1446,16 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
+@@ -9,6 +9,7 @@
+ #include "pm4_a740/ubwc_a740.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstring>
+ 
+ namespace {
+@@ -1446,8 +1447,19 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
      const bool mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR);
      const bool mip_none = (params->mip_filter == NM_A740_MIP_NONE);
  
@@ -116,19 +124,22 @@ index 9ebe7e1..c4670c3 100644
 -    const float max_lod = mip_none ? 0.0f : std::clamp(params->lod_max_clamp, min_lod, 15.996f);
 +    // Match Snapintosh_air2ir3 a8xx_sampler.c:89-91: unnormalized coords always sample LOD 0;
 +    // mip_none clamps both min_lod and max_lod to [0, 0.25] with min_lod <= max_lod (no inversion).
++    // Sanitize NaN -> 0.0f before std::clamp (std::clamp propagates NaN; +inf clamps cleanly).
++    const float raw_min_lod = std::isnan(params->lod_min_clamp) ? 0.0f : params->lod_min_clamp;
++    const float raw_max_lod = std::isnan(params->lod_max_clamp) ? 0.0f : params->lod_max_clamp;
 +    const float min_lod = params->unnormalized_coords
 +        ? 0.0f
-+        : (mip_none ? std::clamp(params->lod_min_clamp, 0.0f, 0.25f)
-+                    : std::clamp(params->lod_min_clamp, 0.0f, 15.996f));
++        : (mip_none ? std::clamp(raw_min_lod, 0.0f, 0.25f)
++                    : std::clamp(raw_min_lod, 0.0f, 15.996f));
 +    const float max_lod = params->unnormalized_coords
 +        ? 0.0f
-+        : (mip_none ? std::clamp(params->lod_max_clamp, min_lod, 0.25f)
-+                    : std::clamp(params->lod_max_clamp, min_lod, 15.996f));
++        : (mip_none ? std::clamp(raw_max_lod, min_lod, 0.25f)
++                    : std::clamp(raw_max_lod, min_lod, 15.996f));
      const float lod_bias = std::clamp(params->lod_bias, -16.0f, 15.996f);
  
      enum a6xx_fast_border_color fast_bc = A6XX_BORDER_COLOR_0_0_0_0;
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 0b1d410..b8aa35a 100644
+index 0b1d410..d43843b 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -10247,6 +10247,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
@@ -141,20 +152,8 @@ index 0b1d410..b8aa35a 100644
                  // Mesa tu_clear_blit.cc:2289-2294 (#240.4): reinterpret same-format raw SNORM8
                  // texture copies as UNORM8 so hardware does not clamp 0x80 -> 0x81.
                  const bool raw_snorm_copy = (raw_src_fmt == raw_dst_fmt);
-@@ -10697,9 +10700,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                         if (st != NM_EMIT_OK) return st;
- 
-                         const auto sx0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = 0);
--                        const auto sx1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(src_w - 1u));
-+                        const auto sx1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(src_w));
-                         const auto sy0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
--                        const auto sy1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(src_h - 1u));
-+                        const auto sy1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(src_h));
-                         const uint32_t src_win[4] = {
-                             static_cast<uint32_t>(sx0.value),
-                             static_cast<uint32_t>(sx1.value),
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 8573956..427d922 100644
+index 8573956..cdb6d2b 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -10890,7 +10890,7 @@ - (IOSurfaceRef)lookupIOSurfaceAtIndex:(uint64_t)index CF_RETURNS_RETAINED {
@@ -218,38 +217,225 @@ index 8573956..427d922 100644
      if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !isSmallHeapMipRt &&
          (mips > 1 || slices > 1) &&
          nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
-@@ -30131,6 +30144,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -30131,53 +30144,172 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                  }
                  return nil;
              }
-+            if (tex->_layout == NM_LAYOUT_UBWC_4 && !tex->_hasUbwcMipLayout && att.depthPlane > 0) {
-+                NMV2_LOCK(self) {
-+                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D UBWC4 attachment depthPlane > 0 lacks per-plane flag metadata");
+-            uint64_t lvlOff = 0;
+-            uint32_t lvlPitch = (uint32_t)tex->_bytesPerRow;
+-            if (tex->_hasMipLayout) {
+-                const NSUInteger absLvl = tex->_baseMipLevel + att.level;
+-                if (absLvl >= tex->_mipLayout.mip_levels) return nil;
+-                lvlOff = tex->_mipLayout.level_offset[absLvl] - tex->_mipLayout.level_offset[tex->_baseMipLevel];
+-                lvlPitch = tex->_mipLayout.level_pitch[absLvl];
+-            } else if (att.level > 0) {
+-                return nil;
+-            }
+-            const uint64_t sliceStride = [tex _sliceStrideForMipLevel:att.level pitch:lvlPitch height:lh];
+-            const uint64_t planeOff = lvlOff + (uint64_t)att.depthPlane * sliceStride;
+-            const uint64_t planeBytes = (sliceStride <= tex->_res.size_bytes - planeOff)
+-                ? sliceStride : (tex->_res.size_bytes - planeOff);
+-            NmV2Device *rdev = nm_v2_dev_ptr(tex->_device, tex->_backendBox);
+-            NmV2ResourceInfo viewInfo{};
+-            const uint16_t vfmt = tex->_nmPixelFormat ? tex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)tex->_desc.pixelFormat);
+-            if (!rdev || nm_v2_resource_create_view_with_layout(
+-                    rdev, tex->_res.token_id, tex->_res.token_generation, tex->_res.token_kind, tex->_res.token_flags,
+-                    NM_RES_TEXTURE_VIEW, tex->_layout, planeOff, planeBytes,
+-                    vfmt, (uint32_t)lw, (uint32_t)lh, lvlPitch, &viewInfo) != NM_V2_OK) {
+-                NMV2_LOCK(self) {
+-                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D color attachment depthPlane sub-view failed");
++            if (tex->_layout == NM_LAYOUT_UBWC_4) {
++                if (!tex->_hasUbwcMipLayout) {
++                    if (att.level > 0) {
++                        NMV2_LOCK(self) {
++                            _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D UBWC4 attachment level > 0 lacks multi-mip flag metadata");
++                        }
++                        return nil;
++                    }
++                    NMV2Texture *subTex = [tex _newUbwc3dSliceView:att.depthPlane];
++                    if (!subTex) {
++                        NMV2_LOCK(self) {
++                            _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D UBWC4 color attachment depthPlane sub-view failed");
++                        }
++                        return nil;
++                    }
++                    tex = subTex;
++                } else {
++                    const NSUInteger absLvl = tex->_baseMipLevel + att.level;
++                    const NSUInteger absSlice = tex->_baseArrayLayer + att.depthPlane;
++                    const uint64_t pxLayer = (uint64_t)tex->_ubwcMipLayout.base.pixel_layer_size;
++                    const uint64_t flLayer = (uint64_t)tex->_ubwcMipLayout.base.flag_layer_size;
++                    if (tex->_ubwcRootBoVa == 0ULL || tex->_res.gpu_va == 0ULL ||
++                        absLvl >= tex->_ubwcMipLayout.mip_levels ||
++                        absSlice >= tex->_ubwcMipLayout.layers ||
++                        (att.depthPlane > 0 && (pxLayer == 0ULL || flLayer == 0ULL))) {
++                        NMV2_LOCK(self) {
++                            _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D UBWC4 attachment subresource out of bounds or missing slice pitch");
++                        }
++                        return nil;
++                    }
++                    const uint64_t pxLvlOff = (uint64_t)tex->_ubwcMipLayout.pixel_level_offset[absLvl];
++                    const uint64_t flLvlOff = (uint64_t)tex->_ubwcMipLayout.flag_level_offset[absLvl];
++                    const uint64_t pxBase = (uint64_t)tex->_ubwcMipLayout.base.pixel_offset;
++                    const uint64_t pxBytes = (uint64_t)tex->_ubwcMipLayout.pixel_level_size[absLvl];
++                    const uint64_t flBytes = (uint64_t)tex->_ubwcMipLayout.flag_level_size[absLvl];
++                    const uint32_t lvlPitch = tex->_ubwcMipLayout.pixel_level_pitch[absLvl];
++                    const uint32_t flPitch = tex->_ubwcMipLayout.flag_level_pitch[absLvl];
++                    if (pxLayer != 0ULL && (uint64_t)absSlice > (UINT64_MAX - pxBase - pxLvlOff) / pxLayer) {
++                        return nil;
++                    }
++                    if (flLayer != 0ULL && (uint64_t)absSlice > (UINT64_MAX - flLvlOff) / flLayer) {
++                        return nil;
++                    }
++                    const uint64_t pxRel = pxBase + (uint64_t)absSlice * pxLayer + pxLvlOff;
++                    const uint64_t flRel = (uint64_t)absSlice * flLayer + flLvlOff;
++                    if (pxRel > UINT64_MAX - tex->_ubwcRootBoVa || flRel > UINT64_MAX - tex->_ubwcRootBoVa) {
++                        return nil;
++                    }
++                    const uint64_t absPixelVa = tex->_ubwcRootBoVa + pxRel;
++                    const uint64_t absFlagVa = tex->_ubwcRootBoVa + flRel;
++                    if (absPixelVa < tex->_res.gpu_va || absFlagVa < tex->_res.gpu_va) {
++                        return nil;
++                    }
++                    const uint64_t viewPxOff = absPixelVa - tex->_res.gpu_va;
++                    const uint64_t viewFlOff = absFlagVa - tex->_res.gpu_va;
++                    if (viewPxOff >= tex->_res.size_bytes || pxBytes == 0ULL || pxBytes > tex->_res.size_bytes - viewPxOff ||
++                        viewFlOff >= tex->_res.size_bytes || flBytes == 0ULL || flBytes > tex->_res.size_bytes - viewFlOff) {
++                        NMV2_LOCK(self) {
++                            _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D UBWC4 attachment slice exceeds backing BO bounds");
++                        }
++                        return nil;
++                    }
++                    NmV2Device *rdev = nm_v2_dev_ptr(tex->_device, tex->_backendBox);
++                    NmV2ResourceInfo viewInfo{};
++                    const uint16_t vfmt = tex->_nmPixelFormat ? tex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)tex->_desc.pixelFormat);
++                    if (!rdev || nm_v2_resource_create_view_with_layout(
++                            rdev, tex->_res.token_id, tex->_res.token_generation, tex->_res.token_kind, tex->_res.token_flags,
++                            NM_RES_TEXTURE_VIEW, NM_LAYOUT_UBWC_4, viewPxOff, pxBytes,
++                            vfmt, (uint32_t)lw, (uint32_t)lh, lvlPitch, &viewInfo) != NM_V2_OK) {
++                        NMV2_LOCK(self) {
++                            _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D color attachment depthPlane sub-view failed");
++                        }
++                        return nil;
++                    }
++                    if (nm_v2_resource_set_ubwc_explicit(rdev, viewInfo.token_id, absPixelVa, absFlagVa,
++                                                         flPitch, tex->_ubwcMipLayout.base.flag_layer_size) != NM_V2_OK) {
++                        nm_v2_resource_destroy(rdev, viewInfo.token_id, viewInfo.token_generation,
++                                               viewInfo.token_kind, viewInfo.token_flags);
++                        NMV2_LOCK(self) {
++                            _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D UBWC4 attachment explicit metadata failed");
++                        }
++                        return nil;
++                    }
++                    MTLTextureDescriptor *vdesc = [tex->_desc copy];
++                    vdesc.textureType = MTLTextureType2D;
++                    vdesc.width = lw;
++                    vdesc.height = lh;
++                    vdesc.depth = 1;
++                    vdesc.mipmapLevelCount = 1;
++                    vdesc.arrayLength = 1;
++                    NMV2Texture *subTex = [[NMV2Texture alloc] init];
++                    subTex->_device = tex->_device;
++                    subTex->_backendBox = tex->_backendBox;
++                    subTex->_parentTexture = tex;
++                    subTex->_physRange = tex->_physRange;
++                    subTex->_res = viewInfo;
++                    subTex->_desc = vdesc;
++                    subTex->_bytesPerRow = lvlPitch;
++                    subTex->_bytesPerImage = (NSUInteger)pxBytes;
++                    subTex->_bufferOffset = tex->_bufferOffset + (NSUInteger)viewPxOff;
++                    subTex->_layerSizeBytes = 0;
++                    subTex->_hwDescWidth = (uint32_t)lw;
++                    subTex->_hwDescHeight = (uint32_t)lh;
++                    subTex->_hwDescStride = lvlPitch;
++                    subTex->_hwDescMips = 1u;
++                    subTex->_ubwcRootBoVa = tex->_ubwcRootBoVa;
++                    subTex->_ubwcPixelVa = absPixelVa;
++                    subTex->_ubwcFlagVa = absFlagVa;
++                    subTex->_ubwcFlagPitch = flPitch;
++                    subTex->_ubwcFlagArrayPitch = tex->_ubwcMipLayout.base.flag_layer_size;
++                    subTex->_nmPixelFormat = vfmt;
++                    subTex->_layout = NM_LAYOUT_UBWC_4;
++                    subTex->_hwSampleCount = nm_v2_tex_hw_sample_count(tex);
++                    subTex->_gpuReadOnly = tex->_gpuReadOnly;
++                    memcpy(subTex->_swizzle, tex->_swizzle, sizeof(subTex->_swizzle));
++                    tex = subTex;
+                 }
+-                return nil;
++            } else {
++                uint64_t lvlOff = 0;
++                uint32_t lvlPitch = (uint32_t)tex->_bytesPerRow;
++                if (tex->_hasMipLayout) {
++                    const NSUInteger absLvl = tex->_baseMipLevel + att.level;
++                    if (absLvl >= tex->_mipLayout.mip_levels) return nil;
++                    lvlOff = tex->_mipLayout.level_offset[absLvl] - tex->_mipLayout.level_offset[tex->_baseMipLevel];
++                    lvlPitch = tex->_mipLayout.level_pitch[absLvl];
++                } else if (att.level > 0) {
++                    return nil;
 +                }
-+                return nil;
-+            }
-             uint64_t lvlOff = 0;
-             uint32_t lvlPitch = (uint32_t)tex->_bytesPerRow;
-             if (tex->_hasMipLayout) {
-@@ -30173,6 +30192,17 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
-             subTex->_bytesPerRow = lvlPitch;
-             subTex->_bytesPerImage = (NSUInteger)planeBytes;
-             subTex->_layerSizeBytes = 0;
-+            if (tex->_layout == NM_LAYOUT_UBWC_4 && (tex->_hasUbwcMipLayout || tex->_ubwcFlagVa != 0ULL)) {
-+                subTex->_ubwcMipLayout = tex->_ubwcMipLayout;
-+                subTex->_hasUbwcMipLayout = tex->_hasUbwcMipLayout;
-+                subTex->_ubwcRootBoVa = tex->_ubwcRootBoVa;
-+                subTex->_ubwcPixelVa = tex->_ubwcPixelVa ? (tex->_ubwcPixelVa + planeOff) : 0ULL;
-+                subTex->_ubwcFlagVa = tex->_ubwcFlagVa
-+                    ? (tex->_ubwcFlagVa + (uint64_t)att.depthPlane * (uint64_t)tex->_ubwcFlagArrayPitch)
-+                    : 0ULL;
-+                subTex->_ubwcFlagPitch = tex->_ubwcFlagPitch;
-+                subTex->_ubwcFlagArrayPitch = tex->_ubwcFlagArrayPitch;
-+            }
-             subTex->_nmPixelFormat = vfmt;
-             subTex->_layout = tex->_layout;
-             subTex->_hwSampleCount = nm_v2_tex_hw_sample_count(tex);
-@@ -42006,10 +42036,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
++                const uint64_t sliceStride = [tex _sliceStrideForMipLevel:att.level pitch:lvlPitch height:lh];
++                const uint64_t planeOff = lvlOff + (uint64_t)att.depthPlane * sliceStride;
++                const uint64_t planeBytes = (sliceStride <= tex->_res.size_bytes - planeOff)
++                    ? sliceStride : (tex->_res.size_bytes - planeOff);
++                NmV2Device *rdev = nm_v2_dev_ptr(tex->_device, tex->_backendBox);
++                NmV2ResourceInfo viewInfo{};
++                const uint16_t vfmt = tex->_nmPixelFormat ? tex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)tex->_desc.pixelFormat);
++                if (!rdev || nm_v2_resource_create_view_with_layout(
++                        rdev, tex->_res.token_id, tex->_res.token_generation, tex->_res.token_kind, tex->_res.token_flags,
++                        NM_RES_TEXTURE_VIEW, tex->_layout, planeOff, planeBytes,
++                        vfmt, (uint32_t)lw, (uint32_t)lh, lvlPitch, &viewInfo) != NM_V2_OK) {
++                    NMV2_LOCK(self) {
++                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"3D color attachment depthPlane sub-view failed");
++                    }
++                    return nil;
++                }
++                MTLTextureDescriptor *vdesc = [tex->_desc copy];
++                vdesc.textureType = MTLTextureType2D;
++                vdesc.width = lw;
++                vdesc.height = lh;
++                vdesc.depth = 1;
++                vdesc.mipmapLevelCount = 1;
++                vdesc.arrayLength = 1;
++                NMV2Texture *subTex = [[NMV2Texture alloc] init];
++                subTex->_device = tex->_device;
++                subTex->_backendBox = tex->_backendBox;
++                subTex->_parentTexture = tex;
++                subTex->_res = viewInfo;
++                subTex->_desc = vdesc;
++                subTex->_bytesPerRow = lvlPitch;
++                subTex->_bytesPerImage = (NSUInteger)planeBytes;
++                subTex->_layerSizeBytes = 0;
++                subTex->_nmPixelFormat = vfmt;
++                subTex->_layout = tex->_layout;
++                subTex->_hwSampleCount = nm_v2_tex_hw_sample_count(tex);
++                memcpy(subTex->_swizzle, tex->_swizzle, sizeof(subTex->_swizzle));
++                tex = subTex;
+             }
+-            MTLTextureDescriptor *vdesc = [tex->_desc copy];
+-            vdesc.textureType = MTLTextureType2D;
+-            vdesc.width = lw;
+-            vdesc.height = lh;
+-            vdesc.depth = 1;
+-            vdesc.mipmapLevelCount = 1;
+-            vdesc.arrayLength = 1;
+-            NMV2Texture *subTex = [[NMV2Texture alloc] init];
+-            subTex->_device = tex->_device;
+-            subTex->_backendBox = tex->_backendBox;
+-            subTex->_parentTexture = tex;
+-            subTex->_res = viewInfo;
+-            subTex->_desc = vdesc;
+-            subTex->_bytesPerRow = lvlPitch;
+-            subTex->_bytesPerImage = (NSUInteger)planeBytes;
+-            subTex->_layerSizeBytes = 0;
+-            subTex->_nmPixelFormat = vfmt;
+-            subTex->_layout = tex->_layout;
+-            subTex->_hwSampleCount = nm_v2_tex_hw_sample_count(tex);
+-            memcpy(subTex->_swizzle, tex->_swizzle, sizeof(subTex->_swizzle));
+-            tex = subTex;
+         } else if (att.level > 0 || att.slice > 0) {
+             id<MTLTexture> subTex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
+                                                            textureType:MTLTextureType2D
+@@ -42006,10 +42138,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                  }
              }
          } else if (info.cpu_ptr) {
@@ -267,7 +453,7 @@ index 8573956..427d922 100644
                  (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
                  ((desc.usage & MTLTextureUsageRenderTarget) != 0);
              if (!skipPoolZero) {
-@@ -42471,9 +42504,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -42471,9 +42606,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
              }
          }
      } else if (info.cpu_ptr) {
@@ -284,7 +470,7 @@ index 8573956..427d922 100644
              (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
              ((desc.usage & MTLTextureUsageRenderTarget) != 0);
          if (!skipPoolZero) {
-@@ -48585,10 +48622,10 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+@@ -48585,10 +48724,10 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
          sp.addr_s = nm_v2_map_sampler_addr(descriptor.sAddressMode);
          sp.addr_t = nm_v2_map_sampler_addr(descriptor.tAddressMode);
          sp.addr_r = nm_v2_map_sampler_addr(descriptor.rAddressMode);
