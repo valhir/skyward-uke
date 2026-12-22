@@ -4,7 +4,7 @@
 小米平板 7 Pro（`muyu` / SM8635）原生 macOS 移植与驱动开发仓库。
 
 > [!WARNING]
-> **研究开发阶段，仅限已授权的临时纯 RAM 引导。** 持久化测试线已达成 **120 fps 里程碑**（`winW-final-12g` LKG，见 [120FPS-MILESTONE.md](docs/120FPS-MILESTONE.md)），但纯 RAM / `daily` 验收仍待收口（`ram-verified: 0` / `installed-verified: 0`）；切勿刷写或修改受保护原厂分区。仓库不含 Apple 系统文件、原厂固件、身份或校准数据。
+> **研究开发阶段，仅限已授权的临时纯 RAM 引导。** 持久化 16 KiB 测试线已达成 **Wave F (`v-z27` / `winZ27-16k`) 与 `winZ28`** 基线（详见 [WAVE-E-RELEASE-REPORT.md](docs/WAVE-E-RELEASE-REPORT.md)），含 `panel=2` 冷睡 `1,495 mW`、`QD=4` 顺序读 `4,084 MB/s`、4K120 HEVC 解码 `167.46 fps`、4K HEVC 编码 `40.10 fps`、`muyu-cpu-governor=1` + 84/89/94 °C 突发温控窗口；历史 120 fps 里程碑见 [120FPS-MILESTONE.md](docs/120FPS-MILESTONE.md)。纯 RAM / `daily` 验收仍待收口（`ram-verified: 0` / `installed-verified: 0`）；切勿刷写或修改受保护原厂分区。仓库不含 Apple 系统文件、原厂固件、身份或校准数据。
 
 ## 目标硬件与构建基线
 
@@ -151,6 +151,16 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
 - **16 KiB 页表支持与策略**：实测 `MuyuTGran4=0`、`MuyuTGran64=0`、`MuyuTGran16=1`，SM8635 Gunyah EL1 原生支持 16 KiB 页表；已定位 3 处新 16K 硬阻断，采用“先冲 120 fps、后迁 16 KiB（Stage M0→M5）”策略（Stage M0 修复及离线 PR #84 均尚未实机验证）。详见 [MIXED-PAGES-AUDIT.md](docs/MIXED-PAGES-AUDIT.md)。
 - **双真机 FDT 与动态内存前置项**：8 GB / 12 GB 实机 FDT 均确认 `ramoops_region` `0xa7000000`（`1+3 MiB`）、`splash_region` `0xe3940000`（`43 MiB`）、`pmk8550@0/sdam@7100` 原厂子节点 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76`、高空洞按 SKU 位移、12 GB 顶部 `1 MiB` `0xafff00000..0xb00000000` 保守保留；动态内存接入前置项含 `DARWIN_ADT_EXTRA_BYTES`（`256 -> 4096`）与 `finalize_outside()`。详见 [MUYU-DYNAMIC-MEMORY.md](docs/MUYU-DYNAMIC-MEMORY.md)。
 - **`ctkahp` 与 Wi-Fi 观察**：`~/Desktop/persist-check.txt` 跨重启存活，`/chosen/unique-chip-id` 跨重启稳定且非零（`len=8`）；`apfs_keybag_init err=2` 仍见 `2–6` 次（`ctkahp`，因果尚未证实）；`AppleKeyStore` 实连含 `ctkd` 无 `dasd`/`ProactiveSupport`/`LockScreen.appex`；窗口 B 开机 Wi-Fi 未自动关联（手动后 `airportd runs=1, apple-set20`）；`NativeMetal V2 0008` 暂未重种入平板。脱敏只读取证命令见 [known-issues.md](docs/known-issues.md)。
+
+### Wave F (`v-z27` / `winZ27-16k`) 与 `winZ28` 实测更新（2026-12-22，12 GB 持久化 16K 环境）
+
+> 仍属持久化测试配置（`data-persist=2`）实机观测，不替代纯 RAM 验收；`porting.toml` 等级不升级。完整数据见 [WAVE-E-RELEASE-REPORT.md](docs/WAVE-E-RELEASE-REPORT.md)。
+
+- **UFS 4.0（256 MiB `F_NOCACHE`，`verify_errors=0`）**：`QD=1` `1,002.22 W / 961.08 R MB/s`；`QD=4` **`4,084.37 MB/s R`** / `1,458.51 W`；`QD=8` **`1,713.32 MB/s W`** / `3,634.83 R`。
+- **CPU 三丛集满频与 `winZ28` 调度器**：`E 2,016` / `P 2,803` / `X4 3,014 request (2,918 live) MHz`（`cap_eff=100`）；`winZ28` 启用 `muyu-cpu-governor=1` 并引入 Performance `84/89/94 °C` 突发温控窗口（硬限值不变），并修复 `gGovSwitchLock` 递归加锁。
+- **视频编解码**：4K HEVC 自适应 `pipe=2` 编码 **`40.10 fps`**（`0` drops / `0` errors）；4K120 HEVC 8-bit 解码 **`167.46 fps`**（`p50=5.97 ms`, `zc=300/0`）；4K AV1 `178/180`（`p50=4.32 ms`, `zc=178/0`）。
+- **深睡与显示**：`panel=2` `2×45 s` `s2idle` `park` 低至 **`1,495 mW`**（`ac=1`），`WindowServer` PID `167` **`13/13`** 存活（`0` 新 `.ips`），GPU `cxcol=2/2`，`rail-pc=28 l3-off=32`。
+- **启动参数精简（`winZ29`）**：新增 `boards/muyu/profiles/winZ29-16k-daily.plist` 与 `winZ29-16k-safe.plist`，严格控制在 XNU `BOOT_LINE_LENGTH`（`<= 1,023 B`）内，并由 `tools/check-bootargs-len.py` 接入 `tools/pr-check` 门禁。
 
 ## 目录结构
 

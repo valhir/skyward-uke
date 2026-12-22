@@ -200,6 +200,12 @@ def build_steps(
             required_path=tools / "check-boot-args-golden.py",
         ),
         CheckStep(
+            name="bootargs-len",
+            description="Validate active winZ29 boot-args ASCII and <= 1023 B length limit",
+            cmd=(py, "-B", str(tools / "check-bootargs-len.py")),
+            required_path=tools / "check-bootargs-len.py",
+        ),
+        CheckStep(
             name="host-tests",
             description="Run full host test matrix (host-tests.py --all; bare call only lists)",
             cmd=(py, "-B", str(tools / "host-tests.py"), "--all"),
