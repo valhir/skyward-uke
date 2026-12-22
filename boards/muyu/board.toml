@@ -17,7 +17,9 @@ root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 model = "Mac17,11"
 target-type = "K114c"
 target-sub-type = "K114cAP"
-compatible = "K114cAP"
+
+[adt.root.strings]
+compatible = ["K114cAP", "Mac17,11"]
 
 [adt.chosen.string]
 osenvironment = "main"
@@ -50,12 +52,24 @@ vmm-present = 0
 
 [adt.product.u32]
 udid-version = 2
+artwork-scale-factor = 2
 
 [adt.product.string]
 product-name = "Xiaomi Pad 7 Pro"
+product-description = "Xiaomi Pad 7 Pro (Mac17,11)"
 product-soc-name = "Snapdragon 8s Gen 3"
 fdr-product-type = "Mac17,11"
 sub-product-type = "Mac17,11"
+unique-model = "K114cAP"
+compatible-device-fallback = "Mac17,7"
+compatible-app-variant = "MacFamily20,1"
+app-macho-architecture = "arm64"
+artwork-device-idiom = "mac"
+artwork-display-gamut = "P3"
+ideal-screen-colorspace = "P3A"
+graphics-featureset-class = "APPLE10"
+graphics-featureset-fallbacks = "APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
+mobiledevice-min-ver = "1857"
 
 [display.panel]
 model = "CSOT O81 (mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid)"

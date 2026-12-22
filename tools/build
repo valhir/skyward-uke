@@ -1020,7 +1020,7 @@ def verify_packed_boot_memory(bundle_path, dtb_path, memory_map):
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
               data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='4k',
               project_image=None, project_trustcache=None, root_image=None, trust_inventory=None, boot_recipe=None,
-              allow_live_fdt=False, write_manifest=True):
+              allow_live_fdt=False, write_manifest=True, model_identity=None, root_model=None, display_gamut=None):
     if (data_seed is None) != (trust_cache is None):
         raise ValueError('--data-seed and --trust-cache must be supplied together')
     if project_image is not None and (data_seed is None or trust_cache is None):
@@ -1110,6 +1110,20 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
     revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']()
     with tempfile.TemporaryDirectory(dir=output, prefix='.pack-boot-') as folder:
         stage = Path(folder)
+        if model_identity is not None or root_model is not None or display_gamut is not None:
+            ident_mod = runpy.run_path(str(REPO / 'tools/muyu-identity.py'))
+            chosen_id, rendered_board = ident_mod['render_board_toml'](
+                REPO / 'boards/muyu/board.toml',
+                REPO / 'boards/muyu/identities.toml',
+                model_identity,
+                root_model=root_model,
+                display_gamut=display_gamut,
+            )
+            board_override = stage / 'board-identity.toml'
+            board_override.write_text(rendered_board, encoding='utf-8')
+            mounts += ['-v', f'{board_override.resolve()}:/board-identity.toml:ro']
+            command += ['--board-config', '/board-identity.toml']
+            print(f'model-identity={chosen_id} (root_model={root_model or "preset"}, display_gamut={display_gamut or "preset"})')
         run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none',
             '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '16g', '--cpus', jobs,
             '-v', f'{output}:/build:ro', '-v', f'{stage}:/boot-output', '-v', f'{REPO}:/project:ro', *mounts,
@@ -1280,6 +1294,9 @@ def main():
                         help='trust_gate.py inventory JSON matching root, data seed, and optional project image')
     parser.add_argument('--trust-cache', type=Path)
     parser.add_argument('--boot-recipe', help="boot-args recipe plist/TOML path or 'golden' (boards/muyu/Sample.plist)")
+    parser.add_argument('--model-identity', help="ADT model identity preset from boards/muyu/identities.toml (e.g. Mac17,11, Mac16,1, Mac17,9)")
+    parser.add_argument('--root-model', help='override ADT root device-tree model property (used with pack_boot)')
+    parser.add_argument('--display-gamut', choices=('P3', 'sRGB', 'Rec2020'), help='override ADT /product artwork-display-gamut')
     parser.add_argument('--boot-arg', action='append', default=[])
     parser.add_argument('--codesign-pagesize', type=int, choices=(4096, 16384), default=None,
                         help='with native-metal-v2, override codesign --pagesize (default: 16384 for mixed16k, 4096 for 4k)')
@@ -1493,7 +1510,8 @@ def main():
                                  project_image=args.project_image, project_trustcache=args.project_trustcache,
                                  root_image=args.root_image, trust_inventory=args.trust_inventory,
                                  boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt,
-                                 write_manifest=False)
+                                 write_manifest=False, model_identity=args.model_identity,
+                                 root_model=args.root_model, display_gamut=args.display_gamut)
             esp_images = []
             if args.esp:
                 bundle_path = output / f'BOOT{profile_suffix(args.page_profile)}.BIN'
@@ -1521,7 +1539,9 @@ def main():
                       profile=args.profile, page_profile=args.page_profile,
                       project_image=args.project_image, project_trustcache=args.project_trustcache,
                       root_image=args.root_image, trust_inventory=args.trust_inventory,
-                      boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt)
+                      boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt,
+                      model_identity=args.model_identity, root_model=args.root_model,
+                      display_gamut=args.display_gamut)
 
 
 if __name__ == '__main__':
