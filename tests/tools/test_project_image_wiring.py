@@ -697,7 +697,7 @@ class ProjectImageWiringTest(SyntheticBootBuildMixin, unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertIn(f"vm_compression_limit={limit}", proc.stdout)
+                self.assertNotIn("vm_compression_limit=", proc.stdout)
                 self.assertNotIn("project-image=1", proc.stdout)
 
             # Dry-run with --project-image injects project-image=1 once.

@@ -864,7 +864,7 @@ def build_boot_args(console, console_size, *, reset_after=60, persistent=False, 
         data_args = ('data-persist=2 data-store-flatten=1' if persistent
                      else 'data-persist=0 data-volatile-mib=3072 data-volatile-reserve-mib=512')
         args = (f'sheng-smp=1 armcpu-spi-ipi=1 pstore-console={console:#x} pstore-console-size={console_size:#x} '
-                f'vm_compression_limit={vm_limit} vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 '
+                f'vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 '
                 f'native-ufs-root=1 offline-apfs-load=1 {data_args} rootauth=0 union-hide-lower=1 '
                 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
                 'acm_fastsim=1 native-gop-display-builtin=1 panic_on_crash_disabled=1 '

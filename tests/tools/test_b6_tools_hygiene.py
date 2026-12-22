@@ -60,6 +60,7 @@ class B6ToolsHygieneTest(unittest.TestCase):
         args = build_mod["build_boot_args"](0xA7000000, 0x100000, seeded=True)
         tokens = args.split()
         self.assertNotIn("-v", tokens)
+        self.assertFalse(any(t.startswith("vm_compression_limit=") for t in tokens))
         self.assertIn("vm_compressor=4", tokens)
         self.assertIn("vm_compressor_validation=0", tokens)
         self.assertNotIn("vm_compressor=2", tokens)

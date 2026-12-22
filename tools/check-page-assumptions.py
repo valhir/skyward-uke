@@ -148,21 +148,23 @@ def check_budget(build, packer):
         raise ValueError("expected strict 4k/mixed16k vm_limit selector in build_boot_args")
     if not isinstance(branch, ast.If) or not isinstance(branch.test, ast.Name) or branch.test.id != "seeded":
         raise ValueError("expected seeded and unseeded boot argument defaults")
-    for arm in (branch.body, branch.orelse):
+    for arm, required in ((branch.body, False), (branch.orelse, True)):
         assignments = [n for n in arm if isinstance(n, ast.Assign) and
                        any(isinstance(t, ast.Name) and t.id == "args" for t in n.targets)]
         if len(assignments) != 1 or not isinstance(assignments[0].value, ast.JoinedStr):
             raise ValueError("expected one args template per seeded branch")
         words = ast.unparse(assignments[0].value).strip("f'\"").split()
-        if [w for w in words if w.startswith(prefix)] != [prefix + "{vm_limit}"]:
+        limits = [w for w in words if w.startswith(prefix)]
+        allowed = ([prefix + "{vm_limit}"],) if required else ([], [prefix + "{vm_limit}"])
+        if limits not in allowed:
             raise ValueError("incorrect or duplicate vm_compression_limit in boot arguments")
     vm_limit_stores = [n for n in ast.walk(functions[0])
                        if isinstance(n, ast.Name) and n.id == "vm_limit" and isinstance(n.ctx, ast.Store)]
     if len(vm_limit_stores) != 2:
         raise ValueError("unexpected vm_limit reassignment")
-    for module, expected, names in ((tree, 2, (key4, key16)), (packer_tree, 1, ("BASE_ARGS",))):
+    for module, expected_counts, names in ((tree, (1, 2), (key4, key16)), (packer_tree, (1,), ("BASE_ARGS",))):
         literals = [n.value for n in ast.walk(module) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-        if sum(v.count(prefix) for v in literals) != expected:
+        if sum(v.count(prefix) for v in literals) not in expected_counts:
             raise ValueError("unexpected compression budget override")
         for name in names:
             stores = [n for n in ast.walk(module) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store)]

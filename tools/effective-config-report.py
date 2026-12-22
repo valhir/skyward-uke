@@ -411,7 +411,7 @@ def build_bisection_plan() -> list[dict[str, str]]:
         },
         {
             "step": "4c (config.plist — single bit final step)",
-            "config_plist_or_cmd": "Toggle the single suspect bit: e.g. `0x01fe` (fasttrap=0), `0x01fd` (nodiv=0), `0x01fb` (ktrace_bg_blk=0), `0x01f7` (conn_tg=0), `0x01bf` (cs_stats=0), `0x017f` (wi_stats=0), `0x00ff` (tb_cnt=0)",
+            "config_plist_or_cmd": "Toggle the single suspect bit: e.g. `0x003e` (fasttrap=0), `0x003d` (nodiv=0), `0x003b` (ktrace_bg_blk=0), `0x0037` (conn_tg=0), `0x002f` (locd_fix=0), `0x001f` (gpucache=0)",
             "isolates": "Exact single XNU patch responsible",
         },
     ]
@@ -585,15 +585,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| --- | --- |",
         "| All ON (default) | `0x003f` |",
         "| All OFF (`winW` XNU equiv) | `0x0000` |",
-        "| Disable `fasttrap` (bit 0) | `0x01fe` |",
-        "| Disable `nodiv` (bit 1) | `0x01fd` |",
-        "| Disable `ktrace_bg_blk` (bit 2, re-enables tailspind) | `0x01fb` |",
-        "| Disable `conn_tg` (bit 3) | `0x01f7` |",
-        "| Disable `locd_fix` (bit 4) | `0x01ef` |",
-        "| Disable `gpucache` (bit 5) | `0x01df` |",
-        "| Disable `cs_stats` (bit 6) | `0x01bf` |",
-        "| Disable `wi_stats` (bit 7) | `0x017f` |",
-        "| Disable `tb_cnt` (bit 8) | `0x00ff` |",
+        "| Disable `fasttrap` (bit 0) | `0x003e` |",
+        "| Disable `nodiv` (bit 1) | `0x003d` |",
+        "| Disable `ktrace_bg_blk` (bit 2, re-enables tailspind) | `0x003b` |",
+        "| Disable `conn_tg` (bit 3) | `0x0037` |",
+        "| Disable `locd_fix` (bit 4) | `0x002f` |",
+        "| Disable `gpucache` (bit 5) | `0x001f` |",
+        "| Enable `cs_stats` (bit 6, default OFF) | `0x007f` |",
+        "| Enable `wi_stats` (bit 7, default OFF) | `0x00bf` |",
+        "| Enable `tb_cnt` (bit 8, default OFF) | `0x013f` |",
         "",
     ])
     return "\n".join(lines)

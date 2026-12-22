@@ -263,9 +263,6 @@ class GoldenBootArgsLintTest(unittest.TestCase):
             boot_recipe=recipe,
         )
         errors = compare_against_golden(assembled, golden_vals, golden_toks, allow)
-        # Allow vm_compressor_validation=0 from build_boot_args() until B5 (58ba0c8) merges into Sample.plist.
-        if "vm_compressor_validation" not in golden_vals:
-            errors = [e for e in errors if e != "added: vm_compressor_validation=0"]
         self.assertEqual(errors, [])
 
     def test_synthetic_golden_boot_bin_passes(self):
