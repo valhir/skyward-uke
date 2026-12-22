@@ -60,8 +60,8 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   args.nightShift = nightShift == 1;
   if (args.nightShift && !args.pcc) args.pcc = 2;   // same gamma contract as NativeGopDisplay
   const unsigned panelArg = argNumber("piano-dpu-panel", 0, 0, UINT32_MAX);
-  args.panel = panelArg != 0;
-  args.panelTrace = panelArg == 1;
+  args.panel = panelArg == 2u ? 2u : (panelArg != 0u ? 1u : 0u);
+  args.panelTrace = panelArg == 1u;
   args.panelVideoOnly = argNumber("piano-dpu-panel-video-only", 0, 0, UINT32_MAX) == 1;
   args.ahbVote = argNumber("piano-dpu-ahb-vote", (args.nightShift || args.modesEnabled() || args.panel) && args.level >= 2 ? 1 : 0, 0, 2);
   args.pccEncode = argNumber("piano-dpu-pcc-encode", 1, 0, 1);

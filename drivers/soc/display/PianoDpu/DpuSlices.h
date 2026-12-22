@@ -335,8 +335,10 @@ int32_t waitFlush(Io &io, unsigned ctl, uint32_t mask, uint32_t timeoutUs, const
   }
 }
 
-// Request both counter enables when the boot stages left them clear (INTF_FRAME_LINE_COUNT_EN = 3, as in msm).
-// The return value describes the readback. Use initCounters when readiness depends on live motion.
+// Request both counter enables when the boot stages left them clear (INTF_FRAME_LINE_COUNT_EN = 3).
+// On SM8635 DPU 10.0.1 (CSOT O81, INTF1 0x0ae36000 / INTF2 0x0ae37000) COUNT_EN (+0x0a8) can read back 0/0
+// while FRAME_COUNT (+0x0ac) and LINE_COUNT (+0x0b0) advance in lockstep.
+// The return value describes the readback only; use initCounters() when readiness depends on live motion.
 template <class Io>
 bool countersOn(Io &io, LivePath &p)
 {

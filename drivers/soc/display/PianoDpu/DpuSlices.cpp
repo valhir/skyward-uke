@@ -18,6 +18,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
+#include "DpuCold.h"
 #include "DpuFlipKernel.h"
 #include "DpuIdleRefresh.h"
 #include "DpuModeSwitch.h"
@@ -265,7 +266,10 @@ void publish()
   if (!gService) return;
   gService->setProperty("piano-dpu-refresh-hz", gHz, 32);
   gService->setProperty("piano-display-scanout", gScanoutActive ? kOSBooleanTrue : kOSBooleanFalse);
-  if (gA.panel) gService->setProperty("piano-dpu-panel", gAsleep ? "asleep" : "awake");
+  if (gA.panel) {
+    gService->setProperty("piano-dpu-panel", gAsleep ? "asleep" : "awake");
+    gService->setProperty("piano-dpu-panel-level", gA.panel, 32);
+  }
   if ((gA.pcc || gA.nightShift) && gPccLastValid) {
     char s[96];
     snprintf(s, sizeof s, "%d %d %d", pcc::milli(gPccLast.m[0][0]), pcc::milli(gPccLast.m[1][1]), pcc::milli(gPccLast.m[2][2]));
@@ -296,10 +300,20 @@ bool ensureIdleReady()
 {
   if (gIdleCountersChecked) return !gRefreshBroken;
   gIdleCountersChecked = true;
-  if (!countersOn(gIo, gPath)) {
-    note("idle-refresh: INTF counters off (%x/%x): disabled for this boot", gPath.link[0].countEn, gPath.link[1].countEn);
+  // SM8635 DPU 10.0.1 (CSOT O81) INTF_FRAME_LINE_COUNT_EN (+0x0a8) can read back 0/0 while
+  // INTF_FRAME_COUNT (+0x0ac) and INTF_LINE_COUNT (+0x0b0) advance in lockstep. Validate live motion.
+  const CounterInit ci = initCounters(gIo, gPath);
+  if (!ci.moving) {
+    note("idle-refresh: INTF counters not advancing (count-en %x/%x, frame delta %d/%d, lines %u/%u->%u/%u, moved %u/%u): disabled for this boot",
+         ci.countEn[0], ci.countEn[1], ci.frameDelta[0], ci.frameDelta[1], ci.firstLine[0], ci.firstLine[1],
+         ci.lastLine[0], ci.lastLine[1], unsigned(ci.lineMoved[0]), unsigned(ci.lineMoved[1]));
     gRefreshBroken = true;
     return false;
+  }
+  if (!ci.enabled) {
+    note("idle-refresh: INTF count-en read %x/%x but counters advance in lockstep (frames +%d/+%d, lines %u/%u->%u/%u)",
+         ci.countEn[0], ci.countEn[1], ci.frameDelta[0], ci.frameDelta[1], ci.firstLine[0], ci.firstLine[1],
+         ci.lastLine[0], ci.lastLine[1]);
   }
   if (const char *why = refresh::refuse(gPath)) {
     note("idle-refresh: refused (%s): disabled for this boot", why);
@@ -560,6 +574,13 @@ void panelStart()
 {
   gPanelOptions.lowPower = !gA.panelHs;
   gPanelOptions.engines = gA.panelEngines != 0;
+  if (gA.panel == cold::kPanelSleepCold) {
+    const cold::ColdConfig cfg{};
+    if (const char *why = cold::fullColdGateReason(cfg)) {
+      note("panel: level 2 (SM8635 full cold power-down) gated off (%s); falling back to level 1 (light panel sleep)", why);
+      gA.panel = cold::kPanelSleepLight;
+    }
+  }
   for (unsigned k = 0; k < gA.panelTest && !gPanelBroken; ++k) {
     if (!panelSleep()) break;
     IOSleep(5000);
@@ -725,9 +746,19 @@ void worker(void *, wait_result_t)
   gPanelOptions.lowPower = !gA.panelHs;
   gPanelOptions.engines = gA.panelEngines != 0;
 
-  if (((gA.refresh && gA.refresh != kRefreshPlan) || gA.idleRefresh || gA.panel) && !countersOn(gIo, gPath)) {
-    note("slices: INTF counters off (%x/%x): refresh & panel disabled", gPath.link[0].countEn, gPath.link[1].countEn);
-    gRefreshBroken = gPanelBroken = true;
+  if ((gA.refresh && gA.refresh != kRefreshPlan) || gA.idleRefresh || gA.panel) {
+    const CounterInit ci = initCounters(gIo, gPath);
+    gIdleCountersChecked = true;
+    if (!ci.moving) {
+      note("slices: INTF counters not advancing (count-en %x/%x, frame delta %d/%d, lines %u/%u->%u/%u, moved %u/%u): refresh & panel disabled",
+           ci.countEn[0], ci.countEn[1], ci.frameDelta[0], ci.frameDelta[1], ci.firstLine[0], ci.firstLine[1],
+           ci.lastLine[0], ci.lastLine[1], unsigned(ci.lineMoved[0]), unsigned(ci.lineMoved[1]));
+      gRefreshBroken = gPanelBroken = true;
+    } else if (!ci.enabled) {
+      note("slices: INTF count-en read %x/%x but counters advance in lockstep (frames +%d/+%d, lines %u/%u->%u/%u)",
+           ci.countEn[0], ci.countEn[1], ci.frameDelta[0], ci.frameDelta[1], ci.firstLine[0], ci.firstLine[1],
+           ci.lastLine[0], ci.lastLine[1]);
+    }
   }
   if (gA.pcc || gA.nightShift) {
     __atomic_store_n(&piano_dpu_slices_stage, 3, __ATOMIC_RELEASE);
