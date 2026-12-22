@@ -757,7 +757,7 @@ private:
     // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
     //   piano-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to PianoDpu's
     //                           PCC (PianoDpuColorMatrix / PianoDpuGammaTable); 2 also lets PianoDpu read a whole 0xc0c-byte table
-    //   piano-dpu-panel=1       each display power change handed to PianoDpu (PianoDpuPanel: the panel's light sleep)
+    //   piano-dpu-panel=1|2     each display power change handed to PianoDpu (PianoDpuPanel: level 1 light / level 2 full cold)
     //   piano-dpu-refresh=auto  each frame shown handed to PianoDpu (PianoDpuSwap: its 60/120 Hz policy)
     // The service is found by class like the backlight's (no link dependency), retained once found, in fields of their own.
     static constexpr unsigned kColorFunctions = 16, kGammaWords = 771;
@@ -1314,7 +1314,7 @@ bool NativeGopDisplay::start(IOService *provider)
                "family does (native-gop-display-color-log=1; nothing applied)\n");
     unsigned dpuPanel = 0;
     PE_parse_boot_argn("piano-dpu-panel", &dpuPanel, sizeof(dpuPanel));
-    fDpuPanel = dpuPanel == 1 && !fExternal;
+    fDpuPanel = gopcompose::dpuPanelEnabled(dpuPanel, fExternal);
     if (fDpuPanel) {
         unsigned touch = 1;
         if (!PE_parse_boot_argn("muyu-touch", &touch, sizeof(touch)))
@@ -2651,7 +2651,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
         fLastVsyncNotifyAbs = 0;
     }
-    // y12m merge (M4 + M5): with piano-dpu-panel=1 the copy worker hands the transition to PianoDpu synchronously (setPanelPower,
+    // y12m merge (M4 + M5): with piano-dpu-panel=1|2 the copy worker hands the transition to PianoDpu synchronously (setPanelPower,
     // M5a), and PianoDpu replays Night Shift inside that wake; Night Shift alone keeps M4's notify from this gate
     if (!fDpuPanel && fDpuNightShift) {   // PCC replay only (PianoDpu's thread)
         IOService *dpu = dpuService(true);

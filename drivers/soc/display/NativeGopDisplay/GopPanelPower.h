@@ -4,6 +4,12 @@
 
 namespace gopcompose {
 
+// Enable NativeGopDisplay -> PianoDpuPanel routing for both level 1 (light) and level 2 (full cold).
+constexpr bool dpuPanelEnabled(unsigned bootArg, bool external)
+{
+    return !external && (bootArg == 1u || bootArg == 2u);
+}
+
 // Tracks "piano-display-power" publication on the work loop. Early boot off
 // states before the panel has ever been commanded on (or published on) are
 // suppressed so consumers do not suspend or park before kAPIPowerState becomes 1.
