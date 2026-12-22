@@ -191,6 +191,18 @@ inline unsigned gatedCount (const State &st)
   return n;
 }
 
+// Fail-closed gate for SM8635 native-ufs-gdsc-sleep=1: cut TCSR + dual GDSCs only if
+// boot read-only probe mapped tcsr_ufs_clkref_en and observed bit 0 == 1.
+inline bool tcsrClkrefBootOk (bool mapped, uint32_t raw)
+{
+  return mapped && (raw & kCbcrEnable) != 0U;
+}
+
+inline bool shouldCollapseGdsc (bool requested, bool tcsrBootOk)
+{
+  return requested && tcsrBootOk;
+}
+
 }  // namespace ufs_sleep_clocks
 
 #endif  // NATIVE_UFS_SLEEP_CLOCKS_H

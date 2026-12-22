@@ -222,6 +222,50 @@ struct DozeRearmState {
     }
 };
 
+// Symmetric wrap0 clock-off helper: must only run under GccVoteGuard with SPI DMA drained.
+// Withdraws TM_VOTE_WRAP0_ALL from GCC+0x52008 and clears TM_CMD_RCG_ROOT_EN in TM_S4_RCG_CMD.
+// Never touches shared GPLL0. Fails closed (zero MMIO writes) if lockHeld is false.
+struct ClockOffResult {
+    bool ok = false;
+    bool lockHeld = false;
+    uint32_t voteBefore = 0;
+    uint32_t voteAfter = 0;
+    uint32_t cmdBefore = 0;
+    uint32_t cmdAfter = 0;
+};
+
+template <class Read, class Write>
+ClockOffResult disableWrap0Clock(Read rd, Write wr, bool lockHeld,
+                                 uint32_t voteReg, uint32_t voteMask,
+                                 uint32_t rcgCmdReg, uint32_t rcgRootEnBit)
+{
+    ClockOffResult res{};
+    res.lockHeld = lockHeld;
+    if (!lockHeld) {
+        return res;
+    }
+    res.voteBefore = rd(voteReg);
+    res.voteAfter = res.voteBefore & ~voteMask;
+    wr(voteReg, res.voteAfter);
+    res.cmdBefore = rd(rcgCmdReg);
+    res.cmdAfter = res.cmdBefore & ~rcgRootEnBit;
+    wr(rcgCmdReg, res.cmdAfter);
+    res.ok = true;
+    return res;
+}
+
+template <class Read, class DelayUs>
+bool drainSpiDmaActive(Read rd, DelayUs delayUs, uint32_t statusReg, uint32_t activeMask, unsigned maxPolls)
+{
+    for (unsigned poll = 0; poll < maxPolls; ++poll) {
+        if ((rd(statusReg) & activeMask) == 0u) {
+            return true;
+        }
+        delayUs(5u);
+    }
+    return (rd(statusReg) & activeMask) == 0u;
+}
+
 }  // namespace muyutouch
 
 #endif

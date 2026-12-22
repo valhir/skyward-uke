@@ -469,6 +469,8 @@ private:
     void cancelActiveTouches();
     void notifyGpuInput();
     bool clockOn();
+    bool clockOff();
+    bool drainSpiDma();
     bool setPads();
     bool armDma();
     bool openBus();
@@ -516,6 +518,7 @@ private:
     int displayPower = static_cast<int>(DisplayPowerState::Unknown);
     uint32_t policyBlank = 0, panelBlank = 0;
     bool parked = false; // powerLock
+    bool clocksOff = false;
     uint64_t lastContactMs = 0;
     IOBufferMemoryDescriptor *nativeReport = nullptr;
     uint32_t needWakeCheck = 0;
@@ -1158,6 +1161,7 @@ bool MuyuTouchHID::clockOn()
     // Match clk-rcg2.c: force the RCG root on first so CFG_UPDATE has a running clock edge,
     // then unconditionally program TCXO / 1 (19.2 MHz) and keep ROOT_EN asserted (no AOP clock controller here).
     wr32(gccMapped.va, TM_S4_RCG_CMD, rd32(gccMapped.va, TM_S4_RCG_CMD) | TM_CMD_RCG_ROOT_EN);
+    clocksOff = false;
     for (unsigned poll = 0; poll < 2000u && (rd32(gccMapped.va, TM_S4_RCG_CMD) & TM_CMD_RCG_ROOT_OFF); ++poll) {
         ioDelayUs(nullptr, 10u);
     }
@@ -1199,7 +1203,68 @@ bool MuyuTouchHID::clockOn()
              ok ? 1u : 0u, gpll, vote, hCore, hCore2x, halt, cmd, cfg);
     setProperty("MuyuTouchClock", buf);
     IOLog("MuyuTouch: clockOn %s\n", buf);
-    return ok && !(cmd & TM_CMD_RCG_UPDATE) && !(cmd & TM_CMD_RCG_ROOT_OFF);
+    const bool rcOk = ok && !(cmd & TM_CMD_RCG_UPDATE) && !(cmd & TM_CMD_RCG_ROOT_OFF);
+    if (rcOk) {
+        clocksOff = false;
+    }
+    return rcOk;
+}
+
+bool MuyuTouchHID::drainSpiDma()
+{
+    if (!se || clocksOff) {
+        return true;
+    }
+    auto rd = [this](uint32_t reg) {
+        return rd32(se, reg);
+    };
+    auto delay = [](unsigned us) {
+        ioDelayUs(nullptr, us);
+    };
+    const bool idle = drainSpiDmaActive(rd, delay, SE_GENI_STATUS, GENI_STATUS_M_ACTIVE, 2000u);
+    if (!idle) {
+        IOLog("MuyuTouch: SPI DMA still active before clockOff (status=%08x); skipping clock gate\n",
+              rd32(se, SE_GENI_STATUS));
+    }
+    return idle;
+}
+
+bool MuyuTouchHID::clockOff()
+{
+    if (!gccMapped.va) {
+        return false;
+    }
+    if (clocksOff) {
+        return true;
+    }
+    // Withdraw only wrap0 votes and clear SE4 RCG ROOT_EN under the shared GCC vote lock.
+    // Never touch shared GPLL0 (TM_GCC_GPLL0_ENABLE).
+    ClockOffResult res{};
+    {
+        GccVoteGuard voteGuard(kSmmuLockTag);
+        auto rd = [this](uint32_t reg) {
+            return rd32(gccMapped.va, reg);
+        };
+        auto wr = [this](uint32_t reg, uint32_t value) {
+            wr32(gccMapped.va, reg, value);
+        };
+        res = disableWrap0Clock(rd, wr, voteGuard.held,
+                                TM_GCC_VOTE_REG, TM_VOTE_WRAP0_ALL,
+                                TM_S4_RCG_CMD, TM_CMD_RCG_ROOT_EN);
+    }
+    if (!res.ok) {
+        IOLog("MuyuTouch: GCC vote lock timeout; clockOff skipped (fail-closed)\n");
+        return false;
+    }
+    clocksOff = true;
+    const uint32_t vote = rd32(gccMapped.va, TM_GCC_VOTE_REG);
+    const uint32_t cmd = rd32(gccMapped.va, TM_S4_RCG_CMD);
+    char buf[144];
+    snprintf(buf, sizeof(buf), "off vote=%08x->%08x rcg=%08x->%08x",
+             res.voteBefore, vote, res.cmdBefore, cmd);
+    setProperty("MuyuTouchClock", buf);
+    IOLog("MuyuTouch: clockOff %s\n", buf);
+    return true;
 }
 
 bool MuyuTouchHID::setPads()
@@ -1558,6 +1623,12 @@ bool MuyuTouchHID::parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastC
     lastCounter = 0xffffffffu;
     lastFrameNs = 0;
     IOLog("MuyuTouch: panel off, parking touch pump\n");
+#ifdef KERNEL
+    disarmSpiEngineIrq();
+#endif
+    if (drainSpiDma()) {
+        (void)clockOff();
+    }
     if (powerLock) {
         IOLockLock(powerLock);
         parked = true;
@@ -1574,6 +1645,26 @@ bool MuyuTouchHID::parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastC
         return false;
     }
     __atomic_store_n(&needWakeCheck, 0u, __ATOMIC_RELEASE);
+    if (!clockOn()) {
+        IOLog("MuyuTouch: panel on, clockOn failed; attempting reinit\n");
+        bool ok = reinitHardware();
+        if (!ok && !__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
+            IOSleep(kWakeRetryMs);
+            if (!__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
+                ok = reinitHardware();
+            }
+        }
+        if (ok) {
+            recovery.onValidFrame();
+        } else {
+            IOLog("MuyuTouch: wake reinit failed; deferring to recovery\n");
+            recovery.onPeekError();
+        }
+        return true;
+    }
+#ifdef KERNEL
+    (void)armSpiEngineIrq();
+#endif
     uint8_t probe[NVT_THP_PEEK_LEN];
     if (!nvt_peek_frame_header(&chip, probe) && nvt_peek_valid(probe)) {
         recovery.onValidFrame();
@@ -1945,6 +2036,9 @@ void MuyuTouchHID::pump()
     disarmSpiEngineIrq();
 #endif
     cancelActiveTouches();
+    if (!clocksOff && drainSpiDma()) {
+        (void)clockOff();
+    }
     IOFree(frame, NVT_THP_FRAME_LEN + 1);
     IOFree(matrix, NVT_NODES * sizeof(int16_t));
 }

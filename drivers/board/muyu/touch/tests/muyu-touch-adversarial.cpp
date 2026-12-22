@@ -1737,6 +1737,113 @@ static std::string resolveFirmwarePath(int argc, char **argv)
     return "novatek_nt36532_o81_fw_csot.bin";
 }
 
+static void testClockOffOnSymmetry()
+{
+    struct RegOp {
+        bool write;
+        uint32_t reg;
+        uint32_t val;
+    };
+    const uint32_t kOtherVoteBits = (1u << 5) | (1u << 12);
+    const uint32_t kOtherCmdBits = (1u << 8);
+    uint32_t gpll0 = 0x80000001u;
+    uint32_t vote = kOtherVoteBits | TM_VOTE_WRAP0_ALL;
+    uint32_t rcgCmd = kOtherCmdBits | TM_CMD_RCG_ROOT_EN;
+    std::vector<RegOp> ops;
+
+    auto rd = [&](uint32_t reg) -> uint32_t {
+        ops.push_back({false, reg, 0u});
+        if (reg == TM_GCC_GPLL0_ENABLE) {
+            CHECK(false);  // clockOff must NEVER read or write shared GPLL0
+            return gpll0;
+        }
+        if (reg == TM_GCC_VOTE_REG) return vote;
+        if (reg == TM_S4_RCG_CMD) return rcgCmd;
+        CHECK(false);
+        return 0u;
+    };
+    auto wr = [&](uint32_t reg, uint32_t val) {
+        ops.push_back({true, reg, val});
+        if (reg == TM_GCC_GPLL0_ENABLE) {
+            CHECK(false);  // clockOff must NEVER touch shared GPLL0
+            gpll0 = val;
+            return;
+        }
+        if (reg == TM_GCC_VOTE_REG) {
+            vote = val;
+            return;
+        }
+        if (reg == TM_S4_RCG_CMD) {
+            rcgCmd = val;
+            return;
+        }
+        CHECK(false);
+    };
+
+    // 1. Lock timeout fails closed: zero MMIO reads/writes, state unchanged.
+    const ClockOffResult failRes = disableWrap0Clock(
+        rd, wr, false, TM_GCC_VOTE_REG, TM_VOTE_WRAP0_ALL, TM_S4_RCG_CMD, TM_CMD_RCG_ROOT_EN);
+    CHECK(!failRes.ok && !failRes.lockHeld);
+    CHECK(ops.empty());
+    CHECK(gpll0 == 0x80000001u);
+    CHECK(vote == (kOtherVoteBits | TM_VOTE_WRAP0_ALL));
+    CHECK(rcgCmd == (kOtherCmdBits | TM_CMD_RCG_ROOT_EN));
+
+    // 2. With GccVoteGuard held: withdraw TM_VOTE_WRAP0_ALL first, then clear TM_CMD_RCG_ROOT_EN;
+    //    preserve unrelated bits and NEVER touch TM_GCC_GPLL0_ENABLE (0x52020).
+    const ClockOffResult offRes = disableWrap0Clock(
+        rd, wr, true, TM_GCC_VOTE_REG, TM_VOTE_WRAP0_ALL, TM_S4_RCG_CMD, TM_CMD_RCG_ROOT_EN);
+    CHECK(offRes.ok && offRes.lockHeld);
+    CHECK(vote == kOtherVoteBits);
+    CHECK(rcgCmd == kOtherCmdBits);
+    CHECK(gpll0 == 0x80000001u);
+    CHECK(offRes.voteBefore == (kOtherVoteBits | TM_VOTE_WRAP0_ALL));
+    CHECK(offRes.voteAfter == kOtherVoteBits);
+    CHECK(offRes.cmdBefore == (kOtherCmdBits | TM_CMD_RCG_ROOT_EN));
+    CHECK(offRes.cmdAfter == kOtherCmdBits);
+    std::vector<uint32_t> writeRegs;
+    for (const auto &op : ops) {
+        CHECK(op.reg != TM_GCC_GPLL0_ENABLE);
+        if (op.write) {
+            writeRegs.push_back(op.reg);
+        }
+    }
+    CHECK(writeRegs.size() == 2u);
+    CHECK(writeRegs[0] == TM_GCC_VOTE_REG);
+    CHECK(writeRegs[1] == TM_S4_RCG_CMD);
+
+    // 3. Symmetric clockOn re-asserts GPLL0 (kept on), TM_VOTE_WRAP0_ALL, and TM_CMD_RCG_ROOT_EN.
+    gpll0 |= 1u;
+    vote |= TM_VOTE_WRAP0_ALL;
+    rcgCmd |= TM_CMD_RCG_ROOT_EN;
+    CHECK(gpll0 == 0x80000001u);
+    CHECK(vote == (kOtherVoteBits | TM_VOTE_WRAP0_ALL));
+    CHECK(rcgCmd == (kOtherCmdBits | TM_CMD_RCG_ROOT_EN));
+
+    // 4. SPI DMA drain helper waits for M_ACTIVE to clear and fails closed on stuck active.
+    unsigned busyLeft = 3u;
+    unsigned delays = 0u;
+    auto drainRd = [&](uint32_t reg) -> uint32_t {
+        CHECK(reg == SE_GENI_STATUS);
+        if (busyLeft > 0u) {
+            --busyLeft;
+            return GENI_STATUS_M_ACTIVE;
+        }
+        return 0u;
+    };
+    auto drainDelay = [&](unsigned us) {
+        CHECK(us == 5u);
+        ++delays;
+    };
+    CHECK(drainSpiDmaActive(drainRd, drainDelay, SE_GENI_STATUS, GENI_STATUS_M_ACTIVE, 10u));
+    CHECK(busyLeft == 0u && delays == 3u);
+
+    delays = 0u;
+    auto stuckRd = [](uint32_t) -> uint32_t { return GENI_STATUS_M_ACTIVE; };
+    CHECK(!drainSpiDmaActive(stuckRd, drainDelay, SE_GENI_STATUS, GENI_STATUS_M_ACTIVE, 5u));
+    CHECK(delays == 5u);
+}
+
 int main(int argc, char **argv)
 {
     const std::string fwPath = resolveFirmwarePath(argc, argv);
@@ -1744,6 +1851,7 @@ int main(int argc, char **argv)
     testSmmuStreamAdversarial();
     testHidAndRouter();
     testPalmDynamicDtAndHelpers();
+    testClockOffOnSymmetry();
     testEndToEndWithRealFirmware(fwPath.c_str());
     if (gFailures) {
         std::printf("MUYU TOUCH ADVERSARIAL SUITE: %d FAILURE(S)\n", gFailures);

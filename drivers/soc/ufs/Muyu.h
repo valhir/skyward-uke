@@ -28,9 +28,13 @@
 
 #define GCC_UFS_BRANCH_ENABLE_BIT      0x1U
 
-// SM8635 TCSR UFS clkref is intentionally unmapped until verified on cliffs (sleep GDSC stays off).
-#define TCSR_UFS_CLKREF_PAGE           0ULL
-#define TCSR_UFS_CLKREF_OFF            0U
+// SM8635 TCSR UFS clkref (tcsrcc@1f40000 + 0xb1110 = 0x01ff1110).
+// Live FDT confirms tcsrcc@1f40000 (0x01f40000+0xc0000) and ufsphy_mem@1d80000
+// qref_clk = <&tcsrcc 0x02>; sibling clkref offsets (PianoUsbHw.h / WifiHw.h):
+// pcie0 +0xb1100, usb3 +0xb1108, usb2 +0xb1118 (8-byte stride).
+// Runtime native-ufs-gdsc-sleep=1 still fails closed unless bit 0 == 1 is observed at boot.
+#define TCSR_UFS_CLKREF_PAGE           0x01ff1000ULL
+#define TCSR_UFS_CLKREF_OFF            0x110U
 
 #define UFS_SMMU_BASE                  0x15000000ULL
 #define UFS_SMMU_SIZE                  0x100000ULL
