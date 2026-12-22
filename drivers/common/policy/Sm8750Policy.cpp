@@ -37,7 +37,7 @@
 
 using namespace sm8750policy;
 
-static_assert(kErrPerm == EPERM && kErrNoEnt == ENOENT, "Policy.h errno values");
+static_assert(kErrPerm == EPERM && kErrNoEnt == ENOENT && kErrNoMem == ENOMEM, "Policy.h errno values");
 static_assert(kSleepNow == kIOPMSleepNow && kClamshellClosed == kIOPMClamshellClosed &&
               kClamshellOpened == kIOPMClamshellOpened && kDisableClamshell == kIOPMDisableClamshell &&
               kEnableClamshell == kIOPMEnableClamshell, "Policy.h IOPM message values");
@@ -151,13 +151,31 @@ char gStatus[512] = "starting\n";
 struct sysctl_oid gOidStatus;
 struct sysctl_oid gOidStatusAlias;
 
-int sysctlStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+// Allocate a heap buffer (starting at 2048 B to match sysctl_piano_sleep and
+// doubling up to 8192 B on ENOMEM) so long machdep.piano_sleep outputs never truncate.
+int readSleepSysctl(const char *name, char **outBuf, size_t *outCap, size_t *outLen)
 {
-  char buf[sizeof(gStatus)];
-  IOLockLock(gStatusLock);
-  strlcpy(buf, gStatus, sizeof(buf));
-  IOLockUnlock(gStatusLock);
-  return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+  constexpr size_t kInitialCap = 2048u;
+  constexpr size_t kMaxCap = 8192u;
+  *outBuf = nullptr;
+  *outCap = 0u;
+  *outLen = 0u;
+  for (size_t cap = kInitialCap; cap <= kMaxCap; cap *= 2u) {
+    char *buf = static_cast<char *>(IOMallocZero(cap));
+    if (!buf) return ENOMEM;
+    size_t len = cap - 1u;
+    const int err = kernel_sysctlbyname(name, buf, &len, nullptr, 0u);
+    if (err == 0) {
+      buf[len < cap ? len : cap - 1u] = '\0';
+      *outBuf = buf;
+      *outCap = cap;
+      *outLen = len;
+      return 0;
+    }
+    IOFree(buf, cap);
+    if (err != ENOMEM) return err;
+  }
+  return ENOMEM;
 }
 
 }  // namespace
@@ -204,8 +222,12 @@ class Sm8750Policy : public IOService {
   static bool powerPublished(void *target, void *ref, IOService *service, IONotifier *notifier);
   static IOReturn powerInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
   static IOReturn rootInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
+  static int sysctlStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req);
 
   Inputs gather() const;
+  bool syncSleepFromKernel(bool force, size_t *outLen = nullptr);
+  void formatStatusLocked(Screen screen, Power power, bool sleepOn, uint32_t wakeMask, bool blanked,
+                          Lid lid, bool tableClosed) const;
   IOReturn callDriver(const char *serviceClass, const char *fn, uint32_t value, bool sync);
   void applyDisplayPower(bool on);
   void executeActions(const Actions &out);
@@ -228,6 +250,10 @@ class Sm8750Policy : public IOService {
   IOService *fPowerSource = nullptr;
   bool fSleepOn = false;
   uint32_t fWakeMask = 0u;
+  SleepSource fSleepSource = SleepSource::absent;
+  int fSleepErr = ENOENT;
+  Screen fLastScreen = Screen::unknown;
+  Power fLastPower = Power::unknown;
   uint32_t fBlanked = 0u;
   uint32_t fStopped = 0u;
   bool fSysctlRegistered = false;
@@ -240,6 +266,98 @@ class Sm8750Policy : public IOService {
 };
 
 OSDefineMetaClassAndStructors(Sm8750Policy, IOService)
+
+namespace {
+Sm8750Policy *gInstance = nullptr;
+}  // namespace
+
+int Sm8750Policy::sysctlStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  Sm8750Policy *inst = nullptr;
+  IOLockLock(gStatusLock);
+  if (gInstance && __atomic_load_n(&gInstance->fStopped, __ATOMIC_ACQUIRE) == 0u) {
+    inst = gInstance;
+    inst->retain();
+  }
+  IOLockUnlock(gStatusLock);
+
+  char buf[sizeof(gStatus)];
+  if (inst) {
+    if (inst->syncSleepFromKernel(false) && inst->fRefreshCall &&
+        __atomic_load_n(&inst->fStopped, __ATOMIC_ACQUIRE) == 0u) {
+      thread_call_enter(inst->fRefreshCall);
+    }
+    IOLockLock(gStatusLock);
+    strlcpy(buf, gStatus, sizeof(buf));
+    IOLockUnlock(gStatusLock);
+    inst->release();
+  } else {
+    IOLockLock(gStatusLock);
+    strlcpy(buf, gStatus, sizeof(buf));
+    IOLockUnlock(gStatusLock);
+  }
+  return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+
+void Sm8750Policy::formatStatusLocked(Screen screen, Power power, bool sleepOn, uint32_t wakeMask, bool blanked,
+                                      Lid lid, bool tableClosed) const
+{
+  snprintf(gStatus, sizeof(gStatus),
+           "level %u (%s); display %s; %s; sleep %s (wake mask %#x); blanked %u; lid %u (state %u, tbl %u, chg %u); "
+           "keys %u (blanks %u, wakes %u, sleeps %u); dispChanges %u\n",
+           gArgs.level, fConfig.act ? "acting" : "decisions only", screenName(screen), powerName(power),
+           sleepOn ? "on" : "off", wakeMask, blanked ? 1u : 0u,
+           fConfig.lid ? 1u : 0u, unsigned(lid), unsigned(tableClosed),
+           __atomic_load_n(&fLidChanges, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&fKeys, __ATOMIC_ACQUIRE), __atomic_load_n(&fBlanks, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&fWakes, __ATOMIC_ACQUIRE), __atomic_load_n(&fSleeps, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&fDisplayChanges, __ATOMIC_ACQUIRE));
+}
+
+bool Sm8750Policy::syncSleepFromKernel(bool force, size_t *outLen)
+{
+  IOLockLock(gStatusLock);
+  const bool need = force || shouldRetrySleepQuery(fSleepSource, fSleepOn, gArgs.sleep);
+  const bool prevOn = fSleepOn;
+  const uint32_t prevMask = fWakeMask;
+  const SleepSource prevSrc = fSleepSource;
+  const int prevErr = fSleepErr;
+  IOLockUnlock(gStatusLock);
+  if (!need) return false;
+
+  char *sleep = nullptr;
+  size_t cap = 0u;
+  size_t len = 0u;
+  int err = readSleepSysctl("machdep.sm8750_sleep", &sleep, &cap, &len);
+  if (err != 0) {
+    err = readSleepSysctl("machdep.piano_sleep", &sleep, &cap, &len);
+  }
+  bool newOn = false;
+  uint32_t newMask = 0u;
+  const SleepSource newSrc = resolveSleep(err, sleep, gArgs.sleep, gArgs.sleepWake, &newOn, &newMask);
+  if (sleep) IOFree(sleep, cap);
+  if (outLen) *outLen = len;
+
+  IOLockLock(gStatusLock);
+  fSleepOn = newOn;
+  fWakeMask = newMask;
+  fSleepSource = newSrc;
+  fSleepErr = err;
+  const bool changed = (newOn != prevOn) || (newMask != prevMask) || (newSrc != prevSrc) || (err != prevErr);
+  if (!force && changed) {
+    formatStatusLocked(fLastScreen, fLastPower, newOn, newMask,
+                       __atomic_load_n(&fBlanked, __ATOMIC_ACQUIRE) != 0u,
+                       static_cast<Lid>(__atomic_load_n(&fLidState, __ATOMIC_ACQUIRE)),
+                       __atomic_load_n(&fTableClosed, __ATOMIC_ACQUIRE) != 0u);
+  }
+  IOLockUnlock(gStatusLock);
+
+  if (!force && changed) {
+    note("sleep sync: sleep=%s (src=%u, err=%d, wake=%#x, len=%zu)",
+         newOn ? "on" : "off", unsigned(newSrc), err, newMask, len);
+  }
+  return changed;
+}
 
 IOService *Sm8750Policy::probe(IOService *provider, SInt32 *score)
 {
@@ -351,12 +469,12 @@ Inputs Sm8750Policy::gather() const
   IOLockLock(gStatusLock);
   IOService *ps = __atomic_load_n(&fPowerSource, __ATOMIC_ACQUIRE);
   if (ps) ps->retain();
+  in.sleepOn = fSleepOn;
+  in.wakeMask = fWakeMask;
   IOLockUnlock(gStatusLock);
   const int ext = numberProperty(ps, "ExternalConnected");
   OSSafeReleaseNULL(ps);
   in.power = ext < 0 ? Power::unknown : ext ? Power::external : Power::battery;
-  in.sleepOn = fSleepOn;
-  in.wakeMask = fWakeMask;
   in.blanked = __atomic_load_n(&fBlanked, __ATOMIC_ACQUIRE) != 0u;
   return in;
 }
@@ -409,6 +527,7 @@ void Sm8750Policy::executeActions(const Actions &out)
 
 void Sm8750Policy::refreshState()
 {
+  (void)syncSleepFromKernel(false);
   Inputs in = gather();
   if (fConfig.lid && fConfig.act && in.lid != Lid::unknown) {
     Actions lidOut;
@@ -430,16 +549,9 @@ void Sm8750Policy::refreshState()
   setProperty("sm8750-policy-keys", keys, 32);
   setProperty("piano-policy-keys", keys, 32);
   IOLockLock(gStatusLock);
-  snprintf(gStatus, sizeof(gStatus),
-           "level %u (%s); display %s; %s; sleep %s (wake mask %#x); blanked %u; lid %u (state %u, tbl %u, chg %u); "
-           "keys %u (blanks %u, wakes %u, sleeps %u); dispChanges %u\n",
-           gArgs.level, fConfig.act ? "acting" : "decisions only", screenName(in.screen), powerName(in.power),
-           in.sleepOn ? "on" : "off", in.wakeMask, in.blanked ? 1u : 0u,
-           fConfig.lid ? 1u : 0u, unsigned(in.lid), unsigned(in.tableClosed),
-           __atomic_load_n(&fLidChanges, __ATOMIC_ACQUIRE),
-           __atomic_load_n(&fKeys, __ATOMIC_ACQUIRE), __atomic_load_n(&fBlanks, __ATOMIC_ACQUIRE),
-           __atomic_load_n(&fWakes, __ATOMIC_ACQUIRE), __atomic_load_n(&fSleeps, __ATOMIC_ACQUIRE),
-           __atomic_load_n(&fDisplayChanges, __ATOMIC_ACQUIRE));
+  fLastScreen = in.screen;
+  fLastPower = in.power;
+  formatStatusLocked(in.screen, in.power, in.sleepOn, in.wakeMask, in.blanked, in.lid, in.tableClosed);
   IOLockUnlock(gStatusLock);
 }
 
@@ -486,14 +598,14 @@ bool Sm8750Policy::start(IOService *provider)
     }
   }
 
-  char sleep[640] = {};
-  size_t len = sizeof(sleep) - 1u;
-  int err = kernel_sysctlbyname("machdep.sm8750_sleep", sleep, &len, nullptr, 0u);
-  if (err != 0) {
-    len = sizeof(sleep) - 1u;
-    err = kernel_sysctlbyname("machdep.piano_sleep", sleep, &len, nullptr, 0u);
-  }
-  const SleepSource src = resolveSleep(err, sleep, gArgs.sleep, gArgs.sleepWake, &fSleepOn, &fWakeMask);
+  size_t sleepLen = 0u;
+  (void)syncSleepFromKernel(true, &sleepLen);
+  IOLockLock(gStatusLock);
+  const bool startSleepOn = fSleepOn;
+  const uint32_t startWakeMask = fWakeMask;
+  const SleepSource src = fSleepSource;
+  const int err = fSleepErr;
+  IOLockUnlock(gStatusLock);
 
   (void)fDisplay.start(&Sm8750Policy::onDisplayChange, this);
   if (OSDictionary *match = IOService::serviceMatching("IOPMPowerSource")) {
@@ -504,10 +616,13 @@ bool Sm8750Policy::start(IOService *provider)
     fRootInterest = root->registerInterest(gIOGeneralInterest, &Sm8750Policy::rootInterest, this, nullptr);
   }
 
-  fillOid(gOidStatus, "sm8750_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, sysctlStatus, "A",
+  fillOid(gOidStatus, "sm8750_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &Sm8750Policy::sysctlStatus, "A",
           "Sm8750Policy: short-press power key, display blank, and sleep status");
-  fillOid(gOidStatusAlias, "piano_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, sysctlStatus, "A",
+  fillOid(gOidStatusAlias, "piano_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &Sm8750Policy::sysctlStatus, "A",
           "Sm8750Policy (legacy alias): short-press power key, display blank, and sleep status");
+  IOLockLock(gStatusLock);
+  gInstance = this;
+  IOLockUnlock(gStatusLock);
   sysctl_register_oid(&gOidStatus);
   sysctl_register_oid(&gOidStatusAlias);
   fSysctlRegistered = true;
@@ -520,9 +635,10 @@ bool Sm8750Policy::start(IOService *provider)
   registerService();
   sm8750_policy_stage = 2;
 
-  note("start: sm8750-policy=%u (%s), powerKey=%u, blankOnNoSleep=%u, lid=%u, sleep=%s (src=%u, err=%d, wake=%#x)",
+  note("start: sm8750-policy=%u (%s), powerKey=%u, blankOnNoSleep=%u, lid=%u, sleep=%s (src=%u, err=%d, wake=%#x, len=%zu)",
        gArgs.level, fConfig.act ? "acting" : "decisions only", unsigned(fConfig.powerKey),
-       unsigned(fConfig.blankOnNoSleep), unsigned(fConfig.lid), fSleepOn ? "on" : "off", unsigned(src), err, fWakeMask);
+       unsigned(fConfig.blankOnNoSleep), unsigned(fConfig.lid), startSleepOn ? "on" : "off", unsigned(src), err,
+       startWakeMask, sleepLen);
   return true;
 }
 
@@ -532,6 +648,7 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
   if (functionName &&
       (functionName->isEqualTo("sm8750-policy-power-key") || functionName->isEqualTo("piano-policy-power-key"))) {
     if (__atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
+    (void)syncSleepFromKernel(false);
     const Inputs in = gather();
     Actions out;
     const char *why = "";
@@ -592,6 +709,11 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
 void Sm8750Policy::stop(IOService *provider)
 {
   __atomic_store_n(&fStopped, 1u, __ATOMIC_RELEASE);
+  if (gStatusLock) {
+    IOLockLock(gStatusLock);
+    gInstance = nullptr;
+    IOLockUnlock(gStatusLock);
+  }
   if (fLidLock) {
     IOLockLock(fLidLock);
     fLidStop = true;

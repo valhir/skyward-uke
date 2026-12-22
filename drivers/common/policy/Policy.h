@@ -232,12 +232,26 @@ class Engine {
   int lid_ = -1;
 };
 
+inline bool containsToken(const char *s, const char *needle)
+{
+  if (!s || !needle || !*needle) return false;
+  for (const char *p = s; *p; ++p) {
+    unsigned i = 0u;
+    while (needle[i] && p[i] == needle[i]) ++i;
+    if (!needle[i]) return true;
+  }
+  return false;
+}
+
 // Parse machdep.piano_sleep string ("on; state 1, ..., wake mask 0x13, ..." or "off; ...").
-inline void parseSleep(const char *s, bool *on, uint32_t *mask)
+// When an "on;" string omits "wake mask ", derive kWakePowerKey if "power-key" or "pdc=1" appears.
+inline void parseSleep(const char *s, bool *on, uint32_t *mask, bool *hasExplicitMask = nullptr)
 {
   *on = false;
   *mask = 0u;
+  if (hasExplicitMask) *hasExplicitMask = false;
   if (!s) return;
+  while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
   *on = s[0] == 'o' && s[1] == 'n' && s[2] == ';';
   static const char kKey[] = "wake mask ";
   for (const char *p = s; *p; ++p) {
@@ -247,6 +261,8 @@ inline void parseSleep(const char *s, bool *on, uint32_t *mask)
     p += i;
     if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
     uint32_t v = 0u;
+    bool gotDigit = false;
+    bool overflow = false;
     for (;; ++p) {
       const char ch = *p;
       const int d = (ch >= '0' && ch <= '9')   ? (ch - '0')
@@ -254,30 +270,52 @@ inline void parseSleep(const char *s, bool *on, uint32_t *mask)
                     : (ch >= 'A' && ch <= 'F') ? (ch - 'A' + 10)
                                                : -1;
       if (d < 0) break;
-      if (v > UINT32_MAX / 16u) return;
+      if (v > UINT32_MAX / 16u) {
+        overflow = true;
+        break;
+      }
+      gotDigit = true;
       v = v * 16u + uint32_t(d);
     }
-    if (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\n') return;
+    if (overflow || !gotDigit) continue;
+    if (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != ')') continue;
     *mask = v;
+    if (hasExplicitMask) *hasExplicitMask = true;
     return;
+  }
+  if (*on && (containsToken(s, "power-key") || containsToken(s, "pdc=1"))) {
+    *mask = kWakePowerKey;
   }
 }
 
 enum class SleepSource : uint8_t { kernel, bootArgs, absent, unreadable };
-constexpr int kErrPerm = 1, kErrNoEnt = 2;
+constexpr int kErrPerm = 1, kErrNoEnt = 2, kErrNoMem = 12;
 
 inline SleepSource resolveSleep(int err, const char *s, uint32_t argSleep, uint32_t argWake, bool *on, uint32_t *mask)
 {
   if (err == 0) {
-    parseSleep(s, on, mask);
+    bool hasExplicitMask = false;
+    parseSleep(s, on, mask, &hasExplicitMask);
+    if (*on && !hasExplicitMask && *mask == 0u) {
+      *mask = argWake ? argWake : kWakePowerKey;
+    }
     return SleepSource::kernel;
   }
   parseSleep(nullptr, on, mask);
   if (err == kErrNoEnt) return SleepSource::absent;
   if (err != kErrPerm) return SleepSource::unreadable;
   *on = argSleep == 1u;
-  *mask = *on ? argWake : kWakePowerKey;
+  *mask = *on ? (argWake ? argWake : kWakePowerKey) : kWakePowerKey;
   return SleepSource::bootArgs;
+}
+
+// Retry querying machdep.sm8750_sleep / machdep.piano_sleep lazily when the
+// previous read did not come from the kernel or when sleep is still reported
+// off despite non-zero sleep boot-arg.
+inline bool shouldRetrySleepQuery(SleepSource src, bool sleepOn, uint32_t argSleep)
+{
+  if (src == SleepSource::absent || src == SleepSource::unreadable) return true;
+  return !sleepOn && argSleep != 0u;
 }
 
 inline const char *screenName(Screen s) { return s == Screen::on ? "on" : s == Screen::off ? "off" : "unknown"; }
