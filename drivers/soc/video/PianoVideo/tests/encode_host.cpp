@@ -517,6 +517,18 @@ struct EncMockOwner {
     (void)pianovideo::hfi::write(mem, pianovideo::hfi::kMsgq, msg, msg[0], [] {});
   }
 
+  void postDebugMsg(uint32_t level, const char *text)
+  {
+    const uint32_t textLen = uint32_t(strlen(text));
+    const uint32_t pktBytes = (17u + textLen + 1u + 3u) & ~3u;
+    uint32_t msg[pianovideo::hfi::kBufferWords] = {};
+    msg[0] = pktBytes;
+    msg[1] = level;
+    uint8_t *dst = reinterpret_cast<uint8_t *>(msg);
+    memcpy(dst + 17u, text, textLen);
+    (void)pianovideo::hfi::write(mem, pianovideo::hfi::kDbgq, msg, pktBytes, [] {});
+  }
+
   void drainDebug() {}
 
   int send(uint32_t bytes, const char *)
@@ -525,22 +537,31 @@ struct EncMockOwner {
     namespace hfi = pianovideo::hfi;
     CHECK(bytes >= 64u && tx[0] == bytes);
     const uint32_t sid = tx[1];
-    const uint32_t *p = tx + 8;
-    SentPkt sp;
-    sp.headerSid = sid;
-    sp.type = p[1];
-    sp.flags = p[2];
-    sp.payloadInfo = p[3];
-    sp.port = p[4];
-    const uint32_t words = (p[0] > 32u) ? (p[0] - 32u) / 4u : 0u;
-    sp.data.assign(p + 8, p + 8 + words);
-    sent.push_back(sp);
+    const uint32_t pktCount = tx[7];
+    uint32_t at = 32u;
+    SentPkt firstSp;
+    for (uint32_t i = 0; i < pktCount && at + 32u <= bytes; ++i) {
+      const uint32_t *p = tx + at / 4u;
+      if (p[0] < 32u || (p[0] & 3u) || at + p[0] > bytes) break;
+      SentPkt sp;
+      sp.headerSid = sid;
+      sp.type = p[1];
+      sp.flags = p[2];
+      sp.payloadInfo = p[3];
+      sp.port = p[4];
+      const uint32_t words = (p[0] > 32u) ? (p[0] - 32u) / 4u : 0u;
+      sp.data.assign(p + 8, p + 8 + words);
+      sent.push_back(sp);
+      if (i == 0) firstSp = sp;
+      if (sp.type == 0x0100000bu) sawSubscribe = true;
+      at += p[0];
+    }
+    const SentPkt &sp = firstSp;
 
     // Advance CMDQ read pointer to simulate firmware consuming the command.
     (void)hfi::write(mem, hfi::kCmdq, tx, bytes, [] {});
     mem.st(hfi::qhdr(hfi::kCmdq) + hfi::kQRead, mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQWrite));
 
-    if (sp.type == 0x0100000bu) sawSubscribe = true;
     if (sp.type == enc::CmdOpen && !sp.data.empty()) {
       gotOpen = true;
       activeSid = sp.data[0];
@@ -554,6 +575,7 @@ struct EncMockOwner {
         postMsg(activeSid, enc::CmdStart, pianovideo::kHfiFwSuccess, enc::kPortRaw);
       } else if (sp.port == enc::kPortBitstream) {
         if (failStartBs) {
+          postDebugMsg(0x08u, "enc-start-reject: mock Q2 reason");
           postMsg(activeSid, enc::CmdStart, pianovideo::kHfiFwSessionError, enc::kPortBitstream,
                   &failStartPayload0, 1u, 1u);
         } else {
@@ -605,6 +627,16 @@ static void testEncHfiGen2ContractForCodec(pianovideo::encode::Codec codec, uint
   CHECK(owner.gotOpen && !owner.sawSubscribe);
   CHECK(owner.bsQueuedBeforeStartAck == 0u && owner.bsQueuedAfterStartAck == enc::kEncSlots);
 
+  // Verify Q2 debug config (0x0300000a=0, 0x0300000b=0x0b) sent on sid=0 port=0 before CmdOpen.
+  auto *pDbgCfg = owner.findProp(enc::kPropDebugConfig, enc::kPortNone);
+  auto *pDbgLvl = owner.findProp(enc::kPropDebugLogLevel, enc::kPortNone);
+  CHECK(pDbgCfg && pDbgCfg->headerSid == 0u && pDbgCfg->payloadInfo == enc::kPayloadU32Enum &&
+        pDbgCfg->data.size() == 1u && pDbgCfg->data[0] == enc::kDebugConfigDefault);
+  CHECK(pDbgLvl && pDbgLvl->headerSid == 0u && pDbgLvl->payloadInfo == enc::kPayloadU32Enum &&
+        pDbgLvl->data.size() == 1u && pDbgLvl->data[0] == enc::kDebugLogErrFatalHigh);
+  CHECK(owner.sent.size() >= 3u && owner.sent[0].type == enc::kPropDebugConfig &&
+        owner.sent[1].type == enc::kPropDebugLogLevel && owner.sent[2].type == enc::CmdOpen);
+
   // Verify codec ID (2=AVC, 4=HEVC), stage, pipe on port 0.
   auto *pCodec = owner.findProp(enc::kPropCodec, enc::kPortNone);
   CHECK(pCodec && pCodec->payloadInfo == enc::kPayloadU32Enum &&
@@ -650,7 +682,8 @@ static void testEncHfiGen2ContractForCodec(pianovideo::encode::Codec codec, uint
   CHECK(pBsCrop && pBsCrop->payloadInfo == enc::kPayload64Packed && pBsCrop->data[1] == bsCropRB);
   CHECK(pFps && pFps->payloadInfo == enc::kPayloadQ16 && pFps->data[0] == (30u << 16));
   CHECK(pProf && pProf->data[0] == (isHevc ? 0u : 4u));
-  CHECK(pLvl && pLvl->data[0] == 12u);
+  const uint32_t expectedLevel = isHevc ? enc::autoHevcLevel(w, h, cfg.fps) : enc::autoLevel(w, h, cfg.fps);
+  CHECK(pLvl && pLvl->data[0] == expectedLevel);
   CHECK(isHevc ? (pTier && pTier->data[0] == 0u) : (pTier == nullptr));
   CHECK(pSeq && pSeq->data[0] == 4u);
   CHECK(pRc && pRc->data[0] == 0u);
@@ -739,11 +772,15 @@ static void testEncHfiGen2ErrorAndDiag()
   CHECK(s.firstErrorPort == enc::kPortBitstream);
   CHECK(s.firstErrorPayload0 == 0xbad00019u);
   CHECK(owner.bsQueuedBeforeStartAck == 0u && owner.bsQueuedAfterStartAck == 0u);
-  bool sawDiagLog = false;
-  for (const auto &line : owner.hw.logs)
+  bool sawDiagLog = false, sawQ2Text = false;
+  for (const auto &line : owner.hw.logs) {
     if (line.find("bad00019") != std::string::npos && line.find("port 1") != std::string::npos)
       sawDiagLog = true;
-  CHECK(sawDiagLog);
+    if (line.find("enc-start-reject: mock Q2 reason") != std::string::npos)
+      sawQ2Text = true;
+  }
+  CHECK(sawDiagLog && sawQ2Text);
+  CHECK(owner.hw.timeUs >= 2000ull); // dumpFwDiag() waited 2 ms and drained Q2 a second time
 
   // Shutdown after failed bitstream START stops only the ACKed RAW port (2) and then closes cleanly.
   CHECK(s.shutdown() == 0);
@@ -751,10 +788,37 @@ static void testEncHfiGen2ErrorAndDiag()
   CHECK(s.closed);
 }
 
+static void testAutoLevels()
+{
+  namespace enc = pianovideo::encode;
+  // H.264 levels (L3.1=9, L4.0=11, L4.2=13, L5.1=15, L5.2=16, L6.0=17)
+  CHECK(enc::autoLevel(1280, 720, 30) == 9u);
+  CHECK(enc::autoLevel(1920, 1080, 30) == 11u);
+  CHECK(enc::autoLevel(1920, 1088, 30) == 11u);
+  CHECK(enc::autoLevel(1920, 1080, 60) == 13u);
+  CHECK(enc::autoLevel(2048, 1088, 30) == 13u);
+  CHECK(enc::autoLevel(3840, 2160, 30) == 15u);
+  CHECK(enc::autoLevel(3840, 2160, 60) == 16u);
+  CHECK(enc::autoLevel(3840, 2160, 120) == 17u);
+  // HEVC levels (L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9)
+  CHECK(enc::autoHevcLevel(1280, 720, 30) == 4u);
+  CHECK(enc::autoHevcLevel(1920, 1080, 30) == 5u);
+  CHECK(enc::autoHevcLevel(1920, 1088, 30) == 5u);
+  CHECK(enc::autoHevcLevel(1920, 1080, 60) == 6u);
+  CHECK(enc::autoHevcLevel(2048, 1088, 30) == 5u);
+  CHECK(enc::autoHevcLevel(3840, 2160, 30) == 7u);
+  CHECK(enc::autoHevcLevel(3840, 2160, 60) == 8u);
+  CHECK(enc::autoHevcLevel(3840, 2160, 120) == 9u);
+}
+
 static void testEncHfiGen2Contract()
 {
+  testAutoLevels();
   testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Avc, 1920, 1080);
   testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 1280, 720);
+  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 2048, 1088);
+  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 3840, 2160);
+  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Avc, 3840, 2160);
   testEncHfiGen2ErrorAndDiag();
 }
 

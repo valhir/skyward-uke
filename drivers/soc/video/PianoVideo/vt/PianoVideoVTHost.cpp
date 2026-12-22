@@ -1029,7 +1029,7 @@ struct EncJob {
   bool forceKey = false, active = false, submitted = false;
 };
 struct EncSession {
-  static constexpr unsigned kMaxJobs = 8;
+  static constexpr unsigned kMaxJobs = 32;
   Client *client = nullptr;
   uint8_t uuid[16] = {};
   uint32_t native = 0, codecFourcc = 0;
