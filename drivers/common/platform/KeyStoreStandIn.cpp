@@ -24,6 +24,8 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/crypto/sha2.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/kauth.h>
 #endif
@@ -572,8 +574,84 @@ struct DerWriter {
     size_t cap, n = 0;
     bool ok = true;
     void put(uint8_t b) { if (n < cap) p[n++] = b; else ok = false; }
-    void len(size_t l) { if (l < 0x80) put(static_cast<uint8_t>(l)); else { put(0x81); put(static_cast<uint8_t>(l)); } }
+    void len(size_t l)
+    {
+        if (l < 0x80) {
+            put(static_cast<uint8_t>(l));
+        } else if (l < 0x100) {
+            put(0x81);
+            put(static_cast<uint8_t>(l));
+        } else if (l < 0x10000) {
+            put(0x82);
+            put(static_cast<uint8_t>(l >> 8));
+            put(static_cast<uint8_t>(l));
+        } else {
+            ok = false;
+        }
+    }
 };
+
+// Strict canonical ASN.1 DER TLV validator (minimal length encoding, exact bounds, bounded depth).
+constexpr unsigned kDerMaxDepth = 8u;
+
+bool parseDerLength(const uint8_t *buf, size_t len, size_t &pos, size_t &outLen)
+{
+    if (!buf || pos >= len)
+        return false;
+    const uint8_t first = buf[pos++];
+    if (first < 0x80) {
+        outLen = first;
+        return outLen <= len - pos;
+    }
+    if (first == 0x80 || first == 0xff)  // reject indefinite / reserved length form
+        return false;
+    const size_t octets = static_cast<size_t>(first & 0x7fu);
+    if (octets > 4u || octets > len - pos)
+        return false;
+    if (buf[pos] == 0u)  // non-minimal leading zero byte
+        return false;
+    size_t value = 0;
+    for (size_t i = 0; i < octets; ++i)
+        value = (value << 8) | buf[pos++];
+    if (value < 0x80u || value > len - pos)
+        return false;
+    outLen = value;
+    return true;
+}
+
+bool validateDerTlv(const uint8_t *buf, size_t len, size_t &pos, unsigned depth)
+{
+    if (!buf || depth > kDerMaxDepth || pos >= len)
+        return false;
+    const uint8_t tag = buf[pos++];
+    if ((tag & 0x1fu) == 0x1fu)  // high-tag-number form not expected in AKS payloads
+        return false;
+    size_t contentLen = 0;
+    if (!parseDerLength(buf, len, pos, contentLen))
+        return false;
+    const size_t end = pos + contentLen;
+    if (tag & 0x20u) {  // constructed (SEQUENCE / SET / context-specific constructed)
+        if (depth == kDerMaxDepth)
+            return false;
+        while (pos < end) {
+            if (!validateDerTlv(buf, end, pos, depth + 1u))
+                return false;
+        }
+        return pos == end;
+    }
+    pos = end;
+    return true;
+}
+
+bool validateDerSequence(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < 2u || buf[0] != 0x30u)
+        return false;
+    size_t pos = 0;
+    if (!validateDerTlv(buf, len, pos, 0u))
+        return false;
+    return pos == len;
+}
 
 // Minimal big-endian two's-complement ASN.1 DER INTEGER content for signed 64-bit values (including negative -uid handles).
 size_t derIntegerContent(int64_t v, uint8_t out[9])
@@ -1180,3 +1258,103 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AppleKeyStore, IOService)
+
+#ifndef MUYU_KEYSTORE_HOST_TEST
+// Opt-in software keybag board callbacks (reference: UniXNU-sheng eeb3b3c + db7a389).
+// Bind directly to XNU's _copyin symbol to avoid colliding with the copyin() fortify macro in libkern/copyio.h.
+extern "C" int muyu_xnu_copyin(uint64_t uaddr, void *kaddr, size_t len) __asm__("_copyin") __attribute__((weak_import));
+
+namespace {
+static IOLock *volatile gMuyuKeybagLock = nullptr;
+
+static IOLock *muyuKeybagLockGet()
+{
+    IOLock *lk = __atomic_load_n(&gMuyuKeybagLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOLock *created = IOLockAlloc();
+        if (!created)
+            return nullptr;
+        IOLock *expected = nullptr;
+        if (__atomic_compare_exchange_n(&gMuyuKeybagLock, &expected, created, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lk = created;
+        } else {
+            IOLockFree(created);
+            lk = expected;
+        }
+    }
+    return lk;
+}
+}  // namespace
+
+extern "C" int native_aks_keybag_enabled(void)
+{
+    static int cached = -2;
+    if (cached == -2) {
+        int mode = 0;
+        unsigned value = 0;
+        if (PE_parse_boot_argn("aks-keybag", &value, sizeof(value)))
+            mode = (value != 0) ? 1 : 0;
+        cached = mode;
+    }
+    return cached;
+}
+
+extern "C" int native_aks_passcode_reset(void)
+{
+    static int cached = -2;
+    if (cached == -2) {
+        int mode = 0;
+        unsigned value = 0;
+        if (PE_parse_boot_argn("passcode-reset", &value, sizeof(value)))
+            mode = (value != 0) ? 1 : 0;
+        cached = mode;
+    }
+    return cached;
+}
+
+extern "C" void native_aks_keybag_lock(void)
+{
+    if (IOLock *lk = muyuKeybagLockGet())
+        IOLockLock(lk);
+}
+
+extern "C" void native_aks_keybag_unlock(void)
+{
+    if (IOLock *lk = __atomic_load_n(&gMuyuKeybagLock, __ATOMIC_ACQUIRE))
+        IOLockUnlock(lk);
+}
+
+extern "C" int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len)
+{
+    if (!dst || len == 0)
+        return 0;
+    if (!&muyu_xnu_copyin)
+        return 14;  // EFAULT
+    return muyu_xnu_copyin(uaddr, dst, len);
+}
+
+extern "C" uint64_t native_aks_keybag_now_seconds(void)
+{
+    clock_sec_t sec = 0;
+    clock_nsec_t nsec = 0;
+    clock_get_system_nanotime(&sec, &nsec);
+    return static_cast<uint64_t>(sec);
+}
+
+extern "C" void *native_aks_keybag_alloc_scratch(size_t bytes)
+{
+    if (!bytes || bytes > (32u * 1024u * 1024u))
+        return nullptr;
+    return IOMallocZero(bytes);
+}
+
+extern "C" void native_aks_keybag_free_scratch(void *ptr, size_t bytes)
+{
+    if (!ptr)
+        return;
+    if (bytes)
+        erhai_aks::wipe(ptr, bytes);
+    IOFree(ptr, bytes);
+}
+#endif
