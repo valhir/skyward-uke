@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for SM8635 (cliffs) + CSOT O81 DpuCold.h, DpuColdLink.h, and two-level piano-dpu-panel.
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "../DpuCold.h"
+#include "../DpuColdLink.h"
+#include "../DpuSliceArgs.h"
+
+namespace {
+
+int gFailures = 0;
+
+void expect(bool cond, const char *msg, int line)
+{
+  if (!cond) {
+    fprintf(stderr, "FAIL line %d: %s\n", line, msg);
+    ++gFailures;
+  }
+}
+#define CHECK(c) expect((c), #c, __LINE__)
+
+using namespace pianodpu;
+using namespace pianodpu::cold;
+
+// Minimal length-prefixed O81 test init command table (pure synthetic test bytes).
+const uint8_t kTestOnCmds[] = {
+    2u, 0xffu, 0x10u,
+    2u, 0xfbu, 0x01u,
+    3u, 0x3bu, 0x03u, 0x94u,
+};
+constexpr unsigned kTestOnCmdCount = 3u;
+
+// Synthetic SM8635 test ColdConfig (allowUnverified = true strictly for host model verification).
+ColdConfig makeTestCfg()
+{
+  ColdConfig cfg;
+  cfg.allowUnverified = true;
+  cfg.pllBase[0] = 0x0000u;
+  cfg.pllBase[1] = 0x1000u;
+  cfg.pllMask = 0x3u;
+  cfg.rcg[kRcgMdp] = kCcMdpRcg;   // verified 0x80d8
+  cfg.rcg[kRcgAhb] = 0x8400u;     // synthetic test-only slot
+  cfg.rcg[kRcgEsc0] = 0x8420u;
+  cfg.rcg[kRcgEsc1] = 0x8440u;
+  cfg.rcg[kRcgVsync] = 0x8460u;
+  cfg.rcg[kRcgByte0] = 0x8480u;
+  cfg.rcg[kRcgByte1] = 0x84a0u;
+  cfg.rcg[kRcgPclk0] = 0x84c0u;
+  cfg.rcg[kRcgPclk1] = 0x84e0u;
+  cfg.byteDiv[0] = 0x8500u;
+  cfg.byteDiv[1] = 0x8504u;
+  cfg.byteIntf[0] = 0x8044u;
+  cfg.byteIntf[1] = 0x8048u;
+  cfg.esc1 = 0x803cu;
+  cfg.mdpLut = 0x8010u;
+  cfg.gdscCfgOff = 0x9004u;
+  cfg.aon[0] = 0xc004u;
+  cfg.aonCount = 1u;
+  cfg.onCommands = {kTestOnCmds, kTestOnCmdCount};
+  return cfg;
+}
+
+struct MockIo {
+  std::map<uint64_t, uint32_t> regs;
+  std::vector<uint8_t> dcsLog;
+  std::vector<std::pair<unsigned, bool>> pinLog;
+  std::vector<bool> vddioLog;
+  std::vector<bool> rscVoteLog;
+  std::vector<uint64_t> pllLockReads;
+  std::vector<uint64_t> refused;
+  uint64_t us = 0;
+  bool vddioState = true;
+  bool rscVoteState = true;
+  bool forcePllNoLock = false;
+  bool forceGdscDownTimeout = false;
+  bool forceVbifHaltTimeout = false;
+  bool forceRscDropFail = false;
+  bool corruptDpuOnWrite = false;
+  uint64_t corruptDpuAddr = 0;
+  uint32_t corruptDpuVal = 0xdeadbeefu;
+  bool corruptPllOnRead = false;
+  uint64_t corruptPllAddr = 0;
+  uint32_t corruptPllVal = 0xbad00001u;
+  bool wipeOnRscDrop = true;
+  ColdConfig cfg{};
+  uint32_t lastDsiCmd[2] = {};
+  uint32_t pllLockPolls = 0;
+
+  uint32_t rd(uint64_t pa)
+  {
+    if (corruptPllOnRead && pa == corruptPllAddr && rscVoteState) return corruptPllVal;
+    for (unsigned l = 0; l < 2u; ++l) {
+      if (pa == kDsi[l] + kDsiIntrCtrl) {
+        return regs[pa] | panel::kIntDmaDone;
+      }
+      if (pa == kDsiPll[l] + kPllStatusOne) {
+        return regs[pa] | 1u;
+      }
+      if (pa == kDsiPhy[l] + kPhyStatus) {
+        return regs[pa] | 1u;
+      }
+    }
+    if (pa == kVbif + kVbifAxiHalt1) {
+      if (forceVbifHaltTimeout) return 0u;
+      return regs[kVbif + kVbifAxiHalt0] & 1u;
+    }
+    if (cfg.gdscCfgOff && pa == kDispCc + cfg.gdscCfgOff) {
+      const bool collapsed = (regs[kDispCc + kCcMdssGdsc] & kGdscCollapse) != 0u;
+      if (collapsed) return forceGdscDownTimeout ? 0u : kGdscCfgDown;
+      return kGdscCfgUp;
+    }
+    if (pa == kDispCc + kCcMdssGdsc && !cfg.gdscCfgOff) {
+      const bool collapsed = (regs[pa] & kGdscCollapse) != 0u;
+      return collapsed ? (regs[pa] & ~(1u << 31)) : (regs[pa] | (1u << 31));
+    }
+    for (unsigned p = 0; p < 2u; ++p) {
+      if ((cfg.pllMask & (1u << p)) && pa == kDispCc + cfg.pllBase[p] + kPllMode) {
+        const uint32_t v = regs[pa];
+        const bool run = (regs[kDispCc + cfg.pllBase[p] + kPllOpmode] & kPllRun) != 0u;
+        if (run) {
+          ++pllLockPolls;
+          pllLockReads.push_back(pa);
+          if (forcePllNoLock) return v & ~kPllLockDet;
+          return v | kPllLockDet;
+        }
+        return v;
+      }
+    }
+    for (unsigned r = 0; r < kRcgCount; ++r) {
+      if (cfg.rcg[r] && pa == kDispCc + cfg.rcg[r]) {
+        return regs[pa] & ~(kRcgUpdate | kRcgRootOff);
+      }
+    }
+    const auto it = regs.find(pa);
+    return it != regs.end() ? it->second : 0u;
+  }
+
+  bool wr(uint64_t pa, uint32_t v)
+  {
+    if (!storeAllowed(pa, cfg)) {
+      refused.push_back(pa);
+      return false;
+    }
+    if (corruptDpuOnWrite && pa == corruptDpuAddr) {
+      regs[pa] = corruptDpuVal;
+      return true;
+    }
+    regs[pa] = v;
+    for (unsigned i = 0; i < 3u; ++i) {
+      if (pa == pinIo(kO81Pins[i])) pinLog.push_back({kO81Pins[i], (v & kPinOut) != 0u});
+    }
+    // Capture DCS header command sent on DSI0 FIFO.
+    if (pa == kDsi[0] + slices::kDsiTpgFifo && dcsLog.size() < 256u) {
+      if ((v & 0x80000000u) != 0u) {
+        lastDsiCmd[0] = v & 0xffu;
+      }
+    }
+    if (pa == kDsi[0] + slices::kDsiTrigDma && v == 1u) {
+      dcsLog.push_back(uint8_t(lastDsiCmd[0]));
+    }
+    // Auto-clear RCG update bit.
+    for (unsigned r = 0; r < kRcgCount; ++r) {
+      if (cfg.rcg[r] && pa == kDispCc + cfg.rcg[r]) {
+        regs[pa] = v & ~kRcgUpdate;
+      }
+    }
+    return true;
+  }
+
+  bool vddio(bool on)
+  {
+    vddioLog.push_back(on);
+    vddioState = on;
+    return true;
+  }
+  bool dispRscMmcxVote(bool on)
+  {
+    if (!on && forceRscDropFail) return false;
+    rscVoteLog.push_back(on);
+    rscVoteState = on;
+    if (!on && wipeOnRscDrop) {
+      // Simulate MMCX collapse losing DISPCC PLL & DPU state.
+      for (unsigned p = 0; p < 2u; ++p) {
+        regs[kDispCc + cfg.pllBase[p] + kPllMode] = kPllPcalNotDone;
+        regs[kDispCc + cfg.pllBase[p] + kPllOpmode] = 0u;
+        for (unsigned k = 0; k < kPllWordCount; ++k) regs[kDispCc + cfg.pllBase[p] + kPllWords[k]] = 0u;
+      }
+      for (unsigned k = 0; k < kDpu.n; ++k) regs[kMdss + kDpu.off[k]] = 0u;
+    }
+    return true;
+  }
+
+  void delayUs(uint32_t d) { us += d; }
+  void sleepMs(uint32_t ms) { us += uint64_t(ms) * 1000u; }
+  uint64_t nowUs() const { return us; }
+  uintptr_t irqOff() { return 0; }
+  void irqRestore(uintptr_t) {}
+};
+
+void seedSm8635State(MockIo &io, const ColdConfig &cfg)
+{
+  io.cfg = cfg;
+  for (unsigned g : kO81Pins) {
+    io.regs[pinCfg(g)] = kPinOe;
+    io.regs[pinIo(g)] = kPinOut;
+  }
+  io.regs[kDispCc + kCcAhb] = kCbcrEnable;
+  io.regs[kDispCc + kCcMdp] = kCbcrEnable;
+  io.regs[kDispCc + kCcVsync] = kCbcrEnable;
+  io.regs[kDispCc + cfg.mdpLut] = kCbcrEnable;
+  io.regs[kDispCc + kCcEsc0] = kCbcrEnable;
+  io.regs[kDispCc + cfg.esc1] = kCbcrEnable;
+  io.regs[kDispCc + kCcByte0] = kCbcrEnable;
+  io.regs[kDispCc + kCcByte1] = kCbcrEnable;
+  io.regs[kDispCc + kCcPclk0] = kCbcrEnable;
+  io.regs[kDispCc + kCcPclk1] = kCbcrEnable;
+  io.regs[kDispCc + kCcMdssGdsc] = (1u << 31) | kGdscHwCtrl;
+  io.regs[kGcc + kGccDispHfAxi] = kCbcrEnable;
+  io.regs[kDispCc + cfg.rcg[kRcgMdp] + 4u] = (1u << kRcgSrcShift) | 3u;   // PLL0
+  io.regs[kDispCc + cfg.rcg[kRcgAhb] + 4u] = (4u << kRcgSrcShift) | 1u;   // PLL1
+  for (unsigned p = 0; p < 2u; ++p) {
+    io.regs[kDispCc + cfg.pllBase[p] + kPllMode] = kPllResetN | kPllOutctrl | kPllLockDet;
+    io.regs[kDispCc + cfg.pllBase[p] + kPllOpmode] = kPllRun;
+    for (unsigned k = 0; k < kPllWordCount; ++k) {
+      io.regs[kDispCc + cfg.pllBase[p] + kPllWords[k]] =
+          (k == kPllUserCtlWord) ? kPllOutputs : (0x100u + 0x10u * p + k);
+    }
+  }
+  for (unsigned l = 0; l < 2u; ++l) {
+    io.regs[kDsi[l] + kDsiCtrl] = 0x1f3u;   // enabled + video + 4 data + clk lane
+    io.regs[kDsi[l] + slices::kDsiTrigCtrl] = panel::kTrigDmaSw;
+    io.regs[kDsi[l] + kDsiClkCtrl] = kDsiEnableClocks;
+    io.regs[kDsi[l] + kDsiIntrCtrl] = kDsiIntrMasks;
+    io.regs[kDsi[l] + kDsiActiveH] = (459u << 16) | 32u;
+    io.regs[kDsi[l] + kDsiTotal] = (2309u << 16) | 571u;
+    io.regs[kDsiPhy[l] + kPhyCtrl0] = 0x7fu;
+    io.regs[kDsiPll[l] + kPllStatusOne] = 1u;
+  }
+  // Minimal active CTL0 routing INTF1+INTF2 with VIG0+VIG1 staged via CTL_LAYER0.
+  io.regs[kMdss + kMdssUbwcStatic] = kMdssUbwcStaticVal;
+  io.regs[kMdss + kMdssUbwcCtrl2] = kMdssUbwcCtrl2Val;
+  io.regs[kMdss + kMdssUbwcPredMode] = kMdssUbwcPredModeVal;
+  io.regs[kMdp + kCtlBase + kCtlIntfActive] = slices::kIntfFlushDsi;
+  io.regs[kMdp + kCtlBase + kCtlIntfMaster] = slices::kDsiIntfMaster;
+  io.regs[kMdp + kCtlBase + kCtlFetchActive] = 0x00030000u;
+  io.regs[kMdp + kCtlBase + kCtlLayerBase] = 0x0100002du;
+}
+
+void testZeroSm8750ConstantsInSources()
+{
+  const char *paths[] = {
+      "drivers/soc/display/PianoDpu/DpuCold.h",
+      "drivers/soc/display/PianoDpu/DpuColdLink.h",
+  };
+  const char *forbidden[] = {
+      "TAYCAN_ELU",
+      "csot_xn242",
+      "dispcc-sm8750",
+      "sm8750",
+      "SM8750",
+      "V7_2",
+      "3nm",
+      "0x8150",
+      "0x8360",
+      "0x8198",
+      "0x81b4",
+      "0x8020",
+      "0x8048",
+      "0xe07c",
+      "0xe05c",
+      "0xc00c",
+      "0xc008",
+  };
+  for (const char *path : paths) {
+    std::ifstream in(path);
+    CHECK(in.good());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+    for (const char *bad : forbidden) {
+      if (text.find(bad) != std::string::npos) {
+        fprintf(stderr, "FAIL: forbidden SM8750 token '%s' found in %s\n", bad, path);
+        ++gFailures;
+      }
+    }
+  }
+}
+
+void testSm8635AndO81Constants()
+{
+  CHECK(kO81ResetGpio == 2u);
+  CHECK(kO81VspGpio == 74u);
+  CHECK(kO81VsnGpio == 75u);
+  CHECK(kO81ResetSeq[0].high == false && kO81ResetSeq[0].ms == 10u);
+  CHECK(kO81ResetSeq[1].high == true && kO81ResetSeq[1].ms == 3u);
+  CHECK(kO81ResetSeq[2].high == false && kO81ResetSeq[2].ms == 3u);
+  CHECK(kO81ResetSeq[3].high == true && kO81ResetSeq[3].ms == 15u);
+  CHECK(kDcsDeepStandby == 0x4fu);
+  CHECK(kO81VdoBpp == 30u);
+  CHECK(kO81ClockRateHz == 1189190000ULL);
+  CHECK(kDispRsc == 0x0af20000ULL);
+  CHECK(kDispRscTcsOffset == 0x1c00u);
+  CHECK(kDispRscTcsStride == 0x150u);
+  CHECK(kCcMdssGdsc == 0x9000u);
+  CHECK(kCcMdssCoreInt2Gdsc == 0xb000u);
+  CHECK(kCcAhb == 0x80a4u);
+  CHECK(kCcMdp == 0x800cu);
+  CHECK(kCcMdpRcg == 0x80d8u);
+  CHECK(kCcMiscCmd == 0xf000u);
+  CHECK(kVbifBytes == 0x1074u);
+
+  // Verify DpuColdLink.h matches live O81 120 Hz FDT timings & clockrate.
+  Image im{};
+  CHECK(image(kModes[0], &im));
+  CHECK(im.timing.htotal == 572u);
+  CHECK(im.timing.vtotal == 2310u);
+  CHECK(im.rate.pclkHz == kBoardLinkPixelClockHz);
+  CHECK(im.rate.byteHz == 148648500ULL);
+  const uint64_t diff = im.rate.bitHz > kO81TargetBitRateHz ? im.rate.bitHz - kO81TargetBitRateHz : kO81TargetBitRateHz - im.rate.bitHz;
+  CHECK(diff <= 4000ULL);   // within 4 kHz of FDT 1,189,190,000 Hz
+  CHECK(!kDsiPhyV52PllWordsVerified);
+
+  // Verify DPU 10.0.1 word list excludes nonexistent DPU 12.0 CTL_LAYER_ACTIVE and dsc1 enc1.
+  bool sawLayer0 = false, sawLayerActive = false, sawDsc1Enc1 = false;
+  const uint32_t ctl0LayerActive = uint32_t(kMdp - kMdss) + kCtlBase + kCtlLayerActive;
+  const uint32_t ctl0Layer0 = uint32_t(kMdp - kMdss) + kCtlBase + kCtlLayerBase;
+  const uint32_t dsc1Enc1 = uint32_t(kMdp - kMdss) + kDscBase + kDscStride + kDscEnc[1];
+  for (unsigned k = 0; k < kDpu.n; ++k) {
+    if (kDpu.off[k] == ctl0Layer0) sawLayer0 = true;
+    if (kDpu.off[k] == ctl0LayerActive) sawLayerActive = true;
+    if (kDpu.off[k] == dsc1Enc1) sawDsc1Enc1 = true;
+  }
+  CHECK(sawLayer0);
+  CHECK(!sawLayerActive);
+  CHECK(!sawDsc1Enc1);
+}
+
+void testTwoLevelPanelSleepArgsAndGates()
+{
+  CHECK(resolvePanelSleepLevel(0u) == kPanelSleepOff);
+  CHECK(resolvePanelSleepLevel(1u) == kPanelSleepLight);
+  CHECK(resolvePanelSleepLevel(2u) == kPanelSleepCold);
+  CHECK(resolvePanelSleepLevel(3u) == kPanelSleepLight);
+  CHECK(resolvePanelSleepLevel(99u) == kPanelSleepLight);
+
+  // Verify default SliceArgs keeps piano-dpu-panel=0 and idleRefresh=0.
+  auto readNoneNum = [](const char *, void *, uint32_t) { return false; };
+  auto readNoneStr = [](const char *, char *, uint32_t) { return false; };
+  const slices::SliceArgs def = slices::readStartupArgs(readNoneNum, readNoneStr);
+  CHECK(def.panel == 0u);
+  CHECK(!def.panelTrace);
+  CHECK(def.idleRefresh == 0u);
+
+  auto makeReader = [](uint32_t panelVal) {
+    return [panelVal](const char *name, void *buf, uint32_t bytes) {
+      if (strcmp(name, "piano-dpu-panel") == 0 && bytes == sizeof(uint32_t)) {
+        memcpy(buf, &panelVal, sizeof(uint32_t));
+        return true;
+      }
+      return false;
+    };
+  };
+  const slices::SliceArgs lv1 = slices::readStartupArgs(makeReader(1u), readNoneStr);
+  CHECK(lv1.panel == 1u && lv1.panelTrace);
+  const slices::SliceArgs lv2 = slices::readStartupArgs(makeReader(2u), readNoneStr);
+  CHECK(lv2.panel == 2u && !lv2.panelTrace);
+  const slices::SliceArgs lv3 = slices::readStartupArgs(makeReader(3u), readNoneStr);
+  CHECK(lv3.panel == 1u && !lv3.panelTrace);
+
+  // Default ColdConfig MUST fail closed (unverified SM8635 dispcc-cliffs / O81 init sequence).
+  const ColdConfig liveCfg{};
+  CHECK(!kCliffsPllOffsetsVerified);
+  CHECK(!kCliffsAuxClocksVerified);
+  CHECK(!kCliffsGdscCfgVerified);
+  CHECK(!kO81InitCommandsVerified);
+  CHECK(!fullColdAvailable(liveCfg));
+  CHECK(fullColdGateReason(liveCfg) != nullptr);
+
+  MockIo io;
+  Snapshot snap;
+  const char *why = nullptr;
+  CHECK(!capture(io, liveCfg, kMdssDepth, snap, &why));
+  CHECK(why != nullptr);
+
+  // Store guard rejects old SM8750 GPIOs (98/117/118), REGDMA, SMMU, and unrelated GCC words.
+  const ColdConfig testCfg = makeTestCfg();
+  CHECK(storeAllowed(pinIo(2u), testCfg));
+  CHECK(storeAllowed(pinIo(74u), testCfg));
+  CHECK(storeAllowed(pinIo(75u), testCfg));
+  CHECK(!storeAllowed(pinIo(98u), testCfg));
+  CHECK(!storeAllowed(pinIo(117u), testCfg));
+  CHECK(!storeAllowed(pinIo(118u), testCfg));
+  CHECK(!storeAllowed(kRegDma, testCfg));
+  CHECK(!storeAllowed(kSmmu, testCfg));
+  CHECK(!storeAllowed(kGcc + kGccDispAhb, testCfg));
+  CHECK(storeAllowed(kGcc + kGccDispHfAxi, testCfg));
+}
+
+void testFullColdOffOnAndSnapshotVerify()
+{
+  const ColdConfig cfg = makeTestCfg();
+  MockIo io;
+  seedSm8635State(io, cfg);
+
+  Snapshot snap;
+  const char *why = nullptr;
+  CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+  CHECK(snap.valid && snap.ccUse == 0x3u);
+
+  const Report off = powerOff(io, cfg, snap);
+  CHECK(off.ok);
+  CHECK(off.reached == kMdssDepth);
+  CHECK(off.rscVoteDropped);
+  CHECK(!io.rscVoteState && !io.vddioState);
+  CHECK(io.dcsLog.size() == 3u && io.dcsLog[0] == 0x28u && io.dcsLog[1] == 0x10u && io.dcsLog[2] == 0x4fu);
+  CHECK(io.pinLog.size() == 3u);
+  CHECK(io.pinLog[0].first == 2u && !io.pinLog[0].second);
+  CHECK(io.pinLog[1].first == 75u && !io.pinLog[1].second);
+  CHECK(io.pinLog[2].first == 74u && !io.pinLog[2].second);
+  CHECK(io.refused.empty());
+
+  io.dcsLog.clear();
+  io.pinLog.clear();
+  const Report on = powerOn(io, cfg, snap, kMdssDepth);
+  CHECK(on.ok);
+  CHECK(io.rscVoteState && io.vddioState);
+  CHECK(on.pllChecked && on.dsiChecked && on.dpuChecked);
+  CHECK(!on.snapshotMismatch && !on.fallbackToLight);
+  CHECK(on.diffs == 0u && on.dpuDiffer == 0u && on.pllDiffer[0] == 0u && on.pllDiffer[1] == 0u);
+  CHECK(io.pinLog.size() == 6u);
+  // VSP 74 high, VSN 75 high, then 4-step O81 reset sequence (0, 1, 0, 1).
+  CHECK(io.pinLog[0].first == 74u && io.pinLog[0].second);
+  CHECK(io.pinLog[1].first == 75u && io.pinLog[1].second);
+  CHECK(io.pinLog[2].first == 2u && !io.pinLog[2].second);
+  CHECK(io.pinLog[3].first == 2u && io.pinLog[3].second);
+  CHECK(io.pinLog[4].first == 2u && !io.pinLog[4].second);
+  CHECK(io.pinLog[5].first == 2u && io.pinLog[5].second);
+  // 3 O81 init cmds + 0x11 sleep-out + 0x29 display-on.
+  CHECK(io.dcsLog.size() == 5u);
+  CHECK(io.dcsLog[3] == 0x11u && io.dcsLog[4] == 0x29u);
+  CHECK(io.refused.empty());
+}
+
+void testSnapshotMismatchAndRollback()
+{
+  const ColdConfig cfg = makeTestCfg();
+
+  // 1. DPU snapshot mismatch after wake -> ok=false, fallbackToLight=true, diff captured.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    io.corruptDpuOnWrite = true;
+    io.corruptDpuAddr = kMdp + kCtlBase + kCtlIntfMaster;
+    io.corruptDpuVal = 0x12345678u;
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(!on.ok);
+    CHECK(on.snapshotMismatch);
+    CHECK(on.fallbackToLight);
+    CHECK(on.dpuDiffer == 1u && on.diffs == 1u);
+    CHECK(on.diff[0].block == 2u && on.diff[0].now == 0x12345678u);
+  }
+
+  // 2. Lucid EVO PLL snapshot mismatch -> ok=false, fallbackToLight=true.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    io.corruptPllOnRead = true;
+    io.corruptPllAddr = kDispCc + cfg.pllBase[0] + kPllWords[0];
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(!on.ok);
+    CHECK(on.snapshotMismatch && on.fallbackToLight);
+    CHECK(on.pllDiffer[0] >= 1u);
+  }
+
+  // 3. Rollback on GDSC collapse timeout during powerOffWithRollback.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    io.forceGdscDownTimeout = true;
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(!off.ok);
+    CHECK(off.rollbackAttempted);
+    CHECK(off.rollbackOk);
+    CHECK(off.fallbackToLight);
+    CHECK(io.rscVoteState && io.vddioState);
+  }
+
+  // 4. Lucid EVO PLL lock timeout fails cleanly without leaving OUTCTRL asserted.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    io.forcePllNoLock = true;
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(!on.ok);
+    CHECK(!(io.regs[kDispCc + cfg.pllBase[0] + kPllMode] & kPllOutctrl));
+  }
+}
+
+}  // namespace
+
+int main()
+{
+  testZeroSm8750ConstantsInSources();
+  testSm8635AndO81Constants();
+  testTwoLevelPanelSleepArgsAndGates();
+  testFullColdOffOnAndSnapshotVerify();
+  testSnapshotMismatchAndRollback();
+  if (gFailures) {
+    fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
+    return 1;
+  }
+  printf("DpuCold SM8635 + CSOT O81 host unit tests: ALL PASSED\n");
+  return 0;
+}

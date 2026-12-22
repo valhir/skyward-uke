@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 #include "../DpuIdleRefresh.h"
+#include "../DpuSlices.h"
 
 namespace {
 int gFailures = 0;
@@ -310,6 +311,116 @@ void testSysctlModesVrrCoordinationAndOneFrameSnap() {
   CHECK(sm.onSwitchFailed(50006u).action == Action::None);
 }
 
+// SM8635 DPU 10.0.1 (CSOT O81, INTF1 0x0ae36000 / INTF2 0x0ae37000):
+// INTF_FRAME_LINE_COUNT_EN (+0x0a8) can read back 0/0 while FRAME_COUNT (+0x0ac) and LINE_COUNT (+0x0b0) advance.
+struct MockIntfIo {
+  uint64_t us = 0;
+  bool countEnReadsZero = true;
+  bool intf1Moves = true;
+  bool intf2Moves = true;
+  uint32_t countEnWrites[2] = {};
+  uint32_t countEnReg[2] = {};
+  uint32_t vtotal = pianodpu::slices::kVtotal120;
+  uint32_t lineNs = pianodpu::slices::kLineNs;
+
+  uint32_t frameAt(bool moves) const { return moves ? uint32_t((us * 1000ull) / (uint64_t(vtotal) * lineNs)) : 0u; }
+  uint32_t lineAt(bool moves) const { return moves ? uint32_t(((us * 1000ull) / lineNs) % vtotal) : 0u; }
+
+  uint32_t rd(uint64_t pa) const
+  {
+    for (unsigned i = 0; i < 2u; ++i) {
+      if (pa == pianodpu::slices::intfReg(i + 1u, pianodpu::kIntfCountEn))
+        return countEnReadsZero ? 0u : countEnReg[i];
+      if (pa == pianodpu::slices::intfReg(i + 1u, pianodpu::kIntfFrameCount))
+        return frameAt(i == 0u ? intf1Moves : intf2Moves);
+      if (pa == pianodpu::slices::intfReg(i + 1u, pianodpu::kIntfLineCount))
+        return lineAt(i == 0u ? intf1Moves : intf2Moves);
+    }
+    return 0u;
+  }
+  bool wr(uint64_t pa, uint32_t v)
+  {
+    for (unsigned i = 0; i < 2u; ++i) {
+      if (pa == pianodpu::slices::intfReg(i + 1u, pianodpu::kIntfCountEn)) {
+        ++countEnWrites[i];
+        countEnReg[i] = v;
+        return true;
+      }
+    }
+    return false;
+  }
+  void delayUs(uint32_t d) { us += d; }
+  void sleepMs(uint32_t ms) { us += uint64_t(ms) * 1000u; }
+  uint64_t nowUs() const { return us; }
+  uintptr_t irqOff() { return 0; }
+  void irqRestore(uintptr_t) {}
+};
+
+void testIntfCounterOffsetsAndZeroCountEnReadback()
+{
+  // Verify SM8635 DPU 10.0.1 INTF bases against muyu-live-fdt.dtb (mdss_dsi0/1 mdp_intf_base).
+  CHECK(pianodpu::slices::intfReg(1u, 0u) == 0x0ae36000ULL);
+  CHECK(pianodpu::slices::intfReg(2u, 0u) == 0x0ae37000ULL);
+  CHECK(pianodpu::kIntfCountEn == 0x0a8u);
+  CHECK(pianodpu::kIntfFrameCount == 0x0acu);
+  CHECK(pianodpu::kIntfLineCount == 0x0b0u);
+
+  auto makePath = []() {
+    pianodpu::slices::LivePath p;
+    p.ok = true;
+    for (unsigned i = 0; i < 2u; ++i) {
+      p.link[i].countEn = 0u;
+      p.link[i].htotal = pianodpu::kBoardLinkHtotal120;
+      p.link[i].vtotal = pianodpu::slices::kVtotal120;
+    }
+    return p;
+  };
+
+  // Case 1: COUNT_EN reads back 0/0, but INTF1/INTF2 advance in lockstep (winZ19-16k-r2 CSOT O81).
+  {
+    MockIntfIo io;
+    auto p = makePath();
+    const auto ci = pianodpu::slices::initCounters(io, p);
+    CHECK(!ci.enabled);             // COUNT_EN readback is 0/0 (legacy countersOn() failed here!)
+    CHECK(ci.moving);               // Live motion verified -> idle_refresh works!
+    CHECK(ci.countEn[0] == 0u && ci.countEn[1] == 0u);
+    CHECK(io.countEnWrites[0] == 1u && io.countEnWrites[1] == 1u);
+    CHECK(ci.lineMoved[0] && ci.lineMoved[1]);
+    CHECK(ci.frameDelta[0] >= 2 && ci.frameDelta[1] >= 2);
+  }
+
+  // Case 2: Both counters genuinely stuck at 0/0 -> fail closed!
+  {
+    MockIntfIo io;
+    io.intf1Moves = false;
+    io.intf2Moves = false;
+    auto p = makePath();
+    const auto ci = pianodpu::slices::initCounters(io, p);
+    CHECK(!ci.enabled && !ci.moving);
+  }
+
+  // Case 3: Only INTF1 moves, INTF2 stuck -> fail closed (lockstep required)!
+  {
+    MockIntfIo io;
+    io.intf2Moves = false;
+    auto p = makePath();
+    const auto ci = pianodpu::slices::initCounters(io, p);
+    CHECK(!ci.moving);
+  }
+
+  // Case 4: winZ19-16k-r2 profile (vrr-min-hz=24, machdep.piano_dpu_idle_refresh=1) enables 120 <-> 60 only.
+  {
+    StateMachine sm;
+    sm.reset(0u);
+    auto d = applySysctlMode(sm, kSysctl60, 24u, false, 0u);
+    CHECK(d.action == Action::None && sm.state() == State::Active120);
+    d = sm.decide(1000u);
+    CHECK(d.action == Action::SwitchNow && d.targetHz == 60u);
+    sm.onSwitchApplied(60u, 1000u);
+    CHECK(sm.decide(10000u).action == Action::None && sm.currentHz() == 60u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -320,6 +431,7 @@ int main() {
   testFaultLatchDisableAndSuppression();
   testDwellWhenBypassDisabledAndCursorOptOut();
   testSysctlModesVrrCoordinationAndOneFrameSnap();
+  testIntfCounterOffsetsAndZeroCountEnReadback();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;
