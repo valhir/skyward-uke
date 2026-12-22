@@ -1329,6 +1329,16 @@ void cancelIdleOff()
 
 // Attempt safe recovery from quarantine after abnormal decoder/encoder exit.
 // Only frees poisoned DMA backing and clears quarantine once PAS shutdown, SMMU detach, and power-off succeed.
+bool videoQuiescedLocked()
+{
+  return !gNativeEncOwner && !gCoreQuarantineReason && (!gSharedCoreBooted || gVideoSuspendedPower);
+}
+
+void publishVideoQuiesced(bool quiesced)
+{
+  piano_s2idle_set_video_quiesced(quiesced);
+}
+
 bool recoverQuarantineLocked()
 {
   if (!gCoreQuarantineReason || !gNativeLock) return false;
@@ -1389,16 +1399,6 @@ bool recoverQuarantineLocked()
   }
   publishVideoQuiesced(videoQuiescedLocked());
   return cleared;
-}
-
-void publishVideoQuiesced(bool quiesced)
-{
-  piano_s2idle_set_video_quiesced(quiesced);
-}
-
-bool videoQuiescedLocked()
-{
-  return !gNativeEncOwner && !gCoreQuarantineReason && (!gSharedCoreBooted || gVideoSuspendedPower);
 }
 
 void teardownSharedCoreLocked()
@@ -1700,6 +1700,7 @@ int closeDecoderLocked(uint32_t sid, bool *outBusy)
       } else {
         unmapAll();
       }
+      publishVideoQuiesced(videoQuiescedLocked());
     } else {
       updateSharedOppLocked(true);
       armIdleOffLocked(::nowUs());
@@ -2692,6 +2693,7 @@ class PianoVideo : public IOService {
         thread_call_free(gIdleCall);
         gIdleCall = nullptr;
       }
+      publishVideoQuiesced(videoQuiescedLocked());
     }
     IOService::stop(provider);
   }

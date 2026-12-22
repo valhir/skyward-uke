@@ -798,7 +798,7 @@ static void hostWaitPolled (unsigned slot, uint64_t started)
   const uint64_t now = mach_absolute_time ();
   const uint64_t elapsed = now >= started ? (now - started) : 0ULL;
   const bool interruptMode = hostInterruptMode ();
-  const bool canBlock = interruptMode && preemption_enabled ();
+  const bool canBlock = interruptMode && ml_get_interrupts_enabled () && preemption_enabled ();
   const bool preemptPending = hostPreemptPending (canBlock);
   const uint64_t effSpin = ufsAdaptiveSpinTicks (hostSpinBudgetTicks (), hostBusySlotCount ());
   const UfsWaitStep step = ufsWaitStep (gWaitMode, interruptMode, canBlock, preemptPending, elapsed, effSpin);
@@ -824,7 +824,7 @@ static void hostAsyncWaitDirect (unsigned slotIndex, int *status, uint32_t *ocs,
     const uint64_t baseSpin = hostSpinBudgetTicks ();
     const uint64_t effSpin = ufsAdaptiveSpinTicks (baseSpin, hostBusySlotCount ());
     const bool interruptMode = hostInterruptMode ();
-    const bool canBlock = preemption_enabled ();
+    const bool canBlock = ml_get_interrupts_enabled () && preemption_enabled ();
     const bool preemptPending = hostPreemptPending (canBlock);
     const UfsWaitStep step = ufsWaitStep (gWaitMode, interruptMode, canBlock, preemptPending, elapsed, effSpin);
     if (step == UfsWaitStep::Spin) {
