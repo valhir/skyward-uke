@@ -4,3 +4,6 @@
 0004-ir3-ra-predicates-match-reloaded-def.patch
 0005-ir3-legalize-opt-jump-flow-lists-built-once.patch
 0006-ir3-round-default-rne.patch
+0007-ir3-add-prefetch_sam_helpers_quirk-for-a7xx_gen2.patch
+0008-ir3-legalize-dummy-bary.f-ei-when-last-input-is-flat.patch
+0009-ir3-alias-disable-alias.tex-in-pred-sequences.patch
