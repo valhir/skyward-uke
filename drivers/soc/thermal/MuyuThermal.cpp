@@ -422,8 +422,8 @@ static void probeSm8635RpmhBootVotesOnce(IOMemoryMap *const epssMaps[3])
         logDomVlut("dom2-vlut", epssMaps[2], kDom2Idx, sizeof(kDom2Idx) / sizeof(kDom2Idx[0]));
     }
 
-    // Boot-arg gated RPMh boot-proxy release (muyu-rpmh-unproxy=1).
-    const unsigned unproxy = bootArg("muyu-rpmh-unproxy", 0);
+    // Boot-arg gated RPMh boot-proxy release (default 2 = unproxy + dynamic CX/MX rails; =0 disables).
+    const unsigned unproxy = bootArg("muyu-rpmh-unproxy", 2);
     if (unproxy >= 1u) {
         const int mxHlvl = muyu_rpmh::findArcHlvl(mxArc, 256u, 320u);
         const int cxHlvl = muyu_rpmh::findArcHlvl(cxArc, 256u, 320u);
@@ -1050,19 +1050,19 @@ static uint32_t gFrameEvents;
 static void governorThread(void *context, wait_result_t)
 {
     auto *service = static_cast<MuyuThermal *>(context);
-    unsigned basePct = bootArg("muyu-cpufreq", 0);
+    unsigned basePct = bootArg("muyu-cpufreq", 100);
     if (basePct > 100u)
         basePct = 100u;
-    unsigned midPct = bootArg("muyu-cpufreq-mid", 65);
+    unsigned midPct = bootArg("muyu-cpufreq-mid", 48);
     if (midPct > basePct)
         midPct = basePct;
-    unsigned perfPct = bootArg("muyu-cpufreq-perf", 0);
+    unsigned perfPct = bootArg("muyu-cpufreq-perf", 100);
     if (perfPct > 100u)
         perfPct = 100u;
-    unsigned primePct = bootArg("muyu-cpufreq-prime", basePct);
+    unsigned primePct = bootArg("muyu-cpufreq-prime", 100);
     if (primePct > 100u)
         primePct = 100u;
-    unsigned idlePct = bootArg("muyu-cpufreq-idle", 0);
+    unsigned idlePct = bootArg("muyu-cpufreq-idle", 15);
     if (idlePct > basePct)
         idlePct = basePct;
     unsigned frameHoldMs = bootArg("muyu-cpufreq-hold-ms", 300);
@@ -1071,7 +1071,7 @@ static void governorThread(void *context, wait_result_t)
     if (frameHoldMs > 2000u)
         frameHoldMs = 2000u;
     const bool thermalEnabled = bootArg("muyu-thermal-off", 0) == 0;
-    const bool busDcvsEnabled = bootArg("muyu-bus-dcvs", 0) >= 1u;
+    const bool busDcvsEnabled = bootArg("muyu-bus-dcvs", 1) >= 1u;
     const bool thermalChargeEnabled = MuyuConfig::get("muyu-thermal-charge", uint32_t(1)) != 0u;
 
     IOLock *wakeLock = __atomic_load_n(&gCpuWakeLock, __ATOMIC_ACQUIRE);
@@ -1224,7 +1224,7 @@ static void governorThread(void *context, wait_result_t)
 
     Snapshot status{};
     status.shutdown = thermalEnabled && bootArg("muyu-thermal-shutdown", 0) == 1;
-    const bool performance = bootArg("muyu-thermal-performance", 0) == 1;
+    const bool performance = bootArg("muyu-thermal-performance", 1) == 1;
     Protection protection{};
     ThermalStatePublisher thermalStatePub{};
     thermalStatePub.update(0u); // initial property published in MuyuThermal::start()
@@ -1585,7 +1585,7 @@ static void governorThread(void *context, wait_result_t)
         }
         if (at6 || at30) {
             logSmpSnapshot(at6 ? "6s" : "30s");
-            if (at6 && (busDcvsEnabled || bootArg("muyu-rpmh-unproxy", 0)))
+            if (at6 && (busDcvsEnabled || bootArg("muyu-rpmh-unproxy", 2)))
                 probeSm8635RpmhBootVotesOnce(epssMaps);
             did6s |= at6;
             did30s |= at30;
@@ -1679,7 +1679,7 @@ bool MuyuThermal::start(IOService *provider)
     __atomic_store_n(&gGovSwitchLock, swLock, __ATOMIC_RELEASE);
     __atomic_store_n(&gCpuDeadlineDvfs, MuyuConfig::get("muyu-cpu-deadline-dvfs", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gEdgeThreePset, MuyuConfig::get("muyu-edge-three-pset", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&gCpuGovernorBootPending, MuyuConfig::get("muyu-cpu-governor", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCpuGovernorBootPending, MuyuConfig::get("muyu-cpu-governor", uint32_t(1)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     muyu_cpuidle_gov_init(&gCpuidleGov);
     const int cpuidleGovBoot = MuyuConfig::get("piano-cpuidle-gov", uint32_t(0)) != 0u ? 1 : 0;
     __atomic_store_n(&gCpuidleGovEnable, cpuidleGovBoot, __ATOMIC_RELEASE);
