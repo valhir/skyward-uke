@@ -52,16 +52,17 @@ constexpr PanelSleepLevel resolvePanelSleepLevel(unsigned bootArg)
 // Flip to true ONLY after live SM8635 readback/DT/qualification confirms the exact register offsets / init bytes.
 //   - kO81InitCommandsVerified: true — exact byte-for-byte table extracted from muyu-live-fdt.dtb
 //     (qcom,mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid timing@120/timing@144/timing@90, verified by dpu_cold_o81_host).
-//   - kCliffsPllOffsetsVerified: true — winZ22-16k live dispcc@0af00000 readback confirmed Lucid EVO PLL0 at 0x0000
-//     (locked: mode=e0000005, op=1, l=0044005d [CAL_L=0x44, L=0x5d], alpha=c000, user=1, cfg=20485699/00182261/82aa299c)
-//     and PLL1 at 0x1000 (standby: mode=00000100, op=0, user=1, identical cfg); pll@2000..4000 all zero.
-//   - kCliffsGdscCfgVerified: true — winZ22-16k live readback confirmed CFG_GDSCR = GDSCR + 0x4 (0x9004):
+//   - kCliffsPllOffsetsVerified: true — winZ22/winZ23-16k live dispcc@0af00000 readback confirmed Lucid EVO PLL0 at 0x0000
+//     (locked: mode=e0000005, op=1, l=0044005d [CAL_L=0x44, L=0x5d], alpha=c000, user=1, user_u=5, cfg=20485699/00182261/82aa299c,
+//     test=0/3) and PLL1 at 0x1000 (standby: mode=00000100, op=0, user=1, user_u=805, identical cfg).
+//   - kCliffsGdscCfgVerified: true — winZ22/winZ23-16k live readback confirmed CFG_GDSCR = GDSCR + 0x4 (0x9004):
 //     9000=f822f800/9004=04070000 (ON: bit 31 PWR_ON=1, bit 16 UP=1, bit 15 DOWN=0) vs
 //     b000=0022f801/b004=04088000 (OFF: bit 31 PWR_ON=0, bit 16 UP=0, bit 15 DOWN=1).
-//   - kCliffsAuxClocksVerified: false — winZ22-16k only scanned 0x8000..0x8120; RCGs past 0x8120 (ahb, esc0/1,
-//     byte0/1, byte dividers) and AON clocks (0xe000..0xe080) await winZ23-16k MuyuDispccProbe readback.
+//   - kCliffsAuxClocksVerified: true — winZ23-16k MuyuDispccProbe scanned 0x8000..0x84fc, 0xc000..0xc03c, 0xe000..0xe080, 0xf000
+//     and decoded the exact 0x18-stride RCG2 table (9 DSI/MDSS RCGs + 2 byte reg_div_ctrl regs) and active DSI CBCRs.
+//     Ambiguous non-CBCR words (0x8010/0x8014, 0x801c/+4) and RSCC/AON blocks (0xc000..0xc03c, 0xe000..0xe080) remain untouched.
 constexpr bool kCliffsPllOffsetsVerified = true;
-constexpr bool kCliffsAuxClocksVerified = false;
+constexpr bool kCliffsAuxClocksVerified = true;
 constexpr bool kCliffsGdscCfgVerified = true;
 constexpr bool kO81InitCommandsVerified = true;
 
@@ -176,9 +177,28 @@ constexpr uint32_t kDispRscTcsStride = 0x150u;   // confirmed via live winZ16 du
 //   kDispCc=0x0af00000, kCcMdssGdsc=0x9000, kCcMdssCoreInt2Gdsc=0xb000, kCcAhb=0x80a4, kCcNonGdscAhb=0xc004,
 //   kCcMdp=0x800c, kCcVsync=0x8024, kCcPclk0=0x8004, kCcPclk1=0x8008, kCcByte0=0x8028, kCcByte1=0x8030,
 //   kCcEsc0=0x8038, kCcMdpRcg=0x80d8, kCcMiscCmd=0xf000 (mdss_dsi0/1 reg-names "disp_cc_base").
-constexpr uint32_t kCcPll[2] = {0x0000u, 0x1000u};          // live winZ22-16k: PLL0 locked, PLL1 standby
-constexpr uint32_t kCcMdssGdscCfg = kCcMdssGdsc + 4u;       // 0x9004, live winZ22-16k: bit 16 UP, bit 15 DOWN
-constexpr uint32_t kCcMdssCoreInt2Gdsc = 0xb000u;           // live winZ22-16k: b000=0022f801 (already collapsed when active)
+// Verified from winZ23-16k live dispcc@0af00000 MuyuDispccProbe (0x8000..0x84fc, stride 0x18 + 4B reg_div_ctrl):
+//   Active DSI/MDSS CBCRs (0x00000001): pclk0=0x8004, pclk1=0x8008, mdp=0x800c, vsync=0x8024, byte0=0x8028,
+//     byte0_intf=0x802c, byte1=0x8030, byte1_intf=0x8034, esc0=0x8038, esc1=0x803c, ahb=0x80a4.
+//   Idle DP/optional CBCRs: 0x8040..0x80a0 (25 words, all 0x80000000 CLK_OFF=1).
+//   Non-CBCR pairs left untouched: 0x8010/0x8014 & 0x801c/0x801c+4 (0x00010c00 / 0x03c82020); 0x8018=0.
+//   0x8170..0x82e4: 15 idle DP TX RCGs (all CMD=0x80000000 ROOT_OFF) + 4 DIV4 regs (0x8188/0x821c/0x8250/0x82cc=0x3).
+//   0xc000..0xc03c (two active words at +8/+0xc, +4=0) & 0xe000..0xe080 (18 non-zero RSCC/AON words): left untouched (aonCount=0).
+constexpr uint32_t kCcByte0Intf = 0x802cu, kCcByte1Intf = 0x8034u, kCcEsc1 = 0x803cu;
+constexpr uint32_t kCcPclk0Rcg = 0x80a8u;    // CFG=0x80ac=0x2100, M/N/D=0x80b0/b4/b8 (2/fe/fd -> 2/3 MND)
+constexpr uint32_t kCcPclk1Rcg = 0x80c0u;    // CFG=0x80c4=0x2100, M/N/D=0x80c8/cc/d0 (2/fe/fd -> 2/3 MND)
+// kCcMdpRcg = 0x80d8u (DpuHw.h)             // CFG=0x80dc=0x0105 (PLL0, hid_div=5 -> /3 = 600 MHz)
+constexpr uint32_t kCcVsyncRcg = 0x80f0u;    // CFG=0x80f4=0x0001 (bi_tcxo, hid_div=1 -> /1 = 19.2 MHz)
+constexpr uint32_t kCcByte0Rcg = 0x8108u;    // CFG=0x810c=0x0201 (DSI0 byte, /1)
+constexpr uint32_t kCcByte0Div = 0x8120u;    // reg_div_ctrl=0x00000001 (/2)
+constexpr uint32_t kCcByte1Rcg = 0x8124u;    // CFG=0x8128=0x0201 (DSI1/0 byte, /1)
+constexpr uint32_t kCcByte1Div = 0x813cu;    // reg_div_ctrl=0x00000001 (/2)
+constexpr uint32_t kCcEsc0Rcg = 0x8140u;     // CMD=0, CFG=0 (bi_tcxo /1, root ON; slot 1/2 in 0x8140..0x816c)
+constexpr uint32_t kCcEsc1Rcg = 0x8158u;     // CMD=0, CFG=0 (bi_tcxo /1, root ON; slot 2/2 in 0x8140..0x816c)
+constexpr uint32_t kCcAhbRcg = 0x82e8u;      // CFG=0x82ec=0x0001 (bi_tcxo, hid_div=1 -> /1 = 19.2 MHz)
+constexpr uint32_t kCcPll[2] = {0x0000u, 0x1000u};          // live winZ22/winZ23-16k: PLL0 locked, PLL1 standby
+constexpr uint32_t kCcMdssGdscCfg = kCcMdssGdsc + 4u;       // 0x9004, live winZ22/winZ23-16k: bit 16 UP, bit 15 DOWN
+constexpr uint32_t kCcMdssCoreInt2Gdsc = 0xb000u;           // live winZ22/winZ23-16k: b000=0022f801 (collapsed when active)
 constexpr uint32_t kCcMiscCmd = 0xf000u;
 constexpr uint32_t kCcBytes = 0x20000u;   // DT dispcc@af00000 len 0x20000
 
@@ -207,7 +227,7 @@ constexpr uint32_t kCbcrOff = 1u << 31;
 constexpr uint32_t kGdscCollapse = 1u << 0, kGdscHwCtrl = 1u << 1;
 constexpr uint32_t kGdscCfgUp = 1u << 16, kGdscCfgDown = 1u << 15;
 
-// RCG slots used by SM8635 cold path; only kRcgMdp (kCcMdpRcg=0x80d8) has a built-in verified offset.
+// RCG slots used by SM8635 cold path; all 9 offsets verified from winZ23-16k MuyuDispccProbe.
 enum Rcg : unsigned { kRcgMdp, kRcgAhb, kRcgEsc0, kRcgEsc1, kRcgVsync, kRcgByte0, kRcgByte1, kRcgPclk0, kRcgPclk1, kRcgCount };
 
 // ----------------------------------------------------------------------------- VBIF & MDSS top (muyu-live-fdt.dtb)
@@ -365,19 +385,20 @@ constexpr unsigned kMaxAonWords = 8u;
 
 struct ColdConfig {
   bool allowUnverified = false;          // host unit tests ONLY; live kernel keeps false
-  uint32_t pllBase[2] = {kCcPll[0], kCcPll[1]};  // dispcc-cliffs PLL0/PLL1 offsets (live winZ22-16k verified)
+  uint32_t pllBase[2] = {kCcPll[0], kCcPll[1]};  // dispcc-cliffs PLL0/PLL1 offsets (live winZ22/winZ23-16k verified)
   uint32_t pllMask = 0x3u;                       // bit p: PLL p is configured
-  uint32_t rcg[kRcgCount] = {kCcMdpRcg, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-  uint32_t byteDiv[2] = {0u, 0u};
-  uint32_t byteIntf[2] = {0u, 0u};
-  uint32_t esc1 = 0u;
-  uint32_t mdpLut = 0u;
-  uint32_t gdscCfgOff = kCcMdssGdscCfg;          // 0x9004 (live winZ22-16k verified CFG_GDSCR; bits 16/15)
-  uint32_t aon[kMaxAonWords] = {};
+  uint32_t rcg[kRcgCount] = {kCcMdpRcg, kCcAhbRcg, kCcEsc0Rcg, kCcEsc1Rcg, kCcVsyncRcg,
+                             kCcByte0Rcg, kCcByte1Rcg, kCcPclk0Rcg, kCcPclk1Rcg};
+  uint32_t byteDiv[2] = {kCcByte0Div, kCcByte1Div};
+  uint32_t byteIntf[2] = {kCcByte0Intf, kCcByte1Intf};
+  uint32_t esc1 = kCcEsc1;
+  uint32_t mdpLut = 0u;                          // 0x8010/0x801c are non-CBCR words (0x00010c00); left 0 (safe no-op)
+  uint32_t gdscCfgOff = kCcMdssGdscCfg;          // 0x9004 (live winZ22/winZ23-16k verified CFG_GDSCR; bits 16/15)
+  uint32_t aon[kMaxAonWords] = {};               // non-GDSC/RSCC/AON words left untouched until MMCX drop verified
   unsigned aonCount = 0u;
   // Optional parent-map callback: returns 0/1 (DISPCC PLL index), kCcXo (2), or kCcOutside (3).
   unsigned (*parentPll)(bool mdp, uint32_t cfg) = nullptr;
-  OnCommands onCommands{};
+  OnCommands onCommands = o81OnCommands120();
 };
 
 enum : unsigned { kCcXo = 2u, kCcOutside = 3u };

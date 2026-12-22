@@ -593,6 +593,12 @@ void panelStart()
     if (const char *why = cold::fullColdGateReason(cfg)) {
       note("panel: level 2 (SM8635 full cold power-down) gated off (%s); falling back to level 1 (light panel sleep)", why);
       gA.panel = cold::kPanelSleepLight;
+    } else {
+      // All SM8635 dispcc-cliffs offsets & O81 init bytes are verified, but KernelIo does not yet
+      // implement pmxr2230_l8 vddio(bool) or DISP_RSC DRV-0 MMCX vote withdrawal/re-acquire.
+      // Fall back honestly to Level 1 so piano-dpu-panel-level never misreports Level 2.
+      note("panel: level 2 dispcc-cliffs offsets verified, but KernelIo cold-path/VDDIO/DISP_RSC runtime votes are not yet wired; falling back to level 1 (light panel sleep)");
+      gA.panel = cold::kPanelSleepLight;
     }
   }
   for (unsigned k = 0; k < gA.panelTest && !gPanelBroken; ++k) {
