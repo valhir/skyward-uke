@@ -16,6 +16,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include "PianoVideoVTContract.h"
+#include "PianoVideoNative.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 static IOBufferMemoryDescriptor *capture;
@@ -25,6 +26,12 @@ bool droidvm_vthost_available(void);
 void droidvm_vthost_client_close(void *host);
 int droidvm_vthost_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount);
 volatile uint32_t droidvm_vtpv_sent, droidvm_vtpv_dropped;
+extern volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_enc_sessions;
+extern volatile uint32_t droidvm_vthost_frames_in, droidvm_vthost_frames_out;
+extern volatile uint32_t droidvm_vthost_enc_frames_out, droidvm_vthost_vp9_frames_out, droidvm_vthost_av1_frames_out;
+extern volatile uint32_t droidvm_vthost_errors, droidvm_vthost_error_stage;
+extern volatile int32_t droidvm_vthost_error_value;
+void piano_video_vt_publish_telemetry(void);
 }
 extern "C" int proc_selfpid(void);
 
@@ -86,9 +93,39 @@ static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direc
     IOLockUnlock(captureLock);
 }
 
+class AppleVideoToolboxParavirtualizationDriver;
+static IOLock *gVtDriverLock;
+static AppleVideoToolboxParavirtualizationDriver *gVtDriver;
+
 class AppleVideoToolboxParavirtualizationDriver : public IOService {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationDriver)
 public:
+    void publishTelemetry() {
+        setProperty("piano-video-vt-opens", uint64_t(droidvm_vtpv_opens), 32);
+        setProperty("piano-video-vt-closes", uint64_t(droidvm_vtpv_closes), 32);
+        setProperty("piano-video-vt-messages", uint64_t(droidvm_vtpv_messages), 32);
+        setProperty("piano-video-vt-refused", uint64_t(droidvm_vtpv_refused), 32);
+        setProperty("piano-video-vt-sent", uint64_t(droidvm_vtpv_sent), 32);
+        setProperty("piano-video-vt-dropped", uint64_t(droidvm_vtpv_dropped), 32);
+        setProperty("piano-video-vt-dec-sessions", uint64_t(droidvm_vthost_sessions), 32);
+        setProperty("piano-video-vt-enc-sessions", uint64_t(droidvm_vthost_enc_sessions), 32);
+        setProperty("piano-video-vt-dec-frames-in", uint64_t(droidvm_vthost_frames_in), 32);
+        setProperty("piano-video-vt-dec-frames", uint64_t(droidvm_vthost_frames_out), 32);
+        setProperty("piano-video-vt-enc-frames", uint64_t(droidvm_vthost_enc_frames_out), 32);
+        setProperty("piano-video-vt-vp9-frames", uint64_t(droidvm_vthost_vp9_frames_out), 32);
+        setProperty("piano-video-vt-av1-frames", uint64_t(droidvm_vthost_av1_frames_out), 32);
+        setProperty("piano-video-vt-errors", uint64_t(droidvm_vthost_errors), 32);
+        setProperty("piano-video-vt-last-error", uint64_t(int64_t(droidvm_vthost_error_value)), 32);
+        setProperty("piano-video-vt-last-error-stage", uint64_t(droidvm_vthost_error_stage), 32);
+        setProperty("piano-video-vt-quarantine", uint64_t(int64_t(piano_video_native_quarantine_reason())), 32);
+        setProperty("piano-video-vt-ready", uint64_t(piano_video_native_ready() ? 1u : 0u), 32);
+        setProperty("piano-video-vt-enc-enabled", uint64_t(piano_video_native_enc_enabled() ? 1u : 0u), 32);
+        setProperty("piano-video-vt-vp9-enabled", uint64_t(piano_video_native_vp9_enabled() ? 1u : 0u), 32);
+        setProperty("piano-video-vt-av1-enabled", uint64_t(piano_video_native_av1_enabled() ? 1u : 0u), 32);
+        setProperty("piano-video-vt-hevc10-enabled", uint64_t(piano_video_native_hevc10_enabled() ? 1u : 0u), 32);
+        setProperty("piano-video-vt-direct-mode", uint64_t(piano_video_native_direct_mode()), 32);
+        setProperty("piano-video-vt-irq-active", uint64_t(piano_video_native_irq_active() ? 1u : 0u), 32);
+    }
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
         setProperty("IOUserClientClass", "AppleVideoToolboxParavirtualizationUserClient");
@@ -96,14 +133,46 @@ public:
         // It does not read kern.hv_vmm_present or a guest boolean property.  Keep a diagnostic property so the
         // registry records exactly what this service implements; IOUserClientClass is consumed by IOServiceOpen.
         setProperty("piano-video-vt-guest-gate", "IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0)");
+        if (!gVtDriverLock) gVtDriverLock = IOLockAlloc();
+        if (gVtDriverLock) {
+            IOLockLock(gVtDriverLock);
+            gVtDriver = this;
+            IOLockUnlock(gVtDriverLock);
+        } else {
+            gVtDriver = this;
+        }
+        publishTelemetry();
         IOLog("PianoVideo: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
         // Synchronously: a process that writes kern.piano_video_vt finds the service as soon as the write returns.
         registerService(kIOServiceSynchronous);
         IOLog("PianoVideo: vt service started: AppleVideoToolboxParavirtualizationDriver user-client AppleVideoToolboxParavirtualizationUserClient\n");
         return true;
     }
+    void stop(IOService *provider) override {
+        if (gVtDriverLock) {
+            IOLockLock(gVtDriverLock);
+            if (gVtDriver == this) gVtDriver = nullptr;
+            IOLockUnlock(gVtDriverLock);
+        } else if (gVtDriver == this) {
+            gVtDriver = nullptr;
+        }
+        IOService::stop(provider);
+    }
 };
 OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationDriver, IOService)
+
+extern "C" void piano_video_vt_publish_telemetry(void) {
+    AppleVideoToolboxParavirtualizationDriver *drv = nullptr;
+    if (gVtDriverLock) {
+        IOLockLock(gVtDriverLock);
+        drv = gVtDriver;
+        if (drv) drv->retain();
+        IOLockUnlock(gVtDriverLock);
+    }
+    if (!drv) return;
+    drv->publishTelemetry();
+    drv->release();
+}
 
 class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationUserClient)
@@ -151,6 +220,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
 bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
     if (!super::start(provider)) return false;
     droidvm_vtpv_opens = droidvm_vtpv_opens + 1;
+    piano_video_vt_publish_telemetry();
     IOLog("PianoVideo: vt user client opened by pid %d (count %u)\n", proc_selfpid(), droidvm_vtpv_opens);
     host = droidvm_vthost_client_open(this, sendToGuest, owner, proc_selfpid());
     return host != nullptr;
@@ -163,6 +233,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
     host = nullptr;
     droidvm_vthost_client_close(closing);
     IOLockUnlock(lock);
+    piano_video_vt_publish_telemetry();
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
 }
@@ -283,6 +354,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
     *status = uint64_t(int64_t(rc));
     if (rc) droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
+    if (!hotFrame || rc || ((seq + 1u) & 15u) == 0u) piano_video_vt_publish_telemetry();
     return kIOReturnSuccess;
 }
 
@@ -301,6 +373,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
         IOLog("PianoVideoVT V5c: reply-queue type %08x flags %u request %llu bytes %u decision %s\n",valid?h.type:0,valid?h.flags:0,valid?h.request:0,size,sent?"enqueued":"dropped");
     if (sent) droidvm_vtpv_sent = droidvm_vtpv_sent + 1;
     else { droidvm_vtpv_dropped = droidvm_vtpv_dropped + 1; IOLog("PianoVideoVT V5a: transport DROP size %u queueCap %u\n", size, QueueBytes); }
+    if (!sent) piano_video_vt_publish_telemetry();
     return sent;
 }
 

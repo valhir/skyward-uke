@@ -1623,6 +1623,11 @@ extern "C" bool piano_video_native_ready(void)
   return !__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE) && gArgs.level == 6 && gNativeLock && gNativeOpLock && !gCoreQuarantineReason;
 }
 
+extern "C" int32_t piano_video_native_quarantine_reason(void)
+{
+  return gCoreQuarantineReason;
+}
+
 extern "C" bool piano_video_native_dma_coherent(void)
 {
   return gArgs.coherent != 0;
@@ -2338,6 +2343,23 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
   IOLockUnlock(gNativeLock);
   if (!ours) return -22;
   if (!gNativeEncOwner) {
+    cancelIdleOff();
+    if (gSharedCoreBooted && !gCoreQuarantineReason) {
+      IOLockLock(gNativeLock);
+      const unsigned activeDec = gScheduler.activeDecoderCount();
+      IOLockUnlock(gNativeLock);
+      if (activeDec == 0u) {
+        note("VEnc handoff: tearing down idle shared decode core before encoder boot");
+        teardownSharedCoreLocked();
+      } else {
+        (void)closeEncoderLocked(sid);
+        return -12910;
+      }
+    }
+    if (gCoreQuarantineReason) {
+      (void)closeEncoderLocked(sid);
+      return kErrSmmu;
+    }
     NativeEncOwner *o = new NativeEncOwner;
     if (!o) { (void)closeEncoderLocked(sid); return kErrNoMemory; }
     encode::Config ec;

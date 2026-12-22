@@ -35,6 +35,7 @@ struct EncPacket {
 } }
 extern "C" {
 bool piano_video_native_ready(void);
+int32_t piano_video_native_quarantine_reason(void);
 bool piano_video_native_dma_coherent(void);
 bool piano_video_native_zc_enabled(void);
 bool piano_video_native_enc_enabled(void);
