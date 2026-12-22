@@ -7,7 +7,8 @@
  *     IDR keyframes complete cleanly, counts drops/errors, reports FPS + bytes).
  *   - VTDecompressionSession round-trip decode from encoded CMSampleBuffers.
  *   - Optional VP9 / AV1 hardware decode capability check (--skip-vp9 to skip).
- *   - Queries PianoVideo IORegistry properties before & after the run.
+ *   - Queries AppleVideoToolboxParavirtualizationDriver (and PianoVideo for
+ *     completeness) IORegistry telemetry before & after the run.
  *
  * Build on macOS / arm64e target:
  *   clang -arch arm64e -fobjc-arc -O2 -Wall -Wextra \
@@ -35,6 +36,7 @@ typedef struct {
     int gop;
     int bitrate_mbps;
     int skip_vp9;
+    int no_hw_spec;
     int json_only;
     int do_h264;
     int do_hevc;
@@ -58,6 +60,8 @@ typedef struct {
 @interface CodecStats : NSObject
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, assign) BOOL encodeOK;
+@property (nonatomic, assign) BOOL hwEncoderUsed;
+@property (nonatomic, assign) BOOL hwEncoderPropOK;
 @property (nonatomic, assign) OSStatus encodeStatus;
 @property (nonatomic, assign) NSInteger encodedFrames;
 @property (nonatomic, assign) NSInteger droppedFrames;
@@ -68,6 +72,8 @@ typedef struct {
 @property (nonatomic, assign) double encodeSeconds;
 @property (nonatomic, assign) double encodeFps;
 @property (nonatomic, assign) BOOL decodeOK;
+@property (nonatomic, assign) BOOL hwDecoderUsed;
+@property (nonatomic, assign) BOOL hwDecoderPropOK;
 @property (nonatomic, assign) OSStatus decodeStatus;
 @property (nonatomic, assign) NSInteger decodedFrames;
 @property (nonatomic, assign) NSInteger decodeErrors;
@@ -119,6 +125,7 @@ static void print_usage(const char *prog) {
         "  --gop N            Max keyframe interval in frames (default: 15)\n"
         "  --bitrate-mbps N   Target average bitrate in Mbps (default: 25)\n"
         "  --codec MODE       h264 | hevc | both (default: both)\n"
+        "  --no-hw-spec       Do not pass EnableHardwareAcceleratedVideo* specs\n"
         "  --skip-vp9         Skip VP9/AV1 decoder capability probe\n"
         "  --json             Emit JSON only to stdout\n"
         "  --help, -h         Show this help\n",
@@ -142,6 +149,7 @@ static int parse_args(int argc, char **argv, vt_config_t *cfg) {
     cfg->gop = 15;
     cfg->bitrate_mbps = 25;
     cfg->skip_vp9 = 0;
+    cfg->no_hw_spec = 0;
     cfg->json_only = 0;
     cfg->do_h264 = 1;
     cfg->do_hevc = 1;
@@ -175,6 +183,8 @@ static int parse_args(int argc, char **argv, vt_config_t *cfg) {
                 fprintf(stderr, "ERROR: invalid --codec '%s' (expected h264|hevc|both)\n", m);
                 return 2;
             }
+        } else if (strcmp(arg, "--no-hw-spec") == 0) {
+            cfg->no_hw_spec = 1;
         } else if (strcmp(arg, "--skip-vp9") == 0) {
             cfg->skip_vp9 = 1;
         } else if (strcmp(arg, "--json") == 0) {
@@ -188,35 +198,80 @@ static int parse_args(int argc, char **argv, vt_config_t *cfg) {
     return 0;
 }
 
-static NSDictionary *query_pianovideo_counters(void) {
+static NSDictionary *query_service_props(const char *className, NSArray<NSString *> *keys) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
-                                                   IOServiceMatching("PianoVideo"));
+                                                   IOServiceMatching(className));
     if (svc != IO_OBJECT_NULL) {
+        out[@"service_present"] = @YES;
         CFMutableDictionaryRef props = NULL;
         if (IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
             NSDictionary *dict = CFBridgingRelease(props);
-            NSArray<NSString *> *keys = @[
-                @"piano-video",
-                @"piano-video-survey",
-                @"piano-video-bringup",
-                @"piano-video-first-error",
-                @"piano-video-decode-count",
-                @"piano-video-encode-count"
-            ];
             for (NSString *k in keys) {
                 id v = dict[k];
-                if (v) out[k] = [v description];
+                if (!v) continue;
+                if ([v isKindOfClass:[NSNumber class]] || [v isKindOfClass:[NSString class]]) {
+                    out[k] = v;
+                } else {
+                    out[k] = [v description];
+                }
             }
-            out[@"service_present"] = @YES;
-        } else {
-            out[@"service_present"] = @YES;
         }
         IOObjectRelease(svc);
     } else {
         out[@"service_present"] = @NO;
     }
+    return out;
+}
 
+static NSDictionary *query_vtpv_counters(void) {
+    NSArray<NSString *> *vtpvKeys = @[
+        @"IOUserClientClass",
+        @"piano-video-vt-guest-gate",
+        @"piano-video-vt-opens",
+        @"piano-video-vt-closes",
+        @"piano-video-vt-messages",
+        @"piano-video-vt-refused",
+        @"piano-video-vt-sent",
+        @"piano-video-vt-dropped",
+        @"piano-video-vt-dec-sessions",
+        @"piano-video-vt-enc-sessions",
+        @"piano-video-vt-dec-frames-in",
+        @"piano-video-vt-dec-frames",
+        @"piano-video-vt-enc-frames",
+        @"piano-video-vt-vp9-frames",
+        @"piano-video-vt-av1-frames",
+        @"piano-video-vt-errors",
+        @"piano-video-vt-last-error",
+        @"piano-video-vt-last-error-stage",
+        @"piano-video-vt-quarantine",
+        @"piano-video-vt-ready",
+        @"piano-video-vt-enc-enabled",
+        @"piano-video-vt-vp9-enabled",
+        @"piano-video-vt-av1-enabled",
+        @"piano-video-vt-hevc10-enabled",
+        @"piano-video-vt-direct-mode",
+        @"piano-video-vt-irq-active"
+    ];
+    NSMutableDictionary *out = [query_service_props("AppleVideoToolboxParavirtualizationDriver", vtpvKeys) mutableCopy];
+    int32_t vtSysctl = 0;
+    size_t vtLen = sizeof(vtSysctl);
+    if (sysctlbyname("kern.piano_video_vt", &vtSysctl, &vtLen, NULL, 0) == 0 && vtLen == sizeof(vtSysctl)) {
+        out[@"kern.piano_video_vt"] = @(vtSysctl);
+    }
+    return out;
+}
+
+static NSDictionary *query_pianovideo_counters(void) {
+    NSArray<NSString *> *pvKeys = @[
+        @"piano-video",
+        @"piano-video-survey",
+        @"piano-video-bringup",
+        @"piano-video-first-error",
+        @"piano-video-decode-count",
+        @"piano-video-encode-count"
+    ];
+    NSMutableDictionary *out = [query_service_props("PianoVideo", pvKeys) mutableCopy];
     const char *sysctl_names[] = {
         "machdep.piano_video_stats",
         "machdep.piano_video_frames",
@@ -232,6 +287,52 @@ static NSDictionary *query_pianovideo_counters(void) {
         }
     }
     return out;
+}
+
+static long long counter_delta(NSDictionary *before, NSDictionary *after, NSString *key) {
+    id a = after[key];
+    id b = before[key];
+    if (![a isKindOfClass:[NSNumber class]] || ![b isKindOfClass:[NSNumber class]]) {
+        return 0;
+    }
+    return [a longLongValue] - [b longLongValue];
+}
+
+static NSDictionary *compute_vtpv_delta(NSDictionary *before, NSDictionary *after) {
+    return @{
+        @"opens_delta": @(counter_delta(before, after, @"piano-video-vt-opens")),
+        @"closes_delta": @(counter_delta(before, after, @"piano-video-vt-closes")),
+        @"messages_delta": @(counter_delta(before, after, @"piano-video-vt-messages")),
+        @"refused_delta": @(counter_delta(before, after, @"piano-video-vt-refused")),
+        @"sent_delta": @(counter_delta(before, after, @"piano-video-vt-sent")),
+        @"dropped_delta": @(counter_delta(before, after, @"piano-video-vt-dropped")),
+        @"dec_sessions_delta": @(counter_delta(before, after, @"piano-video-vt-dec-sessions")),
+        @"enc_sessions_delta": @(counter_delta(before, after, @"piano-video-vt-enc-sessions")),
+        @"dec_frames_in_delta": @(counter_delta(before, after, @"piano-video-vt-dec-frames-in")),
+        @"dec_frames_delta": @(counter_delta(before, after, @"piano-video-vt-dec-frames")),
+        @"enc_frames_delta": @(counter_delta(before, after, @"piano-video-vt-enc-frames")),
+        @"vp9_frames_delta": @(counter_delta(before, after, @"piano-video-vt-vp9-frames")),
+        @"av1_frames_delta": @(counter_delta(before, after, @"piano-video-vt-av1-frames")),
+        @"errors_delta": @(counter_delta(before, after, @"piano-video-vt-errors"))
+    };
+}
+
+static BOOL read_session_bool_prop(VTSessionRef session, CFStringRef key, BOOL *outOK) {
+    if (outOK) *outOK = NO;
+    if (!session || !key) return NO;
+    CFTypeRef val = NULL;
+    OSStatus st = VTSessionCopyProperty(session, key, kCFAllocatorDefault, &val);
+    if (st != noErr || !val) {
+        if (val) CFRelease(val);
+        return NO;
+    }
+    BOOL result = NO;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        result = CFBooleanGetValue((CFBooleanRef)val);
+        if (outOK) *outOK = YES;
+    }
+    CFRelease(val);
+    return result;
 }
 
 static BOOL sample_buffer_is_keyframe(CMSampleBufferRef sb) {
@@ -325,7 +426,9 @@ static CodecStats *run_codec_roundtrip(NSString *name, CMVideoCodecType codec, c
 
     EncodeCollector *encCol = [[EncodeCollector alloc] init];
     VTCompressionSessionRef enc = NULL;
-    NSDictionary *encSpec = @{};
+    NSDictionary *encSpec = cfg->no_hw_spec
+        ? @{}
+        : @{ (id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES };
     OSStatus err = VTCompressionSessionCreate(
         kCFAllocatorDefault, cfg->width, cfg->height, codec,
         (__bridge CFDictionaryRef)encSpec, NULL, kCFAllocatorDefault,
@@ -335,6 +438,11 @@ static CodecStats *run_codec_roundtrip(NSString *name, CMVideoCodecType codec, c
         st.encodeOK = NO;
         return st;
     }
+
+    BOOL encHwPropOK = NO;
+    st.hwEncoderUsed = read_session_bool_prop(
+        enc, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, &encHwPropOK);
+    st.hwEncoderPropOK = encHwPropOK;
 
     int bitrateBps = cfg->bitrate_mbps * 1000 * 1000;
     VTSessionSetProperty(enc, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
@@ -387,6 +495,13 @@ static CodecStats *run_codec_roundtrip(NSString *name, CMVideoCodecType codec, c
     if (finErr != noErr && st.encodeStatus == noErr) {
         st.encodeStatus = finErr;
     }
+    BOOL postEncHwPropOK = NO;
+    BOOL postEncHwUsed = read_session_bool_prop(
+        enc, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, &postEncHwPropOK);
+    if (postEncHwPropOK) {
+        st.hwEncoderPropOK = YES;
+        st.hwEncoderUsed = postEncHwUsed;
+    }
     VTCompressionSessionInvalidate(enc);
     CFRelease(enc);
 
@@ -422,14 +537,22 @@ static CodecStats *run_codec_roundtrip(NSString *name, CMVideoCodecType codec, c
         (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
     };
+    NSDictionary *decSpec = cfg->no_hw_spec
+        ? nil
+        : @{ (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES };
     VTDecompressionSessionRef dec = NULL;
     OSStatus derr = VTDecompressionSessionCreate(
-        kCFAllocatorDefault, fmt, NULL, (__bridge CFDictionaryRef)destAttrs, &decCB, &dec);
+        kCFAllocatorDefault, fmt, (__bridge CFDictionaryRef)decSpec, (__bridge CFDictionaryRef)destAttrs, &decCB, &dec);
     st.decodeStatus = derr;
     if (derr != noErr || !dec) {
         st.decodeOK = NO;
         return st;
     }
+
+    BOOL decHwPropOK = NO;
+    st.hwDecoderUsed = read_session_bool_prop(
+        dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, &decHwPropOK);
+    st.hwDecoderPropOK = decHwPropOK;
 
     uint64_t decT0 = monotonic_ns();
     for (EncodedPacket *pkt in encCol.packets) {
@@ -445,6 +568,13 @@ static CodecStats *run_codec_roundtrip(NSString *name, CMVideoCodecType codec, c
     if (werr != noErr && st.decodeStatus == noErr) {
         st.decodeStatus = werr;
     }
+    BOOL postDecHwPropOK = NO;
+    BOOL postDecHwUsed = read_session_bool_prop(
+        dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, &postDecHwPropOK);
+    if (postDecHwPropOK) {
+        st.hwDecoderPropOK = YES;
+        st.hwDecoderUsed = postDecHwUsed;
+    }
     VTDecompressionSessionInvalidate(dec);
     CFRelease(dec);
 
@@ -456,10 +586,68 @@ static CodecStats *run_codec_roundtrip(NSString *name, CMVideoCodecType codec, c
     return st;
 }
 
+static NSDictionary *probe_hw_decoder(NSString *label, CMVideoCodecType codec, const char *atomKey,
+                                      const uint8_t *atomBytes, size_t atomLen, int width, int height,
+                                      int noHwSpec) {
+    BOOL hwSupported = VTIsHardwareDecodeSupported(codec);
+    NSMutableDictionary *info = [@{
+        @"codec": label,
+        @"hw_decode_supported": @(hwSupported),
+        @"session_attempted": @NO,
+        @"session_ok": @NO,
+        @"session_status": @(0),
+        @"hw_decoder_used": @NO,
+        @"hw_decoder_prop_ok": @NO
+    } mutableCopy];
+
+    NSData *extData = [NSData dataWithBytes:atomBytes length:atomLen];
+    NSDictionary *extAtoms = @{ [NSString stringWithUTF8String:atomKey]: extData };
+    NSDictionary *exts = @{ (id)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: extAtoms };
+    CMVideoFormatDescriptionRef fmt = NULL;
+    OSStatus ferr = CMVideoFormatDescriptionCreate(
+        kCFAllocatorDefault, codec, width, height, (__bridge CFDictionaryRef)exts, &fmt);
+    info[@"format_desc_status"] = @(ferr);
+    if (ferr != noErr || !fmt) {
+        return info;
+    }
+
+    info[@"session_attempted"] = @YES;
+    DecodeCollector *decCol = [[DecodeCollector alloc] init];
+    VTDecompressionOutputCallbackRecord decCB = {
+        .decompressionOutputCallback = decode_output_cb,
+        .decompressionOutputRefCon = (__bridge void *)decCol
+    };
+    NSDictionary *decSpec = noHwSpec
+        ? nil
+        : @{ (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES };
+    NSDictionary *destAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    };
+    VTDecompressionSessionRef dec = NULL;
+    OSStatus derr = VTDecompressionSessionCreate(
+        kCFAllocatorDefault, fmt, (__bridge CFDictionaryRef)decSpec, (__bridge CFDictionaryRef)destAttrs, &decCB, &dec);
+    info[@"session_status"] = @(derr);
+    if (derr == noErr && dec) {
+        info[@"session_ok"] = @YES;
+        BOOL propOK = NO;
+        BOOL hwUsed = read_session_bool_prop(
+            dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, &propOK);
+        info[@"hw_decoder_used"] = @(hwUsed);
+        info[@"hw_decoder_prop_ok"] = @(propOK);
+        VTDecompressionSessionInvalidate(dec);
+        CFRelease(dec);
+    }
+    CFRelease(fmt);
+    return info;
+}
+
 static NSDictionary *codec_stats_to_dict(CodecStats *s) {
     return @{
         @"codec": s.name ?: @"",
         @"encode_ok": @(s.encodeOK),
+        @"hw_encoder_used": @(s.hwEncoderUsed),
+        @"hw_encoder_prop_ok": @(s.hwEncoderPropOK),
         @"encode_status": @(s.encodeStatus),
         @"encoded_frames": @(s.encodedFrames),
         @"dropped_frames": @(s.droppedFrames),
@@ -470,6 +658,8 @@ static NSDictionary *codec_stats_to_dict(CodecStats *s) {
         @"encode_seconds": @(s.encodeSeconds),
         @"encode_fps": @(s.encodeFps),
         @"decode_ok": @(s.decodeOK),
+        @"hw_decoder_used": @(s.hwDecoderUsed),
+        @"hw_decoder_prop_ok": @(s.hwDecoderPropOK),
         @"decode_status": @(s.decodeStatus),
         @"decoded_frames": @(s.decodedFrames),
         @"decode_errors": @(s.decodeErrors),
@@ -486,6 +676,7 @@ int main(int argc, char **argv) {
             return parse_rc == 1 ? 0 : parse_rc;
         }
 
+        NSDictionary *vtpvBefore = query_vtpv_counters();
         NSDictionary *pvBefore = query_pianovideo_counters();
         NSMutableArray<CodecStats *> *results = [NSMutableArray array];
         BOOL allOK = YES;
@@ -503,11 +694,30 @@ int main(int argc, char **argv) {
 
         NSMutableDictionary *extraDecoders = [NSMutableDictionary dictionary];
         if (!cfg.skip_vp9) {
-            extraDecoders[@"vp9_hw_decode"] = @(VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9));
-            extraDecoders[@"av1_hw_decode"] = @(VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1));
+            /* Minimal valid MP4 vpcC FullBox (Profile 0, Level 5.0, 8-bit 4:2:0) and av1C (Main, Level 5.0, 8-bit 4:2:0). */
+            static const uint8_t kVpcc[12] = {
+                0x01, 0x00, 0x00, 0x00,
+                0x00, 0x32, 0x80,
+                0x01, 0x01, 0x01, 0x00, 0x00
+            };
+            static const uint8_t kAv1c[4] = {
+                0x81, 0x0C, 0x0C, 0x00
+            };
+            int probeW = cfg.width > 4096 ? 3840 : cfg.width;
+            int probeH = cfg.height > 2176 ? 2160 : cfg.height;
+            NSDictionary *vp9Probe = probe_hw_decoder(@"vp9", kCMVideoCodecType_VP9, "vpcC",
+                                                      kVpcc, sizeof(kVpcc), probeW, probeH, cfg.no_hw_spec);
+            NSDictionary *av1Probe = probe_hw_decoder(@"av1", kCMVideoCodecType_AV1, "av1C",
+                                                      kAv1c, sizeof(kAv1c), probeW, probeH, cfg.no_hw_spec);
+            extraDecoders[@"vp9_hw_decode"] = vp9Probe[@"hw_decode_supported"];
+            extraDecoders[@"av1_hw_decode"] = av1Probe[@"hw_decode_supported"];
+            extraDecoders[@"vp9_probe"] = vp9Probe;
+            extraDecoders[@"av1_probe"] = av1Probe;
         }
 
+        NSDictionary *vtpvAfter = query_vtpv_counters();
         NSDictionary *pvAfter = query_pianovideo_counters();
+        NSDictionary *vtpvDelta = compute_vtpv_delta(vtpvBefore, vtpvAfter);
 
         NSMutableArray *jsonResults = [NSMutableArray array];
         for (CodecStats *s in results) {
@@ -521,9 +731,14 @@ int main(int argc, char **argv) {
             @"fps": @(cfg.fps),
             @"gop": @(cfg.gop),
             @"bitrate_mbps": @(cfg.bitrate_mbps),
+            @"hw_spec_requested": @(!cfg.no_hw_spec),
             @"all_ok": @(allOK),
             @"codecs": jsonResults,
             @"extra_decoders": extraDecoders,
+            @"vtpv_messages_delta": vtpvDelta[@"messages_delta"],
+            @"vtpv_delta": vtpvDelta,
+            @"vtpv_before": vtpvBefore,
+            @"vtpv_after": vtpvAfter,
             @"pianovideo_before": pvBefore,
             @"pianovideo_after": pvAfter
         };
@@ -537,23 +752,48 @@ int main(int argc, char **argv) {
         if (cfg.json_only) {
             printf("%s\n", jstr.UTF8String);
         } else {
-            printf("=== video-vt-bench (%dx%d, frames=%d, gop=%d, %d Mbps) ===\n",
-                   cfg.width, cfg.height, cfg.frames, cfg.gop, cfg.bitrate_mbps);
+            printf("=== video-vt-bench (%dx%d, frames=%d, gop=%d, %d Mbps, hw_spec=%s) ===\n",
+                   cfg.width, cfg.height, cfg.frames, cfg.gop, cfg.bitrate_mbps,
+                   cfg.no_hw_spec ? "no" : "yes");
             for (CodecStats *s in results) {
-                printf("[%s] enc=%s(err=%d,frames=%ld,drop=%ld,kf=%ld,max_kf=%zuB,%.2ffps) "
-                       "dec=%s(err=%d,frames=%ld,%.2ffps)\n",
+                printf("[%s] enc=%s(hw=%s,err=%d,frames=%ld,drop=%ld,kf=%ld,max_kf=%zuB,%.2ffps) "
+                       "dec=%s(hw=%s,err=%d,frames=%ld,%.2ffps)\n",
                        s.name.UTF8String,
-                       s.encodeOK ? "OK" : "FAIL", (int)s.encodeStatus,
+                       s.encodeOK ? "OK" : "FAIL",
+                       s.hwEncoderPropOK ? (s.hwEncoderUsed ? "yes" : "no") : "?",
+                       (int)s.encodeStatus,
                        (long)s.encodedFrames, (long)s.droppedFrames,
                        (long)s.keyframeCount, s.maxKeyframeBytes, s.encodeFps,
-                       s.decodeOK ? "OK" : "FAIL", (int)s.decodeStatus,
+                       s.decodeOK ? "OK" : "FAIL",
+                       s.hwDecoderPropOK ? (s.hwDecoderUsed ? "yes" : "no") : "?",
+                       (int)s.decodeStatus,
                        (long)s.decodedFrames, s.decodeFps);
             }
             if (!cfg.skip_vp9) {
-                printf("hw_decode_support: vp9=%s av1=%s\n",
-                       [extraDecoders[@"vp9_hw_decode"] boolValue] ? "yes" : "no",
-                       [extraDecoders[@"av1_hw_decode"] boolValue] ? "yes" : "no");
+                NSDictionary *vp9P = extraDecoders[@"vp9_probe"];
+                NSDictionary *av1P = extraDecoders[@"av1_probe"];
+                printf("hw_decode_support: vp9=%s(sess=%s,st=%d,hw=%s) av1=%s(sess=%s,st=%d,hw=%s)\n",
+                       [vp9P[@"hw_decode_supported"] boolValue] ? "yes" : "no",
+                       [vp9P[@"session_ok"] boolValue] ? "OK" : "FAIL",
+                       [vp9P[@"session_status"] intValue],
+                       [vp9P[@"hw_decoder_prop_ok"] boolValue] ? ([vp9P[@"hw_decoder_used"] boolValue] ? "yes" : "no") : "?",
+                       [av1P[@"hw_decode_supported"] boolValue] ? "yes" : "no",
+                       [av1P[@"session_ok"] boolValue] ? "OK" : "FAIL",
+                       [av1P[@"session_status"] intValue],
+                       [av1P[@"hw_decoder_prop_ok"] boolValue] ? ([av1P[@"hw_decoder_used"] boolValue] ? "yes" : "no") : "?");
             }
+            printf("VTPV present: before=%s after=%s msgs=+%lld opens=+%lld dec=+%lld enc=+%lld vp9=+%lld av1=+%lld err=+%lld last_err=%d quar=%d\n",
+                   [vtpvBefore[@"service_present"] boolValue] ? "yes" : "no",
+                   [vtpvAfter[@"service_present"] boolValue] ? "yes" : "no",
+                   [vtpvDelta[@"messages_delta"] longLongValue],
+                   [vtpvDelta[@"opens_delta"] longLongValue],
+                   [vtpvDelta[@"dec_frames_delta"] longLongValue],
+                   [vtpvDelta[@"enc_frames_delta"] longLongValue],
+                   [vtpvDelta[@"vp9_frames_delta"] longLongValue],
+                   [vtpvDelta[@"av1_frames_delta"] longLongValue],
+                   [vtpvDelta[@"errors_delta"] longLongValue],
+                   [vtpvAfter[@"piano-video-vt-last-error"] intValue],
+                   [vtpvAfter[@"piano-video-vt-quarantine"] intValue]);
             printf("PianoVideo present: before=%s after=%s\n",
                    [pvBefore[@"service_present"] boolValue] ? "yes" : "no",
                    [pvAfter[@"service_present"] boolValue] ? "yes" : "no");

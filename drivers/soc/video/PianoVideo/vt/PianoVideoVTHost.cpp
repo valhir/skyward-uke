@@ -24,9 +24,12 @@ using namespace vtwire;
 using pianovideo::native::Frame;
 namespace contract = pianovideo::vtcontract;
 extern "C" {
-volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_frames_in, droidvm_vthost_frames_out, droidvm_vthost_errors;
+volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_enc_sessions;
+volatile uint32_t droidvm_vthost_frames_in, droidvm_vthost_frames_out, droidvm_vthost_errors;
+volatile uint32_t droidvm_vthost_enc_frames_out, droidvm_vthost_vp9_frames_out, droidvm_vthost_av1_frames_out;
 volatile uint32_t droidvm_vthost_error_stage, droidvm_vthost_replies, droidvm_vthost_unknown, droidvm_vthost_last_unknown;
 volatile int32_t droidvm_vthost_error_value;
+void piano_video_vt_publish_telemetry(void);
 int proc_selfpid(void);
 }
 class IOSurface;
@@ -137,6 +140,7 @@ void failure(Session *s, uint32_t stage, int error) {
   droidvm_vthost_error_stage = stage;
   droidvm_vthost_error_value = error;
   if (s) { IOLockLock(s->lock); if (!s->firstError) s->firstError = error; IOLockUnlock(s->lock); }
+  piano_video_vt_publish_telemetry();
   IOLog("PianoVideoVT V5a: first-error stage %u status %d session %u\n", stage, error, s ? s->native : 0);
 }
 bool send(Client *c, const Writer &w, const uint8_t *b) {
@@ -556,8 +560,13 @@ void worker(void *arg,wait_result_t){
           const uint64_t tNowUs=nowUs();
           (void)s->clock.onDelivered(tNowUs,ackMs*1000ull);
           droidvm_vthost_frames_out=droidvm_vthost_frames_out+1;
+          if(s->config.kind==pianovideo::session::Codec::Vp9)
+            droidvm_vthost_vp9_frames_out=droidvm_vthost_vp9_frames_out+1;
+          else if(s->config.kind==pianovideo::session::Codec::Av1)
+            droidvm_vthost_av1_frames_out=droidvm_vthost_av1_frames_out+1;
           ++s->perfTotal;
           ++s->perfFrames;
+          if(s->perfTotal<=4u || (s->perfTotal&15u)==0u) piano_video_vt_publish_telemetry();
           s->perfAckMs+=ackMs;
           const uint64_t now=nowMs();
           if(!s->perfWindowStartMs)s->perfWindowStartMs=now;
@@ -819,6 +828,7 @@ void worker(void *arg,wait_result_t){
         int(s->zcMaps)-int(s->zcUnmaps),
         int(s->surfaceOpens)-int(s->surfaceCloses),
         s->staleEvicts,s->lruEvicts,s->busySkips);
+  piano_video_vt_publish_telemetry();
   IOLockLock(s->lock);s->workerRunning=false;IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
   thread_terminate(current_thread());
 }
@@ -1156,6 +1166,14 @@ CachedSurface *encLookupSurface(EncSession *s, uint32_t id) {
   c.meta = v; c.lastUsed = ++s->cacheClock;
   return &c;
 }
+void encFailure(EncSession *s, uint32_t stage, int error) {
+  droidvm_vthost_errors = droidvm_vthost_errors + 1;
+  droidvm_vthost_error_stage = stage;
+  droidvm_vthost_error_value = error;
+  if (s) { IOLockLock(s->lock); if (!s->firstError) s->firstError = error; IOLockUnlock(s->lock); }
+  piano_video_vt_publish_telemetry();
+  IOLog("PianoVideoVT VEnc: error stage %u status %d session %u\n", stage, error, s ? s->native : 0);
+}
 void encWorker(void *arg, wait_result_t) {
   EncSession *s = static_cast<EncSession *>(arg);
   thread_set_thread_name(current_thread(), "piano-venc");
@@ -1168,7 +1186,7 @@ void encWorker(void *arg, wait_result_t) {
     bool didWork = false;
     if (s->native) {
       const int rc = piano_video_native_enc_poll(s->native, &s->pkt);
-      if (rc < 0) { IOLockLock(s->lock); s->firstError = rc; IOLockUnlock(s->lock); break; }
+      if (rc < 0) { encFailure(s, 170, rc); break; }
       if (rc == 0) didWork = true;
     }
     IOLockLock(s->lock);
@@ -1177,11 +1195,11 @@ void encWorker(void *arg, wait_result_t) {
     const int grc = s->replyError;
     const bool timedOut = s->guest.expired(nowMs());
     IOLockUnlock(s->lock);
-    if (timedOut) { IOLockLock(s->lock); s->firstError = kDecodeError; IOLockUnlock(s->lock); break; }
+    if (timedOut) { encFailure(s, 130, kDecodeError); break; }
     if (gstage && greplied) {
       didWork = true;
       IOLockLock(s->lock); s->guest.clear(); IOLockUnlock(s->lock);
-      if (grc) { IOLockLock(s->lock); s->firstError = grc; IOLockUnlock(s->lock); break; }
+      if (grc) { encFailure(s, 131, grc); break; }
       if (gstage == cc("Efds")) {
         s->waitingFormatReply = false;
       } else if (gstage == cc("Eemt")) {
@@ -1189,6 +1207,8 @@ void encWorker(void *arg, wait_result_t) {
         if (s->pkt.bytes && s->native) (void)piano_video_native_enc_release(s->native, s->pkt.index);
         s->pkt = {};
         ++s->perfEncoded;
+        droidvm_vthost_enc_frames_out = droidvm_vthost_enc_frames_out + 1;
+        if (s->perfEncoded <= 4u || (s->perfEncoded & 15u) == 0u) piano_video_vt_publish_telemetry();
       }
     }
     if (s->pkt.bytes && !s->guest.type && !s->waitingFormatReply && !s->waitingEmitReply) {
@@ -1200,9 +1220,7 @@ void encWorker(void *arg, wait_result_t) {
       if (!needAvcc || !s->avccBuf.ensure(needAvcc, contract::kMaxEncSampleBytes, encAllocData, encFreeData)) {
         IOLog("PianoVideoVT VEnc: frame size %u exceeds reusable avcc cap %u -> error\n",
               s->pkt.size, contract::kMaxEncSampleBytes);
-        IOLockLock(s->lock);
-        s->firstError = (s->pkt.size > contract::kMaxEncSampleBytes) ? kBadData : kNoMemory;
-        IOLockUnlock(s->lock);
+        encFailure(s, 172, (s->pkt.size > contract::kMaxEncSampleBytes) ? kBadData : kNoMemory);
         break;
       }
       const bool convOk = pianovideo::encode::convertAnnexB(
@@ -1254,9 +1272,7 @@ void encWorker(void *arg, wait_result_t) {
         if (!s->sentFormatDesc) {
           // Emitting this packet without its format would corrupt the stream.
           // The common teardown releases the outstanding loan.
-          IOLockLock(s->lock);
-          s->firstError = kDecodeError;
-          IOLockUnlock(s->lock);
+          encFailure(s, 173, kDecodeError);
           break;
         }
       }
@@ -1264,7 +1280,7 @@ void encWorker(void *arg, wait_result_t) {
         const uint32_t needSbf = avccLen + contract::kEncSbfOverheadBytes;
         const uint32_t maxSbf = contract::kMaxEncSampleBytes + contract::kEncSbfOverheadBytes;
         if (!s->sbfBuf.ensure(needSbf, maxSbf, encAllocData, encFreeData)) {
-          IOLockLock(s->lock); s->firstError = kNoMemory; IOLockUnlock(s->lock);
+          encFailure(s, 174, kNoMemory);
           break;
         }
         const uint32_t sbfLen = pianovideo::encode::buildSampleBuffer(
@@ -1274,7 +1290,7 @@ void encWorker(void *arg, wait_result_t) {
             !s->msgBuf.ensure(msgNeed, contract::kMaxEncReplyMsgBytes, encAllocData, encFreeData)) {
           IOLog("PianoVideoVT VEnc: Eemt message %u bytes cannot fit queue %u -> error (no silent drop)\n",
                 msgNeed, contract::kReplyQueueBytes);
-          IOLockLock(s->lock); s->firstError = kDecodeError; IOLockUnlock(s->lock);
+          encFailure(s, 175, kDecodeError);
           break;
         }
         uint8_t *msg = s->msgBuf.data;
@@ -1299,7 +1315,7 @@ void encWorker(void *arg, wait_result_t) {
           }
           IOLog("PianoVideoVT VEnc: Eemt send failed bytes %u (queue %u) token %llu -> error (no silent drop)\n",
                 w.size(), contract::kReplyQueueBytes, s->pkt.token);
-          IOLockLock(s->lock); s->firstError = kDecodeError; IOLockUnlock(s->lock);
+          encFailure(s, 176, kDecodeError);
           break;
         }
       }
@@ -1317,16 +1333,16 @@ void encWorker(void *arg, wait_result_t) {
     EncJob job = chosen >= 0 ? s->jobs[chosen] : EncJob{};
     IOLockUnlock(s->lock);
     if (chosen >= 0) {
-      if (!s->native) { IOLockLock(s->lock); s->firstError = kBadState; IOLockUnlock(s->lock); break; }
+      if (!s->native) { encFailure(s, 160, kBadState); break; }
       CachedSurface *slot = encLookupSurface(s, job.surfaceId);
-      if (!slot) { IOLockLock(s->lock); s->firstError = kBadData; IOLockUnlock(s->lock); break; }
+      if (!slot) { encFailure(s, 161, kBadData); break; }
       const uint8_t *yPtr = slot->dst + slot->meta.plane[0].offset;
       const uint8_t *uvPtr = slot->dst + slot->meta.plane[1].offset;
       const int rc = piano_video_native_enc_submit(
           s->native, yPtr, uint32_t(slot->meta.plane[0].stride),
           uvPtr, uint32_t(slot->meta.plane[1].stride),
           s->cfg.width, s->cfg.height, job.token, &s->cfg, job.forceKey);
-      if (rc < 0) { IOLockLock(s->lock); s->firstError = rc; IOLockUnlock(s->lock); break; }
+      if (rc < 0) { encFailure(s, 162, rc); break; }
       if (rc == 0) {
         didWork = true;
         IOLockLock(s->lock);
@@ -1347,11 +1363,11 @@ void encWorker(void *arg, wait_result_t) {
         if (!s->drainStarted) {
           didWork = true;
           const int rc = piano_video_native_enc_drain(s->native);
-          if (rc < 0) { IOLockLock(s->lock); s->firstError = rc; IOLockUnlock(s->lock); break; }
+          if (rc < 0) { encFailure(s, 171, rc); break; }
           s->drainStarted = true;
         }
         const int ds = piano_video_native_enc_drain_status(s->native);
-        if (ds < 0) { IOLockLock(s->lock); s->firstError = ds; IOLockUnlock(s->lock); break; }
+        if (ds < 0) { encFailure(s, 171, ds); break; }
         if (ds == 1) {
           didWork = true;
           IOLockLock(s->lock); s->finishWanted = false; s->drainStarted = false; IOLockUnlock(s->lock);
@@ -1391,6 +1407,7 @@ void encWorker(void *arg, wait_result_t) {
   if (pendFin) { Header h; h.type = cc("ecfr"); h.request = finReq; memcpy(h.uuid, s->uuid, 16); status(s->client, h, kDecodeError); }
   encCloseSurfaces(s);
   encFreeBufs(s);
+  piano_video_vt_publish_telemetry();
   IOLockLock(s->lock);
   s->workerRunning = false; IOLockWakeup(s->lock, &s->workerRunning, false);
   IOLockUnlock(s->lock);
@@ -1602,6 +1619,8 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
       else{
         es->client=c;es->codecFourcc=uint32_t(codec);es->cfg.codec=(uint32_t(codec)==cc("avc1"))?1u:3u;
         memcpy(es->uuid,h.uuid,16);c->encSessions[freeSlot]=es;
+        droidvm_vthost_enc_sessions=droidvm_vthost_enc_sessions+1;
+        piano_video_vt_publish_telemetry();
         Plist *p=new Plist();if(!p)status(c,h,kNoMemory);else{
           uint8_t b[320];const int key=p->string("VTHostBuildVersion"),value=p->string("PianoVideo native VEnc HFI Gen2");const int info=p->dict(&key,&value,1);
           Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",hin"),*p,info);send(c,w,b);delete p;
