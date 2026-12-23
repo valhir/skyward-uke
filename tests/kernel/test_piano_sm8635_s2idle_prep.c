@@ -132,8 +132,12 @@ test_tcs8_fast_path_and_bcms(void)
 	assert(PIANO_RPMH_TCS_OFFSET + PIANO_RPMH_TOTAL_TCS * PIANO_RSC_TCS_STRIDE <= PIANO_RPMH_DRV2_SIZE);
 
 	/* Verify SM8635 BCM/ARC candidate tables. */
-	assert(piano_rpmh_find_cand_hlos_bcm_idx((const uint8_t[8]){ 'M', 'C', '4', 0, 0, 0, 0, 0 }) >= 0);
-	assert(piano_rpmh_find_cand_hlos_bcm_idx((const uint8_t[8]){ 'S', 'H', '5', 0, 0, 0, 0, 0 }) >= 0);
+	assert(piano_rpmh_find_cand_hlos_bcm_idx((const uint8_t[8]){ 'M', 'C', '4', 0, 0, 0, 0, 0 }) < 0);
+	assert(piano_rpmh_find_cand_hlos_bcm_idx((const uint8_t[8]){ 'S', 'H', '5', 0, 0, 0, 0, 0 }) < 0);
+	assert(piano_rpmh_is_fastpath_reserved_bcm_name((const uint8_t[8]){ 'M', 'C', '4', 0, 0, 0, 0, 0 }));
+	assert(piano_rpmh_is_fastpath_reserved_bcm_name((const uint8_t[8]){ 'S', 'H', '5', 0, 0, 0, 0, 0 }));
+	assert(!piano_rpmh_is_keepalive_bcm_name((const uint8_t[8]){ 'M', 'C', '4', 0, 0, 0, 0, 0 }));
+	assert(!piano_rpmh_is_keepalive_bcm_name((const uint8_t[8]){ 'S', 'H', '5', 0, 0, 0, 0, 0 }));
 	assert(piano_rpmh_find_cand_hlos_bcm_idx((const uint8_t[8]){ 'I', 'P', '0', 0, 0, 0, 0, 0 }) >= 0);
 	assert(piano_rpmh_find_cand_hlos_bcm_idx((const uint8_t[8]){ 'Q', 'U', 'P', '2', 0, 0, 0, 0 }) < 0);
 	assert(piano_rpmh_find_cand_hlos_bcm_idx((const uint8_t[8]){ 'U', 'B', 'W', '0', 0, 0, 0, 0 }) < 0);
@@ -160,27 +164,60 @@ test_tcs8_fast_path_and_bcms(void)
 	assert(piano_rpmh_seed_from_cmddb_opts(&c, blob, n, true));
 	assert(c.qphy_present && c.qphy_addr == 0x30010u);
 
-	/* Populate ACTIVE TCS 0 and FAST_PATH TCS 7 (MC4/SH5 from dcvs_fp), plus SLEEP TCS 3 (must be ignored). */
+	/* Populate ACTIVE TCS 0 (IP0), SLEEP TCS 3 (ignored), and FAST_PATH TCS 7 (MC4/SH5 + synthetic ZZZ). */
 	static struct fake_rsc rsc;
 	memset(&rsc, 0, sizeof(rsc));
 	const uint32_t mc4_val = PIANO_BCM_TCS_CMD(1u, 1u, 100u, 200u);
 	const uint32_t sh5_val = PIANO_BCM_TCS_CMD(0u, 1u, 50u, 60u);
+	const uint32_t zzz_val = PIANO_BCM_TCS_CMD(1u, 1u, 11u, 22u);
 	fake_rsc_set_cmd(&rsc, 0u, 0u, 0x50040u, PIANO_BCM_TCS_CMD(1u, 1u, 7u, 8u)); /* IP0 */
 	fake_rsc_set_cmd(&rsc, 3u, 0u, 0x50050u, 0xdeadbeefu);                       /* SLEEP TCS: skipped */
 	fake_rsc_set_cmd(&rsc, 7u, 0u, 0x50020u, mc4_val);                           /* FAST_PATH MC4 */
 	fake_rsc_set_cmd(&rsc, 7u, 1u, 0x50030u, sh5_val);                           /* FAST_PATH SH5 */
+	fake_rsc_set_cmd(&rsc, 7u, 2u, 0x50050u, zzz_val);                           /* FAST_PATH ZZZ: never applied */
 
 	const struct piano_rpmh_io ro_io = { .ctx = &rsc, .rd32 = fake_rsc_rd32, .wr32 = NULL, .delay_us = NULL };
 	struct piano_rpmh_boot_active_cap cap;
 	memset(&cap, 0, sizeof(cap));
 	piano_rpmh_capture_active_words(&ro_io, 4u, &cap);
 	assert(cap.captured);
-	assert(cap.count == 3u);
+	assert(cap.count == 4u);
 	assert(cap.words[0].tcs == 0u && cap.words[0].addr == 0x50040u);
 	assert(cap.words[1].tcs == 7u && cap.words[1].addr == 0x50020u);
 	assert(cap.words[2].tcs == 7u && cap.words[2].addr == 0x50030u);
+	assert(cap.words[3].tcs == 7u && cap.words[3].addr == 0x50050u);
 
-	assert(piano_rpmh_apply_boot_active_words(&c, &cap) == 3u);
+	/* Only ACTIVE TCS 0 (IP0) may be applied; ALL TCS 7 words (MC4/SH5/ZZZ) must be excluded. */
+	assert(piano_rpmh_apply_boot_active_words(&c, &cap) == 1u);
+
+	/* Explicit mutation attempts on MC4/SH5 must all fail closed so sleep_val=0 is never scheduled. */
+	assert(!piano_rpmh_seed_boot_word(&c, 0x50020u, mc4_val));
+	assert(!piano_rpmh_seed_boot_word(&c, 0x50030u, sh5_val));
+	piano_rpmh_seed_tcs_slot(&c, PIANO_RPMH_STATE_SLEEP, 0x50020u, 0u);
+	piano_rpmh_seed_tcs_slot(&c, PIANO_RPMH_STATE_SLEEP, 0x50030u, 0u);
+	assert(!piano_rpmh_cache_update(&c, PIANO_RPMH_STATE_SLEEP, 0x50020u, 0u));
+	assert(!piano_rpmh_cache_update(&c, PIANO_RPMH_STATE_SLEEP, 0x50030u, 0u));
+
+	for (uint32_t i = 0u; i < c.count; i++) {
+		assert(c.entries[i].addr != 0x50020u); /* MC4 never in cache */
+		assert(c.entries[i].addr != 0x50030u); /* SH5 never in cache */
+		assert(c.entries[i].addr != 0x50050u); /* TCS 7 ZZZ never applied to cache */
+	}
+
+	struct piano_rpmh_flush_plan plan;
+	assert(piano_rpmh_plan_flush(&c, 16u, &plan) == KERN_SUCCESS);
+	for (uint32_t b = 0u; b < 2u; b++) {
+		for (uint32_t i = 0u; i < plan.sleep[b].count; i++) {
+			assert(plan.sleep[b].cmds[i].addr != 0x50020u);
+			assert(plan.sleep[b].cmds[i].addr != 0x50030u);
+			assert(plan.sleep[b].cmds[i].addr != 0x50050u);
+		}
+		for (uint32_t i = 0u; i < plan.wake[b].count; i++) {
+			assert(plan.wake[b].cmds[i].addr != 0x50020u);
+			assert(plan.wake[b].cmds[i].addr != 0x50030u);
+			assert(plan.wake[b].cmds[i].addr != 0x50050u);
+		}
+	}
 
 	struct log_buf lb;
 	memset(&lb, 0, sizeof(lb));
@@ -190,8 +227,9 @@ test_tcs8_fast_path_and_bcms(void)
 	assert(log_contains(&lb, "ZZZ(0x50050)"));
 	assert(log_contains(&lb, "all SLV_ARC (2)"));
 	assert(log_contains(&lb, "qphy.lvl present(0x30010)"));
-	assert(log_contains(&lb, "fast-path tcs7 (2): tcs7[0] MC4(0x50020)"));
+	assert(log_contains(&lb, "fast-path tcs7 (3): tcs7[0] MC4(0x50020)"));
 	assert(log_contains(&lb, "tcs7[1] SH5(0x50030)"));
+	assert(log_contains(&lb, "tcs7[2] ZZZ(0x50050)"));
 
 	struct piano_rpmh_suspend_snap snap;
 	memset(&snap, 0, sizeof(snap));
@@ -270,6 +308,62 @@ test_sys_pm_vx_default_off_and_ro(void)
 	assert(snap.w0 == 0x12345678u && snap.w1 == 0u);
 	(void)piano_sys_pm_vx_format(&snap, buf, sizeof(buf), PIANO_SYS_PM_VX_SYSCTL_SHOW);
 	assert(strstr(buf, "ro@0xc320000(nz=2,ff=1,w0=0x12345678,w1=0x0,+0x0=0x12345678,+0x10=0xabcdef01)") != NULL);
+
+	/* Bounded single-buffer format preserves closing ')' even when truncated. */
+	char small[80];
+	memset(small, 0, sizeof(small));
+	(void)piano_sys_pm_vx_format(&snap, small, sizeof(small), PIANO_SYS_PM_VX_MAX_ACTIVE);
+	assert(strlen(small) < sizeof(small));
+	assert(small[strlen(small) - 1u] == ')');
+
+	/* 16 full-width 0xdeadbeef active entries at worst-case 3-hex-digit offsets never truncate or drop ')'. */
+	struct fake_vx full_vx;
+	memset(&full_vx, 0, sizeof(full_vx));
+	full_vx.words[0] = 0xdeadbeefu;
+	full_vx.words[1] = 0xdeadbeefu;
+	for (uint32_t i = 0u; i < 14u; i++) {
+		full_vx.words[(0x3c8u / 4u) + i] = 0xdeadbeefu;
+	}
+	piano_sys_pm_vx_capture(1u, PIANO_SYS_PM_VX_PA, PIANO_SYS_PM_VX_SIZE, fake_vx_rd32, &full_vx, &snap);
+	assert(snap.valid && snap.nonzero_cnt == 16u && snap.active_cnt == 16u);
+
+	struct log_buf vx_lb;
+	memset(&vx_lb, 0, sizeof(vx_lb));
+	const uint32_t nlines = piano_sys_pm_vx_emit_log(&snap, "boot", log_emit, &vx_lb);
+	assert(nlines == vx_lb.count && nlines >= 2u);
+	for (uint32_t i = 0u; i < vx_lb.count; i++) {
+		assert(strncmp(vx_lb.lines[i], "piano-vx: boot ", 15u) == 0);
+		/* Including trailing '\n' strictly <= 220 B and < SERIAL_CONS_BUF_SIZE (256 B). */
+		assert(strlen(vx_lb.lines[i]) + 1u <= 220u);
+		assert(strlen(vx_lb.lines[i]) + 1u < 256u);
+	}
+	const char *last = vx_lb.lines[vx_lb.count - 1u];
+	assert(last[strlen(last) - 1u] == ')');
+	for (uint32_t i = 0u; i < 16u; i++) {
+		char needle[32];
+		snprintf(needle, sizeof(needle), "+0x%x=0xdeadbeef", snap.active[i].off);
+		assert(log_contains(&vx_lb, needle));
+	}
+
+	/* Single-line states for off, all-ff, and zero active words. */
+	struct piano_sys_pm_vx_snap s0;
+	memset(&s0, 0, sizeof(s0));
+	memset(&vx_lb, 0, sizeof(vx_lb));
+	assert(piano_sys_pm_vx_emit_log(&s0, "boot", log_emit, &vx_lb) == 1u);
+	assert(strcmp(vx_lb.lines[0], "piano-vx: boot off") == 0);
+
+	memset(&vx_lb, 0, sizeof(vx_lb));
+	struct fake_vx zero_vx;
+	memset(&zero_vx, 0, sizeof(zero_vx));
+	piano_sys_pm_vx_capture(1u, PIANO_SYS_PM_VX_PA, PIANO_SYS_PM_VX_SIZE, fake_vx_rd32, &zero_vx, &s0);
+	assert(piano_sys_pm_vx_emit_log(&s0, "wake", log_emit, &vx_lb) == 1u);
+	assert(strcmp(vx_lb.lines[0], "piano-vx: wake ro@0xc320000(nz=0,ff=0,w0=0x0,w1=0x0)") == 0);
+	assert(strlen(vx_lb.lines[0]) + 1u <= 220u);
+
+	/* Bounded single-buffer format on 16 full-width entries still ends with ')'. */
+	(void)piano_sys_pm_vx_format(&snap, small, sizeof(small), PIANO_SYS_PM_VX_MAX_ACTIVE);
+	assert(strlen(small) < sizeof(small));
+	assert(small[strlen(small) - 1u] == ')');
 }
 
 struct fake_rtc {

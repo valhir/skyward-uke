@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 207 项；另有 3 个独立平台补丁，共 210 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 132 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 208 项；另有 3 个独立平台补丁，共 211 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 133 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 132 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 133 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -122,8 +122,9 @@
 
 - `local/muyu-sm8635-cpuidle-apc1-railpc-guard.patch`（`APSL-2.0`）：针对 `winZ36` B1 Boot 2 与 `winZ38b-16k` 上 `APC1`（`cpu3..cpu7`，掩码 `0xf8`）在常规 `cpuidle`（`s2idle_pd=0`）进入 `rail-pc`（`0x40000004`）后 5 核集体卡死（`pd=1`、`left=-1us`、`psci=0`、`affinity=0`）导致 `WindowServer` 不可运行的问题，在 `piano_pm_policy.h` 新增 `piano_cpuidle_cpu_max_level()` 并在 `piano_cpuidle_enter()` 按 `piano-cpuidle-apc1-railpc` 启动参数（默认 `0`，opt-in `=1` 用于 A/B 复测）将 `APC1`（`cpu >= 3`）钳位至 `pc`（`level 1`，`0x40000003`）；`APC0`（`cpu0..2`）与 `s2idle`（`piano_park_here()`/`piano_s2idle_loop()` 含 `piano-sleep-state=5` `llcc-off`/`rail-pc`）完全不受影响；在 `machdep.piano_cpuidle` 头部追加 `apc1_railpc=%u`（兼容 `powertop` 现有正则）。
 
-## SM8635 `CXSD/AOSD` 发现、`sys-pm-vx` 只读转储与 RTC SDAM 碰撞守卫注记（`series` #205–#207）
+## SM8635 `CXSD/AOSD` 发现、`sys-pm-vx` 只读转储、RTC SDAM 碰撞守卫与 `sched_amp` Prime 偏置注记（`series` #205–#208）
 
-- `local/muyu-sm8635-rpmh-fastpath-bcm-all.patch`（`APSL-2.0`）：对照 `muyu-stock-dtb.dtb`（`apps_rsc@17a00000 drv-2` `qcom,tcs-config = <ACTIVE 3, SLEEP 2, WAKE 2, CTRL 0, FAST_PATH 1>` 与 `dcvs_fp` `MC4`/`SH5`），将 `PIANO_RPMH_TOTAL_TCS` 增至 `8u` 并新增 `PIANO_RPMH_FAST_PATH_TCS_BASE=7u`/`PIANO_RPMH_FAST_PATH_TCS_CNT=1u`（只读捕获 TCS 7，不误作 `WAKE`、不在 `flush` 中清零）；`piano_rpmh_candidate_hlos_bcms()` 新增 `IP0`/`MC4`/`SH5` 并移除 SM8750 遗留 `QUP2`/`UBW0`（同步移除 `keepalives` 中 `QUP2`），`piano_rpmh_candidate_arcs()` 移除 `gmxc.lvl`/`nsp2.lvl`；`bcm-all` 报告全量枚举 `SLV_BCM`/`SLV_ARC` 并显式打印 `qphy.lvl` 存在性。
-- `local/muyu-sm8635-sys-pm-vx-ro.patch`（`APSL-2.0`）：对照 `muyu-stock-dtb.dtb` 核实 `sys-pm-vx@c320000`（`compatible = "qcom,sys-pm-violators", "qcom,sys-pm-cliffs"`、`reg = <0xc320000 0x400>`），新增默认关闭（`piano-sleep-vx=0`，未映射、零 MMIO 读写、`vx=off`）的严格只读 `io_map(..., VM_WIMG_IO, VM_PROT_READ, true)` 状态转储与 `osfmk/arm64/piano_sys_pm_vx.h`（无写回调、窗口校验与全 `0xffffffff` fail-closed）。
+- `local/muyu-sm8635-rpmh-fastpath-bcm-all.patch`（`APSL-2.0`）：对照 `muyu-stock-dtb.dtb`（`apps_rsc@17a00000 drv-2` `qcom,tcs-config = <ACTIVE 3, SLEEP 2, WAKE 2, CTRL 0, FAST_PATH 1>` 与 `dcvs_fp` `MC4`/`SH5`），将 `PIANO_RPMH_TOTAL_TCS` 增至 `8u` 并新增 `PIANO_RPMH_FAST_PATH_TCS_BASE=7u`/`PIANO_RPMH_FAST_PATH_TCS_CNT=1u`（只读捕获 TCS 7，不应用至 `piano_rpmh_cache`、不误作 `WAKE`、不在 `flush` 中清零）；`MC4`/`SH5` 经 `piano_rpmh_is_fastpath_reserved_bcm_name()` 严格保留（不写入会发送 `SLEEP=0/WAKE=1` 的 `keepalives[]`，也移除出 `candidate_hlos_bcms()`，永不撤回至 `sleep_val=0`）；`piano_rpmh_candidate_hlos_bcms()` 保留 `IP0`（18 项）并移除 SM8750 遗留 `QUP2`/`UBW0`（同步移除 `keepalives` 中 `QUP2`），`piano_rpmh_candidate_arcs()` 移除 `gmxc.lvl`/`nsp2.lvl`；`bcm-all` 报告全量枚举 `SLV_BCM`/`SLV_ARC` 并显式打印 `qphy.lvl` 存在性。
+- `local/muyu-sm8635-sys-pm-vx-ro.patch`（`APSL-2.0`）：对照 `muyu-stock-dtb.dtb` 核实 `sys-pm-vx@c320000`（`compatible = "qcom,sys-pm-violators", "qcom,sys-pm-cliffs"`、`reg = <0xc320000 0x400>`），新增默认关闭（`piano-sleep-vx=0`，未映射、零 MMIO 读写、`vx=off`）的严格只读 `io_map(..., VM_WIMG_IO, VM_PROT_READ, true)` 状态转储与 `osfmk/arm64/piano_sys_pm_vx.h`（无写回调、窗口校验与全 `0xffffffff` fail-closed）；新增 `piano_sys_pm_vx_emit_log()` 按 `<= 220 B`（含 `"piano-vx: <tag> "` 前缀与 `"\n"`，严格 `< 256 B`）分片输出，避免 16 个全宽 `0xdeadbeef` 项截断或丢失 `)`。
 - `local/muyu-sm8635-rtc-sdam-collision-guard.patch`（`APSL-2.0`）：在 `osfmk/arm64/piano_rtc.h` 新增 `piano_rtc_sdam_offset_valid()` 并在 `0060` RTC 启动路径拒绝落在 `[0x40, 0x80)` 之外或与 `+0x48`、`+0x4a..+0x4b`、`+0x50..+0x57`、`+0x58`、`+0x62..+0x65`、`+0x70..+0x71`、`+0x76..+0x7b` 重叠的 `piano-rtc-sdam-offset`（告警并回退 `0x72u`）；3 次进位校验读循环已在 `#129` `piano_rtc_read_count()` 实现。
+- `local/muyu-sm8635-sched-amp-prime-bias.patch`（`APSL-2.0`）：保持 `MAX_CPU_CLUSTERS=2` 不变，新增 `osfmk/kern/sched_amp_prime_bias.h` 及默认关闭启动参数/`sysctl` `muyu-amp-prime-bias`（`machdep.muyu_amp_prime_bias=0`）与 `muyu-amp-prime-mask`（`machdep.muyu_amp_prime_mask=0`，按 `topology_info.cpus[i].die_cluster_id` 最大值自动检测 SM8635 `cpu7` Prime X4），在 `sched_prim.c` idle-hint/idle fallback 与 `sched_rt.c` RT picker 三处 `pset_lock` 持锁点为 RT 与 `THREAD_GROUP_FLAGS_CRITICAL` 线程优先选择空闲 prime 核（无新锁，默认 `0` 零行为变更）。

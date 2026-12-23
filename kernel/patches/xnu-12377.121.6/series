@@ -206,3 +206,4 @@ local/muyu-sm8635-cpuidle-apc1-railpc-guard.patch
 local/muyu-sm8635-rpmh-fastpath-bcm-all.patch
 local/muyu-sm8635-sys-pm-vx-ro.patch
 local/muyu-sm8635-rtc-sdam-collision-guard.patch
+local/muyu-sm8635-sched-amp-prime-bias.patch
