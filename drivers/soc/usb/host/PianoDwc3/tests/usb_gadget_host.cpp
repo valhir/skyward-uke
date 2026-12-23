@@ -108,7 +108,7 @@ struct FakeHal {
   }
   void netRxDone() { ++netDone; }
   void netLink(bool up, uint32_t bps) { linkUp = up; linkBps = bps; ++linkEvents; }
-  void note(const char *fmt, ...)
+  virtual void note(const char *fmt, ...)
   {
     if (quiet) return;
     va_list ap;
@@ -1056,12 +1056,144 @@ static void repeatedSleepPark()
   std::printf("repeated sleep park: 12 cycles + timeout guard passed\n");
 }
 
+// Repeated SETUP arm failures in tick() (as seen in winZ37d when DEPCMD0 stays stuck):
+// first 8 occurrences log verbatim (snapshot + cmd timeouts + SETUP could not be armed),
+// 300+ retries emit bounded summary logs (<= 12 snapshot/summary lines, containing suppressed count,
+// DEPCMD0/DSTS/events) without spamming cmd timeouts, counter resets once SETUP arms cleanly,
+// and state-machine/stats transitions match the un-throttled behavior.
+static void setupArmRateLimit()
+{
+  struct StuckHal : FakeHal {
+    bool failEp0Xfer = false;
+    std::vector<std::string> logs;
+    void wr(uint32_t off, uint32_t v) override
+    {
+      if (failEp0Xfer && off == depcmdBase(0) + 12) {
+        const uint32_t command = v & 0xf;
+        if (command == CMD_STARTTRANSFER || command == CMD_ENDTRANSFER) {
+          regs[off] = v | DEPCMD_CMDACT;   // stick CMDACT to trigger timeout
+          return;
+        }
+      }
+      FakeHal::wr(off, v);
+    }
+    void note(const char *fmt, ...) override
+    {
+      char buf[512];
+      va_list ap;
+      va_start(ap, fmt);
+      std::vsnprintf(buf, sizeof(buf), fmt, ap);
+      va_end(ap);
+      logs.emplace_back(buf);
+    }
+  };
+
+  auto countPrefix = [](const std::vector<std::string> &logs, const std::string &prefix) {
+    unsigned n = 0;
+    for (const auto &s : logs) if (s.rfind(prefix, 0) == 0) ++n;
+    return n;
+  };
+  auto countContains = [](const std::vector<std::string> &logs, const std::string &needle) {
+    unsigned n = 0;
+    for (const auto &s : logs) if (s.find(needle) != std::string::npos) ++n;
+    return n;
+  };
+
+  StuckHal h;
+  G g{};
+  g.bind(&h, 1, kProduct);
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  CHECK(g.init() && g.run(10));
+  h.devEvent(DEVT_RESET);
+  h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+  h.devEvent(DEVT_CONNECT_DONE);
+  step(g);
+
+  // Disconnect so EP0 starts inactive, then force START/ENDTRANSFER timeouts on EP0.
+  CHECK(g.sleepDisconnect());
+  h.eps[0].active = false;
+  h.failEp0Xfer = true;
+  h.logs.clear();
+  const uint32_t startErrorsBefore = g.stats.startErrors;
+  const uint32_t timeoutsBefore = g.stats.cmdTimeouts;
+  const uint32_t eventsBefore = g.stats.events;
+
+  // Trigger 1st failure via bus reset so tick() enters kSetup with !ep[0].busy.
+  h.devEvent(DEVT_RESET);
+  CHECK(g.poll() == 1);
+  CHECK(g.stats.startErrors == startErrorsBefore + 1);
+  CHECK(g.stats.cmdTimeouts == timeoutsBefore + 2);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x6: timeout") == 1);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 1);
+  CHECK(countPrefix(h.logs, "SETUP could not be armed") == 1);
+
+  // Retries 2..8 via tick(): each logs verbatim (snapshot + cmd 0x6 + cmd 0x10808 + SETUP could not be armed).
+  for (unsigned i = 2; i <= 8; ++i) {
+    h.now += 100001;
+    g.tick();
+  }
+  CHECK(g.stats.startErrors == startErrorsBefore + 8);
+  CHECK(g.stats.cmdTimeouts == timeoutsBefore + 16);
+  CHECK(countPrefix(h.logs, "SETUP not armed: arming") == 7);   // #1 came from busReset()
+  CHECK(countPrefix(h.logs, "ep 0 command 0x6: timeout") == 8);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 8);
+  CHECK(countPrefix(h.logs, "SETUP could not be armed") == 8);
+
+  // Verify total retries 1..320 stay bounded: 1st 8 verbatim, then only summaries at 32/64/128/256.
+  for (unsigned i = 9; i <= 320; ++i) {
+    h.now += 100001;
+    g.tick();
+  }
+  CHECK(g.stats.startErrors == startErrorsBefore + 320);
+  CHECK(g.stats.cmdTimeouts == timeoutsBefore + 640);
+  CHECK(g.stats.events == eventsBefore + 1);
+  CHECK(countPrefix(h.logs, "SETUP not armed: arming") == 7);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x6: timeout") == 8);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 8);
+  CHECK(countPrefix(h.logs, "SETUP could not be armed") == 8);
+  const unsigned summaries = countPrefix(h.logs, "SETUP not armed: ");
+  const unsigned retryLines = countPrefix(h.logs, "SETUP could not be armed") + (summaries - 7);
+  CHECK(summaries == 7 + 4);   // 7 verbatim snapshots + 4 summaries (at 32, 64, 128, 256)
+  CHECK(retryLines <= 12);
+  CHECK(countContains(h.logs, "suppressed)") == 4);
+  CHECK(countContains(h.logs, "32 failures (24 suppressed); DEPCMD0") == 1);
+  CHECK(countContains(h.logs, "64 failures (56 suppressed); DEPCMD0") == 1);
+  CHECK(countContains(h.logs, "128 failures (120 suppressed); DEPCMD0") == 1);
+  CHECK(countContains(h.logs, "256 failures (248 suppressed); DEPCMD0") == 1);
+  CHECK(countContains(h.logs, "DSTS ") >= 4 && countContains(h.logs, "events ") >= 4);
+
+  // Verify bus reset alone does NOT reset the failure counter.
+  h.logs.clear();
+  h.devEvent(DEVT_RESET);
+  CHECK(g.poll() == 1);
+  CHECK(countPrefix(h.logs, "ep 0 command") == 0);
+  CHECK(countPrefix(h.logs, "SETUP could not be armed") == 0);
+
+  // Once SETUP arms successfully, the counter resets cleanly so a subsequent failure logs verbatim again.
+  h.failEp0Xfer = false;
+  h.now += 100001;
+  g.tick();
+  CHECK(h.eps[0].active && h.trbType(0) == TRBCTL_CONTROL_SETUP);
+
+  CHECK(g.sleepDisconnect());
+  h.eps[0].active = false;
+  h.failEp0Xfer = true;
+  h.logs.clear();
+  h.devEvent(DEVT_RESET);
+  CHECK(g.poll() == 1);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x6: timeout") == 1);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 1);
+  CHECK(countPrefix(h.logs, "SETUP could not be armed") == 1);
+  std::printf("SETUP arm rate limit: 8 verbatim + 4 summaries across 320 failures + reset passed\n");
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
   hostRoleRefused();
   sleepCycle(argc < 2);
   repeatedSleepPark();
+  setupArmRateLimit();
   goldenDescriptors();
   scenario(2, false, argc < 2);
   scenario(3, false, argc < 2);
