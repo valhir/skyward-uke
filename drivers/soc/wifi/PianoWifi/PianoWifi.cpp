@@ -8150,6 +8150,7 @@ void level8Follow(uint64_t now)
     gL8.live = false;
     gL8.txUp = false;
     gL8.linkUpTold = false;
+    gL8.authorizedAt = 0;
     gL8.lastReason = uint16_t(gSta.disconnectReason);
     dpTxStop(gDp);
     netLinkSnapshot(PIANO_WIFI_8021X_STATE_IDLE, false, false);
@@ -8723,6 +8724,10 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
     ++gBgScanCount;
     gBgScan = rc == 1 ? kBgScanSent : kBgScanOver;
     if (rc == 1) scanAirMark(gBgScanAir, nullptr, 0, policyNow);
+    else if (gScanReqActiveSeq) {
+      __atomic_store_n(&gScanReqDoneSeq, gScanReqActiveSeq, __ATOMIC_RELEASE);
+      gScanReqActiveSeq = 0;
+    }
     // an idle scan is a round of the list (scanExpire); soon after an association ended by itself the idle ones come quicker
     // T-18 (office): a full scan while associated is a round too (wpa_supplicant counts every full scan), so that a long
     // association keeps the list's signals current and forgets what went away; the network the station is on stays

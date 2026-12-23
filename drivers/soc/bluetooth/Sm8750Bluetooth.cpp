@@ -1937,12 +1937,13 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
       tearDownRadio(EIO);
       fWant = true;
       fBootError = EAGAIN;
-      fWakeRetriesLeft = kWakeRetryMax;
+      const unsigned retriesLeft = kWakeRetryMax;
+      fWakeRetriesLeft = retriesLeft;
       if (fTransport) qbt_transport_boot_pending();
       fUartIrq.kick();
       IOLockUnlock(fLock);
       note("system wake: UART resume FAILED (%d: %s); radio off, retrying bring-up (retries=%u)",
-           rc, bringupErrorName(rc), fWakeRetriesLeft);
+           rc, bringupErrorName(rc), retriesLeft);
       return sm8750power::kAckNow;
     }
     fSuspended = false;
