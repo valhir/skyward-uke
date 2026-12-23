@@ -1073,6 +1073,14 @@ static void test_emit_extra_ram_adt(void)
     for (uint32_t i = 0; i < 13U; ++i) {
         assert(mh_test_rd32(prop + i * 24U + 16U) == 0U);
     }
+
+    // Passing kMuyuBoardReserved preserves all 16 verified 12 GB pools; probed_reserved excludes overlapping pool.
+    const struct mm_range probed[] = { { 0x081800000ULL, 0x081a00000ULL } };
+    assert(muyu_mem_emit_extra_ram_checked(
+               tree, &tlen, sizeof(tree), xnu_base, xnu_size,
+               kMuyuBoardReserved, MUYU_BOARD_RESERVED_COUNT,
+               probed, 1U, &emitted) == 1);
+    assert(emitted == 15U);
 }
 
 int main(void)

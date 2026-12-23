@@ -786,6 +786,7 @@ TryBundle:
     args->TopOfKernelData = top;
     args->DeviceTree = args->VirtualBase + (UINTN)tree - ram.Address;
     CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
+    BOOLEAN bootArgsOk = TRUE;
     if (mMuyuCoreCfg.loaded_from_plist) {
         const struct muyu_core_profile *prof =
             muyu_core_find_profile(&mMuyuCoreCfg, mMuyuCoreCfg.profile_name);
@@ -898,23 +899,25 @@ TryBundle:
                 checkpoint(box, "DarwinBoot piano-boot-args update failed; keeping bundle args\n");
                 CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
                 append_boot_args(box, args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+                bootArgsOk = FALSE;
             }
         } else {
             checkpoint(box, "DarwinBoot boot-args split overflow; keeping bundle args\n");
             CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
             append_boot_args(box, args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+            bootArgsOk = FALSE;
         }
     } else {
         append_boot_args(box, args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
     }
 
     // Inject DeviceProperties.Add entries (and Misc.Debug.DevProxy when enabled).
-    if (mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.devprop_count > 0) {
+    if (bootArgsOk && mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.devprop_count > 0) {
         UINT32 diagStart = mMuyuCoreRes.diag_count;
         (VOID)muyu_core_apply_device_properties(tree, &tree_bytes, tree_cap, &mMuyuCoreCfg, &mMuyuCoreRes);
         checkpoint_muyucore_diags_from(box, &mMuyuCoreRes, diagStart);
     }
-    if (mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.dev_proxy) {
+    if (bootArgsOk && mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.dev_proxy) {
         static const mm_u8 kDevProxyOn[4] = { 1, 0, 0, 0 };
         (VOID)muyu_adt_set_chosen_property(
             tree, &tree_bytes, tree_cap, "Misc.Debug.DevProxy",
@@ -924,9 +927,16 @@ TryBundle:
     // Publish /chosen/piano-extra-ram (verified 12 GB muyu 2 MiB outside-window pools).
     {
         mm_u32 xramCount = 0;
-        if (muyu_mem_emit_extra_ram(tree, &tree_bytes, tree_cap,
-                                    main_base, main_span,
-                                    NULL, 0, &xramCount)) {
+        const BOOLEAN is12G = !use_dynamic || mMemorySelection.layout.dram_size == MM_MUYU_12G_DRAM_SIZE;
+        if (!is12G) {
+            checkpoint(box, "DarwinBoot piano-extra-ram emit skipped (non-12G DRAM)\n");
+        } else if (muyu_mem_emit_extra_ram_checked(
+                       tree, &tree_bytes, tree_cap,
+                       main_base, main_span,
+                       kMuyuBoardReserved, MUYU_BOARD_RESERVED_COUNT,
+                       use_dynamic ? mMemorySelection.layout.reserved : NULL,
+                       use_dynamic ? mMemorySelection.layout.reserved_count : 0U,
+                       &xramCount)) {
             checkpoint(box, "DarwinBoot piano-extra-ram emitted\n");
         } else {
             checkpoint(box, "DarwinBoot piano-extra-ram emit skipped\n");

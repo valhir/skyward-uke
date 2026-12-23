@@ -11,20 +11,20 @@
   },
   "images": {
     "winZ38-16k": {
-      "path": "/Users/yujiale/muyu-backup/BOOT-winZ38-16k.BIN",
+      "path": "~/muyu-backup/BOOT-winZ38-16k.BIN",
       "sha256": "33568c65db7c72c039ad4d1c16533993173d1de106907781120223b2cb9dfc2a",
       "patches": 203,
       "delta_from_z37d_bytes": 8714420
     },
     "winZ38b-16k": {
-      "path": "/Users/yujiale/muyu-backup/BOOT-winZ38b-16k.BIN",
+      "path": "~/muyu-backup/BOOT-winZ38b-16k.BIN",
       "sha256": "6bd550f65668c15a462f087bd27ca8d699f324f3f18cea78a9aa96f3d89b9d9e",
       "patches": 203,
       "kext_rebuilt": "NativeUfs",
       "delta_from_z38_bytes": 100252
     },
     "winZ38c-16k": {
-      "path": "/Users/yujiale/muyu-backup/BOOT-winZ38c-16k.BIN",
+      "path": "~/muyu-backup/BOOT-winZ38c-16k.BIN",
       "sha256": "4740fca6789b4f6d4238eeec1ee0d18a9a1b12fa598c2f99730b2787bca90c32",
       "patches": 204,
       "delta_from_z38b_bytes": 8639613,

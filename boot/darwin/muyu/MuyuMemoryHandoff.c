@@ -1316,7 +1316,22 @@ static int mh_ranges_overlap(mm_u64 a, mm_u64 a_size, mm_u64 b, mm_u64 b_size)
     return a < b + b_size && b < a + a_size;
 }
 
-int muyu_mem_emit_extra_ram(
+static int mh_overlaps_any(mm_u64 base, mm_u64 size, const struct mm_range *ranges, mm_u32 count)
+{
+    if (ranges == NULL) {
+        return 0;
+    }
+    for (mm_u32 j = 0U; j < count; ++j) {
+        const mm_u64 rbase = ranges[j].start;
+        const mm_u64 rsize = (ranges[j].end > rbase) ? (ranges[j].end - rbase) : 0ULL;
+        if (mh_ranges_overlap(base, size, rbase, rsize)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int muyu_mem_emit_extra_ram_checked(
     mm_u8 *tree,
     mm_size *tlen,
     mm_size cap,
@@ -1324,6 +1339,8 @@ int muyu_mem_emit_extra_ram(
     mm_u64 xnu_size,
     const struct mm_range *board_reserved,
     mm_u32 board_reserved_count,
+    const struct mm_range *probed_reserved,
+    mm_u32 probed_reserved_count,
     mm_u32 *emitted_out)
 {
     // Verified 12 GB muyu 2 MiB-aligned pools matching drivers/soc/gpu/include/PianoExtraRam.h kAllowed[].
@@ -1368,18 +1385,8 @@ int muyu_mem_emit_extra_ram(
         if (mh_ranges_overlap(e->base, e->size, xnu_base, xnu_size)) {
             continue;
         }
-        int skip = 0;
-        if (board_reserved != NULL) {
-            for (mm_u32 j = 0U; j < board_reserved_count; ++j) {
-                const mm_u64 rbase = board_reserved[j].start;
-                const mm_u64 rsize = (board_reserved[j].end > rbase) ? (board_reserved[j].end - rbase) : 0ULL;
-                if (mh_ranges_overlap(e->base, e->size, rbase, rsize)) {
-                    skip = 1;
-                    break;
-                }
-            }
-        }
-        if (skip) {
+        if (mh_overlaps_any(e->base, e->size, board_reserved, board_reserved_count) ||
+            mh_overlaps_any(e->base, e->size, probed_reserved, probed_reserved_count)) {
             continue;
         }
         mm_u8 *rec = buf + (mm_size)count * MUYU_EXTRA_RAM_RECORD_BYTES;
@@ -1401,4 +1408,19 @@ int muyu_mem_emit_extra_ram(
         *emitted_out = count;
     }
     return 1;
+}
+
+int muyu_mem_emit_extra_ram(
+    mm_u8 *tree,
+    mm_size *tlen,
+    mm_size cap,
+    mm_u64 xnu_base,
+    mm_u64 xnu_size,
+    const struct mm_range *board_reserved,
+    mm_u32 board_reserved_count,
+    mm_u32 *emitted_out)
+{
+    return muyu_mem_emit_extra_ram_checked(
+        tree, tlen, cap, xnu_base, xnu_size,
+        board_reserved, board_reserved_count, NULL, 0U, emitted_out);
 }

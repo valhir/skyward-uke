@@ -971,7 +971,7 @@ cmd_deploy() {
     done
 
     local deploy_mode="trial"
-    if [ "$legacy_swap" = "1" ] || { [ -n "$delta_patch" ] && [ "$trial_explicit" = "0" ] && [ -z "$dest_rel" ]; }; then
+    if [ "$legacy_swap" = "1" ]; then
         deploy_mode="legacy-swap"
         [ -n "$dest_rel" ] || dest_rel="EFI/DARWIN/BOOT.BIN"
         [ -n "$prev_rel" ] || prev_rel="EFI/DARWIN/BOOT.PREV.BIN"

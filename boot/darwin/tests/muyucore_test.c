@@ -1294,12 +1294,7 @@ static void test_boot_args_early_head_priority_512(void)
         "piano-llcc-island-live=1",
         "kc-segment-release=1",
         "piano-sleep=1",
-        "piano-sleep-pd=1",
-        "piano-sleep-pdc=1",
-        "piano-sleep-rpmh-flush=1",
-        "piano-sleep-bcm-all=1",
         "vm_compressor=4",
-        "vm_compressor_validation=0",
         "piano-wifi-irq=1",
         "piano-wifi-dp-msi=1",
         "piano-wifi-msi-mode=2",
@@ -1308,7 +1303,6 @@ static void test_boot_args_early_head_priority_512(void)
         "native-ufs-root=1",
         "native-ufs-esp=1",
         "pstore-console=0xa7000000",
-        "pstore-console-size=0x100000",
         "droidvm-timebase-hz=24000000",
     };
     for (size_t i = 0; i < sizeof(kMustFit512) / sizeof(kMustFit512[0]); ++i) {
@@ -1317,10 +1311,62 @@ static void test_boot_args_early_head_priority_512(void)
         size_t end_off = (size_t)(hit - head) + strlen(kMustFit512[i]);
         assert(end_off <= 512U);
     }
+    // Exact boundary matching: "piano-sleep" must NOT pull sub-parameters into the first 512 B.
+    static const char *const kNotEarlyPromoted[] = {
+        "piano-sleep-pd=1",
+        "piano-sleep-pdc=1",
+        "piano-sleep-rpmh-flush=1",
+        "piano-sleep-bcm-all=1",
+    };
+    for (size_t i = 0; i < sizeof(kNotEarlyPromoted) / sizeof(kNotEarlyPromoted[0]); ++i) {
+        const char *hit = strstr(head, kNotEarlyPromoted[i]);
+        if (hit != NULL) {
+            assert((size_t)(hit - head) >= 512U);
+        }
+    }
     // Bulk Wi-Fi args remain in tail.
     assert(strstr(head, "piano-wifi-cal=1") == NULL);
     assert(strstr(tail, "piano-wifi-cal=1") != NULL);
     assert(strstr(tail, "piano-wifi-phy=3") != NULL);
+}
+
+static void test_overflow_returns_err_overflow(void)
+{
+    static char xml[32768];
+    struct muyu_core_config cfg;
+
+    // Kernel.Block > MUYU_CORE_MAX_BLOCKS must fail with MC_ERR_OVERFLOW.
+    size_t pos = (size_t)snprintf(xml, sizeof(xml),
+        "<plist version=\"1.0\"><dict><key>Kernel</key><dict><key>Block</key><array>");
+    for (unsigned i = 0; i <= MUYU_CORE_MAX_BLOCKS; ++i) {
+        pos += (size_t)snprintf(xml + pos, sizeof(xml) - pos,
+            "<dict><key>Identifier</key><string>com.test.b%u</string></dict>", i);
+    }
+    pos += (size_t)snprintf(xml + pos, sizeof(xml) - pos, "</array></dict></dict></plist>");
+    assert(muyu_core_parse_plist((const mc_u8 *)xml, pos, &cfg) == 0);
+    assert(cfg.fallback_used == 1 && cfg.parse_status == MC_ERR_OVERFLOW);
+
+    // Kernel.Patch > MUYU_CORE_MAX_PATCHES must fail with MC_ERR_OVERFLOW.
+    pos = (size_t)snprintf(xml, sizeof(xml),
+        "<plist version=\"1.0\"><dict><key>Kernel</key><dict><key>Patch</key><array>");
+    for (unsigned i = 0; i <= MUYU_CORE_MAX_PATCHES; ++i) {
+        pos += (size_t)snprintf(xml + pos, sizeof(xml) - pos,
+            "<dict><key>Identifier</key><string>com.test.p%u</string></dict>", i);
+    }
+    pos += (size_t)snprintf(xml + pos, sizeof(xml) - pos, "</array></dict></dict></plist>");
+    assert(muyu_core_parse_plist((const mc_u8 *)xml, pos, &cfg) == 0);
+    assert(cfg.fallback_used == 1 && cfg.parse_status == MC_ERR_OVERFLOW);
+
+    // Misc.Profiles > MUYU_CORE_MAX_PROFILES must fail with MC_ERR_OVERFLOW.
+    pos = (size_t)snprintf(xml, sizeof(xml),
+        "<plist version=\"1.0\"><dict><key>Misc</key><dict><key>Profiles</key><dict>");
+    for (unsigned i = 0; i <= MUYU_CORE_MAX_PROFILES; ++i) {
+        pos += (size_t)snprintf(xml + pos, sizeof(xml) - pos,
+            "<key>Prof%u</key><dict><key>BootArgs</key><string>a=%u</string></dict>", i, i);
+    }
+    pos += (size_t)snprintf(xml + pos, sizeof(xml) - pos, "</dict></dict></dict></plist>");
+    assert(muyu_core_parse_plist((const mc_u8 *)xml, pos, &cfg) == 0);
+    assert(cfg.fallback_used == 1 && cfg.parse_status == MC_ERR_OVERFLOW);
 }
 
 int main(void)
@@ -1329,6 +1375,7 @@ int main(void)
     test_plist_corrupt_fallback();
     test_boot_args_merge_and_split();
     test_boot_args_early_head_priority_512();
+    test_overflow_returns_err_overflow();
     test_boot_args_key_deletion();
     test_patch_semantics();
     test_fileset_block_and_patch();

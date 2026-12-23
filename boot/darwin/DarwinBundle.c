@@ -753,7 +753,7 @@ static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, BOOLE
     while (pos < fileSize) {
         // Complete bounded reads before feeding the 30 s bark / 32 s bite.
         // A stalled request cannot prolong the firmware watchdog.
-        UINTN count = MIN((UINTN)fileSize - pos, (UINTN)SIZE_1MB);
+        UINTN count = MIN((UINTN)fileSize - pos, (UINTN)(8 * SIZE_1MB));
         read = count;
         status = file->Read(file, &read, (UINT8 *)buffer + pos);
         if (!EFI_ERROR(status) && read != count) status = EFI_END_OF_FILE;
