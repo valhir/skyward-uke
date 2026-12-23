@@ -313,12 +313,174 @@ static void testDualHallLidOptIn()
   }
 }
 
+static void testSystemWakeAndDedup()
+{
+  // Parse IOPMrootDomain strings (with and without "piano." prefix).
+  assert(parseWakeReasonName("piano.power-key") == WakeReason::powerKey);
+  assert(parseWakeReasonName("power-key") == WakeReason::powerKey);
+  assert(parseWakeReasonName("piano.lid") == WakeReason::lid);
+  assert(parseWakeReasonName("piano.timer") == WakeReason::timer);
+  assert(parseWakeReasonName("piano.aborted") == WakeReason::aborted);
+  assert(parseWakeReasonName("piano.cancelled") == WakeReason::cancelled);
+  assert(parseWakeReasonName("power-key-extra") == WakeReason::unknown);
+  assert(parseWakeReasonName("") == WakeReason::unknown);
+  assert(parseWakeReasonName(nullptr) == WakeReason::unknown);
+
+  // Parse machdep.piano_sleep: must use "last <M> ms by <reason>", never cumulative "wakes:".
+  WakeReason r = WakeReason::unknown;
+  uint32_t suspends = 0u;
+  bool hasSuspends = false;
+
+  const char *pwrKeyStr =
+      "on; state 3, pd=1, pdc=1, disp_rsc=0, rpmh_flush=1, bcm_all=1 (withdrawn=12), "
+      "mmcx_rel=1(d=0,v=0), poll 100 ms, wake mask 0x1, max 3600 s; suspends 1 (aborted 0), "
+      "last 622043 ms by power-key, total 622043 ms; wakes: power-key 1 lid 0 usb 0 "
+      "volume-down 0 timer 0 irq 0 keyboard 0 cancelled 0\n";
+  parseSleepLastWake(pwrKeyStr, &r, &suspends, &hasSuspends);
+  assert(r == WakeReason::powerKey && hasSuspends && suspends == 1u);
+
+  const char *timerAfterPwrStr =
+      "on; state 3, pd=1, pdc=1; suspends 2 (aborted 0), last 120002 ms by timer, total 221286 ms; "
+      "wakes: power-key 1 lid 0 timer 1\n";
+  parseSleepLastWake(timerAfterPwrStr, &r, &suspends, &hasSuspends);
+  assert(r == WakeReason::timer && hasSuspends && suspends == 2u);
+
+  const char *abortedAfterPwrStr =
+      "on; state 3; suspends 3 (aborted 1), last 0 ms by aborted, total 221286 ms; wakes: power-key 1\n";
+  parseSleepLastWake(abortedAfterPwrStr, &r, &suspends, &hasSuspends);
+  assert(r == WakeReason::aborted && hasSuspends && suspends == 3u);
+
+  const char *cancelledStr =
+      "on; state 3; suspends 4 (aborted 1), last 0 ms by cancelled, total 221286 ms; wakes: power-key 1 cancelled 1\n";
+  parseSleepLastWake(cancelledStr, &r, &suspends, &hasSuspends);
+  assert(r == WakeReason::cancelled && hasSuspends && suspends == 4u);
+
+  const char *lidStr =
+      "on; state 3; suspends 5 (aborted 1), last 3000 ms by lid, total 224286 ms; wakes: power-key 1 lid 1\n";
+  parseSleepLastWake(lidStr, &r, &suspends, &hasSuspends);
+  assert(r == WakeReason::lid && hasSuspends && suspends == 5u);
+
+  // String omitting " by " must NOT match "power-key" inside cumulative "wakes:".
+  const char *noByStr =
+      "on; state 3; suspends 6 (aborted 0), last 1000 ms, total 6000 ms; wakes: power-key 1 timer 5\n";
+  parseSleepLastWake(noByStr, &r, &suspends, &hasSuspends);
+  assert(r == WakeReason::none && hasSuspends && suspends == 6u);
+
+  // Truncated / malformed / overflow safety.
+  parseSleepLastWake("suspends 999999999999999, last 5 ms by ", &r, &suspends, &hasSuspends);
+  assert(r == WakeReason::none && !hasSuspends);
+  parseSleepLastWake("last 5 ms by power-key", &r, &suspends, &hasSuspends);
+  assert(r == WakeReason::powerKey && !hasSuspends);
+  parseSleepLastWake("last 5 ms by very_long_unexpected_reason_token_name_overflow", &r, &suspends, &hasSuspends);
+  assert(r == WakeReason::unknown && !hasSuspends);
+
+  // Decisions-only (act=false) never emits requestUserActive.
+  {
+    Config c{};
+    c.act = false;
+    Engine e(c);
+    Inputs in{};
+    in.screen = Screen::off;
+    in.sleepOn = true;
+    Actions out;
+    const char *why = "";
+    assert(!e.systemWake(in, WakeReason::powerKey, 1000u, 1u, true, out, &why) && out.n == 0u);
+  }
+
+  // Interactive wake behavior (lid disabled, default).
+  {
+    Config c{};
+    c.act = true;
+    c.lid = false;
+    Engine e(c);
+    Actions out;
+    const char *why = "";
+    Inputs in{};
+    in.sleepOn = true;
+
+    // 1. power-key wake with Screen::off -> requestUserActive immediately!
+    in.screen = Screen::off;
+    assert(e.systemWake(in, WakeReason::powerKey, 10000u, 1u, true, out, &why));
+    assert(str(out) == "userActive");
+
+    // 2. Duplicate notification for same suspend count -> ignored.
+    assert(!e.systemWake(in, WakeReason::powerKey, 10050u, 1u, true, out, &why) && out.n == 0u);
+
+    // 3. Duplicate/trailing power-key press within dedup window right after s2idle wake
+    //    must NOT immediately sleep (kIOPMSleepNow) or double-fire requestUserActive!
+    in.screen = Screen::on;
+    assert(e.powerKey(in, 200u, out, &why, 10200u) == Key::suppress && out.n == 0u);
+    in.screen = Screen::off;
+    assert(e.powerKey(in, 200u, out, &why, 10500u) == Key::suppress && out.n == 0u);
+    in.screen = Screen::unknown;
+    assert(e.powerKey(in, 200u, out, &why, 10000u + kPostWakePowerKeyDedupMs - 1u) == Key::suppress && out.n == 0u);
+
+    // 4. Long press (>= 600 ms) still passes through to macOS even inside dedup window.
+    in.screen = Screen::on;
+    assert(e.powerKey(in, kLongPressMs, out, &why, 10200u) == Key::passThrough && out.n == 0u);
+
+    // 5. After dedup window expires, short press sleeps normally again.
+    assert(e.powerKey(in, 200u, out, &why, 10000u + kPostWakePowerKeyDedupMs) == Key::sleep);
+    assert(str(out) == "root:1");
+
+    // 6. power-key wake with Screen::on -> still emits requestUserActive (guarantees FullWake exit from DarkWake).
+    in.screen = Screen::on;
+    assert(e.systemWake(in, WakeReason::powerKey, 15000u, 2u, true, out, &why));
+    assert(str(out) == "userActive");
+
+    // 7. timer wake right after (even if mach_absolute_time barely moved!) -> does NOT emit requestUserActive,
+    //    AND clears stale post-wake dedup window so a real press afterwards sleeps normally.
+    assert(!e.systemWake(in, WakeReason::timer, 15100u, 3u, true, out, &why) && out.n == 0u);
+    assert(e.powerKey(in, 200u, out, &why, 15200u) == Key::sleep);
+    assert(str(out) == "root:1");
+
+    // 8. aborted and cancelled wakes -> do NOT emit requestUserActive.
+    assert(!e.systemWake(in, WakeReason::aborted, 16000u, 4u, true, out, &why) && out.n == 0u);
+    assert(!e.systemWake(in, WakeReason::cancelled, 17000u, 5u, true, out, &why) && out.n == 0u);
+    assert(!e.systemWake(in, WakeReason::none, 18000u, 6u, true, out, &why) && out.n == 0u);
+  }
+
+  // Lid semantics: power-key / lid wake when lid is closed stays dark; folded table_hall or open lid wakes.
+  {
+    Config c{};
+    c.act = true;
+    c.lid = true;
+    Engine e(c);
+    Actions out;
+    const char *why = "";
+    Inputs in{};
+    in.sleepOn = true;
+    in.screen = Screen::off;
+
+    // Lid closed, not folded back: power-key and lid stay dark (and do NOT arm dedup).
+    in.lid = Lid::closed;
+    in.tableClosed = false;
+    assert(!e.systemWake(in, WakeReason::powerKey, 5000u, 1u, true, out, &why) && out.n == 0u);
+    assert(!e.systemWake(in, WakeReason::lid, 5100u, 2u, true, out, &why) && out.n == 0u);
+    in.screen = Screen::on;
+    assert(e.powerKey(in, 200u, out, &why, 5200u) == Key::sleep);
+
+    // Lid closed but folded flat behind tablet (tableClosed=true): power-key wakes.
+    in.screen = Screen::off;
+    in.tableClosed = true;
+    assert(e.systemWake(in, WakeReason::powerKey, 6000u, 3u, true, out, &why));
+    assert(str(out) == "userActive");
+
+    // Lid open: lid wake emits requestUserActive.
+    in.lid = Lid::open;
+    in.tableClosed = false;
+    assert(e.systemWake(in, WakeReason::lid, 7000u, 4u, true, out, &why));
+    assert(str(out) == "userActive");
+  }
+}
+
 int main()
 {
   testResolveSleep();
   testPowerKeyLevelsAndGuards();
   testPowerKeyBlankToggleAndSleep();
   testDualHallLidOptIn();
+  testSystemWakeAndDedup();
   std::printf("policy_host: all passed\n");
   return 0;
 }

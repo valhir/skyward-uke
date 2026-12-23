@@ -126,6 +126,30 @@ static IOService *copyPanelDisplay()
 
 static bool logged(uint32_t n) { return n <= 64u || (n % 16u) == 0u; }
 
+uint64_t nowMs()
+{
+  uint64_t ns = 0u;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000000ULL;
+}
+
+WakeReason readRootWakeReason()
+{
+  IOPMrootDomain *root = IOService::getPMRootDomain();
+  if (!root) return WakeReason::unknown;
+  static const char *const kKeys[] = {"piano-wake-reason", kIOPMRootDomainWakeReasonKey};
+  for (const char *key : kKeys) {
+    OSObject *obj = root->copyProperty(key);
+    WakeReason r = WakeReason::unknown;
+    if (OSString *str = OSDynamicCast(OSString, obj)) {
+      r = parseWakeReasonName(str->getCStringNoCopy());
+    }
+    OSSafeReleaseNULL(obj);
+    if (r != WakeReason::unknown && r != WakeReason::none) return r;
+  }
+  return WakeReason::none;
+}
+
 IOService *copyByClass(const char *name)
 {
   OSDictionary *match = IOService::serviceMatching(name);
@@ -225,7 +249,9 @@ class Sm8750Policy : public IOService {
   static int sysctlStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req);
 
   Inputs gather() const;
-  bool syncSleepFromKernel(bool force, size_t *outLen = nullptr);
+  bool syncSleepFromKernel(bool force, size_t *outLen = nullptr, WakeReason *outWakeReason = nullptr,
+                           uint32_t *outSuspends = nullptr, bool *outHasSuspends = nullptr);
+  void processPendingWake();
   void formatStatusLocked(Screen screen, Power power, bool sleepOn, uint32_t wakeMask, bool blanked,
                           Lid lid, bool tableClosed) const;
   IOReturn callDriver(const char *serviceClass, const char *fn, uint32_t value, bool sync);
@@ -262,6 +288,10 @@ class Sm8750Policy : public IOService {
   uint32_t fBlanks = 0u;
   uint32_t fWakes = 0u;
   uint32_t fSleeps = 0u;
+  uint32_t fSuppressedKeys = 0u;
+  uint32_t fSystemWakes = 0u;
+  uint32_t fPendingSystemWake = 0u;
+  WakeReason fLastWakeReason = WakeReason::none;
   uint32_t fDisplayChanges = 0u;
   uint32_t fLidChanges = 0u;
 };
@@ -294,18 +324,24 @@ void Sm8750Policy::formatStatusLocked(Screen screen, Power power, bool sleepOn, 
 {
   snprintf(gStatus, sizeof(gStatus),
            "level %u (%s); display %s; %s; sleep %s (wake mask %#x); blanked %u; lid %u (state %u, tbl %u, chg %u); "
-           "keys %u (blanks %u, wakes %u, sleeps %u); dispChanges %u\n",
+           "keys %u (blanks %u, wakes %u, sleeps %u, supp %u); sysWakes %u (last %s); dispChanges %u\n",
            gArgs.level, fConfig.act ? "acting" : "decisions only", screenName(screen), powerName(power),
            sleepOn ? "on" : "off", wakeMask, blanked ? 1u : 0u,
            fConfig.lid ? 1u : 0u, unsigned(lid), unsigned(tableClosed),
            __atomic_load_n(&fLidChanges, __ATOMIC_ACQUIRE),
            __atomic_load_n(&fKeys, __ATOMIC_ACQUIRE), __atomic_load_n(&fBlanks, __ATOMIC_ACQUIRE),
            __atomic_load_n(&fWakes, __ATOMIC_ACQUIRE), __atomic_load_n(&fSleeps, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&fSuppressedKeys, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&fSystemWakes, __ATOMIC_ACQUIRE), wakeReasonName(fLastWakeReason),
            __atomic_load_n(&fDisplayChanges, __ATOMIC_ACQUIRE));
 }
 
-bool Sm8750Policy::syncSleepFromKernel(bool force, size_t *outLen)
+bool Sm8750Policy::syncSleepFromKernel(bool force, size_t *outLen, WakeReason *outWakeReason,
+                                       uint32_t *outSuspends, bool *outHasSuspends)
 {
+  if (outWakeReason) *outWakeReason = WakeReason::none;
+  if (outSuspends) *outSuspends = 0u;
+  if (outHasSuspends) *outHasSuspends = false;
   IOLockLock(gStatusLock);
   const bool need = force || shouldRetrySleepQuery(fSleepSource, fSleepOn, gArgs.sleep);
   const bool skipAlias = fSm8750SleepAbsent;
@@ -326,9 +362,18 @@ bool Sm8750Policy::syncSleepFromKernel(bool force, size_t *outLen)
   }
   bool newOn = false;
   uint32_t newMask = 0u;
+  WakeReason lastReason = WakeReason::none;
+  uint32_t suspends = 0u;
+  bool hasSuspends = false;
   const SleepSource newSrc = resolveSleep(err, sleep, gArgs.sleep, gArgs.sleepWake, &newOn, &newMask);
+  if (err == 0 && sleep) {
+    parseSleepLastWake(sleep, &lastReason, &suspends, &hasSuspends);
+  }
   if (sleep) IOFree(sleep, cap);
   if (outLen) *outLen = len;
+  if (outWakeReason) *outWakeReason = lastReason;
+  if (outSuspends) *outSuspends = suspends;
+  if (outHasSuspends) *outHasSuspends = hasSuspends;
 
   IOLockLock(gStatusLock);
   if (aliasAbsent) fSm8750SleepAbsent = true;
@@ -338,7 +383,7 @@ bool Sm8750Policy::syncSleepFromKernel(bool force, size_t *outLen)
   const int curErr = fSleepErr;
   // Never downgrade an already-live kernel result to absent/unreadable/bootArgs
   // on a concurrent retry race or transient read failure.
-  if (!force && curSrc == SleepSource::kernel && newSrc != SleepSource::kernel) {
+  if (curSrc == SleepSource::kernel && newSrc != SleepSource::kernel) {
     IOLockUnlock(gStatusLock);
     return false;
   }
@@ -456,6 +501,7 @@ IOReturn Sm8750Policy::rootInterest(void *target, void *, UInt32 type, IOService
   if (__atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
   if (type == kIOMessageSystemHasPoweredOn) {
     __atomic_store_n(&self->fBlanked, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&self->fPendingSystemWake, 1u, __ATOMIC_RELEASE);
     if (self->fRefreshCall) thread_call_enter(self->fRefreshCall);
     return kIOReturnSuccess;
   }
@@ -528,8 +574,46 @@ void Sm8750Policy::executeActions(const Actions &out)
   }
 }
 
+void Sm8750Policy::processPendingWake()
+{
+  if (__atomic_exchange_n(&fPendingSystemWake, 0u, __ATOMIC_ACQ_REL) == 0u) return;
+
+  WakeReason reason = WakeReason::none;
+  uint32_t suspends = 0u;
+  bool hasSuspends = false;
+  (void)syncSleepFromKernel(true, nullptr, &reason, &suspends, &hasSuspends);
+  if (reason == WakeReason::none || reason == WakeReason::unknown) {
+    const WakeReason rootReason = readRootWakeReason();
+    if (rootReason != WakeReason::none && rootReason != WakeReason::unknown) reason = rootReason;
+  }
+
+  const Inputs in = gather();
+  Actions wakeOut;
+  const char *why = "";
+  const uint64_t tMs = nowMs();
+  IOLockLock(gStatusLock);
+  fLastWakeReason = reason;
+  const bool wake = fEngine.systemWake(in, reason, tMs, suspends, hasSuspends, wakeOut, &why);
+  IOLockUnlock(gStatusLock);
+
+  if (wake && wakeOut.n > 0u) {
+    __atomic_add_fetch(&fSystemWakes, 1u, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&fWakes, 1u, __ATOMIC_ACQ_REL);
+    executeActions(wakeOut);
+    note("s2idle wake by %s -> requestUserActive (suspends=%u, screen=%s, lid=%u, tbl=%u, %s)",
+         wakeReasonName(reason), suspends, screenName(in.screen), unsigned(in.lid), unsigned(in.tableClosed), why);
+  } else if (reason != WakeReason::none) {
+    note("s2idle wake by %s -> no requestUserActive (suspends=%u, screen=%s, lid=%u, tbl=%u, %s)",
+         wakeReasonName(reason), suspends, screenName(in.screen), unsigned(in.lid), unsigned(in.tableClosed), why);
+  }
+
+  setProperty("sm8750-policy-last-wake", wakeReasonName(reason));
+  setProperty("sm8750-policy-system-wakes", __atomic_load_n(&fSystemWakes, __ATOMIC_ACQUIRE), 32);
+}
+
 void Sm8750Policy::refreshState()
 {
+  processPendingWake();
   (void)syncSleepFromKernel(false);
   Inputs in = gather();
   if (fConfig.lid && fConfig.act && in.lid != Lid::unknown) {
@@ -651,13 +735,24 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
   if (functionName &&
       (functionName->isEqualTo("sm8750-policy-power-key") || functionName->isEqualTo("piano-policy-power-key"))) {
     if (__atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
+    processPendingWake();
     (void)syncSleepFromKernel(false);
     const Inputs in = gather();
     Actions out;
     const char *why = "";
     const uint32_t held = uint32_t(uintptr_t(param1));
-    const Key k = fEngine.powerKey(in, held, out, &why);
+    const uint64_t tMs = nowMs();
+    IOLockLock(gStatusLock);
+    const Key k = fEngine.powerKey(in, held, out, &why, tMs);
+    IOLockUnlock(gStatusLock);
     const uint32_t n = __atomic_add_fetch(&fKeys, 1u, __ATOMIC_ACQ_REL);
+
+    if (k == Key::suppress) {
+      __atomic_add_fetch(&fSuppressedKeys, 1u, __ATOMIC_ACQ_REL);
+      note("power key (%u ms): suppressed (%s)", held, why);
+      refreshState();
+      return kIOReturnSuccess;
+    }
 
     if (k == Key::passThrough) {
       if (logged(n)) {
