@@ -2905,12 +2905,20 @@ void heartbeat() {
                 if (native_adreno_coherence[0]) {
                     char sample[64];
                     const unsigned at = native_adreno_coherence[4] ? 5 : 1;
-                    snprintf(sample, sizeof sample, "C%u m%u r%u/%u d%u c%x u%x v%x",
+                    snprintf(sample, sizeof sample, "C%u m%u c%x u%x v%x",
                              native_adreno_coherence[0], native_adreno_coherence[4],
-                             native_adreno_wc_reassert_hits[0], native_adreno_wc_reassert_hits[1],
-                             native_adreno_wc_distrusted,
                              native_adreno_coherence[at], native_adreno_coherence[at + 1], native_adreno_coherence[at + 2]);
                     setRow(2, sample);
+                    const uint32_t wcHits = __atomic_load_n(&native_adreno_wc_reassert_hits[0], __ATOMIC_RELAXED);
+                    const uint32_t wcPages = __atomic_load_n(&native_adreno_wc_reassert_hits[1], __ATOMIC_RELAXED);
+                    const uint32_t wcDistrusted = native_adreno_wc_distrusted;
+                    static uint32_t lastWcHits = 0u, lastWcPages = 0u, lastWcDistrusted = 0u;
+                    if (wcHits != lastWcHits || wcPages != lastWcPages || wcDistrusted != lastWcDistrusted) {
+                        lastWcHits = wcHits;
+                        lastWcPages = wcPages;
+                        lastWcDistrusted = wcDistrusted;
+                        IOLog("MuyuGpu: wc reassert hits=%u pages=%u distrusted=%u\n", wcHits, wcPages, wcDistrusted);
+                    }
                 }
                 const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
                 const uint32_t gfsr = gSmmuMap ? *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + 0x48) : 0xdead;
