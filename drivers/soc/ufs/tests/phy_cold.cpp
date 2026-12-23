@@ -812,6 +812,73 @@ void testFullResumeLinkAndColdRebuildIntegration ()
   }
 }
 
+void testInPlaceResetRestoresNonZeroDefaults ()
+{
+  // ProbeReport: poison with 0xa5 and verify early-fail probeReadOnly() restores every default.
+  {
+    ProbeReport rep;
+    std::memset (&rep, 0xa5, sizeof (rep));
+    Io noPhy;
+    assert (!probeReadOnly (noPhy, cliffsLayout (), rep));
+    assert (rep.totalWords == 0U && rep.nonZeroWords == 0U);
+    assert (rep.firstNonZeroOff == kUnsetOff && rep.lastNonZeroOff == kUnsetOff);
+    assert (rep.fullHash == kFnvOffset);
+    assert (!rep.hasHcCfg1 && rep.hcCfg1 == 0U);
+    assert (!rep.hasPcs && rep.swReset == 0U && rep.powerDown == 0U && rep.start == 0U && rep.readyStatus == 0U);
+    for (uint32_t b = 0; b < kBucketCount; ++b) {
+      assert (rep.buckets[b].baseOff == 0U);
+      assert (rep.buckets[b].nonZero == 0U);
+      assert (rep.buckets[b].firstNonZero == 0U);
+      assert (rep.buckets[b].lastNonZero == 0U);
+      assert (rep.buckets[b].hash == kFnvOffset);
+    }
+
+    // Valid scan after poison produces identical report to a clean ProbeReport.
+    MockPhyHw hw;
+    seedTestPhy (hw);
+    std::memset (&rep, 0x5a, sizeof (rep));
+    ProbeReport cleanRep;
+    assert (probeReadOnly (hw.makeIo (), makeTestLayout (), rep));
+    assert (probeReadOnly (hw.makeIo (), makeTestLayout (), cleanRep));
+    assert (std::memcmp (&rep, &cleanRep, sizeof (rep)) == 0);
+  }
+
+  // Snapshot: poison with 0xa5 and verify early-fail capture() zeroes every byte.
+  {
+    Snapshot snap;
+    std::memset (&snap, 0xa5, sizeof (snap));
+    Io noPhy;
+    const char *why = "";
+    assert (!capture (noPhy, cliffsLayout (), snap, &why));
+    const unsigned char *bytes = reinterpret_cast<const unsigned char *> (&snap);
+    for (size_t i = 0; i < sizeof (snap); ++i) {
+      assert (bytes[i] == 0U);
+    }
+    assert (!snap.valid && snap.count == 0U && snap.nonZeroCount == 0U);
+  }
+
+  // Diag: poison with 0xa5 and verify reset() and early-fail reinit() restore every default.
+  {
+    Diag diag;
+    std::memset (&diag, 0xa5, sizeof (diag));
+    reset (diag);
+    assert (!diag.ok);
+    assert (diag.step && diag.step[0] == '\0');
+    assert (diag.why && diag.why[0] == '\0');
+    assert (diag.lastOff == kUnsetOff);
+    assert (diag.lastVal == 0U && diag.writes == 0U && diag.replayed == 0U && diag.elapsedUs == 0U);
+
+    std::memset (&diag, 0x5a, sizeof (diag));
+    Io noPhy;
+    Snapshot empty;
+    const char *why = "";
+    assert (!reinit (noPhy, cliffsLayout (), empty, false, diag, &why));
+    assert (!diag.ok && std::string (diag.step) == "gate");
+    assert (diag.lastOff == kUnsetOff && diag.lastVal == 0U);
+    assert (diag.writes == 0U && diag.replayed == 0U && diag.elapsedUs == 0U);
+  }
+}
+
 }  // namespace
 
 int main ()
@@ -823,6 +890,7 @@ int main ()
   testExactColdWakeOrdering ();
   testReadyStatusTimeoutAndDelayedReady ();
   testFullResumeLinkAndColdRebuildIntegration ();
-  std::puts ("ufs-phy-cold: PASS (7 test groups)");
+  testInPlaceResetRestoresNonZeroDefaults ();
+  std::puts ("ufs-phy-cold: PASS (8 test groups)");
   return 0;
 }

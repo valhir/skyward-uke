@@ -28,6 +28,7 @@
 #define NATIVE_UFS_PHY_COLD_H
 
 #include <stdint.h>
+#include <string.h>
 #include "Muyu.h"
 
 namespace ufs_phy_cold {
@@ -215,6 +216,8 @@ struct Snapshot {
   uint32_t hcCfg1Boot = 0;
   RegEntry entries[kMaxSnapshotRegs] = {};
 };
+static_assert (__is_trivially_copyable (Snapshot) && __is_standard_layout (Snapshot),
+               "Snapshot must stay trivially copyable and standard layout");
 
 struct BucketSummary {
   uint16_t baseOff = 0;
@@ -239,6 +242,8 @@ struct ProbeReport {
   uint32_t readyStatus = 0;
   BucketSummary buckets[kBucketCount] = {};
 };
+static_assert (__is_trivially_copyable (ProbeReport) && __is_standard_layout (ProbeReport),
+               "ProbeReport must stay trivially copyable and standard layout");
 
 struct Diag {
   bool ok = false;
@@ -250,6 +255,34 @@ struct Diag {
   uint32_t replayed = 0;
   uint32_t elapsedUs = 0;
 };
+static_assert (__is_trivially_copyable (Diag) && __is_standard_layout (Diag),
+               "Diag must stay trivially copyable and standard layout");
+
+// In-place resets: avoid materializing >16 KiB Snapshot / ProbeReport / Diag temporaries on the
+// 16 KiB XNU kernel stack when functions below are inlined.
+inline void reset (Snapshot &s)
+{
+  memset (&s, 0, sizeof (s));
+}
+
+inline void reset (ProbeReport &r)
+{
+  memset (&r, 0, sizeof (r));
+  r.firstNonZeroOff = kUnsetOff;
+  r.lastNonZeroOff = kUnsetOff;
+  r.fullHash = kFnvOffset;
+  for (uint32_t b = 0; b < kBucketCount; ++b) {
+    r.buckets[b].hash = kFnvOffset;
+  }
+}
+
+inline void reset (Diag &d)
+{
+  memset (&d, 0, sizeof (d));
+  d.step = "";
+  d.why = "";
+  d.lastOff = kUnsetOff;
+}
 
 struct Io {
   void *ctx = nullptr;
@@ -480,13 +513,12 @@ inline bool canCollapseGdsc (bool requested, bool tcsrBootOk, bool phyColdEnable
 // Strictly read-only discovery scan across 0x1d80000..0x1d82000 (ZERO writes).
 inline bool probeReadOnly (const Io &io, const PhyLayout &l, ProbeReport &out)
 {
-  out = ProbeReport {};
+  reset (out);
   if (!io.hasPhy || !io.phyRead) return false;
   const uint32_t win = (l.windowSize > 0U && l.windowSize <= kPhyWindowBytes && (l.windowSize & 3U) == 0U)
                        ? l.windowSize : kPhyWindowBytes;
   for (uint32_t b = 0; b < kBucketCount; ++b) {
     out.buckets[b].baseOff = static_cast<uint16_t> (b * kBucketBytes);
-    out.buckets[b].hash = kFnvOffset;
   }
   for (uint32_t off = 0; off < win; off += 4U) {
     const uint32_t val = io.phyRead (io.ctx, off);
@@ -526,7 +558,7 @@ inline bool probeReadOnly (const Io &io, const PhyLayout &l, ProbeReport &out)
 // Boot-time capture phase (read-only): must run BEFORE first GDSC collapse while ABL's PHY is live.
 inline bool capture (const Io &io, const PhyLayout &l, Snapshot &out, const char **why)
 {
-  out = Snapshot {};
+  reset (out);
   auto fail = [&] (const char *msg) {
     out.valid = false;
     if (why) *why = msg;
@@ -573,7 +605,7 @@ inline bool capture (const Io &io, const PhyLayout &l, Snapshot &out, const char
 // Fail-closed: returns false with exact diag.step/lastOff/lastVal/elapsedUs/why on any error.
 inline bool reinit (const Io &io, const PhyLayout &l, const Snapshot &s, bool enabled, Diag &diag, const char **why)
 {
-  diag = Diag {};
+  reset (diag);
   auto fail = [&] (const char *step, uint32_t off, uint32_t val, const char *msg) {
     diag.ok = false;
     diag.step = step;
