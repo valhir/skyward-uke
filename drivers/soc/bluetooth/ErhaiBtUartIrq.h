@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #ifdef KERNEL
+#include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <kern/sched_prim.h>
@@ -12,6 +13,7 @@
 #include "BtHw.h"
 #include "GeniUart.h"
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
+extern "C" IOReturn armcpu_spi_set_enabled(uint32_t, bool);
 #endif
 
 namespace sm8750bt {
@@ -48,6 +50,56 @@ struct ErhaiBtWakeGate {
     }
     disarm();
     return slept;
+  }
+};
+
+// Lock-free ISR-vs-destroy synchronization gate (Dekker SEQ_CST barrier).
+// Guarantees no ISR touches IOSimpleLock or wakeEvent after destroy() frees them,
+// including on ArmCpu where armcpu_spi_attach has no detach API.
+struct ErhaiBtIrqGate {
+  volatile uint32_t active = 0;
+  volatile uint32_t inIsr = 0;
+
+  void activate()
+  {
+    __atomic_store_n(&inIsr, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&active, 1u, __ATOMIC_SEQ_CST);
+  }
+
+  bool enterIsr()
+  {
+    __atomic_fetch_add(&inIsr, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&active, __ATOMIC_SEQ_CST) != 0u) return true;
+    __atomic_fetch_sub(&inIsr, 1u, __ATOMIC_SEQ_CST);
+    return false;
+  }
+
+  void leaveIsr()
+  {
+    __atomic_fetch_sub(&inIsr, 1u, __ATOMIC_SEQ_CST);
+  }
+
+  // Ordering: disable SPI line -> mask hardware source -> close gate -> drain in-flight ISRs -> free lock.
+  // Returns false only if an ISR stays in flight past maxSpins (caller must avoid freeing lock to prevent UAF).
+  template <class DisableFn, class MaskFn, class PauseFn, class FreeFn>
+  bool teardown(bool attached, DisableFn disableLine, MaskFn maskSource, PauseFn pause, uint32_t maxSpins,
+                FreeFn freeLock)
+  {
+    if (attached) disableLine();
+    maskSource();
+    __atomic_store_n(&active, 0u, __ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < maxSpins; ++i) {
+      if (__atomic_load_n(&inIsr, __ATOMIC_SEQ_CST) == 0u) {
+        freeLock();
+        return true;
+      }
+      pause();
+    }
+    if (__atomic_load_n(&inIsr, __ATOMIC_SEQ_CST) == 0u) {
+      freeLock();
+      return true;
+    }
+    return false;
   }
 };
 
@@ -202,6 +254,7 @@ struct ErhaiBtUartIrq {
   uint64_t irqCount = 0;
   uint64_t txIrqWaits = 0;
   ErhaiBtWakeGate wake;
+  ErhaiBtIrqGate gate;
 
   static uint32_t mmioRd(uintptr_t a)
   {
@@ -218,16 +271,31 @@ struct ErhaiBtUartIrq {
   {
     wakeLock = wl;
     wakeEvent = we;
-    return (lock = IOSimpleLockAlloc()) != nullptr;
+    lock = IOSimpleLockAlloc();
+    if (!lock) return false;
+    gate.activate();
+    return true;
   }
 
   void destroy()
   {
-    mask(true);
-    if (lock) {
-      IOSimpleLockFree(lock);
-      lock = nullptr;
-    }
+    const bool wasAttached = attached;
+    const bool drained = gate.teardown(
+        wasAttached,
+        [&] { (void)armcpu_spi_set_enabled(kSpiUart14 + 32u, false); },
+        [&] { mask(true); },
+        [&] { IODelay(10); },
+        5000u,
+        [&] {
+          attached = false;
+          if (lock) {
+            IOSimpleLockFree(lock);
+            lock = nullptr;
+          }
+          wakeEvent = nullptr;
+          wakeLock = nullptr;
+        });
+    if (!drained) attached = false;
   }
 
   void kick()
@@ -241,6 +309,7 @@ struct ErhaiBtUartIrq {
   static void onIrq(void *ctx)
   {
     auto *s = static_cast<ErhaiBtUartIrq *>(ctx);
+    if (!s->gate.enterIsr()) return;
     IOSimpleLockLock(s->lock);
     if (s->seVa) {
       ErhaiBtGeniIrqOps::maskInIsr([&](uint32_t r) { return mmioRd(s->seVa + r); },
@@ -249,6 +318,7 @@ struct ErhaiBtUartIrq {
     IOSimpleLockUnlock(s->lock);
     __atomic_add_fetch(&s->irqCount, 1u, __ATOMIC_RELAXED);
     s->kick();
+    s->gate.leaveIsr();
   }
 
   void mask(bool clearVa)

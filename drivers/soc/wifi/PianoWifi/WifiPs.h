@@ -22,7 +22,7 @@
 //   - Once idle, re-enter PS directly via WMI_STA_POWERSAVE_MODE(1) (skipping param
 //     re-sends if parameters already match).
 //
-// Default-safe: callers keep `piano-wifi-ps` default 0 until A/B validation passes.
+// Daily default: callers default `piano-wifi-ps` to 1 (preserving `piano-wifi-ps=0` opt-out and `paused` for AWDL).
 #pragma once
 #include <stdint.h>
 #include "WifiAssoc.h"

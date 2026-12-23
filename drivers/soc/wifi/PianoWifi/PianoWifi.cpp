@@ -113,6 +113,7 @@ static_assert(pianowifi::kWifiSmmuCbGranule == pianowifi::kWifiIommuGranule,
 #include "WifiRetryPolicy.h"
 #include "WifiAssocSnapshot.h"
 #include "WifiPs.h"
+#include "WifiScanPolicy.h"
 #include "WifiUserControl.h"
 #include "WifiSurvey.h"
 #include "WifiWlfw.h"
@@ -359,10 +360,10 @@ void readArgs()
   // piano-wifi-coherent=1 (daily default): hardware-coherent DMA maintenance skip when iova=1 and SMMU_IDR0.CTTW==1;
   // explicit =0 restores every legacy cleanToPoc() call.
   gArgs.coherent = bootArg("piano-wifi-coherent", 1) == 1 ? 1u : 0u;
-  // piano-wifi-park-event=1: opt-in event-driven IOLockSleepDeadline for stopRadio()/parkRadio()/user-OFF ack waits
+  // piano-wifi-park-event=1 (daily default): event-driven IOLockSleepDeadline for stopRadio()/parkRadio()/user-OFF ack waits
   // (mechanism: erhai-full commit d98f342d; clean-room). Note: restartWait() already uses WifiParkGate + gParkLock (4767085).
-  // Default 0 preserves exact legacy IOSleep(10) ack loops.
-  gArgs.parkEvent = bootArg("piano-wifi-park-event", 0) == 1 ? 1u : 0u;
+  // Explicit =0 restores legacy IOSleep(10) ack loops.
+  gArgs.parkEvent = bootArg("piano-wifi-park-event", 1) == 1 ? 1u : 0u;
   // piano-wifi-aspm=1 (daily default): SM8635 PCIe ASPM L1/L1.2 (L1SS) after MHI bringup (fails closed if unsupported);
   // explicit =0 disables.
   gArgs.aspm = bootArg("piano-wifi-aspm", 1) == 1 ? 1u : 0u;
@@ -407,11 +408,11 @@ void readArgs()
   // piano-wifi-en0 (default 1 at level 8 since boot 10o-en0, 0 below): the station takes PianoNullEthernet's address and
   // PianoWifiEthernet its en0 (the null stands down); 0 keeps Wi-Fi a second interface of its own address (en2).
   gArgs.en0 = bootArg("piano-wifi-en0", gArgs.level >= 8 ? 1 : 0);
-  // For daily use on battery (boot 10q): piano-wifi-ps=1 turns the station's power save on once the port is open (it dozes
-  // between beacons after piano-wifi-psidle=MS without traffic, default 200); the root-only sysctl machdep.piano_wifi_ps
-  // turns it on (1) or off (0) at run time, each change logged. piano-wifi-l8stats=0: no firmware device counters with the
-  // status lines (by default they are asked for at each one, and the rates over its interval are printed with them).
-  gArgs.ps = bootArg("piano-wifi-ps", 0) ? 1 : 0;
+  // For daily use on battery (boot 10q): piano-wifi-ps=1 (daily default; explicit =0 opts out) turns the station's power save on
+  // once the port is open (it dozes between beacons after piano-wifi-psidle=MS without traffic, default 200); the root-only sysctl
+  // machdep.piano_wifi_ps turns it on (1) or off (0) at run time, each change logged. piano-wifi-l8stats=0: no firmware device
+  // counters with the status lines (by default they are asked for at each one, and the rates over its interval are printed with them).
+  gArgs.ps = bootArg("piano-wifi-ps", 1) ? 1 : 0;
   gArgs.psIdleMs = staPsSanitizeIdleMs(bootArg("piano-wifi-psidle", kStaPsIdleDefaultMs));
   // Optional host-driven TX exit-PS (0 = firmware-managed via TX_WAKE_THRESHOLD=1 + INACTIVITY_TIME;
   // 1 = also send WMI_STA_POWERSAVE_MODE(0) on TX activity and re-enter after psidle ms).
@@ -4238,6 +4239,9 @@ void linkNote(void *, int step, const char *what)
   deferPhase();
 }
 
+uint64_t gScanPublishGen;
+uint64_t gBgScanPublishedAt;
+
 // The scan's result in the registry: one entry per network, and a line for the log. The addresses are published whole (the
 // macOS side needs them to join later) and masked in the log unless piano-wifi-bssid=1 (docs/drivers/wifi.md section 11).
 void publishScan(IOService *owner, const ScanList &list, bool full)
@@ -4311,6 +4315,14 @@ void publishScan(IOService *owner, const ScanList &list, bool full)
   }
   owner->setProperty("piano-wifi-scan", array);
   array->release();
+  ++gScanPublishGen;
+  owner->setProperty("piano-wifi-scan-gen", gScanPublishGen, 64);
+  if (list.count) {
+    const uint64_t pubNow = nowMs();
+    gBgScanPublishedAt = pubNow ? pubNow : 1;
+  } else {
+    gBgScanPublishedAt = 0;
+  }
   char line[200];
   snprintf(line, sizeof line, "%u network(s), %u frame(s) (%u beacon, %u probe), %u ignored, %u dropped", list.count,
            list.frames, list.beacons, list.probes, list.ignored, list.dropped);
@@ -5480,7 +5492,7 @@ void parkWait(uint32_t seenEpoch, bool hasDeadline, uint64_t waitMs)
   gParkGate.wait(ops, seenEpoch, hasDeadline, waitMs);
 }
 
-// Opt-in event-driven acknowledgement gate (piano-wifi-park-event=1, default 0) for
+// Event-driven acknowledgement gate (piano-wifi-park-event=1 default; =0 restores IOSleep(10)) for
 // stopRadio(), parkRadio(), and piano_wifi_user_control(PIANO_WIFI_USER_OFF).
 // Shares gParkLock with gParkGate while keeping a separate generation counter so
 // ack wakes never collide with restartWait() lifecycle waits.
@@ -6501,6 +6513,7 @@ enum : uint32_t { kBgScanNone = 0, kBgScanArmed, kBgScanSent, kBgScanOver };
 uint32_t gBgScan, gBgScanIdNow, gBgScanSeed, gBgScanCount;
 bool gBgScanDone, gBgScanRefused;
 uint64_t gBgScanAt, gBgScanNext;
+ScanAirHistory gBgScanAir;
 // 2026-11-23 (20261123-wifi-rejoin/ANALYSIS.md, PianoWifiScanExpireV1): an idle background scan (no station) ends its round
 // with scanExpire; the access point of an association that ended by itself is its suspect, and until gBgScanQuickUntil the
 // idle scans come every kBgScanQuickS s, so that a network back on the air is in the list (and airportd's next scan) soon.
@@ -7792,7 +7805,8 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
 }
 
 // The station's power save (WifiPs.h): once the port is open, configure inactivity time, beacon/DTIM RX wake policy,
-// TX wake threshold, and mode via WMI (default off; toggled by piano-wifi-ps / machdep.piano_wifi_ps). When
+// TX wake threshold, and mode via WMI (daily default on via piano-wifi-ps=1; =0 opts out; toggled at runtime via
+// machdep.piano_wifi_ps; paused via StaPsConfig::paused when AWDL is active). When
 // machdep.piano_wifi_ps_txexit=1, TX bursts explicitly exit PS via WMI and re-enter after ps_idle_ms of quiet.
 __attribute__((noinline)) void psTurn(uint64_t now)
 {
@@ -7800,7 +7814,7 @@ __attribute__((noinline)) void psTurn(uint64_t now)
   cfg.wanted = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) != 0;
   cfg.idleMs = staPsSanitizeIdleMs(__atomic_load_n(&gPsIdleMsWanted, __ATOMIC_ACQUIRE));
   cfg.txExitPs = __atomic_load_n(&gPsTxExitWanted, __ATOMIC_ACQUIRE) != 0;
-  cfg.paused = false;
+  cfg.paused = false;  // AWDL-active pause hook (WifiPs.h StaPsConfig::paused) when AWDL runtime is active.
   const StaPsAction action = gPs.nextAction(gNetLink.generation, cfg, now);
   if (action == StaPsAction::None) return;
   WmiWriter w;
@@ -8642,16 +8656,51 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
   if (gUserControl.radioStop() || (!idle && !gUserControl.allowed(gUserControl.read()))) return;
   // (review of ee9980a, #3) with the menu binding on (piano-wifi-apple80211), a scan again every piano-wifi-bgscan s while
   // associated, so that the menu's snapshot follows the networks around; without it only the fast pass's one
+  const uint64_t policyNow = now ? now : 1;
+  const ScanLinkState linkState =
+      idle ? ScanLinkState::None
+           : scanLinkStateOf(gSta.vdevUp && !gSta.disconnect, gSta.authorized,
+                             gSta.vdevStartSent && !staFinished(gSta));
+  const uint64_t linkMs = scanLinkElapsedMs(linkState, gL8.authorizedAt, policyNow);
+  bool joinedPresent = false;
+  if (gSta.vdevUp && !gSta.disconnect && gSta.authorized && gLink.scan.entries) {
+    for (uint32_t i = 0; i < gLink.scan.count; ++i) {
+      bool match = true;
+      for (unsigned k = 0; k < 6; ++k) match = match && (gLink.scan.entries[i].bssid[k] == gSta.bssid[k]);
+      if (match) {
+        joinedPresent = true;
+        break;
+      }
+    }
+  }
+  const bool heldFresh = scanHeldFresh(gBgScanPublishedAt, policyNow, gLink.scan.count, joinedPresent);
+  const bool policyMayScan = scanShouldGoOnAir(gBgScanAir, linkState, linkMs, heldFresh, nullptr, 0, policyNow);
   const uint32_t reqSeq = __atomic_load_n(&gScanReqSeq, __ATOMIC_ACQUIRE);
   const bool onDemand = reqSeq != 0 && reqSeq != gScanReqTaken;
   if (onDemand && gBgScan != kBgScanSent && !stopping) {
-    gBgScan = kBgScanArmed;
-    gScanReqActiveSeq = reqSeq;
     gScanReqTaken = reqSeq;
+    if (!idle && !policyMayScan) {
+      // Suppress off-channel scan during 15 s link-settle or 20 s cooldown with fresh held results.
+      __atomic_store_n(&gScanReqDoneSeq, reqSeq, __ATOMIC_RELEASE);
+      note("level 7: on-demand scan %u suppressed by WifiScanPolicy (held fresh, linkMs %llu)", reqSeq,
+           (unsigned long long)linkMs);
+    } else {
+      gBgScan = kBgScanArmed;
+      gScanReqActiveSeq = reqSeq;
+    }
   } else if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) {
     gBgScan = kBgScanArmed;
   }
-  const bool mayScan = !stopping && (idle || onDemand || stationMayScan(gSta, gL8.linkUpTold, gL8.authorizedAt, now));
+  if (gBgScan == kBgScanArmed && gScanReqActiveSeq != 0 && !idle && !policyMayScan && !stopping) {
+    const uint32_t suppressed = gScanReqActiveSeq;
+    gScanReqActiveSeq = 0;
+    gBgScan = kBgScanOver;
+    __atomic_store_n(&gScanReqDoneSeq, suppressed, __ATOMIC_RELEASE);
+    note("level 7: armed on-demand scan %u suppressed by WifiScanPolicy (held fresh, linkMs %llu)", suppressed,
+         (unsigned long long)linkMs);
+  }
+  const bool pendingOnDemand = onDemand || gScanReqActiveSeq != 0;
+  const bool mayScan = !stopping && (idle || (policyMayScan && (pendingOnDemand || stationMayScan(gSta, gL8.linkUpTold, gL8.authorizedAt, now))));
   if (gBgScan == kBgScanArmed && mayScan) {
     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
@@ -8673,6 +8722,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
     gBgScanSeed = gLink.scan.count;
     ++gBgScanCount;
     gBgScan = rc == 1 ? kBgScanSent : kBgScanOver;
+    if (rc == 1) scanAirMark(gBgScanAir, nullptr, 0, policyNow);
     // an idle scan is a round of the list (scanExpire); soon after an association ended by itself the idle ones come quicker
     // T-18 (office): a full scan while associated is a round too (wpa_supplicant counts every full scan), so that a long
     // association keeps the list's signals current and forgets what went away; the network the station is on stays
@@ -9152,11 +9202,15 @@ __attribute__((noinline)) void countryTurn(IOService *owner, uint64_t now, bool 
     note("level 7: the channel list of that domain went out: %u channel(s) (%u passive, %u radar); the scans visit them",
          gLink.chanList.count, gLink.chanList.passive, gLink.chanList.radar);
     RegChannel on;
-    if (joining && gSta.vdevUp && !gSta.disconnect && gSta.choice.freq &&
-        (!regChannel(gLink.reg, gSta.choice.freq, on) || !on.allowed)) {
+    const bool channelAllowed = regChannel(gLink.reg, gSta.choice.freq, on) && on.allowed;
+    if (staShouldLeaveForCountry(gSta, joining, channelAllowed)) {
       note("level 7: the station's channel (%u MHz) is outside the domain of %s: it leaves (our deauthentication), the rejoin "
            "chooses among the domain's channels", gSta.choice.freq, gLink.reg.alpha2);
       staStop(gSta, now);
+    } else if (joining && gSta.vdevUp && !gSta.disconnect && gSta.choice.freq && !channelAllowed &&
+               gSta.step == kStaAssociated && gSta.authorized) {
+      note("level 7: keeping active association on %u MHz across regulatory update to %s (new domain applies on next join/scan)",
+           gSta.choice.freq, gLink.reg.alpha2);
     }
   }
   const uint32_t ask = __atomic_load_n(&gCountryAsk, __ATOMIC_ACQUIRE), serial = ask >> 16;
@@ -9290,6 +9344,7 @@ int level7(IOService *owner)
   // a fast pass scans beside its association (bgScanTurn); with the menu binding on, every pass does, and again periodically
   gBgScan = gPass.fast || gArgs.bgScanS ? kBgScanArmed : kBgScanNone;
   gBgScanNext = 0;
+  gBgScanAir = {};
   gBgScanIdle = gBgSuspectSet = false;
   gBgScanQuickUntil = 0;
   if (!gPass.level7At) gPass.level7At = nowMs();

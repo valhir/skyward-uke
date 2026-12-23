@@ -545,6 +545,7 @@ static void testSleepOffReleaseAndWakeRetry()
   CHECK(kWakeRetryMax == 3u);
   CHECK(isTransientWakeError(kBtRails));
   CHECK(isTransientWakeError(kBtPmuLock));
+  CHECK(isTransientWakeError(kBtVoteLock));
   CHECK(isTransientWakeError(kBtBranch));
   CHECK(isTransientWakeError(kBtRcg));
   CHECK(isTransientWakeError(kBtLoopback));
@@ -570,12 +571,99 @@ static void testSleepOffReleaseAndWakeRetry()
   CHECK(!b.powered && !b.railsOn);
 }
 
+static void testVoteLockTimeoutNoLocklessMutation()
+{
+  SleepBoard b;
+  gB = {};
+  Options o = level4Options();
+  struct VoteCtx {
+    SleepBoard *b;
+    bool failLock;
+    int unlocks;
+  } vctx{&b, false, 0};
+  Hw hw;
+  hw.ctx = &vctx;
+  hw.read = [](void *c, unsigned w, uint32_t off) { return static_cast<VoteCtx *>(c)->b->read(w, off); };
+  hw.write = [](void *c, unsigned w, uint32_t off, uint32_t val, const char *what) {
+    static_cast<VoteCtx *>(c)->b->write(w, off, val, what);
+  };
+  hw.udelay = [](void *c, unsigned us) {
+    SleepBoard *sb = static_cast<VoteCtx *>(c)->b;
+    sb->us += us;
+    sb->tick();
+  };
+  hw.msleep = [](void *c, unsigned ms) {
+    SleepBoard *sb = static_cast<VoteCtx *>(c)->b;
+    sb->us += uint64_t(ms) * 1000;
+    sb->tick();
+  };
+  hw.nowUs = [](void *c) { return static_cast<VoteCtx *>(c)->b->us; };
+  hw.voteLock = [](void *c, int take) -> int {
+    auto *vc = static_cast<VoteCtx *>(c);
+    if (!take) { ++vc->unlocks; return 0; }
+    return vc->failLock ? -16 : 0;
+  };
+  hw.pmuLock = [](void *, int) { return 0; };
+  hw.railsGet = [](void *c) {
+    SleepBoard *sb = static_cast<VoteCtx *>(c)->b;
+    ++sb->railsGets;
+    sb->railsOn = true;
+    sb->tick();
+    return 0;
+  };
+  hw.railsPut = [](void *c, bool release) {
+    SleepBoard *sb = static_cast<VoteCtx *>(c)->b;
+    ++sb->railsPuts;
+    if (release) sb->railsOn = false;
+    sb->tick();
+    return 0u;
+  };
+
+  // 1. uartUp() refuses to write GCC 0x52010 when voteLock times out.
+  b.gcc[kGccQup2Vote] = 0u;
+  vctx.failLock = true;
+  vctx.unlocks = 0;
+  CHECK(powerOn(gB, hw, o) == kBtOk);
+  CHECK(uartUp(gB, hw, o) == kBtVoteLock);
+  CHECK(b.g(kGccQup2Vote) == 0u && gB.uart.added == 0u && vctx.unlocks == 0);
+
+  // 2. Normal bringup acquires lock and adds votes; uartSuspend/withdrawClockVotes refuses lockless clear.
+  vctx.failLock = false;
+  CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  const uint32_t votesWhenUp = b.g(kGccQup2Vote);
+  const uint32_t addedWhenUp = gB.uart.added;
+  CHECK(votesWhenUp != 0u && addedWhenUp != 0u);
+  vctx.failLock = true;
+  vctx.unlocks = 0;
+  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(b.g(kGccQup2Vote) == votesWhenUp && gB.uart.added == addedWhenUp && vctx.unlocks == 0);
+
+  // 3. uartResume() with votes missing refuses lockless mutation and returns kBtVoteLock.
+  b.gcc[kGccQup2Vote] = 0u;
+  gB.uart.added = 0u;
+  gB.uart.clocked = false;
+  CHECK(uartResume(gB, hw, o) == kBtVoteLock);
+  CHECK(b.g(kGccQup2Vote) == 0u && gB.uart.added == 0u && vctx.unlocks == 0);
+
+  // 4. safeOff() refuses lockless withdrawal when voteLock times out.
+  b.gcc[kGccQup2Vote] = votesWhenUp;
+  gB.uart.added = addedWhenUp;
+  safeOff(gB, hw, o);
+  CHECK(b.g(kGccQup2Vote) == votesWhenUp && gB.uart.added == addedWhenUp && vctx.unlocks == 0);
+
+  // 5. Once voteLock succeeds, safeOff() withdraws cleanly and releases lock.
+  vctx.failLock = false;
+  safeOff(gB, hw, o);
+  CHECK(b.g(kGccQup2Vote) == 0u && gB.uart.added == 0u && vctx.unlocks == 1);
+}
+
 int main()
 {
   testTtyBlockingWriteAndSelect();
   testSleepModeSelection();
   testUartSuspendResumePreservesControllerAndState();
   testSleepOffReleaseAndWakeRetry();
+  testVoteLockTimeoutNoLocklessMutation();
   if (failures) {
     std::printf("sleep_resume_host: %d failure(s)\n", failures);
     return 1;

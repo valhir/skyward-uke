@@ -210,8 +210,8 @@ struct ParkAckPlan {
   uint64_t waitMs = 0;
 };
 
-// Pure wait decision for opt-in event-driven park/stop/radio-off acknowledgement
-// waits (piano-wifi-park-event=1, default 0): avoids IOSleep(10) polling by
+// Pure wait decision for event-driven park/stop/radio-off acknowledgement
+// waits (piano-wifi-park-event=1 default; =0 restores legacy IOSleep(10) polling): avoids IOSleep(10) polling by
 // waiting once on IOLockSleepDeadline for the remaining bounded interval.
 inline ParkAckPlan planParkAckWait(bool conditionMet, uint64_t nowMs, uint64_t deadlineMs)
 {

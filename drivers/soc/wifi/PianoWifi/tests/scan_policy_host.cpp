@@ -109,12 +109,64 @@ static void testLruEvictionOverCapacity()
   CHECK(matches == 1u);
 }
 
+static void testWiringHelpersAndCaptivePortalFlow()
+{
+  // scanLinkStateOf mapping
+  CHECK(scanLinkStateOf(false, false) == ScanLinkState::None);
+  CHECK(scanLinkStateOf(false, false, true) == ScanLinkState::Joining);
+  CHECK(scanLinkStateOf(true, false) == ScanLinkState::Joining);
+  CHECK(scanLinkStateOf(true, true) == ScanLinkState::Up);
+  CHECK(scanLinkStateOf(false, true) == ScanLinkState::None);
+
+  // scanLinkElapsedMs (monotonic / backwards clock guard)
+  CHECK(scanLinkElapsedMs(ScanLinkState::None, 1000, 50000) == 0u);
+  CHECK(scanLinkElapsedMs(ScanLinkState::Joining, 1000, 50000) == 0u);
+  CHECK(scanLinkElapsedMs(ScanLinkState::Up, 0, 50000) == 0u);
+  CHECK(scanLinkElapsedMs(ScanLinkState::Up, 5000, 4999) == 0u);
+  CHECK(scanLinkElapsedMs(ScanLinkState::Up, 5000, 20000) == 15000u);
+
+  // scanHeldFresh (staleness boundary, 49-day uint32_t clamping, empty cache, joined BSS age 0)
+  CHECK(!scanHeldFresh(1000, 1000, 0, false));
+  CHECK(scanHeldFresh(1000, 1000, 0, true));
+  CHECK(!scanHeldFresh(0, 1000, 3, false));
+  CHECK(!scanHeldFresh(2000, 1999, 3, false));
+  CHECK(scanHeldFresh(1000, 1000 + kScanHeldMaxAgeMs, 3, false));
+  CHECK(!scanHeldFresh(1000, 1000 + kScanHeldMaxAgeMs + 1u, 3, false));
+  CHECK(!scanHeldFresh(1000, 1000 + (1ull << 32) + 500u, 3, false));  // >49 days must not wrap to fresh
+  CHECK(scanHeldFresh(1000, 1000 + (1ull << 32) + 500u, 3, true));     // joined BSS stays age 0 while up
+
+  // Simulate campus Wi-Fi join + DHCP/captive-portal probe at t=10000..45000 ms.
+  ScanAirHistory air{};
+  const uint64_t linkUpAt = 10000u;
+  const uint64_t publishedAt = 9000u;
+  // At t=12000 (2 s after link up): 15 s settle suppresses off-channel scan even when air history is empty.
+  ScanLinkState st = scanLinkStateOf(true, true);
+  uint64_t linkMs = scanLinkElapsedMs(st, linkUpAt, 12000u);
+  bool held = scanHeldFresh(publishedAt, 12000u, 5, true);
+  CHECK(!scanShouldGoOnAir(air, st, linkMs, held, nullptr, 0, 12000u));
+
+  // At t=25000 (15 s after link up): settle elapsed, first on-air scan is allowed and marked.
+  linkMs = scanLinkElapsedMs(st, linkUpAt, 25000u);
+  held = scanHeldFresh(publishedAt, 25000u, 5, true);
+  CHECK(scanShouldGoOnAir(air, st, linkMs, held, nullptr, 0, 25000u));
+  scanAirMark(air, nullptr, 0, 25000u);
+
+  // At t=44999 (19.999 s after last on-air scan): 20 s cooldown suppresses repeat scan.
+  linkMs = scanLinkElapsedMs(st, linkUpAt, 44999u);
+  CHECK(!scanShouldGoOnAir(air, st, linkMs, held, nullptr, 0, 44999u));
+
+  // At t=45000 (20 s after last on-air scan): cooldown elapsed, next scan allowed.
+  linkMs = scanLinkElapsedMs(st, linkUpAt, 45000u);
+  CHECK(scanShouldGoOnAir(air, st, linkMs, held, nullptr, 0, 45000u));
+}
+
 int main()
 {
   testHeldStalenessAndResultHelpers();
   testLinkAndSettleGating();
   testCooldownAndPartialChannels();
   testLruEvictionOverCapacity();
+  testWiringHelpersAndCaptivePortalFlow();
   if (gFailures) {
     std::fprintf(stderr, "FAIL: scan_policy_host (%u/%u failed)\n", gFailures, gChecks);
     return 1;
