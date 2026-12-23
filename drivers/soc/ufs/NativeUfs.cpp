@@ -3758,18 +3758,21 @@ static uint32_t gAbortTest = 0;
 static volatile int gPowerJoin = 0;   // 0 root start still running, 1 joined, -1 not taking part
 static NativeUfs *gPowerOwner = nullptr;
 // UEFI's UFS clocks and power domains, read only, for the log: NativeUfs holds none of them and never writes GCC (GccUfs.h).
-static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap, gPowerTcsrMap, gPhyMap;
-static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0, gPowerTcsr = 0, gPhyBase = 0;
-static bool gPowerTcsrBootProbed = false, gPowerTcsrBootOk = false, gPowerGdscAllowed = false;
+static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap, gPowerTcsrMap;
+static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0, gPowerTcsr = 0;
+static bool gPowerTcsrBootProbed = false, gPowerTcsrBootOk = false;
 static uint32_t gPowerTcsrBootRaw = 0;
 static ufs_sleep_clocks::State gPowerClockState;
+
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+static OSSharedPtr<IOMemoryMap> gPhyMap;
+static uintptr_t gPhyBase = 0;
+static bool gPowerGdscAllowed = false;
 static ufs_phy_cold::PhyLayout gPhyColdLayout = ufs_phy_cold::cliffsLayout ();
 static ufs_phy_cold::Snapshot gPhyColdSnapshot;
 static ufs_phy_cold::Diag gPhyColdDiag;
 static ufs_phy_cold::ProbeReport gPhyProbeReport;
 static bool gPhyBootProbed = false, gPhyColdReady = false;
-
-#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
 namespace {
 static void probePowerTcsrBoot (void)
 {
@@ -3811,6 +3814,11 @@ static ufs_phy_cold::Io hostPhyColdIo (void)
 }
 static bool hostPhyColdReinit (const char **why)
 {
+  if (!gPhyColdReady) {
+    if (why) *why = "UFS PHY cold snapshot not ready";
+    IOLog ("NativeUfs: phy-cold: reinit refused: snapshot not ready\n");
+    return false;
+  }
   if (!hostPowerClocksUp ()) {
     if (why) *why = "UFS clocks are not up for PHY cold reinit";
     IOLog ("NativeUfs: phy-cold: reinit refused: UFS clocks not up\n");
@@ -3892,14 +3900,15 @@ static void probeAndCaptureUfsPhyBoot (void)
   if (gPhyColdArg == 1 || gGdscSleepArg == 1) {
     const char *capWhy = "";
     const bool capOk = ufs_phy_cold::capture (io, gPhyColdLayout, gPhyColdSnapshot, &capWhy);
-    if (gPhyColdArg == 1) gPhyReinitFn = hostPhyColdReinit;
     if (capOk && gPhyColdArg == 1) {
       gPhyColdReady = true;
+      gPhyReinitFn = hostPhyColdReinit;
       IOLog ("NativeUfs: phy-cold: snapshot valid (count=%u nonZero=%u skipped=%u lhash=%08x csum=%08x ready=%08x)\n",
              gPhyColdSnapshot.count, gPhyColdSnapshot.nonZeroCount, gPhyColdSnapshot.skippedExcluded,
              gPhyColdSnapshot.layoutHash, gPhyColdSnapshot.checksum, gPhyColdSnapshot.pcsReadyBoot);
     } else {
       gPhyColdReady = false;
+      gPhyReinitFn = nullptr;
       IOLog ("NativeUfs: phy-cold: snapshot refused (fail-closed): %s\n",
              capOk ? "native-ufs-phy-cold=0 (opt-in disabled)" : capWhy);
     }

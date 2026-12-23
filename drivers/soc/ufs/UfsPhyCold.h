@@ -225,8 +225,13 @@ inline uint32_t computeLayoutHash (const PhyLayout &l)
   h = fnv1aU32 (h, l.pcsPowerDownOff);
   h = fnv1aU32 (h, l.pcsStartOff);
   h = fnv1aU32 (h, l.pcsReadyStatusOff);
+  h = fnv1aU32 (h, l.swResetAssertVal);
+  h = fnv1aU32 (h, l.swResetDeassertVal);
+  h = fnv1aU32 (h, l.powerDownUpVal);
+  h = fnv1aU32 (h, l.startVal);
   h = fnv1aU32 (h, l.readyMask);
   h = fnv1aU32 (h, l.readyExpect);
+  h = fnv1aU32 (h, l.minNonZero);
   h = fnv1aU32 (h, l.useHcPhySoftReset ? 1U : 0U);
   h = fnv1aU32 (h, l.hcCfg1Off);
   h = fnv1aU32 (h, l.hcPhySoftResetMask);
@@ -326,8 +331,9 @@ inline bool validateLayout (const PhyLayout &l, const char **why)
   if (l.readyTimeoutUs == 0U || l.readyPollStepUs == 0U) {
     return fail ("invalid PCS_READY_STATUS timeout/step");
   }
-  if (l.useHcPhySoftReset && l.hcPhySoftResetMask == 0U) {
-    return fail ("invalid UFSHC UFS_PHY_SOFT_RESET mask");
+  if (l.useHcPhySoftReset &&
+      (l.hcPhySoftResetMask == 0U || (l.hcCfg1Off & 3U) != 0U || l.hcCfg1Off >= UFS_HC_SIZE)) {
+    return fail ("invalid UFSHC REG_UFS_CFG1 offset or UFS_PHY_SOFT_RESET mask");
   }
   if (l.whitelistCount > 0U && !l.whitelistOffs) {
     return fail ("whitelist count non-zero with null pointer");
@@ -346,6 +352,11 @@ inline bool validateLayout (const PhyLayout &l, const char **why)
     for (unsigned i = 0; i < l.whitelistCount; ++i) {
       if ((l.whitelistOffs[i] & 3U) != 0U || l.whitelistOffs[i] >= l.windowSize) {
         return fail ("whitelist offset misaligned or out of bounds");
+      }
+      for (unsigned j = i + 1U; j < l.whitelistCount; ++j) {
+        if (l.whitelistOffs[i] == l.whitelistOffs[j]) {
+          return fail ("duplicate offset in whitelist");
+        }
       }
     }
   }
@@ -443,7 +454,7 @@ inline bool probeReadOnly (const Io &io, const PhyLayout &l, ProbeReport &out)
       ++out.nonZeroWords;
     }
   }
-  if (io.hasHc && io.hcRead) {
+  if (io.hasHc && io.hcRead && (l.hcCfg1Off & 3U) == 0U && l.hcCfg1Off < UFS_HC_SIZE) {
     out.hasHcCfg1 = true;
     out.hcCfg1 = io.hcRead (io.ctx, l.hcCfg1Off);
   }
@@ -474,7 +485,9 @@ inline bool capture (const Io &io, const PhyLayout &l, Snapshot &out, const char
   out.swResetBoot = io.phyRead (io.ctx, l.pcsSwResetOff);
   out.powerDownBoot = io.phyRead (io.ctx, l.pcsPowerDownOff);
   out.startBoot = io.phyRead (io.ctx, l.pcsStartOff);
-  if (io.hasHc && io.hcRead) out.hcCfg1Boot = io.hcRead (io.ctx, l.hcCfg1Off);
+  if (io.hasHc && io.hcRead && (l.hcCfg1Off & 3U) == 0U && l.hcCfg1Off < UFS_HC_SIZE) {
+    out.hcCfg1Boot = io.hcRead (io.ctx, l.hcCfg1Off);
+  }
   out.layoutHash = computeLayoutHash (l);
 
   for (unsigned bi = 0; bi < kBlockCount; ++bi) {

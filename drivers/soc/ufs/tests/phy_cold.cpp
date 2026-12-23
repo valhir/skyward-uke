@@ -343,6 +343,39 @@ void testInvalidAndCorruptedSnapshotsFailClosed ()
   PhyLayout noPcs = l;
   noPcs.blocks[5].size = 0U;
   assert (!validateLayout (noPcs, &why));
+
+  // Handshake values and minNonZero participate in layout hash (mismatch fails closed).
+  PhyLayout diffStart = l;
+  diffStart.startVal = l.startVal ^ 1U;
+  assert (!reinit (io, diffStart, snap, true, diag, &why));
+  assert (!diag.ok && std::string (diag.step) == "snapshot" && hw.writes.empty ());
+
+  PhyLayout diffMin = l;
+  diffMin.minNonZero = l.minNonZero + 1U;
+  assert (!reinit (io, diffMin, snap, true, diag, &why));
+  assert (!diag.ok && std::string (diag.step) == "snapshot" && hw.writes.empty ());
+
+  // Duplicate whitelist entries are rejected by validateLayout.
+  static constexpr uint32_t kDupWhitelist[] = { 0x0000U, 0x0004U, 0x0000U };
+  PhyLayout dupWl = l;
+  dupWl.whitelistOffs = kDupWhitelist;
+  dupWl.whitelistCount = 3U;
+  assert (!validateLayout (dupWl, &why));
+
+  // Out-of-bounds / misaligned hcCfg1Off rejected in validateLayout and skipped in probeReadOnly.
+  PhyLayout badHcAlign = l;
+  badHcAlign.useHcPhySoftReset = true;
+  badHcAlign.hcCfg1Off = 0xdeU;
+  assert (!validateLayout (badHcAlign, &why));
+
+  PhyLayout badHcOob = l;
+  badHcOob.useHcPhySoftReset = true;
+  badHcOob.hcCfg1Off = static_cast<uint32_t> (UFS_HC_SIZE);
+  assert (!validateLayout (badHcOob, &why));
+
+  ProbeReport hcSkipRep;
+  assert (probeReadOnly (io, badHcOob, hcSkipRep));
+  assert (!hcSkipRep.hasHcCfg1);
 }
 
 void testExactColdWakeOrdering ()
