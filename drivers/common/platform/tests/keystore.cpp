@@ -740,5 +740,23 @@ int main()
     secd501r->release();
     aksd2->release();
     destroyService(rebooted);
+
+    // 7. stop() while a UserClient is active must not tear down fStore underneath it,
+    //    must reject newUserClient() calls, and must tear down once the client closes.
+    auto *guarded = new AppleKeyStore;
+    assert(guarded->start(nullptr));
+    IOUserClient *active = openAs(guarded, systemSecd, 0);
+    guarded->stop(nullptr);
+    IOUserClient *rejected = reinterpret_cast<IOUserClient *>(1);
+    assert(guarded->newUserClient(&systemSecd, &systemSecd, 0, nullptr, &rejected) == kIOReturnNotReady && !rejected);
+    {
+        uint64_t bag = 0, outScalar = 0;
+        IOExternalMethodArguments lockArgs{&bag, 1, &outScalar, 1};
+        assert(active->externalMethod(7, &lockArgs) == kIOReturnSuccess && outScalar == 4);
+    }
+    assert(active->clientClose() == kIOReturnSuccess && active->terminated);
+    active->release();
+    guarded->free();
+    guarded->release();
     return 0;
 }

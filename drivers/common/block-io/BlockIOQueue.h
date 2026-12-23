@@ -84,35 +84,89 @@ class BlockIOQueue {
 
   static void deliver(thread_call_param_t arg, thread_call_param_t) {
     auto *q = static_cast<BlockIOQueue *>(arg);
+    struct ReleaseSlot {
+      Device *device;
+      unsigned count;
+    };
+    ReleaseSlot releases[16] = {};
+    unsigned releaseSlots = 0;
+
     IOLockLock(q->lock);
-    for (;;) {
-      Request *r = q->doneHead;
-      if (!r) {
-        q->doneTail = nullptr;
-        IOLockUnlock(q->lock);
-        return;
-      }
-      q->doneHead = r->next;
-      if (!q->doneHead) q->doneTail = nullptr;
-      Device *device = r->device;
-      IOMemoryDescriptor *buffer = r->buffer;
-      IOStorageCompletion completion = r->completion;
-      BlockIOResult result = r->result;
-      bool reserved = r->reserved;
-      if (reserved) {
-        r->next = q->unused;
-        q->unused = r;
-      }
+    Request *batch = q->doneHead;
+    q->doneHead = nullptr;
+    q->doneTail = nullptr;
+    if (!batch) {
       IOLockUnlock(q->lock);
-      if (!reserved) IOFree(r, sizeof(Request));
+      return;
+    }
+
+    Request *requeue = nullptr;
+    Request *prev = nullptr;
+    for (Request *cur = batch; cur; cur = cur->next) {
+      unsigned slot = 0;
+      while (slot < releaseSlots && releases[slot].device != cur->device) ++slot;
+      if (slot == releaseSlots) {
+        if (releaseSlots == 16) {
+          requeue = cur;
+          if (prev) prev->next = nullptr;
+          else batch = nullptr;
+          break;
+        }
+        releases[releaseSlots++] = {cur->device, 1};
+      } else {
+        ++releases[slot].count;
+      }
+      prev = cur;
+    }
+    if (requeue) {
+      Request *rTail = requeue;
+      while (rTail->next) rTail = rTail->next;
+      rTail->next = q->doneHead;
+      q->doneHead = requeue;
+      if (!q->doneTail) q->doneTail = rTail;
+      thread_call_enter(q->delivery);
+    }
+    IOLockUnlock(q->lock);
+
+    // Invoke completions and release buffers outside q->lock while keeping
+    // every request's device retain alive so q cannot be destroyed mid-batch.
+    for (Request *r = batch; r; r = r->next) {
       // A quarantined direct DMA retains the buffer and withholds completion:
       // the controller may still own the wired pages.
-      if (!result.dmaHeld) {
-        completion.action(completion.target, completion.parameter, result.status, result.bytes);
-        buffer->release();
+      if (!r->result.dmaHeld) {
+        r->completion.action(r->completion.target, r->completion.parameter,
+                             r->result.status, r->result.bytes);
+        r->buffer->release();
       }
-      device->release();
-      IOLockLock(q->lock);
+    }
+
+    // Recycle reserved nodes under q->lock while all device retains are still
+    // held, unlink non-reserved nodes to free after unlocking, then release
+    // devices without ever touching q again (final release may destroy q).
+    Request *toFree = nullptr;
+    IOLockLock(q->lock);
+    for (Request *r = batch; r; ) {
+      Request *next = r->next;
+      if (r->reserved) {
+        r->next = q->unused;
+        q->unused = r;
+      } else {
+        r->next = toFree;
+        toFree = r;
+      }
+      r = next;
+    }
+    IOLockUnlock(q->lock);
+
+    while (toFree) {
+      Request *next = toFree->next;
+      IOFree(toFree, sizeof(Request));
+      toFree = next;
+    }
+    for (unsigned i = 0; i < releaseSlots; ++i) {
+      for (unsigned c = 0; c < releases[i].count; ++c) {
+        releases[i].device->release();
+      }
     }
   }
 
@@ -205,6 +259,14 @@ public:
     if (closed || !running) { IOLockUnlock(lock); return false; }
     const uint64_t ticket = barrier.takeTicket();
     while (!barrier.tryEnter(ticket, head != nullptr, head ? head->ticket : 0)) {
+      if (closed) {
+        if (!barrier.active) {
+          barrier.waiting = false;
+          IOLockWakeup(lock, &head, false);
+        }
+        IOLockUnlock(lock);
+        return false;
+      }
       IOLockSleep(lock, &barrier, THREAD_UNINT);
     }
     IOLockUnlock(lock);
@@ -231,7 +293,13 @@ public:
     IOLockLock(lock);
     if (closed || !running) { IOLockUnlock(lock); return false; }
     UInt64 ticket = ++accepted;
-    while (ticket != finished + 1) IOLockSleep(lock, &head, THREAD_UNINT);
+    while (ticket != finished + 1) {
+      if (closed) {
+        IOLockUnlock(lock);
+        return false;
+      }
+      IOLockSleep(lock, &head, THREAD_UNINT);
+    }
     IOLockUnlock(lock);
     return true;
   }
@@ -248,7 +316,11 @@ public:
     if (!lock) return;
     IOLockLock(lock);
     closed = true;
+    if (!Ordered && !barrier.active) {
+      barrier.waiting = false;
+    }
     IOLockWakeup(lock, &head, false);
+    IOLockWakeup(lock, &barrier, false);
     while (running) IOLockSleep(lock, &running, THREAD_UNINT);
     IOLockUnlock(lock);
   }

@@ -248,6 +248,8 @@ class UserBagStore {
     IOLock *fLock = nullptr;
     Node *fHead = nullptr;
     Staging fStaging{false, false, 0};
+    uint32_t fActiveClients = 0;
+    bool fStopping = false;
 
     Node *findLocked(uint32_t uid) const
     {
@@ -276,29 +278,85 @@ class UserBagStore {
 public:
     bool init()
     {
+        __atomic_store_n(&fStopping, false, __ATOMIC_RELAXED);
+        fActiveClients = 0;
         fLock = IOLockAlloc();
         return fLock != nullptr;
     }
 
     void destroy()
     {
-        if (!fLock)
+        IOLock *lk = __atomic_load_n(&fLock, __ATOMIC_ACQUIRE);
+        if (!lk)
             return;
-        IOLockLock(fLock);
+        IOLockLock(lk);
+        __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+        if (fActiveClients != 0 || __atomic_load_n(&fLock, __ATOMIC_RELAXED) != lk) {
+            IOLockUnlock(lk);
+            return;
+        }
         Node *n = fHead;
         fHead = nullptr;
         fStaging = Staging{false, false, 0};
-        IOLockUnlock(fLock);
+        __atomic_store_n(&fLock, nullptr, __ATOMIC_RELEASE);
+        IOLockUnlock(lk);
         while (n) {
             Node *next = n->next;
             IOFree(n, sizeof(Node));
             n = next;
         }
-        IOLockFree(fLock);
-        fLock = nullptr;
+        IOLockFree(lk);
     }
 
-    bool ready() const { return fLock != nullptr; }
+    bool acquireClient()
+    {
+        IOLock *lk = __atomic_load_n(&fLock, __ATOMIC_ACQUIRE);
+        if (!lk)
+            return false;
+        IOLockLock(lk);
+        if (__atomic_load_n(&fStopping, __ATOMIC_RELAXED) ||
+            __atomic_load_n(&fLock, __ATOMIC_RELAXED) != lk) {
+            IOLockUnlock(lk);
+            return false;
+        }
+        ++fActiveClients;
+        IOLockUnlock(lk);
+        return true;
+    }
+
+    void releaseClient()
+    {
+        IOLock *lk = __atomic_load_n(&fLock, __ATOMIC_ACQUIRE);
+        if (!lk)
+            return;
+        Node *toFree = nullptr;
+        IOLock *lockToFree = nullptr;
+        IOLockLock(lk);
+        if (fActiveClients > 0)
+            --fActiveClients;
+        if (__atomic_load_n(&fStopping, __ATOMIC_RELAXED) && fActiveClients == 0 &&
+            __atomic_load_n(&fLock, __ATOMIC_RELAXED) == lk) {
+            toFree = fHead;
+            fHead = nullptr;
+            fStaging = Staging{false, false, 0};
+            lockToFree = lk;
+            __atomic_store_n(&fLock, nullptr, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(lk);
+        while (toFree) {
+            Node *next = toFree->next;
+            IOFree(toFree, sizeof(Node));
+            toFree = next;
+        }
+        if (lockToFree)
+            IOLockFree(lockToFree);
+    }
+
+    bool ready() const
+    {
+        return __atomic_load_n(&fLock, __ATOMIC_ACQUIRE) != nullptr &&
+               !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE);
+    }
 
     IOReturn createBag(int32_t &handleOut)
     {
@@ -782,6 +840,16 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     UserBagStore *fStore = nullptr;
     uint32_t fCaps = 0;
     uint32_t fUid = 0;
+    bool fStoreHeld = false;
+
+    void releaseStoreClient()
+    {
+        if (__atomic_exchange_n(&fStoreHeld, false, __ATOMIC_ACQ_REL)) {
+            UserBagStore *store = __atomic_exchange_n(&fStore, nullptr, __ATOMIC_ACQ_REL);
+            if (store)
+                store->releaseClient();
+        }
+    }
 
     bool hasCap(uint32_t cap) const { return (fCaps & cap) != 0; }
 
@@ -943,14 +1011,22 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     }
 
 public:
+    ~AppleKeyStoreUserClient() override { releaseStoreClient(); }
+
     void configure(UserBagStore *store, uint32_t caps, uint32_t uid)
     {
         fStore = store;
         fCaps = caps;
         fUid = uid;
+        fStoreHeld = (store != nullptr);
     }
 
-    IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
+    IOReturn clientClose() override
+    {
+        releaseStoreClient();
+        terminate();
+        return kIOReturnSuccess;
+    }
 
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                             OSObject *, void *) override
@@ -1203,9 +1279,13 @@ class AppleKeyStore final : public IOService {
         }
         if (!caps)
             return kIOReturnNotReady;
+        if (!fStore.acquireClient())
+            return kIOReturnNotReady;
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
-        if (!client)
+        if (!client) {
+            fStore.releaseClient();
             return kIOReturnNoMemory;
+        }
         client->configure(&fStore, caps, static_cast<uint32_t>(kauth_getuid()));
         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
             client->release();

@@ -96,12 +96,127 @@ static int lfdt_copy_subtree(const void *src, lfdt_i32 src_off, void *dst, lfdt_
     return 0;
 }
 
+static inline int lfdt_is_memory_node(const char *name, lfdt_i32 nlen)
+{
+    return name && nlen >= 6 &&
+           name[0] == 'm' && name[1] == 'e' && name[2] == 'm' &&
+           name[3] == 'o' && name[4] == 'r' && name[5] == 'y' &&
+           (nlen == 6 || name[6] == '@');
+}
+
+static inline int lfdt_add_u32(lfdt_u32 *acc, lfdt_u32 add)
+{
+    if (*acc > 0xFFFFFFFFU - add) return -1;
+    *acc += add;
+    return 0;
+}
+
+static inline lfdt_u32 lfdt_align4(lfdt_u32 n)
+{
+    return (n > 0xFFFFFFFCU) ? 0xFFFFFFFFU : ((n + 3U) & ~3U);
+}
+
+static int lfdt_measure_subtree(const void *src, lfdt_i32 src_off, const char *name,
+                                unsigned depth, lfdt_u32 *struct_bytes, lfdt_u32 *strings_bytes)
+{
+    if (depth > 8u || !name) return -1;
+    lfdt_u32 name_len = 0;
+    while (name[name_len] != '\0') {
+        if (name_len > 255u) return -1;
+        ++name_len;
+    }
+    lfdt_u32 aligned_name = lfdt_align4(name_len + 1u);
+    if (aligned_name == 0xFFFFFFFFU ||
+        lfdt_add_u32(struct_bytes, 4u + aligned_name + 4u) != 0) {
+        return -1;
+    }
+
+    for (lfdt_i32 poff = lfdt_first_prop_off(src, src_off); poff >= 0; poff = lfdt_next_prop_off(src, poff)) {
+        lfdt_i32 plen = 0;
+        const struct lfdt_prop *prop = lfdt_get_prop_by_off(src, poff, &plen);
+        if (!prop || plen < 0) return -1;
+        const char *pname = lfdt_get_string(src, (lfdt_i32)lfdt_32_to_cpu(prop->nameoff));
+        if (!pname) return -1;
+        if (lfdt_streq(pname, "phandle") || lfdt_streq(pname, "linux,phandle")) continue;
+        lfdt_u32 pname_len = 0;
+        while (pname[pname_len] != '\0') {
+            if (pname_len > 255u) return -1;
+            ++pname_len;
+        }
+        lfdt_u32 aligned_val = lfdt_align4((lfdt_u32)plen);
+        if (aligned_val == 0xFFFFFFFFU ||
+            lfdt_add_u32(struct_bytes, 12u + aligned_val) != 0 ||
+            lfdt_add_u32(strings_bytes, pname_len + 1u) != 0) {
+            return -1;
+        }
+    }
+    for (lfdt_i32 child = lfdt_first_subnode(src, src_off); child >= 0; child = lfdt_next_subnode(src, child)) {
+        lfdt_i32 nlen = 0;
+        const char *cname = lfdt_get_name(src, child, &nlen);
+        if (!cname || nlen <= 0) return -1;
+        int rc = lfdt_measure_subtree(src, child, cname, depth + 1u, struct_bytes, strings_bytes);
+        if (rc < 0) return rc;
+    }
+    return 0;
+}
+
+static inline int lfdt_free_bytes(const void *fdt, lfdt_u32 *out_free)
+{
+    const lfdt_u32 *hdr = (const lfdt_u32 *)fdt;
+    lfdt_u32 totalsize = lfdt_32_to_cpu(hdr[1]);
+    lfdt_u32 off_struct = lfdt_32_to_cpu(hdr[2]);
+    lfdt_u32 off_strings = lfdt_32_to_cpu(hdr[3]);
+    lfdt_u32 size_strings = lfdt_32_to_cpu(hdr[8]);
+    lfdt_u32 size_struct = lfdt_32_to_cpu(hdr[9]);
+    if (off_struct > totalsize || size_struct > totalsize - off_struct ||
+        off_strings > totalsize || size_strings > totalsize - off_strings) {
+        return -1;
+    }
+    lfdt_u32 end_struct = off_struct + size_struct;
+    lfdt_u32 end_strings = off_strings + size_strings;
+    lfdt_u32 used_end = (end_strings > end_struct) ? end_strings : end_struct;
+    *out_free = totalsize - used_end;
+    return 0;
+}
+
 static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
 {
-    static const char *const root_nodes[] = { "hypervisor", "ddr-regions", "memory" };
+    static const char *const root_nodes[] = { "hypervisor", "ddr-regions" };
     if (!abl_fdt || !linux_fdt || lfdt_check_header(abl_fdt) != 0 || lfdt_check_header(linux_fdt) != 0) {
         return -1;
     }
+
+    /* Pre-flight: verify matching source nodes and sufficient free space before deleting anything. */
+    lfdt_u32 need_struct = 0;
+    lfdt_u32 need_strings = 0;
+    int has_src_memory = 0;
+    for (unsigned i = 0; i < 2u; ++i) {
+        lfdt_i32 src = lfdt_subnode_offset(abl_fdt, 0, root_nodes[i]);
+        if (src < 0) continue;
+        lfdt_i32 nlen = 0;
+        const char *actual = lfdt_get_name(abl_fdt, src, &nlen);
+        if (!actual || nlen <= 0) return -1;
+        if (lfdt_measure_subtree(abl_fdt, src, actual, 0u, &need_struct, &need_strings) < 0) {
+            return -1;
+        }
+    }
+    for (lfdt_i32 src = lfdt_first_subnode(abl_fdt, 0); src >= 0; src = lfdt_next_subnode(abl_fdt, src)) {
+        lfdt_i32 nlen = 0;
+        const char *name = lfdt_get_name(abl_fdt, src, &nlen);
+        if (!lfdt_is_memory_node(name, nlen)) continue;
+        has_src_memory = 1;
+        if (lfdt_measure_subtree(abl_fdt, src, name, 0u, &need_struct, &need_strings) < 0) {
+            return -1;
+        }
+    }
+    lfdt_u32 free_bytes = 0;
+    lfdt_u32 need_total = need_struct;
+    if (lfdt_add_u32(&need_total, need_strings) != 0 ||
+        lfdt_free_bytes(linux_fdt, &free_bytes) < 0 ||
+        need_total > free_bytes) {
+        return -1;
+    }
+
     for (unsigned i = 0; i < 2u; ++i) {
         lfdt_i32 src = lfdt_subnode_offset(abl_fdt, 0, root_nodes[i]);
         if (src < 0) continue;
@@ -116,16 +231,17 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
         int rc = lfdt_copy_subtree(abl_fdt, src, linux_fdt, 0, actual, 0u);
         if (rc < 0) return rc;
     }
-    /* Replace every memory bank, including memory@<address> nodes. */
+    /* Replace every memory bank only when abl_fdt provides at least one matching /memory* node. */
+    if (!has_src_memory) {
+        return 0;
+    }
     for (;;) {
         lfdt_i32 old = lfdt_first_subnode(linux_fdt, 0);
         int removed = 0;
         while (old >= 0) {
             lfdt_i32 nlen = 0;
             const char *name = lfdt_get_name(linux_fdt, old, &nlen);
-            const int memory = name && nlen >= 6 && name[0] == 'm' && name[1] == 'e' && name[2] == 'm' && name[3] == 'o' && name[4] == 'r' && name[5] == 'y' &&
-                                (nlen == 6 || name[6] == '@');
-            if (memory) {
+            if (lfdt_is_memory_node(name, nlen)) {
                 int rc = lfdt_del_node(linux_fdt, old);
                 if (rc < 0) return rc;
                 removed = 1;
@@ -138,9 +254,7 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
     for (lfdt_i32 src = lfdt_first_subnode(abl_fdt, 0); src >= 0; src = lfdt_next_subnode(abl_fdt, src)) {
         lfdt_i32 nlen = 0;
         const char *name = lfdt_get_name(abl_fdt, src, &nlen);
-        if (!name || nlen < 6 ||
-            name[0] != 'm' || name[1] != 'e' || name[2] != 'm' || name[3] != 'o' || name[4] != 'r' || name[5] != 'y' ||
-            (nlen != 6 && name[6] != '@')) continue;
+        if (!lfdt_is_memory_node(name, nlen)) continue;
         int rc = lfdt_copy_subtree(abl_fdt, src, linux_fdt, 0, name, 0u);
         if (rc < 0) return rc;
     }

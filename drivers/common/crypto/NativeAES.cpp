@@ -8,6 +8,7 @@
 #include <libkern/crypto/crypto_internal.h>
 #pragma clang diagnostic pop
 #include <corecrypto/cc.h>
+#include <corecrypto/ccmode.h>
 #include <kern/task.h>
 #include <libkern/crypto/sha2.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -53,8 +54,14 @@ static bool readUniqueChipId(uint64_t *chipOut)
 {
   uint64_t chip = 0;
   if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-    OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
-    if (id && id->getLength() >= sizeof(chip)) memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
+    OSObject *prop = chosen->copyProperty("unique-chip-id");
+    if (OSData *id = OSDynamicCast(OSData, prop)) {
+      const void *bytes = id->getBytesNoCopy();
+      if (bytes && id->getLength() >= sizeof(chip)) {
+        memcpy(&chip, bytes, sizeof(chip));
+      }
+    }
+    OSSafeReleaseNULL(prop);
     chosen->release();
   }
   if (!chip) return false;
@@ -104,25 +111,93 @@ public:
 };
 OSDefineMetaClassAndStructors(NativeAES, IOAESAccelerator)
 
+// Corecrypto CBC session using g_crypto_funcs->ccaes_cbc_encrypt / ccaes_cbc_decrypt
+// (ARMv8 AES-CE when provided by corecrypto.kext). Expands the key schedule once
+// per request instead of per 4 KiB chunk.
+class CbcSession {
+  const struct ccmode_cbc *mode_ = nullptr;
+  alignas(16) unsigned char stackBuf_[512] = {};
+  unsigned char *heapBuf_ = nullptr;
+  size_t size_ = 0;
+  bool decrypt_ = false;
+  bool ready_ = false;
+
+public:
+  CbcSession() = default;
+  ~CbcSession() { reset(); }
+  CbcSession(const CbcSession &) = delete;
+  CbcSession &operator=(const CbcSession &) = delete;
+
+  void reset() {
+    if (heapBuf_) {
+      cc_clear(size_, heapBuf_);
+      IOFree(heapBuf_, size_);
+      heapBuf_ = nullptr;
+    }
+    cc_clear(sizeof(stackBuf_), stackBuf_);
+    mode_ = nullptr;
+    size_ = 0;
+    decrypt_ = false;
+    ready_ = false;
+  }
+
+  int init(const IOAESKeyData &key, IOAESOperation operation) {
+    reset();
+    if (!g_crypto_funcs) return -1;
+    mode_ = (operation == IOAESDecrypt)
+                ? g_crypto_funcs->ccaes_cbc_decrypt
+                : g_crypto_funcs->ccaes_cbc_encrypt;
+    if (!mode_ || !mode_->size || mode_->block_size != 16 || !mode_->init || !mode_->cbc) {
+      mode_ = nullptr;
+      return -1;
+    }
+    size_ = mode_->size;
+    unsigned char *storage = stackBuf_;
+    if (size_ > sizeof(stackBuf_)) {
+      heapBuf_ = static_cast<unsigned char *>(IOMalloc(size_));
+      if (!heapBuf_) {
+        mode_ = nullptr;
+        size_ = 0;
+        return -1;
+      }
+      storage = heapBuf_;
+    }
+    cccbc_ctx *ctx = reinterpret_cast<cccbc_ctx *>(storage);
+    int result = cccbc_init(mode_, ctx, key.bits / 8, key.bytes);
+    if (result) {
+      reset();
+      return result;
+    }
+    decrypt_ = (operation == IOAESDecrypt);
+    ready_ = true;
+    return 0;
+  }
+
+  int update(const unsigned char *input, unsigned char *output, size_t bytes,
+             unsigned char iv[16]) const {
+    if (!ready_ || !bytes || (bytes & 15)) return -1;
+    unsigned char nextIV[16];
+    if (decrypt_) memcpy(nextIV, input + bytes - 16, 16);
+    cccbc_ctx *ctx = reinterpret_cast<cccbc_ctx *>(
+        const_cast<unsigned char *>(heapBuf_ ? heapBuf_ : stackBuf_));
+    int result = cccbc_update(mode_, ctx, reinterpret_cast<cccbc_iv *>(iv),
+                              bytes / 16, input, output);
+    if (!result) {
+      if (!decrypt_) memcpy(nextIV, output + bytes - 16, 16);
+      memcpy(iv, nextIV, 16);
+    }
+    cc_clear(sizeof(nextIV), nextIV);
+    return result;
+  }
+};
+
 // No padding, hidden device keys, or change to the registered corecrypto modes.
 static int cbc(const unsigned char *input, unsigned char *output, size_t bytes,
                unsigned char iv[16], const IOAESKeyData &key, IOAESOperation operation)
 {
-  union { aes_encrypt_ctx encrypt; aes_decrypt_ctx decrypt; } context;
-  unsigned char nextIV[16];
-  int result;
-  if (operation == IOAESDecrypt) {
-    memcpy(nextIV, input + bytes - 16, 16);
-    result = aes_decrypt_key(key.bytes, key.bits / 8, &context.decrypt);
-    if (!result) result = aes_decrypt_cbc(input, iv, static_cast<unsigned>(bytes / 16), output, &context.decrypt);
-  } else {
-    result = aes_encrypt_key(key.bytes, key.bits / 8, &context.encrypt);
-    if (!result) result = aes_encrypt_cbc(input, iv, static_cast<unsigned>(bytes / 16), output, &context.encrypt);
-    if (!result) memcpy(nextIV, output + bytes - 16, 16);
-  }
-  if (!result) memcpy(iv, nextIV, 16);
-  cc_clear(sizeof(context), &context);
-  cc_clear(sizeof(nextIV), nextIV);
+  CbcSession session;
+  int result = session.init(key, operation);
+  if (!result) result = session.update(input, output, bytes, iv);
   return result;
 }
 
@@ -240,6 +315,9 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
   }
   if (inputOffset > input->getLength() || bytes > input->getLength() - inputOffset ||
       outputOffset > output->getLength() || bytes > output->getLength() - outputOffset) return kIOReturnBadArgument;
+  if (input == output && outputOffset > inputOffset && outputOffset - inputOffset < bytes) {
+    return kIOReturnBadArgument;
+  }
   const uint64_t entered = mach_absolute_time();
   unsigned char *buffer = static_cast<unsigned char *>(IOMalloc(4096));
   if (!buffer) return kIOReturnNoMemory;
@@ -256,15 +334,20 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
   }
   unsigned char chaining[16];
   memcpy(chaining, iv->bytes, 16);
-  for (unsigned long long done = 0; done < bytes; ) {
-    size_t count = static_cast<size_t>(bytes - done > 4096 ? 4096 : bytes - done);
-    if (input->readBytes(inputOffset + done, buffer, count) != count ||
-        cbc(buffer, buffer, count, chaining, *key, operation) ||
-        output->writeBytes(outputOffset + done, buffer, count) != count) {
-      result = kIOReturnIOError;
-      break;
+  CbcSession session;
+  if (session.init(*key, operation)) {
+    result = kIOReturnIOError;
+  } else {
+    for (unsigned long long done = 0; done < bytes; ) {
+      size_t count = static_cast<size_t>(bytes - done > 4096 ? 4096 : bytes - done);
+      if (input->readBytes(inputOffset + done, buffer, count) != count ||
+          session.update(buffer, buffer, count, chaining) ||
+          output->writeBytes(outputOffset + done, buffer, count) != count) {
+        result = kIOReturnIOError;
+        break;
+      }
+      done += count;
     }
-    done += count;
   }
   if (!result) {
     memcpy(iv->bytes, chaining, 16);
@@ -289,6 +372,11 @@ IOReturn NativeAES::performAES(void *input, void *output, task_t task, unsigned 
                               IOAESCompletion callback, void *refcon)
 {
   if (!task || !input || !output || !bytes) return kIOReturnBadArgument;
+  const uintptr_t inAddr = reinterpret_cast<uintptr_t>(input);
+  const uintptr_t outAddr = reinterpret_cast<uintptr_t>(output);
+  if (outAddr > inAddr && static_cast<unsigned long long>(outAddr - inAddr) < bytes) {
+    return kIOReturnBadArgument;
+  }
   IOMemoryDescriptor *source = IOMemoryDescriptor::withAddressRange(
       reinterpret_cast<mach_vm_address_t>(input), bytes, kIODirectionOut, task);
   IOMemoryDescriptor *destination = IOMemoryDescriptor::withAddressRange(

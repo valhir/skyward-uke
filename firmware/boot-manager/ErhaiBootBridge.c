@@ -29,6 +29,8 @@
 
 #define DARWIN_BUNDLE_PATH      L"\\EFI\\DARWIN\\BOOT.BIN"
 #define DARWIN_PREV_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
+#define DARWIN_RAM_BUNDLE_PATH  L"\\ram:bundle"
+#define ERHAI_MAX_ARGS_BYTES    (16U * 1024U)
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 
@@ -131,11 +133,21 @@ EFI_STATUS ErhaiTransplantLinuxFdt(VOID *Tree)
 EFI_STATUS ErhaiLoadEntryArgs(
     EFI_HANDLE Volume, CONST CHAR16 *ArgsFile, CONST CHAR16 *ExtraArgs, CHAR16 **OutOptions)
 {
+    if (OutOptions == NULL || ArgsFile == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
     VOID *Raw = NULL;
     UINTN Size = 0;
     EFI_STATUS Status = UniXNUReadFile(Volume, ArgsFile, &Raw, &Size);
     if (EFI_ERROR(Status)) {
         return Status;
+    }
+    if (Size > ERHAI_MAX_ARGS_BYTES) {
+        if (Raw != NULL) FreePool(Raw);
+        return EFI_BAD_BUFFER_SIZE;
+    }
+    if (Size > 0 && Raw == NULL) {
+        return EFI_DEVICE_ERROR;
     }
     CHAR8 *Text = Raw;
     UINTN Start = 0;
@@ -148,9 +160,14 @@ EFI_STATUS ErhaiLoadEntryArgs(
     }
     UINTN BaseLen = Size - Start;
     UINTN ExtraLen = (ExtraArgs != NULL) ? StrLen(ExtraArgs) : 0;
-    CHAR16 *Combined = AllocateZeroPool((BaseLen + (BaseLen && ExtraLen ? 1 : 0) + ExtraLen + 1) * sizeof(CHAR16));
+    UINTN Sep = (BaseLen > 0 && ExtraLen > 0) ? 1U : 0U;
+    if (ExtraLen > ERHAI_MAX_ARGS_BYTES || BaseLen + Sep + ExtraLen + 1U > (MAX_UINTN / sizeof(CHAR16))) {
+        if (Raw != NULL) FreePool(Raw);
+        return EFI_BAD_BUFFER_SIZE;
+    }
+    CHAR16 *Combined = AllocateZeroPool((BaseLen + Sep + ExtraLen + 1U) * sizeof(CHAR16));
     if (Combined == NULL) {
-        FreePool(Raw);
+        if (Raw != NULL) FreePool(Raw);
         return EFI_OUT_OF_RESOURCES;
     }
     UINTN Out = 0;
@@ -158,7 +175,7 @@ EFI_STATUS ErhaiLoadEntryArgs(
         UINT8 ch = (UINT8)Text[Start + i];
         Combined[Out++] = (ch >= 0x20U && ch < 0x7FU) ? (CHAR16)ch : L' ';
     }
-    FreePool(Raw);
+    if (Raw != NULL) FreePool(Raw);
     if (ExtraLen > 0) {
         if (Out > 0) Combined[Out++] = L' ';
         CopyMem(Combined + Out, ExtraArgs, ExtraLen * sizeof(CHAR16));
@@ -222,14 +239,20 @@ VOID ErhaiHandleEntryFailed(
     if (FailedIndex < 64) {
         mFailedMask |= (1ULL << FailedIndex);
     }
-    CONST CHAR8 *EntryId   = (Entry != NULL) ? Entry->Id : NULL;
-    BOOLEAN      IsAction  = (Entry != NULL && Entry->Type == UniXNUEntryAction);
-    BOOLEAN      WasPaused = mHaveGuard &&
-                             boot_entry_should_pause(EntryId, &mGuard, mHasMacosPrev ? 1 : 0) != 0;
+    CONST CHAR8 *EntryId     = (Entry != NULL) ? Entry->Id : NULL;
+    BOOLEAN      IsAction    = (Entry != NULL && Entry->Type == UniXNUEntryAction);
+    BOOLEAN      IsRamBundle = (Entry != NULL && Entry->Path != NULL &&
+                                StrCmp(Entry->Path, DARWIN_RAM_BUNDLE_PATH) == 0);
+    BOOLEAN      WasPaused   = mHaveGuard &&
+                               boot_entry_should_pause(EntryId, &mGuard, mHasMacosPrev ? 1 : 0) != 0;
 
-    ErhaiAfterEntryReturned(EntryId);
+    if (!IsRamBundle) {
+        ErhaiAfterEntryReturned(EntryId);
+    } else {
+        mCountedCurrentEntry = FALSE;
+    }
 
-    if (Config != NULL && mHaveGuard &&
+    if (!IsRamBundle && Config != NULL && mHaveGuard &&
         boot_decide_after_failure(EntryId, (unsigned)FailedIndex, (unsigned)Config->DefaultIndex,
                                   IsAction ? 1 : 0, WasPaused ? 1 : 0) == BOOT_FAIL_COLD_RESET) {
         MenuCheckpoint("Menu default entry failed; cold reset\n");

@@ -34,9 +34,13 @@ ErhaiWriteFastbootRebootReason(struct mailbox *Box, CONST CHAR8 *Tag)
     if (!EFI_ERROR(Status)) {
         Status = ErhaiSdamRead8(Apid, ERHAI_REBOOT_REASON_OFFSET, &Old);
     }
+#ifndef ERHAI_REBOOT_REASON_MASK
+#define ERHAI_REBOOT_REASON_MASK 0x07U
+#endif
     if (!EFI_ERROR(Status)) {
-        UINT8 Keep = (UINT8)((1U << ERHAI_REBOOT_REASON_SHIFT) - 1U);
-        UINT8 Next = (UINT8)((Old & Keep) | (ERHAI_REBOOT_MODE_BOOTLOADER << ERHAI_REBOOT_REASON_SHIFT));
+        UINT8 FieldMask = (UINT8)(ERHAI_REBOOT_REASON_MASK << ERHAI_REBOOT_REASON_SHIFT);
+        UINT8 Value     = (UINT8)((ERHAI_REBOOT_MODE_BOOTLOADER & ERHAI_REBOOT_REASON_MASK) << ERHAI_REBOOT_REASON_SHIFT);
+        UINT8 Next      = (UINT8)((Old & (UINT8)~FieldMask) | Value);
         Status = ErhaiSdamWriteVerified8(Apid, ERHAI_REBOOT_REASON_OFFSET, Next);
     }
     if (EFI_ERROR(Status)) {
