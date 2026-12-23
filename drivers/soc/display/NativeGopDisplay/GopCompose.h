@@ -1070,19 +1070,48 @@ inline bool shouldQueryGpuUbwcCompanion(bool hasSurface, bool hasSymbol, int32_t
 
 // Fail-closed outcome for MuyuGpu "muyu-gpu-ubwc" companion query.
 // Once UBWC scanout has ever been enabled during the boot, ANY query failure
-// (GPU service missing, anchor PA unavailable, or non-kIOReturnSuccess e.g. 0xe00002d8)
+// (GPU service missing, anchor PA unavailable, contradictory kIOReturnNotFound+found,
+// or unexpected return codes e.g. kIOReturnNotReady 0xe00002d8 / kIOReturnUnsupported)
 // MUST be treated as potentially UBWC-compressed so CPU composition never reads raw UBWC4 memory.
+// MuyuGpu returns kIOReturnSuccess (0) when native_adreno_ubwc_lookup() finds a companion
+// and kIOReturnNotFound (0xe00002f0) when no UBWC companion exists (confirmed linear surface).
+constexpr int32_t kIOReturnSuccessCode = 0;
+constexpr int32_t kIOReturnNotFoundCode = static_cast<int32_t>(0xe00002f0u);
+
 enum class UbwcQueryOutcome : uint8_t {
   NotApplicable = 0,
   ConfirmedLinear = 1,
   ConfirmedUbwc = 2,
   QueryFailed = 3,
 };
+inline UbwcQueryOutcome classifyUbwcQueryReturn(int32_t callRc, bool found)
+{
+  if (callRc == kIOReturnSuccessCode)
+    return found ? UbwcQueryOutcome::ConfirmedUbwc : UbwcQueryOutcome::ConfirmedLinear;
+  if (callRc == kIOReturnNotFoundCode)
+    return found ? UbwcQueryOutcome::QueryFailed : UbwcQueryOutcome::ConfirmedLinear;
+  return UbwcQueryOutcome::QueryFailed;
+}
 inline bool ubwcCompanionFailClosed(UbwcQueryOutcome outcome, bool ubwcEverEnabled)
 {
   if (outcome == UbwcQueryOutcome::ConfirmedUbwc) return true;
   if (outcome == UbwcQueryOutcome::QueryFailed && ubwcEverEnabled) return true;
   return false;
+}
+inline bool ubwcQueryShouldBlockCpu(int32_t callRc, bool found, bool ubwcEverEnabled,
+                                    const char **whyOut = nullptr)
+{
+  const UbwcQueryOutcome outcome = classifyUbwcQueryReturn(callRc, found);
+  if (outcome == UbwcQueryOutcome::ConfirmedUbwc)
+    return true;
+  if (outcome == UbwcQueryOutcome::QueryFailed) {
+    if (callRc == kIOReturnNotFoundCode && found) {
+      if (whyOut) *whyOut = "contradictory-notfound";
+      return true;
+    }
+    if (whyOut) *whyOut = "call-failed";
+  }
+  return ubwcCompanionFailClosed(outcome, ubwcEverEnabled);
 }
 
 // CPU composition may read only a known linear layout. An UBWC IOSurface or its companion-backed alias

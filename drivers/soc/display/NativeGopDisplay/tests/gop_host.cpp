@@ -3414,6 +3414,7 @@ int main()
     CHECK(!needsWake && backlightOnly);
   }
   // W35-A: ubwcCompanionFailClosed rejects query failures once UBWC scanout was ever enabled.
+  // Z38-D: kIOReturnNotFound (0xe00002f0) with found=false is MuyuGpu's confirmed-linear contract.
   {
     CHECK(!ubwcCompanionFailClosed(UbwcQueryOutcome::NotApplicable, false));
     CHECK(!ubwcCompanionFailClosed(UbwcQueryOutcome::NotApplicable, true));
@@ -3426,6 +3427,60 @@ int main()
     CHECK(!cpuComposeBaseSafe(true, false, false,
                               cpuReadableBaseLayout(kFormatBGRA, 1,
                                                     ubwcCompanionFailClosed(UbwcQueryOutcome::QueryFailed, true))));
+
+    constexpr int32_t kRcSuccess = 0;
+    constexpr int32_t kRcNotFound = static_cast<int32_t>(0xe00002f0u);
+    constexpr int32_t kRcNotReady = static_cast<int32_t>(0xe00002d8u);
+    constexpr int32_t kRcUnsupported = static_cast<int32_t>(0xe00002c7u);
+
+    CHECK(classifyUbwcQueryReturn(kRcNotFound, false) == UbwcQueryOutcome::ConfirmedLinear);
+    CHECK(classifyUbwcQueryReturn(kRcNotFound, true) == UbwcQueryOutcome::QueryFailed);
+    CHECK(classifyUbwcQueryReturn(kRcNotReady, false) == UbwcQueryOutcome::QueryFailed);
+    CHECK(classifyUbwcQueryReturn(kRcNotReady, true) == UbwcQueryOutcome::QueryFailed);
+    CHECK(classifyUbwcQueryReturn(kRcUnsupported, false) == UbwcQueryOutcome::QueryFailed);
+    CHECK(classifyUbwcQueryReturn(kRcSuccess, true) == UbwcQueryOutcome::ConfirmedUbwc);
+    CHECK(classifyUbwcQueryReturn(kRcSuccess, false) == UbwcQueryOutcome::ConfirmedLinear);
+
+    const char *why = nullptr;
+    // Confirmed linear via kIOReturnNotFound + found=false: allowed even when ubwcEver=true.
+    CHECK(!ubwcQueryShouldBlockCpu(kRcNotFound, false, false, &why) && why == nullptr);
+    CHECK(!ubwcQueryShouldBlockCpu(kRcNotFound, false, true, &why) && why == nullptr);
+    CHECK(cpuComposeBaseSafe(true, false, false,
+                             cpuReadableBaseLayout(kFormatBGRALossless, 1,
+                                                   ubwcQueryShouldBlockCpu(kRcNotFound, false, true))));
+
+    // Contradictory kIOReturnNotFound + found=true: defensive fail-closed regardless of ubwcEver.
+    why = nullptr;
+    CHECK(ubwcQueryShouldBlockCpu(kRcNotFound, true, false, &why) &&
+          why != nullptr && strcmp(why, "contradictory-notfound") == 0);
+    why = nullptr;
+    CHECK(ubwcQueryShouldBlockCpu(kRcNotFound, true, true, &why) &&
+          why != nullptr && strcmp(why, "contradictory-notfound") == 0);
+
+    // Unexpected error codes: fail-closed once ubwcEver=true.
+    why = nullptr;
+    CHECK(ubwcQueryShouldBlockCpu(kRcNotReady, false, true, &why) &&
+          why != nullptr && strcmp(why, "call-failed") == 0);
+    why = nullptr;
+    CHECK(!ubwcQueryShouldBlockCpu(kRcNotReady, false, false, &why) &&
+          why != nullptr && strcmp(why, "call-failed") == 0);
+    why = nullptr;
+    CHECK(ubwcQueryShouldBlockCpu(kRcUnsupported, false, true, &why) &&
+          why != nullptr && strcmp(why, "call-failed") == 0);
+    why = nullptr;
+    CHECK(!ubwcQueryShouldBlockCpu(kRcUnsupported, false, false, &why) &&
+          why != nullptr && strcmp(why, "call-failed") == 0);
+
+    // kIOReturnSuccess: found=true blocked (even when b1b turned off / old UBWC swapchain still registered),
+    // found=false allowed.
+    why = nullptr;
+    CHECK(ubwcQueryShouldBlockCpu(kRcSuccess, true, false, &why) && why == nullptr);
+    CHECK(ubwcQueryShouldBlockCpu(kRcSuccess, true, true, &why) && why == nullptr);
+    CHECK(!cpuComposeBaseSafe(true, false, false,
+                              cpuReadableBaseLayout(kFormatBGRALossless, 1,
+                                                    ubwcQueryShouldBlockCpu(kRcSuccess, true, true))));
+    CHECK(!ubwcQueryShouldBlockCpu(kRcSuccess, false, false, &why) && why == nullptr);
+    CHECK(!ubwcQueryShouldBlockCpu(kRcSuccess, false, true, &why) && why == nullptr);
   }
   // W35-A: shouldFinishPanelWake + PanelPower::requeueWake keep backlight OFF until confirmed awake.
   {
