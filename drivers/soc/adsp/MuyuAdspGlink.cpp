@@ -869,16 +869,26 @@ int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t siz
 
 int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen)
 {
-  static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30};
+  // Backoff waiting for NativeUfs modem_a/modem_b: 500 ms -> 1 s -> 2 s -> 3 s cap (~59 s max).
+  // Previously {1, 2, 4, 8, 16, 30} s stalled 16-30 s past UFS readiness around the 15 s mark,
+  // delaying AppleSmartBattery publication and keeping MuyuThermal at Profile::Unknown (80% X4).
+  static const uint32_t pausesMs[] = {
+      500,  500,  1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000,
+      2000, 2000, 2000, 2000, 2000,
+      3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000,
+  };
   const char *source = (chosen && chosen[0]) ? chosen : "modem:";
   for (unsigned i = 0;; ++i) {
     if (stopRequested()) return EINTR;
     const int rc = openPair(dtb, adsp, source, path, size);
-    if (!rc) return 0;
+    if (!rc) {
+      if (i) say("firmware readable after %u retries (%s)", i, path);
+      return 0;
+    }
     if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;
-    if (i == sizeof pauses / sizeof pauses[0]) return rc;
-    if (!i) say("firmware not readable yet (%s: %d); retrying", path, rc);
-    sleepStoppableMs(pauses[i] * 1000u);
+    if (i == sizeof pausesMs / sizeof pausesMs[0]) return rc;
+    if (!i) say("firmware not readable yet (%s: %d); retrying (500ms-3s backoff, 59s max)", path, rc);
+    sleepStoppableMs(pausesMs[i]);
   }
 }
 

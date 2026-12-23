@@ -193,6 +193,8 @@ class PackAirCacheOverlayTests(unittest.TestCase):
         self.assertIn("--pagesize {4096,16384}", help_out)
         self.assertIn("--extra-file", help_out)
         self.assertIn("--extra-dir", help_out)
+        self.assertIn("--sync-disabled-jobs", help_out)
+        self.assertIn("--disabled-jobs", help_out)
         bad = subprocess.run(
             [sys.executable, "-B", str(TOOL_PATH), "--pagesize", "8192"],
             capture_output=True,
@@ -271,6 +273,35 @@ class PackAirCacheOverlayTests(unittest.TestCase):
                     extra_files=[f"{src_plist}:System/Library/Extensions/{MOD.PUBLISH_MARKER_NAME}:0644"],
                     reserved_paths={f"System/Library/Extensions/{MOD.BUNDLE_NAME}", marker_rel},
                 )
+
+    def test_sync_disabled_jobs_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            overlay = root / "overlay"
+            bundle = root / "NativeAdrenoMetalV2.bundle"
+            (bundle / "Contents" / "MacOS").mkdir(parents=True)
+            (bundle / "Contents" / "Info.plist").write_text("<plist/>")
+            (bundle / "Contents" / "MacOS" / "NativeAdrenoMetalV2").write_bytes(b"bin")
+            marker_rel, _ = MOD.stage_bundle_overlay_dir(bundle, overlay)
+            specs = MOD.build_disabled_jobs_extra_files()
+            mounts = MOD.stage_extra_entries(
+                overlay,
+                extra_files=specs,
+                reserved_paths={f"System/Library/Extensions/{MOD.BUNDLE_NAME}", marker_rel},
+            )
+            self.assertEqual(
+                mounts,
+                ["Library/Application Support/Muyu", "System/Library/LaunchDaemons"],
+            )
+            jobs_dst = overlay / MOD.OVERLAY_DISABLED_JOBS_DEST
+            sh_dst = overlay / MOD.OVERLAY_PROJECT_LINKS_SCRIPT_DEST
+            pl_dst = overlay / MOD.OVERLAY_PROJECT_LINKS_PLIST_DEST
+            self.assertEqual(jobs_dst.read_bytes(), MOD.DEFAULT_DISABLED_JOBS_SRC.read_bytes())
+            self.assertEqual(sh_dst.read_bytes(), MOD.DEFAULT_PROJECT_LINKS_SCRIPT_SRC.read_bytes())
+            self.assertEqual(pl_dst.read_bytes(), MOD.DEFAULT_PROJECT_LINKS_PLIST_SRC.read_bytes())
+            self.assertEqual(stat.S_IMODE(jobs_dst.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(sh_dst.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(pl_dst.stat().st_mode), 0o644)
 
 
 if __name__ == "__main__":

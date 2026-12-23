@@ -57,6 +57,32 @@ DISALLOWED_NON_UNION_DATA_DIRS = ("Library/Preferences",)
 ALLOWED_PAGESIZES = (4096, 16384)
 BUNDLE_NAME = "NativeAdrenoMetalV2.bundle"
 PUBLISH_MARKER_NAME = "NativeAdrenoMetalV2.publish"
+DEFAULT_DISABLED_JOBS_SRC = REPO_ROOT / "image" / "disabled-jobs"
+DEFAULT_PROJECT_LINKS_SCRIPT_SRC = REPO_ROOT / "image" / "bringup" / "project-links.sh"
+DEFAULT_PROJECT_LINKS_PLIST_SRC = REPO_ROOT / "image" / "bringup" / "org.muyu.project-links.plist"
+OVERLAY_DISABLED_JOBS_DEST = "Library/Application Support/Muyu/share/disabled-jobs"
+OVERLAY_PROJECT_LINKS_SCRIPT_DEST = "Library/Application Support/Muyu/bin/project-links.sh"
+OVERLAY_PROJECT_LINKS_PLIST_DEST = "System/Library/LaunchDaemons/org.muyu.project-links.plist"
+
+
+def build_disabled_jobs_extra_files(
+    disabled_jobs_path: Path | None = None,
+    *,
+    script_path: Path | None = None,
+    plist_path: Path | None = None,
+) -> list[str]:
+    """Return --extra-file specs staging disabled-jobs and org.muyu.project-links into the overlay."""
+    jobs_src = disabled_jobs_path if disabled_jobs_path is not None else DEFAULT_DISABLED_JOBS_SRC
+    sh_src = script_path if script_path is not None else DEFAULT_PROJECT_LINKS_SCRIPT_SRC
+    pl_src = plist_path if plist_path is not None else DEFAULT_PROJECT_LINKS_PLIST_SRC
+    for src in (jobs_src, sh_src, pl_src):
+        if not src.is_file() or src.is_symlink():
+            raise ValueError(f"disabled-jobs sync source must be a regular file: {src}")
+    return [
+        f"{jobs_src}:{OVERLAY_DISABLED_JOBS_DEST}:0644",
+        f"{sh_src}:{OVERLAY_PROJECT_LINKS_SCRIPT_DEST}:0755",
+        f"{pl_src}:{OVERLAY_PROJECT_LINKS_PLIST_DEST}:0644",
+    ]
 
 
 def extract_nmac_revision(blob: bytes) -> str | None:
@@ -538,6 +564,21 @@ def main() -> int:
             f"({', '.join(ALLOWED_EXTRA_MOUNT_PREFIXES)}). Rejects DISALLOWED_SHARED_DIRS and Library/Preferences."
         ),
     )
+    ap.add_argument(
+        "--sync-disabled-jobs",
+        action="store_true",
+        help=(
+            "Stage image/disabled-jobs, image/bringup/project-links.sh, and "
+            "System/Library/LaunchDaemons/org.muyu.project-links.plist into the read-only Project Overlay "
+            "so live macos_data volumes disable crash-looping daemons without altering SHNGSEED2"
+        ),
+    )
+    ap.add_argument(
+        "--disabled-jobs",
+        type=Path,
+        default=None,
+        help="Custom disabled-jobs manifest path (implies --sync-disabled-jobs)",
+    )
     ap.add_argument("--air-cache-dir", type=Path, default=None, help="Directory of *.nmir3 blobs to pack into air-cache.nmpack")
     ap.add_argument("--air-cache-pack", type=Path, default=None, help="Pre-packed NMAIRPK1 file to embed or filter into air-cache.nmpack")
     ap.add_argument("--provenance-json", type=Path, default=None, help="Optional provenance.json placed next to air-cache.nmpack")
@@ -619,9 +660,12 @@ def main() -> int:
         provenance_json=args.provenance_json,
         keep_revision=args.keep_revision,
     )
+    extra_files = list(args.extra_file)
+    if args.sync_disabled_jobs or args.disabled_jobs is not None:
+        extra_files.extend(build_disabled_jobs_extra_files(args.disabled_jobs))
     extra_mounts = stage_extra_entries(
         src_dir,
-        extra_files=args.extra_file,
+        extra_files=extra_files,
         extra_dirs=args.extra_dir,
         reserved_paths={f"{args.stage_dir}/{BUNDLE_NAME}", marker_rel},
     )
