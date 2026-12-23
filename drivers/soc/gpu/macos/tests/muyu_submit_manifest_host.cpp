@@ -1107,9 +1107,10 @@ void testUbwcScanoutMetadata() {
     CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_comp, sizeof(free_comp), nullptr, 0, &env.rclock) == kIOReturnSuccess);
     CHECK(!native_adreno_ubwc_lookup(anchorPa, &q));
 
-    // 5. UBWI (20 B) via 4096-byte anchor BO:
-    //    - unregistered duplicate import at same PA does NOT evict the registered slot (no ABA),
-    //    - freeing the registered 4096 B anchor DOES release the slot (no 4 KiB leak),
+    // 5. UBWI (20 B) via ephemeral 4096-byte anchor BO (matches link_scanout_address()):
+    //    - freeing the 4096 B anchor handle (whether registered or duplicate) MUST keep the slot
+    //      alive so NativeGopDisplay does not scan out raw UBWC4 bytes as linear '&BGA',
+    //    - freeing the full-size (> 4 KiB) imported BO for that PA MUST release the slot (no ABA),
     //    - undersized non-4KiB anchor (8192 B < totalBytes) is rejected.
     NativeAdrenoAbiBoImport probe_req{0x64000000ull, 4096u};
     NativeAdrenoAbiBoAllocReply probe_rep{};
@@ -1128,6 +1129,7 @@ void testUbwcScanoutMetadata() {
     NativeAdrenoAbiBoImport alias_req{0x64000000ull, 4096u};
     NativeAdrenoAbiBoAllocReply alias_rep{};
     CHECK(uc.importBo(&alias_req, reinterpret_cast<void *>(0x1), &alias_rep) == kIOReturnSuccess);
+    gMem[uc.memoryOf(alias_rep.handle)]->span.physical = probePa;
     NativeAdrenoAbiBoFree free_alias{alias_rep.handle};
     CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_alias, sizeof(free_alias), nullptr, 0, &env.rclock) == kIOReturnSuccess);
     CHECK(native_adreno_ubwc_lookup(probePa, &q));
@@ -1135,6 +1137,17 @@ void testUbwcScanoutMetadata() {
 
     NativeAdrenoAbiBoFree free_probe{probe_rep.handle};
     CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_probe, sizeof(free_probe), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+    CHECK(native_adreno_ubwc_lookup(probePa, &q));
+    CHECK(q.found && q.companion == nullptr && q.pixelOffset == ubwcOffset && q.totalBytes == ubwcTotal);
+
+    // Freeing the real full-size (> 4 KiB) imported IOSurface BO forgets the PA even though
+    // UBWI was registered through a separate ephemeral 4 KiB anchor handle.
+    NativeAdrenoAbiBoImport full_probe_req{0x64000000ull, ubwcTotal};
+    NativeAdrenoAbiBoAllocReply full_probe_rep{};
+    CHECK(uc.importBo(&full_probe_req, reinterpret_cast<void *>(0x1), &full_probe_rep) == kIOReturnSuccess);
+    gMem[uc.memoryOf(full_probe_rep.handle)]->span.physical = probePa;
+    NativeAdrenoAbiBoFree free_full_probe{full_probe_rep.handle};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_full_probe, sizeof(free_full_probe), nullptr, 0, &env.rclock) == kIOReturnSuccess);
     CHECK(!native_adreno_ubwc_lookup(probePa, &q));
 
     // Undersized non-4KiB anchor (8192 B < totalBytes) rejected.

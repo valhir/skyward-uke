@@ -430,7 +430,12 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
     const size_t bytes=entry->memory.bytes();
-    const uint64_t forgetPa=(entry->imported && entry->has_ubwc_reg && entry->memory.spanCount()>0)
+    /* Ephemeral 4 KiB anchor BOs are imported by link_scanout_address(), tagged
+     * with UBWI/UBWC, and immediately freed; never evict gUbwcSlots/gDpuSeenPas
+     * on a 4 KiB handle free. Full-size (> 4 KiB) imported anchor or companion
+     * BOs always forget their PA on free (even if registered via a separate 4 KiB
+     * anchor handle), preventing PA-reuse ABA without breaking in-place UBWC4. */
+    const uint64_t forgetPa=(entry->imported && bytes>4096u && entry->memory.spanCount()>0)
         ?entry->memory.spans()[0].physical:0;
     const IOReturn release=
         (entry->imported && freed_imported_)?entry->memory.releaseImportedInto(freed_imported_):
@@ -987,7 +992,7 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
                 comp->memory.spans()[0].physical,
                 pixelOffset,pixelPitch,flagPitch,totalBytes);
             if(st)return st;
-            entry->has_ubwc_reg=true;
+            if(entry->memory.bytes()>4096u)entry->has_ubwc_reg=true;
             comp->has_ubwc_reg=true;
             memcpy(entry->metadata,request->text,request->bytes);
             entry->metadata_bytes=request->bytes;
@@ -1007,7 +1012,7 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
                 entry->memory.spans()[0].physical,
                 pixelOffset,pixelPitch,flagPitch,totalBytes);
             if(st)return st;
-            entry->has_ubwc_reg=true;
+            if(entry->memory.bytes()>4096u)entry->has_ubwc_reg=true;
             memcpy(entry->metadata,request->text,request->bytes);
             entry->metadata_bytes=request->bytes;
             return kIOReturnSuccess;
