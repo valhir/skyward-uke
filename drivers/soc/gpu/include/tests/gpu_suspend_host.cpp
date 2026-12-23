@@ -1090,7 +1090,8 @@ static void testZ35bColdRestartDiagPostRecoveryAndTransientStop() {
         assert(rig.postRecCalls.empty());
     }
 
-    // 2. Poisoned recovery releases OOB votes BEFORE coldRestart (for oobi=0x5) and fires
+    // 2. Poisoned recovery must NOT call releaseOobVotes() before coldRestart() (avoids
+    //    HOST2GMU_INTR_SET 1<<29/1<<31 latching cm3=0x8000 on CM3 cold boot) and fires
     //    postRecovery(true) strictly AFTER gxReady/rbbm_mask_restore is confirmed.
     {
         RecRig rig;
@@ -1103,7 +1104,8 @@ static void testZ35bColdRestartDiagPostRecoveryAndTransientStop() {
         assert(m.suspend(rig.recOps(), &rig) == ErrorCode::Poisoned);
         assert(m.phase() == Phase::Active);
         assert(rig.postRecCalls.size() == 1u && rig.postRecCalls[0] == true);
-        assert(indexOf(rig.log, "oob_release") < indexOf(rig.log, "cold_restart"));
+        assert(rig.oobReleases == 0u);
+        for (const auto &step : rig.log) assert(step != "oob_release");
         assert(indexOf(rig.log, "rbbm_mask_restore") < indexOf(rig.log, "post_rec_ok"));
         assert(indexOf(rig.log, "post_rec_ok") < indexOf(rig.log, "start_timers"));
     }

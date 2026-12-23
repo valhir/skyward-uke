@@ -2905,7 +2905,10 @@ void heartbeat() {
                 if (native_adreno_coherence[0]) {
                     char sample[64];
                     const unsigned at = native_adreno_coherence[4] ? 5 : 1;
-                    snprintf(sample, sizeof sample, "C%u m%u c%x u%x v%x", native_adreno_coherence[0], native_adreno_coherence[4],
+                    snprintf(sample, sizeof sample, "C%u m%u r%u/%u d%u c%x u%x v%x",
+                             native_adreno_coherence[0], native_adreno_coherence[4],
+                             native_adreno_wc_reassert_hits[0], native_adreno_wc_reassert_hits[1],
+                             native_adreno_wc_distrusted,
                              native_adreno_coherence[at], native_adreno_coherence[at + 1], native_adreno_coherence[at + 2]);
                     setRow(2, sample);
                 }

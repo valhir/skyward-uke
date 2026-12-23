@@ -20,30 +20,44 @@
 
 /* Non-PD reference table (e.g., retention-only platform) to verify prefix logic. */
 static const struct piano_pm_state k_ret_states[PIANO_PM_LEVELS] = {
-	{ "wfi", 0x00000000u, 0,   0,    0 },
-	{ "ret", 0x00000004u, 93,  129,  560 },
-	{ "cl5", 0x01000054u, 2150, 1983, 9144 },
-	{ "ss3", 0x0200c354u, 2800, 4400, 10150 },
+	{ "wfi",      0x00000000u, 0,    0,    0 },
+	{ "ret",      0x00000004u, 93,   129,  560 },
+	{ "cl5",      0x01000054u, 2150, 1983, 9144 },
+	{ "ss3",      0x0200c354u, 2800, 4400, 10150 },
+	{ "cx-ret",   0x0200c355u, 2800, 4400, 10150 },
+	{ "llcc-off", 0x0200c356u, 2800, 4400, 10150 },
 };
 
-/* Mixed table: level 1 retention, level 2/3 power-down. */
+/* Mixed table: level 1 retention, levels 2..5 power-down. */
 static const struct piano_pm_state k_mixed_states[PIANO_PM_LEVELS] = {
-	{ "wfi",     0x00000000u, 0,   0,    0 },
-	{ "ret",     0x00000004u, 100, 150,  600 },
-	{ "rail-pc", 0x40000004u, 550, 1200, 6700 },
-	{ "l3-off",  0x41000044u, 750, 2350, 9144 },
+	{ "wfi",      0x00000000u, 0,    0,    0 },
+	{ "ret",      0x00000004u, 100,  150,  600 },
+	{ "rail-pc",  0x40000004u, 550,  1200, 6700 },
+	{ "l3-off",   0x41000044u, 750,  2350, 9144 },
+	{ "cx-ret",   0x41001344u, 1561, 2801, 8550 },
+	{ "llcc-off", 0x4100b344u, 2800, 4400, 10150 },
 };
 
 static void
 test_default_off_clamps_sm8635_to_wfi(void)
 {
-	/* SM8635: pc, rail-pc, l3-off all carry PIANO_PM_POWER_DOWN (bit 30). */
-	assert((piano_pm_states_e[1].param & PIANO_PM_POWER_DOWN) != 0u);
-	assert((piano_pm_states_e[2].param & PIANO_PM_POWER_DOWN) != 0u);
-	assert((piano_pm_states_e[3].param & PIANO_PM_POWER_DOWN) != 0u);
-	assert((piano_pm_states_p[1].param & PIANO_PM_POWER_DOWN) != 0u);
-	assert((piano_pm_states_p[2].param & PIANO_PM_POWER_DOWN) != 0u);
-	assert((piano_pm_states_p[3].param & PIANO_PM_POWER_DOWN) != 0u);
+	/* SM8635: pc, rail-pc, l3-off, cx-ret, llcc-off all carry PIANO_PM_POWER_DOWN (bit 30). */
+	assert(PIANO_PM_LEVELS == 6);
+	for (uint32_t i = 1u; i < PIANO_PM_LEVELS; i++) {
+		assert((piano_pm_states_e[i].param & PIANO_PM_POWER_DOWN) != 0u);
+		assert((piano_pm_states_p[i].param & PIANO_PM_POWER_DOWN) != 0u);
+		assert((piano_pm_states_prime[i].param & PIANO_PM_POWER_DOWN) != 0u);
+	}
+	assert(piano_pm_states_e[4].param == 0x41001344u);
+	assert(piano_pm_states_e[4].entry_us == 1561u && piano_pm_states_e[4].exit_us == 2801u &&
+	    piano_pm_states_e[4].residency_us == 8550u);
+	assert(piano_pm_states_e[5].param == 0x4100b344u);
+	assert(piano_pm_states_e[5].entry_us == 2800u && piano_pm_states_e[5].exit_us == 4400u &&
+	    piano_pm_states_e[5].residency_us == 10150u);
+	assert(piano_pm_states_prime[1].entry_us == 450u && piano_pm_states_prime[1].exit_us == 1200u &&
+	    piano_pm_states_prime[1].residency_us == 6230u);
+	assert(piano_pm_states_prime[2].entry_us == 500u && piano_pm_states_prime[2].exit_us == 1350u &&
+	    piano_pm_states_prime[2].residency_us == 7480u);
 
 	/* piano-sleep-pd=0 MUST stay clamped at level 0 for every requested state. */
 	for (uint32_t req = 0u; req <= 5u; req++) {
@@ -75,15 +89,23 @@ test_pd_enabled_allows_states_with_llcc_gate(void)
 	assert(piano_s2idle_resolve_level(2u, true, false, true, true,
 	    piano_pm_states_e, piano_pm_states_p) == 2u);
 
-	/* Level 3 (l3-off) is gated on LLCC ISLAND1 reservation. */
+	/* Levels 3 (l3-off), 4 (cx-ret), and 5 (llcc-off) are gated on LLCC ISLAND1 reservation. */
 	assert(piano_s2idle_resolve_level(3u, true, false, true, true,
 	    piano_pm_states_e, piano_pm_states_p) == 2u);
 	assert(piano_s2idle_resolve_level(3u, true, true, true, true,
 	    piano_pm_states_e, piano_pm_states_p) == 3u);
+	assert(piano_s2idle_resolve_level(4u, true, false, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 2u);
+	assert(piano_s2idle_resolve_level(4u, true, true, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 4u);
+	assert(piano_s2idle_resolve_level(5u, true, false, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 2u);
+	assert(piano_s2idle_resolve_level(5u, true, true, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 5u);
 
-	/* Out-of-range request clamps to level 3 (or 2 without LLCC). */
+	/* Out-of-range request clamps to level 5 (or 2 without LLCC). */
 	assert(piano_s2idle_resolve_level(99u, true, true, true, true,
-	    piano_pm_states_e, piano_pm_states_p) == 3u);
+	    piano_pm_states_e, piano_pm_states_p) == 5u);
 	assert(piano_s2idle_resolve_level(99u, true, false, true, true,
 	    piano_pm_states_e, piano_pm_states_p) == 2u);
 
@@ -120,12 +142,14 @@ test_sleep_max_wake_guard(void)
 static void
 test_psci_error_and_denied_downgrade(void)
 {
-	const uint8_t none_off[PIANO_PM_LEVELS] = { 0, 0, 0, 0 };
-	const uint8_t rail_off[PIANO_PM_LEVELS] = { 0, 0, 1, 0 };
-	const uint8_t pc_off[PIANO_PM_LEVELS]   = { 0, 1, 0, 0 };
-	const uint8_t all_off[PIANO_PM_LEVELS]  = { 0, 1, 1, 1 };
+	const uint8_t none_off[PIANO_PM_LEVELS] = { 0, 0, 0, 0, 0, 0 };
+	const uint8_t rail_off[PIANO_PM_LEVELS] = { 0, 0, 1, 0, 0, 0 };
+	const uint8_t pc_off[PIANO_PM_LEVELS]   = { 0, 1, 0, 0, 0, 0 };
+	const uint8_t all_off[PIANO_PM_LEVELS]  = { 0, 1, 1, 1, 1, 1 };
 
-	/* PSCI_E_DENIED (-3): l3-off -> rail-pc -> pc -> wfi. */
+	/* PSCI_E_DENIED (-3): llcc-off -> cx-ret -> l3-off -> rail-pc -> pc -> wfi. */
+	assert(piano_s2idle_pd_fallback_level(5, -3, none_off, true) == 4);
+	assert(piano_s2idle_pd_fallback_level(4, -3, none_off, true) == 3);
 	assert(piano_s2idle_pd_fallback_level(3, -3, none_off, true) == 2);
 	assert(piano_s2idle_pd_fallback_level(2, -3, none_off, true) == 1);
 	assert(piano_s2idle_pd_fallback_level(1, -3, none_off, true) == 0);
@@ -250,6 +274,46 @@ test_pd_probe_guards_and_verdicts(void)
 	assert(v[0] == 's' && err == PIANO_PROBE_ERR_SP); /* "sp_mismatch" */
 }
 
+static bool
+island_false(void *ctx)
+{
+	(void)ctx;
+	return false;
+}
+
+static void
+test_pick_domain_deep_states(void)
+{
+	const uint64_t res[PIANO_PM_LEVELS] = { 0, 6230, 7480, 9144, 8550, 10150 };
+	const uint8_t disabled[PIANO_PM_LEVELS] = { 0, 0, 0, 0, 0, 0 };
+	uint32_t param = 0;
+	struct piano_pm_pick p = {
+		.table = piano_pm_states_prime,
+		.residency = res,
+		.disabled = disabled,
+		.max = 5,
+		.now = 0,
+		.until = 20000,
+		.latency_us = UINT32_MAX,
+		.idle = 0xffu,
+		.cluster_mask = 0x80u,
+		.all_mask = 0xffu,
+		.cluster_until = 20000,
+		.all_until = 20000,
+		.ss3_ok = true,
+	};
+	assert(piano_pm_pick_domain(&p, &param) == 5 && param == 0x4100b344u);
+	p.all_until = 9500;
+	assert(piano_pm_pick_domain(&p, &param) == 4 && param == 0x41001344u);
+	p.all_until = 9000;
+	assert(piano_pm_pick_domain(&p, &param) == 2 && param == 0x40000004u);
+	p.all_until = 20000;
+	p.latency_us = 3000;
+	assert(piano_pm_pick_domain(&p, &param) == 4 && param == 0x41001344u);
+	p.latency_us = UINT32_MAX;
+	assert(piano_pm_pick_domain_island(&p, &param, island_false, NULL) == 2 && param == 0x40000004u);
+}
+
 int
 main(void)
 {
@@ -260,6 +324,7 @@ main(void)
 	test_llcc_live_island_interaction();
 	test_stack_clean_bounds_clamping();
 	test_pd_probe_guards_and_verdicts();
+	test_pick_domain_deep_states();
 	printf("test_piano_s2idle_pd: ALL PASSED\n");
 	return 0;
 }

@@ -944,7 +944,9 @@ private:
     };
 
     // Full recovery path when suspend() encounters Poisoned before or during drain:
-    // stopTimers -> mask RBBM -> disable IRQ -> release OOB -> mask GMU/AO/CX_MISC -> coldRestart -> restore.
+    // stopTimers -> mask RBBM -> disable IRQ -> mask GMU/AO/CX_MISC -> coldRestart -> restore.
+    // Do NOT call releaseOobVotes() before coldRestart(): writing HOST2GMU_INTR_SET (1<<29 / 1<<31)
+    // latches pending HOST2GMU IRQs that trigger cm3=0x8000 on CM3 cold boot (matching 286baca).
     // Transient stopTimers timeout returns TransientAbort (stay Phase::Active) instead of FailColdRestart.
     RecoverResult recoverFromPoisoned(const Ops &ops, void *ctx, bool timersStopped) {
         if (!timersStopped && ops.stopTimers && !ops.stopTimers(ctx, cfg_.timerWaitTimeoutUs)) {
@@ -971,7 +973,6 @@ private:
             (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegPowerCounterEnable), 0u);
             if (ops.barrier) ops.barrier(ctx);
         }
-        if (ops.releaseOobVotes) ops.releaseOobVotes(ctx);
         if (ops.writeReg) {
             (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegGmu2HostMask), 0xffffffffu);
             (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegAoIrqMask), 0xffffffffu);

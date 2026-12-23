@@ -267,6 +267,89 @@ test_wraparound_and_zero_delta_safety(void)
 	assert(muyu_cpuidle_gov_select(&gov, &base).level == MUYU_CPUIDLE_STATE_WFI);
 }
 
+static void
+test_prime_table_and_deep_sleep_states(void)
+{
+	assert(MUYU_CPUIDLE_GOV_LEVELS == 6u);
+	assert(MUYU_CPUIDLE_GOV_DEFAULT_MAX_LEVEL == MUYU_CPUIDLE_STATE_L3_OFF);
+
+	const struct muyu_cpuidle_gov_state *e = muyu_cpuidle_gov_states_e();
+	const struct muyu_cpuidle_gov_state *p = muyu_cpuidle_gov_states_p();
+	const struct muyu_cpuidle_gov_state *prime = muyu_cpuidle_gov_states_prime();
+	assert(muyu_cpuidle_gov_state_table(0u) == e);
+	assert(muyu_cpuidle_gov_state_table(3u) == p);
+	assert(muyu_cpuidle_gov_state_table(6u) == p);
+	assert(muyu_cpuidle_gov_state_table(7u) == prime);
+
+	/* Verify exact SM8635 stock DTB values for CPU7 Prime and cx-ret / llcc-off. */
+	assert(prime[MUYU_CPUIDLE_STATE_PC].param == 0x40000003u);
+	assert(prime[MUYU_CPUIDLE_STATE_PC].entry_us == 450u);
+	assert(prime[MUYU_CPUIDLE_STATE_PC].exit_us == 1200u);
+	assert(prime[MUYU_CPUIDLE_STATE_PC].residency_us == 6230u);
+	assert(prime[MUYU_CPUIDLE_STATE_RAIL_PC].param == 0x40000004u);
+	assert(prime[MUYU_CPUIDLE_STATE_RAIL_PC].entry_us == 500u);
+	assert(prime[MUYU_CPUIDLE_STATE_RAIL_PC].exit_us == 1350u);
+	assert(prime[MUYU_CPUIDLE_STATE_RAIL_PC].residency_us == 7480u);
+	assert(prime[MUYU_CPUIDLE_STATE_CX_RET].param == 0x41001344u);
+	assert(prime[MUYU_CPUIDLE_STATE_CX_RET].entry_us == 1561u);
+	assert(prime[MUYU_CPUIDLE_STATE_CX_RET].exit_us == 2801u);
+	assert(prime[MUYU_CPUIDLE_STATE_CX_RET].residency_us == 8550u);
+	assert(prime[MUYU_CPUIDLE_STATE_LLCC_OFF].param == 0x4100b344u);
+	assert(prime[MUYU_CPUIDLE_STATE_LLCC_OFF].entry_us == 2800u);
+	assert(prime[MUYU_CPUIDLE_STATE_LLCC_OFF].exit_us == 4400u);
+	assert(prime[MUYU_CPUIDLE_STATE_LLCC_OFF].residency_us == 10150u);
+
+	struct muyu_cpuidle_gov gov;
+	muyu_cpuidle_gov_init(&gov);
+
+	/* CPU7 respects Prime pc (6230) and rail-pc (7480) residency thresholds. */
+	struct muyu_cpuidle_gov_input in = make_quiet_input(7u);
+	in.max_level = MUYU_CPUIDLE_STATE_LLCC_OFF;
+	in.timer_us = 6000u;
+	in.all_timer_us = 6000u;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_WFI);
+	in.timer_us = 7000u;
+	in.all_timer_us = 7000u;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_PC);
+	in.timer_us = 8500u;
+	in.all_timer_us = 8500u;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_RAIL_PC);
+
+	/* Non-monotonic cx-ret (8550 < l3-off 9144): 9000 us still stops at rail-pc. */
+	in.timer_us = 9000u;
+	in.all_timer_us = 9000u;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_RAIL_PC);
+
+	/* >= 9144 us enters cx-ret when max_level=4 or llcc-off when timer >= 10150 us. */
+	in.timer_us = 9500u;
+	in.all_timer_us = 9500u;
+	struct muyu_cpuidle_gov_decision d = muyu_cpuidle_gov_select(&gov, &in);
+	assert(d.level == MUYU_CPUIDLE_STATE_CX_RET && d.power_state == 0x41001344u);
+
+	in.timer_us = 10150u;
+	in.all_timer_us = 10150u;
+	d = muyu_cpuidle_gov_select(&gov, &in);
+	assert(d.level == MUYU_CPUIDLE_STATE_LLCC_OFF && d.power_state == 0x4100b344u);
+
+	/* Latency cap 3000 us allows cx-ret (2801 us) but blocks llcc-off (4400 us). */
+	in.latency_limit_us = 3000u;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_CX_RET);
+
+	/* Latency cap 2500 us allows l3-off (2350 us) but blocks cx-ret (2801 us). */
+	in.latency_limit_us = 2500u;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_L3_OFF);
+
+	/* LLCC / RPMh blockers block levels 3, 4, and 5 uniformly. */
+	in.latency_limit_us = UINT32_MAX;
+	in.blocker_flags = MUYU_CPUIDLE_BLK_LLCC;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_RAIL_PC);
+
+	/* Daily default max_level=3 stays capped at l3-off even on long idle gaps. */
+	in.blocker_flags = MUYU_CPUIDLE_BLK_NONE;
+	in.max_level = MUYU_CPUIDLE_GOV_DEFAULT_MAX_LEVEL;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_L3_OFF);
+}
+
 int
 main(void)
 {
@@ -277,6 +360,7 @@ main(void)
 	test_latency_hold_blocks_l3_off();
 	test_llcc_rpmh_and_disabled_blockers();
 	test_wraparound_and_zero_delta_safety();
-	printf("test_muyu_cpuidle_gov: all 7 tests passed\n");
+	test_prime_table_and_deep_sleep_states();
+	printf("test_muyu_cpuidle_gov: all 8 tests passed\n");
 	return 0;
 }

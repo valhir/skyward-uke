@@ -115,12 +115,13 @@ index 0000000..1111111 100644
  		__builtin_arm_dsb(DSB_SY);
  		__builtin_arm_wfi();
  	}
-@@ -1243,7 +1252,7 @@
+@@ -1243,7 +1252,8 @@
  		denied += pc->denied[l];
  	}
  	n += (size_t)snprintf(buf + n, len > n ? len - n : 0, " (denied %llu, rejected %llu, last error %lld%s%s%s", denied, rejected,
 -	    pc->last_error, pc->disabled[1] ? ", ret off" : "", pc->disabled[2] ? ", cl5 off" : "", pc->disabled[3] ? ", ss3 off" : "");
 +	    pc->last_error, pc->disabled[1] ? ", pc off" : "", pc->disabled[2] ? ", rail-pc off" : "", pc->disabled[3] ? ", l3-off off" : "");
++	n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "%s%s", pc->disabled[4] ? ", cx-ret off" : "", pc->disabled[5] ? ", llcc-off off" : "");
  	if (pc->reset_resumes) {
  		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, ", %llu through the reset vector", pc->reset_resumes);
  	}
@@ -158,13 +159,15 @@ index 0000000..1111111 100644
  	}
  	PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd));
  	PE_parse_boot_argn("piano-cpuidle-period", &piano_cpuidle_period, sizeof(piano_cpuidle_period));
-@@ -1388,8 +1388,8 @@
+@@ -1388,8 +1388,9 @@
  	piano_cpuidle_max = (int)level;
  	os_atomic_store(&piano_cpuidle_cur, (int)level, relaxed);
- 	printf("piano-cpuidle: level %u (%s%s%s, %s), the deepest state that fits before the next timer, else WFI%s; summary every %u s\n",
+-	printf("piano-cpuidle: level %u (%s%s%s, %s), the deepest state that fits before the next timer, else WFI%s; summary every %u s\n",
 -	    level, "ret", level >= 2 ? ", cl5" : "", level >= 3 ? ", ss3" : "", piano_osi ? "OS-initiated" : "platform-coordinated",
 -	    piano_cpuidle_pd ? "; ret requested as power-down (piano-cpuidle-pd=1)" : "", piano_cpuidle_period);
-+	    level, "pc", level >= 2 ? ", rail-pc" : "", level >= 3 ? ", l3-off" : "", piano_osi ? "OS-initiated" : "platform-coordinated",
++	printf("piano-cpuidle: level %u (%s%s%s%s%s, %s), the deepest state that fits before the next timer, else WFI%s; summary every %u s\n",
++	    level, "pc", level >= 2 ? ", rail-pc" : "", level >= 3 ? ", l3-off" : "",
++	    level >= 4 ? ", cx-ret" : "", level >= 5 ? ", llcc-off" : "", piano_osi ? "OS-initiated" : "platform-coordinated",
 +	    piano_cpuidle_pd ? "; level1 power-down override (piano-cpuidle-pd=1)" : "", piano_cpuidle_period);
  	__builtin_arm_dmb(DMB_ISH);
  	piano_cpuidle_on = true;
