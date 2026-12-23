@@ -12,7 +12,20 @@ enum class Lid : uint8_t { unknown, open, closed };
 enum class Screen : uint8_t { unknown, on, off };
 enum class Power : uint8_t { unknown, battery, external };
 enum class Close : uint8_t { none, sleep, lock };
-enum class Key : uint8_t { passThrough, sleep, wakeDisplay, blankDisplay, unblankDisplay };
+enum class Key : uint8_t { passThrough, sleep, wakeDisplay, blankDisplay, unblankDisplay, suppress };
+enum class WakeReason : uint8_t {
+  none,
+  aborted,
+  powerKey,
+  lid,
+  usb,
+  volumeDown,
+  timer,
+  irq,
+  keyboard,
+  cancelled,
+  unknown,
+};
 
 constexpr uint32_t kWakePowerKey = 1u;
 constexpr uint32_t kWakeLid = 1u << 1;
@@ -24,6 +37,7 @@ constexpr uint32_t kClamshellOpened = 1u << 10;
 constexpr uint32_t kSetValue = 1u << 16;
 constexpr uint32_t kSetAcAdaptorConnected = 1u << 18;
 constexpr uint32_t kLongPressMs = 600u;
+constexpr uint32_t kPostWakePowerKeyDedupMs = 1500u;
 
 // Verified SM8635 (muyu-live-fdt.dtb xiaomi_hall + tlmm: pinctrl@f000000, tile +0x100000):
 //   lid_hall   = GPIO 99  (0x63), GPIO_ACTIVE_LOW (0x01), SMP2P mi_hall_lid
@@ -87,7 +101,7 @@ class Engine {
   bool seenOpen() const { return seenOpen_; }
   bool lidBlanked() const { return lidBlanked_; }
 
-  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why) const
+  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why, uint64_t nowMs = 0u) const
   {
     out.n = 0u;
     if (!c_.act) {
@@ -101,6 +115,11 @@ class Engine {
     if (heldMs >= kLongPressMs) {
       *why = "long press stays macOS's";
       return Key::passThrough;
+    }
+    if (hasLastPowerKeyWake_ && nowMs >= lastPowerKeyWakeMs_ &&
+        (nowMs - lastPowerKeyWakeMs_) < kPostWakePowerKeyDedupMs && !in.blanked) {
+      *why = "duplicate power key within post-wake dedup window";
+      return Key::suppress;
     }
     if (in.screen == Screen::off) {
       if (in.blanked) {
@@ -135,6 +154,55 @@ class Engine {
     }
     *why = "no system sleep and blanking disabled: macOS's own power key";
     return Key::passThrough;
+  }
+
+  // Handle a completed s2idle system wake (kIOMessageSystemHasPoweredOn).
+  // Fires requestUserActive immediately for interactive power-key / lid-open wakes
+  // without waiting for PianoInput to observe a fresh button edge, and arms a brief
+  // dedup window so a trailing/duplicate power-key edge cannot immediately re-sleep.
+  bool systemWake(const Inputs &in, WakeReason reason, uint64_t nowMs, uint32_t suspends, bool hasSuspends,
+                  Actions &out, const char **why)
+  {
+    out.n = 0u;
+    if (!c_.act) {
+      *why = "sm8750-policy=1: decisions only";
+      return false;
+    }
+    if (hasSuspends && suspends != 0u && suspends == lastWakeSuspends_) {
+      *why = "duplicate notification for same suspend";
+      return false;
+    }
+    if (hasSuspends && suspends != 0u) lastWakeSuspends_ = suspends;
+
+    const bool effectiveClosed = c_.lid && (in.lid == Lid::closed) && !in.tableClosed;
+    if (reason == WakeReason::powerKey) {
+      if (effectiveClosed) {
+        hasLastPowerKeyWake_ = false;
+        *why = "power-key wake while lid closed: stay dark";
+        return false;
+      }
+      hasLastPowerKeyWake_ = true;
+      lastPowerKeyWakeMs_ = nowMs;
+      out.add(Kind::userActive, 0u, "piano.power-key");
+      *why = "s2idle wake by power-key";
+      return true;
+    }
+
+    // Clear any stale post-wake dedup window from an earlier cycle because
+    // mach_absolute_time() does not advance while suspended in s2idle.
+    hasLastPowerKeyWake_ = false;
+    if (reason == WakeReason::lid) {
+      if (effectiveClosed) {
+        *why = "lid wake while lid closed: stay dark";
+        return false;
+      }
+      out.add(Kind::userActive, 0u, "piano.lid");
+      *why = "s2idle wake by lid open";
+      return true;
+    }
+
+    *why = "non-interactive wake reason: stay dark";
+    return false;
   }
 
   // Dual Hall lid coordination (only active when sm8750-policy-lid=1 and act=true).
@@ -227,10 +295,134 @@ class Engine {
   Config c_;
   bool seenOpen_ = false;
   bool lidBlanked_ = false;
+  bool hasLastPowerKeyWake_ = false;
+  uint64_t lastPowerKeyWakeMs_ = 0u;
+  uint32_t lastWakeSuspends_ = 0u;
   int ac_ = -1;
   int clamshell_ = -1;
   int lid_ = -1;
 };
+
+inline bool strEq(const char *a, const char *b)
+{
+  if (!a || !b) return false;
+  while (*a && *b && *a == *b) {
+    ++a;
+    ++b;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+inline bool isWakeDelim(char ch)
+{
+  return ch == '\0' || ch == ',' || ch == ';' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ')';
+}
+
+// Parse a wake reason name from either IOPMrootDomain ("piano.power-key", "power-key")
+// or machdep.piano_sleep's "last <N> ms by <name>" field.
+inline WakeReason parseWakeReasonName(const char *s)
+{
+  if (!s) return WakeReason::unknown;
+  while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
+  if (!*s) return WakeReason::unknown;
+  static const char kPrefix[] = "piano.";
+  unsigned i = 0u;
+  while (kPrefix[i] && s[i] == kPrefix[i]) ++i;
+  if (!kPrefix[i]) s += i;
+  if (strEq(s, "none")) return WakeReason::none;
+  if (strEq(s, "aborted")) return WakeReason::aborted;
+  if (strEq(s, "power-key")) return WakeReason::powerKey;
+  if (strEq(s, "lid")) return WakeReason::lid;
+  if (strEq(s, "usb")) return WakeReason::usb;
+  if (strEq(s, "volume-down")) return WakeReason::volumeDown;
+  if (strEq(s, "timer")) return WakeReason::timer;
+  if (strEq(s, "irq")) return WakeReason::irq;
+  if (strEq(s, "keyboard")) return WakeReason::keyboard;
+  if (strEq(s, "cancelled")) return WakeReason::cancelled;
+  return WakeReason::unknown;
+}
+
+// Extract the last suspend count and exact wake reason from machdep.piano_sleep:
+//   "...; suspends <N> (aborted <A>), last <M> ms by <reason>, ..."
+// Never reads the cumulative "wakes: power-key <C>" counters so a timer/aborted wake
+// after an earlier power-key wake is never misclassified as power-key.
+inline void parseSleepLastWake(const char *s, WakeReason *reason, uint32_t *suspends = nullptr,
+                               bool *hasSuspends = nullptr, bool *hasLastBy = nullptr)
+{
+  if (reason) *reason = WakeReason::none;
+  if (suspends) *suspends = 0u;
+  if (hasSuspends) *hasSuspends = false;
+  if (hasLastBy) *hasLastBy = false;
+  if (!s) return;
+
+  if (suspends && hasSuspends) {
+    static const char kSuspends[] = "suspends ";
+    for (const char *p = s; *p; ++p) {
+      if (p != s && !isWakeDelim(p[-1])) continue;
+      unsigned i = 0u;
+      while (kSuspends[i] && p[i] == kSuspends[i]) ++i;
+      if (kSuspends[i]) continue;
+      const char *q = p + i;
+      uint32_t v = 0u;
+      bool gotDigit = false;
+      bool overflow = false;
+      for (; *q >= '0' && *q <= '9'; ++q) {
+        const uint32_t d = uint32_t(*q - '0');
+        if (v > (UINT32_MAX - d) / 10u) {
+          overflow = true;
+          break;
+        }
+        gotDigit = true;
+        v = v * 10u + d;
+      }
+      if (gotDigit && !overflow && isWakeDelim(*q)) {
+        *suspends = v;
+        *hasSuspends = true;
+        break;
+      }
+    }
+  }
+
+  if (!reason && !hasLastBy) return;
+  static const char kLast[] = "last ";
+  static const char kMsBy[] = " ms by ";
+  for (const char *p = s; *p; ++p) {
+    if (p != s && !isWakeDelim(p[-1])) continue;
+    unsigned i = 0u;
+    while (kLast[i] && p[i] == kLast[i]) ++i;
+    if (kLast[i]) continue;
+    const char *q = p + i;
+    bool gotDigit = false;
+    while (*q >= '0' && *q <= '9') {
+      gotDigit = true;
+      ++q;
+    }
+    if (!gotDigit) continue;
+    unsigned j = 0u;
+    while (kMsBy[j] && q[j] == kMsBy[j]) ++j;
+    if (kMsBy[j]) continue;
+    const char *r = q + j;
+    char tok[32]{};
+    unsigned n = 0u;
+    while (!isWakeDelim(r[n]) && n + 1u < sizeof(tok)) {
+      tok[n] = r[n];
+      ++n;
+    }
+    if (!isWakeDelim(r[n])) {
+      if (hasLastBy) *hasLastBy = true;
+      if (reason) *reason = WakeReason::unknown;
+      return;
+    }
+    if (n == 0u) {
+      if (reason) *reason = WakeReason::none;
+      return;
+    }
+    tok[n] = '\0';
+    if (hasLastBy) *hasLastBy = true;
+    if (reason) *reason = parseWakeReasonName(tok);
+    return;
+  }
+}
 
 inline bool containsToken(const char *s, const char *needle)
 {
@@ -341,8 +533,26 @@ inline const char *keyName(Key k)
     case Key::wakeDisplay: return "wakeDisplay";
     case Key::blankDisplay: return "blankDisplay";
     case Key::unblankDisplay: return "unblankDisplay";
+    case Key::suppress: return "suppress";
   }
   return "?";
+}
+inline const char *wakeReasonName(WakeReason r)
+{
+  switch (r) {
+    case WakeReason::none: return "none";
+    case WakeReason::aborted: return "aborted";
+    case WakeReason::powerKey: return "power-key";
+    case WakeReason::lid: return "lid";
+    case WakeReason::usb: return "usb";
+    case WakeReason::volumeDown: return "volume-down";
+    case WakeReason::timer: return "timer";
+    case WakeReason::irq: return "irq";
+    case WakeReason::keyboard: return "keyboard";
+    case WakeReason::cancelled: return "cancelled";
+    case WakeReason::unknown: return "unknown";
+  }
+  return "unknown";
 }
 
 }  // namespace sm8750policy
