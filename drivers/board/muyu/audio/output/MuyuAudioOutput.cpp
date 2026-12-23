@@ -70,22 +70,40 @@ class MuyuAudioOutput : public IOService {
         }
     }
 
-    static void powerThread(void *target, wait_result_t) {
-        auto *self = static_cast<MuyuAudioOutput *>(target);
+    void drainPowerQueue(bool alwaysAck) {
+        unsigned handled = 0;
+        bool ackedExtra = false;
         for (;;) {
             bool sleep = false;
-            IOLockLock(self->publishLock);
-            if (!self->dequeuePowerLocked(&sleep)) {
-                self->pmWorkerRunning = false;
-                if (self->pmThreadCount) --self->pmThreadCount;
-                if (!self->pmThreadCount) IOLockWakeup(self->publishLock, &self->pmThreadCount, false);
-                IOLockUnlock(self->publishLock);
+            IOLockLock(publishLock);
+            if (!dequeuePowerLocked(&sleep)) {
+                if ((alwaysAck || (handled > 1u && !ackedExtra))) {
+                    IOLockUnlock(publishLock);
+                    acknowledgeSetPowerState();
+                    ackedExtra = true;
+                    alwaysAck = false;
+                    IOLockLock(publishLock);
+                    if (pmQueueCount) {
+                        IOLockUnlock(publishLock);
+                        continue;
+                    }
+                }
+                pmWorkerRunning = false;
+                if (pmThreadCount) --pmThreadCount;
+                if (!pmThreadCount) IOLockWakeup(publishLock, &pmThreadCount, false);
+                IOLockUnlock(publishLock);
                 break;
             }
-            IOLockUnlock(self->publishLock);
-            self->handlePower(sleep);
-            self->acknowledgeSetPowerState();
+            IOLockUnlock(publishLock);
+            handlePower(sleep);
+            ++handled;
+            ackedExtra = false;
         }
+    }
+
+    static void powerThread(void *target, wait_result_t) {
+        auto *self = static_cast<MuyuAudioOutput *>(target);
+        self->drainPowerQueue(true);
         self->release();
     }
 
@@ -170,19 +188,7 @@ public:
             return 3000000;
         }
         release();
-        for (;;) {
-            bool sleep = false;
-            IOLockLock(publishLock);
-            if (!dequeuePowerLocked(&sleep)) {
-                pmWorkerRunning = false;
-                if (pmThreadCount) --pmThreadCount;
-                if (!pmThreadCount) IOLockWakeup(publishLock, &pmThreadCount, false);
-                IOLockUnlock(publishLock);
-                break;
-            }
-            IOLockUnlock(publishLock);
-            handlePower(sleep);
-        }
+        drainPowerQueue(false);
         return sm8750power::kAckNow;
     }
 

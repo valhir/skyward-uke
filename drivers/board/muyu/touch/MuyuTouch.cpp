@@ -2205,8 +2205,7 @@ void MuyuTouchHID::pump()
                 if (moveLatch.hasPending) {
                     capUs = moveLatch.waitTimeoutUs(preUs, minUs, waitMs);
                     if (capUs == 0u) {
-                        // Flush already-due move BEFORE arming/clearing irqPin so unread GPIO 54 edges are never lost.
-                        flushPendingMove(preUs, false);
+                        // Already flushed above; avoid arming/clearing irqPin so unread GPIO 54 edges are never lost.
                         if (moveLatch.hasPending) {
                             IOSleep(1u);
                         }

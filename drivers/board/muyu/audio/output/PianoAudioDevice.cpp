@@ -263,6 +263,7 @@ class PianoAudioUserClient : public IOUserClient {
     IOLock *notifyLock = nullptr;
     mach_port_t notificationPort = MACH_PORT_NULL;
     io_user_reference_t notificationRefCon = 0;
+    unsigned notifyInFlight = 0;
 public:
     bool start(IOService *provider) override;
     void free() override;
@@ -919,6 +920,7 @@ void PianoAudioUserClient::free() {
         mach_port_t old = notificationPort;
         notificationPort = MACH_PORT_NULL;
         notificationRefCon = 0;
+        while (notifyInFlight) IOLockSleep(notifyLock, &notifyInFlight, THREAD_UNINT);
         IOLockUnlock(notifyLock);
         if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
         IOLockFree(notifyLock);
@@ -1040,13 +1042,20 @@ mach_msg_return_t PianoAudioUserClient::sendControlNotification(uint32_t control
     if (!notifyLock) return MACH_SEND_INVALID_DEST;
     IOLockLock(notifyLock);
     mach_port_t port = notificationPort;
-    IOLockUnlock(notifyLock);
     if (port == MACH_PORT_NULL) {
+        IOLockUnlock(notifyLock);
         return MACH_SEND_INVALID_DEST;
     }
+    ++notifyInFlight;
+    IOLockUnlock(notifyLock);
     PianoAudio2NotificationMessage message;
     piano_audio_control_notification(&message, port, controlID, applied);
-    return mach_msg_send_from_kernel(&message.header, message.header.msgh_size);
+    const mach_msg_return_t sent = mach_msg_send_from_kernel(&message.header, message.header.msgh_size);
+    IOLockLock(notifyLock);
+    if (notifyInFlight) --notifyInFlight;
+    if (!notifyInFlight) IOLockWakeup(notifyLock, &notifyInFlight, false);
+    IOLockUnlock(notifyLock);
+    return sent;
 }
 
 IOReturn PianoAudioUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) {
@@ -1061,6 +1070,7 @@ IOReturn PianoAudioUserClient::registerNotificationPort(mach_port_t port, UInt32
         notificationRefCon = 0;
         notificationPort = MACH_PORT_NULL;
     }
+    while (notifyInFlight) IOLockSleep(notifyLock, &notifyInFlight, THREAD_UNINT);
     IOLockUnlock(notifyLock);
     if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
     return kIOReturnSuccess;
