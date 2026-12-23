@@ -192,7 +192,7 @@ diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
 +	{ "llcc-off", 0x4100b344, 2800, 4400, 10150 },
  };
  
-@@ -73,8 +91,19 @@
+@@ -73,10 +91,19 @@
  		return 1;
  	}
  	*param = p->table[2].param;
@@ -201,7 +201,8 @@ diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
  	    p->table[3].exit_us > p->latency_us || !piano_pm_fits(p->now, p->all_until, p->residency[3])) {
  		return 2;
  	}
-+	*param = p->table[3].param;
+ 	*param = p->table[3].param;
+-	return 3;
 +	int chosen = 3;
 +	for (int l = 4; l <= p->max && l < PIANO_PM_LEVELS; l++) {
 +		if (!p->ss3_ok || p->disabled[l] || p->table[l].exit_us > p->latency_us ||
