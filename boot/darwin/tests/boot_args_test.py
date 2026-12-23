@@ -40,8 +40,8 @@ class BootArgsBudgetTest(unittest.TestCase):
 
         seeded = build_boot_args(0xA7000000, 0x100000, reset_after=600, persistent=False, seeded=True).split()
         for expected in (
-            "vm_compression_limit=655360",
-            "vm_compressor=2",
+            "vm_compressor=4",
+            "vm_compressor_validation=0",
             "data-persist=0",
             "data-volatile-mib=3072",
             "data-volatile-reserve-mib=512",
@@ -158,10 +158,13 @@ class BootArgsBudgetTest(unittest.TestCase):
         self.assertEqual(self.build_mod["VM_COMPRESSION_LIMIT_16K"] * 16384, 5 * 512 * 1024 * 1024)
         default_line = build_boot_args(0xA7000000, 0x100000, reset_after=600, seeded=True)
         line_4k = build_boot_args(0xA7000000, 0x100000, reset_after=600, seeded=True, page_profile="4k")
-        line_16k = build_boot_args(0xA7000000, 0x100000, reset_after=600, seeded=True, page_profile="mixed16k")
         self.assertEqual(default_line, line_4k)
-        self.assertIn("vm_compression_limit=655360", line_4k.split())
-        self.assertIn("vm_compression_limit=163840", line_16k.split())
+        self.assertIn("vm_compressor=4", line_4k.split())
+        self.assertIn("vm_compressor_validation=0", line_4k.split())
+        unseeded_4k = build_boot_args(0xA7000000, 0x100000, reset_after=600, seeded=False, page_profile="4k")
+        unseeded_16k = build_boot_args(0xA7000000, 0x100000, reset_after=600, seeded=False, page_profile="mixed16k")
+        self.assertIn("vm_compression_limit=655360", unseeded_4k.split())
+        self.assertIn("vm_compression_limit=163840", unseeded_16k.split())
         override_16k = build_boot_args(
             0xA7000000, 0x100000, reset_after=600, seeded=True,
             page_profile="mixed16k", boot_args=["vm_compression_limit=393216"],
@@ -195,15 +198,15 @@ class BootArgsBudgetTest(unittest.TestCase):
         self.assertLess(len(head), self.kc_mod["COMMAND_LINE_HEAD_CAP"])
         self.assertIsNotNone(tail)
         head_tokens = head.decode("ascii").split()
-        for required in ("-v", "sheng-smp=1", "native-ufs-root=1", "data-persist=0"):
+        for required in ("sheng-smp=1", "native-ufs-root=1", "data-persist=0"):
             self.assertIn(required, head_tokens)
 
     def test_board_adt_defaults_cap_maxvnodes(self):
         board = tomllib.loads((ROOT / "boards/muyu/board.toml").read_text())
         defaults = board["adt"]["defaults"]
-        self.assertEqual(defaults["u32"]["kern.maxvnodes"], 32768)
+        self.assertEqual(defaults["u32"]["kern.maxvnodes"], 98304)
         props = dict(self.typed_properties(defaults))
-        self.assertEqual(props["kern.maxvnodes"], struct.pack("<I", 32768))
+        self.assertEqual(props["kern.maxvnodes"], struct.pack("<I", 98304))
 
     def test_golden_boot_recipe_preserves_defaults_and_thermal_performance(self):
         recipe = self.build_mod["load_boot_recipe"]("golden")

@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "OskPolicy.h"
 
@@ -294,21 +295,47 @@ static void refreshCoverAttached(void) {
 
 static void reconcile(const char *trigger) {
     if (!gUa.ready) return;
+    enum { kMaxConsecutiveFailures = 5 };
+    static const uint64_t kBaseBackoffNs = 250ULL * 1000000ULL;
+    static const uint64_t kMaxBackoffNs = 30ULL * 1000000000ULL;
+    static unsigned gConsecutiveFailures = 0;
+    static uint64_t gBackoffUntilNs = 0;
+
     const bool enabled = gUa.isEnabled() != false;
     const bool switchControl = gUa.switchControlEnabled ? (gUa.switchControlEnabled() != false) : false;
     const MuyuOskDecision d = muyu_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount, enabled, switchControl);
 
-    if (d.action == MUYU_OSK_SHOW) {
-        gUa.setEnabled(true, false, true, true);
+    if (d.action == MUYU_OSK_SHOW || d.action == MUYU_OSK_HIDE) {
+        const bool isRetry = strcmp(trigger, "ua-changed") == 0;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (isRetry && gConsecutiveFailures >= kMaxConsecutiveFailures && now < gBackoffUntilNs) {
+            return;
+        }
+        const bool wanted = (d.action == MUYU_OSK_SHOW);
+        gUa.setEnabled(wanted, false, true, true);
         const bool after = gUa.isEnabled() != false;
-        note("trigger=%s cover=%d ext=%u -> SHOW (%s) enabled=%d->%d",
-             trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
-             enabled ? 1 : 0, after ? 1 : 0);
-    } else if (d.action == MUYU_OSK_HIDE) {
-        gUa.setEnabled(false, false, true, true);
-        const bool after = gUa.isEnabled() != false;
-        note("trigger=%s cover=%d ext=%u -> HIDE (%s) enabled=%d->%d",
-             trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
+        if (after == wanted) {
+            gConsecutiveFailures = 0;
+            gBackoffUntilNs = 0;
+        } else {
+            if (gConsecutiveFailures < 64u) {
+                ++gConsecutiveFailures;
+            }
+            if (gConsecutiveFailures >= kMaxConsecutiveFailures) {
+                const unsigned shift = gConsecutiveFailures - kMaxConsecutiveFailures;
+                uint64_t delayNs = shift >= 7u ? kMaxBackoffNs : (kBaseBackoffNs << shift);
+                if (delayNs > kMaxBackoffNs) {
+                    delayNs = kMaxBackoffNs;
+                }
+                gBackoffUntilNs = now + delayNs;
+                note("trigger=%s %s failed consecutively (%u), backing off %llums",
+                     trigger, wanted ? "SHOW" : "HIDE", gConsecutiveFailures,
+                     (unsigned long long)(delayNs / 1000000ULL));
+            }
+        }
+        note("trigger=%s cover=%d ext=%u -> %s (%s) enabled=%d->%d",
+             trigger, gCoverAttached ? 1 : 0, gExternalCount,
+             wanted ? "SHOW" : "HIDE", d.reason,
              enabled ? 1 : 0, after ? 1 : 0);
     } else if (strcmp(trigger, "startup") == 0 ||
                strcmp(d.reason, "switch-control-active") == 0) {

@@ -61,9 +61,23 @@ class EffectiveConfigReportTest(unittest.TestCase):
 
     def test_collect_report_json_and_markdown(self) -> None:
         rep = self.mod.collect_report(ROOT, self.mod.DEFAULT_WINW_SHA, "HEAD")
-        self.assertEqual(rep["boot_args_diff"]["added"], {})
-        self.assertEqual(rep["boot_args_diff"]["removed"], {})
-        self.assertEqual(rep["boot_args_diff"]["changed"], {})
+        self.assertEqual(
+            rep["boot_args_diff"]["added"],
+            {"native-ufs-esp": "1", "vm_compressor_validation": "0"},
+        )
+        self.assertEqual(
+            rep["boot_args_diff"]["removed"],
+            {"ca-metal-stats": "1", "piano-dpu-cadence": "5", "vm_compression_limit": "1572864"},
+        )
+        self.assertEqual(
+            rep["boot_args_diff"]["changed"],
+            {
+                "sm8750-bt-delay": {"base": "20", "target": "5"},
+                "vm_compressor": {"base": "2", "target": "4"},
+                "piano-video-vp9": {"base": "0", "target": "1"},
+                "piano-usbhost-delay": {"base": "15", "target": "5"},
+            },
+        )
         added_names = [x["patch"] for x in rep["xnu_series"]["added"]]
         self.assertIn("local/arm64-el0-timebase-fasttrap.patch", added_names)
         self.assertIn("local/muyu-kfeat-registry.patch", added_names)

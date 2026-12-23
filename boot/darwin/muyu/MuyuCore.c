@@ -262,8 +262,8 @@ void muyu_core_init_defaults(struct muyu_core_config *cfg)
     cfg->profile_count = 3;
     mc_strcopy(cfg->profiles[0].name, MUYU_CORE_MAX_PROFILE_NAME, "Performance");
     mc_strcopy(cfg->profiles[0].boot_args, MUYU_CORE_MAX_PROFILE_ARGS,
-               "muyu-cpufreq=65 muyu-cpufreq-perf=95 muyu-cpufreq-mid=48 "
-               "muyu-cpufreq-prime=72 muyu-cpufreq-idle=15 muyu-cpufreq-hold-ms=300 "
+               "muyu-cpufreq=100 muyu-cpufreq-perf=100 muyu-cpufreq-mid=48 "
+               "muyu-cpufreq-prime=100 muyu-cpufreq-idle=15 muyu-cpufreq-hold-ms=300 "
                "muyu-thermal-performance=1");
     mc_strcopy(cfg->profiles[0].description, MUYU_CORE_MAX_PROFILE_DESC,
                "Golden 120 fps performance profile");

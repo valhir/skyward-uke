@@ -28,7 +28,7 @@ def main() -> None:
         dest="pagesize",
         type=int,
         choices=(4096, 16384),
-        default=int(os.environ.get("MUYU_PAGE_SIZE", "4096")),
+        default=int(os.environ.get("MUYU_PAGE_SIZE", "16384")),
         help="Codesign page size in bytes (4096 or 16384)",
     )
     args = parser.parse_args()
