@@ -31,7 +31,8 @@ constexpr uint32_t kPianoDpuFlipFlagUbwc4 = 1u << 0;         // scanout is 2-pla
 constexpr uint32_t kPianoDpuFlipFlagCursorPresent = 1u << 1; // stage HW cursor pipe alongside base frame (cursor* fields valid)
 constexpr uint32_t kPianoDpuFlipFlagCursorOnlyReuse = 1u << 2; // cursor-only update reuses the base currently held by NativeGopDisplay
 
-constexpr uint32_t kPianoDpuFlipOutCursorShown = 1u << 0;    // HW cursor pipe is staged and latched on panel
+constexpr uint32_t kPianoDpuFlipOutCursorShown = 1u << 0;        // HW cursor pipe is staged and latched on panel
+constexpr uint32_t kPianoDpuFlipOutTransientUnderrun = 1u << 1;  // latched with a cleared transient non-cursor underrun
 
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with PianoDpu's IRQ lock held.

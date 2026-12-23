@@ -371,6 +371,8 @@ struct Config {
   bool cursorCopyQos = false; // piano-dpu-cursor-copy-qos=1: DMA0/1 only, while active
   bool cursorFullClean = false; // piano-dpu-cursor-full-clean=1: clean the whole cursor backing on each use
   uint32_t cursorWarmupUbwcFlips = cursor::kDefaultUbwcWarmupFlips; // clean non-reuse UBWC primary flips required before HW cursor stages on UBWC
+  uint32_t maxConsecutiveNonCursorUnderrun = 3; // consecutive non-cursor underruns before reverting B1b (reset on clean flip)
+  uint32_t wakeGraceFlips = 6;                  // post-wake grace window armed by notePanelWake()
   cursor::FaultPolicy cursorFaultPolicy{}; // configurable missed-latch / underrun grading thresholds
   // Runtime controls are written by machdep sysctls and consumed at the start of a flip transaction.
   // They are separate uint32_t words so the sysctl side never races a bool store.
@@ -482,6 +484,8 @@ struct Stats {
   uint64_t cursorDeferredWarmup = 0;
   uint64_t cursorTransientRefusals = 0;
   uint64_t ubwcTransientRefusals = 0;
+  uint64_t transientUnderruns = 0;
+  uint64_t panelWakes = 0;
   uint64_t revertReadbackMismatches = 0, revertMismatchEvents = 0;
 
   void recordCleanShown(CleanEpoch::Action action)
@@ -567,6 +571,8 @@ class Flipper {
   cursor::FaultTracker cursorFaults{};
   cursor::WarmupGate cursorWarmup{};
   cursor::State cursorState = cursor::State::disabled;
+  uint32_t consecutiveNonCursorUnderruns = 0;
+  uint32_t wakeGraceFlips = 0;
   uint32_t lastUbwcPipeErrors[4] = {};
   bool bootUbwcCaptured = false;
   uint32_t bootMdssUbwcStatic = 0, bootMdssUbwcCtrl2 = 0, bootMdssUbwcPredMode = 0;
@@ -677,6 +683,14 @@ class Flipper {
     }
   }
 
+  void notePanelWake()
+  {
+    wakeGraceFlips = cfg.wakeGraceFlips;
+    consecutiveNonCursorUnderruns = 0;
+    ++st.panelWakes;
+    hw.note("panel wake: armed %u-flip transient underrun grace window", wakeGraceFlips);
+  }
+
   void resetCleanEpochs()
   {
     for (auto &epoch : cleanEpochs) epoch = {};
@@ -732,6 +746,7 @@ class Flipper {
     if (bits) {
       if (cfg.cleanSkip) ++st.cleanUnderruns;
       hw.wr(kMdp + kTopIntrClear, bits);
+      hw.barrier();
     }
     return bits;
   }
@@ -932,6 +947,8 @@ class Flipper {
     }
     cursorFaults.policy = cfg.cursorFaultPolicy;
     cursorFaults.resetAll();
+    consecutiveNonCursorUnderruns = 0;
+    wakeGraceFlips = 0;
     cursorWarmup.required = cfg.cursorWarmupUbwcFlips;
     cursorWarmup.resetAll();
     cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
@@ -1586,33 +1603,64 @@ class Flipper {
       revert("a UBWC decode error at a flip");
       return refuse(r, kPianoDpuFlipUbwc);
     }
+    bool transientUnderrun = false;
     if (cfg.underrun && u) {
       cursorWarmup.reset();
-      const auto act = cursorFaults.record(cursor::FaultKind::underrun, cursorInvolved);
-      if (act == cursor::FaultAction::rejectFrame) {
-        // Hardware already latched (l.ok == true): keep slot ownership aligned with live scanout.
-        slots.shown = s;
-        slots.pending = -1;
-        cursorSlots.shown = cs;
-        cursorSlots.pending = -1;
-        ubwcCursorOnlyReuse = cursorOnlyReuse;
-        cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, ct.active, false);
-        ++st.cursorTransientRefusals;
-        hw.note("flip: transient cursor underrun %08x (%u/%u, total %llu): frame refused, staying ready",
-                u, cursorFaults.stats.consecutiveUnderruns, cfg.cursorFaultPolicy.maxConsecutiveUnderrun,
-                (unsigned long long)cursorFaults.stats.nonFatalUnderruns);
-        return refuse(r, kPianoDpuFlipCursorTransient);
+      if (cursorInvolved) {
+        const auto act = cursorFaults.record(cursor::FaultKind::underrun, true);
+        if (act == cursor::FaultAction::rejectFrame) {
+          // Hardware already latched (l.ok == true): keep slot ownership aligned with live scanout.
+          slots.shown = s;
+          slots.pending = -1;
+          cursorSlots.shown = cs;
+          cursorSlots.pending = -1;
+          ubwcCursorOnlyReuse = cursorOnlyReuse;
+          cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, ct.active, false);
+          ++st.cursorTransientRefusals;
+          hw.note("flip: transient cursor underrun %08x (%u/%u, total %llu): frame refused, staying ready",
+                  u, cursorFaults.stats.consecutiveUnderruns, cfg.cursorFaultPolicy.maxConsecutiveUnderrun,
+                  (unsigned long long)cursorFaults.stats.nonFatalUnderruns);
+          return refuse(r, kPianoDpuFlipCursorTransient);
+        }
+      } else {
+        ++consecutiveNonCursorUnderruns;
+        const bool inWakeGrace = wakeGraceFlips > 0;
+        if (inWakeGrace) --wakeGraceFlips;
+        const uint32_t cap = cfg.maxConsecutiveNonCursorUnderrun;
+        if (cap > 1 && consecutiveNonCursorUnderruns < cap) {
+          // Hardware already latched (l.ok == true) and underruns() already cleared TOP INTR_CLEAR
+          // and drained IRQ-sticky bits: finish the flip as shown with kPianoDpuFlipOutTransientUnderrun
+          // so callers stay aligned with live scanout (no -v flash or double-compose).
+          // Leave cursorFaults untouched on an underrun.
+          transientUnderrun = true;
+          ++st.transientUnderruns;
+          hw.note("flip: transient underrun %08x (%u/%u, wake=%u, total %llu): frame kept latched, staying ready",
+                  u, consecutiveNonCursorUnderruns, cap, unsigned(inWakeGrace),
+                  (unsigned long long)st.transientUnderruns);
+        } else {
+          cursorFaults.record(cursor::FaultKind::underrun, false);
+          cursorState = cursor::State::failed;
+          hw.note("flip: underrun %08x at a flip", u);
+          revert("an underrun at a flip");
+          return refuse(r, kPianoDpuFlipUnderrun);
+        }
       }
-      cursorState = cursor::State::failed;
-      hw.note("flip: underrun %08x at a flip", u);
-      revert("an underrun at a flip");
-      return refuse(r, kPianoDpuFlipUnderrun);
+      if (!transientUnderrun) {
+        cursorState = cursor::State::failed;
+        hw.note("flip: underrun %08x at a flip", u);
+        revert("an underrun at a flip");
+        return refuse(r, kPianoDpuFlipUnderrun);
+      }
     }
-    cursorFaults.resetConsecutive();
     const bool wasWarmupReady = cursorWarmup.ready();
-    cursorWarmup.onCleanFlip(t.ubwc, cursorOnlyReuse);
-    if (!wasWarmupReady && cursorWarmup.ready() && cfg.cursorEnabled && path.cursorPlan.capable && cfg.ubwcEnabled)
-      hw.note("cursor warmup complete: %u clean UBWC primary flips; HW cursor armed", cursorWarmup.required);
+    if (!transientUnderrun) {
+      cursorFaults.resetConsecutive();
+      consecutiveNonCursorUnderruns = 0;
+      if (wakeGraceFlips > 0) --wakeGraceFlips;
+      cursorWarmup.onCleanFlip(t.ubwc, cursorOnlyReuse);
+      if (!wasWarmupReady && cursorWarmup.ready() && cfg.cursorEnabled && path.cursorPlan.capable && cfg.ubwcEnabled)
+        hw.note("cursor warmup complete: %u clean UBWC primary flips; HW cursor armed", cursorWarmup.required);
+    }
     slots.shown = s;
     slots.pending = -1;
     cursorSlots.shown = cs;
@@ -1626,6 +1674,7 @@ class Flipper {
     } else if (wasCursorActive) {
       ++st.cursorHides;
     }
+    if (transientUnderrun) r.outFlags |= kPianoDpuFlipOutTransientUnderrun;
     if (t.ubwc) ++st.ubwcFlips;
     r.latched = 1;
     r.latchTimeAbs = l.latchTimeAbs;
@@ -1731,13 +1780,34 @@ class Flipper {
       } else if (cfg.underrun && u) {
         cursorWarmup.reset();
         cursorFaults.policy = cfg.cursorFaultPolicy;
-        const auto act = cursorFaults.record(cursor::FaultKind::underrun, cursorSlots.shown >= 0);
-        if (act == cursor::FaultAction::rejectFrame) {
-          ++st.cursorTransientRefusals;
-          hw.note("watch: transient cursor underrun %08x (%u/%u, total %llu): staying ready",
-                  u, cursorFaults.stats.consecutiveUnderruns, cfg.cursorFaultPolicy.maxConsecutiveUnderrun,
-                  (unsigned long long)cursorFaults.stats.nonFatalUnderruns);
+        if (cursorSlots.shown >= 0) {
+          const auto act = cursorFaults.record(cursor::FaultKind::underrun, true);
+          if (act == cursor::FaultAction::rejectFrame) {
+            ++st.cursorTransientRefusals;
+            hw.note("watch: transient cursor underrun %08x (%u/%u, total %llu): staying ready",
+                    u, cursorFaults.stats.consecutiveUnderruns, cfg.cursorFaultPolicy.maxConsecutiveUnderrun,
+                    (unsigned long long)cursorFaults.stats.nonFatalUnderruns);
+          } else {
+            cursorState = cursor::State::failed;
+            hw.note("watch: underrun %08x while a surface was shown", u);
+            revert("an underrun while a surface was shown");
+          }
+        } else if (wakeGraceFlips > 0) {
+          ++consecutiveNonCursorUnderruns;
+          --wakeGraceFlips;
+          const uint32_t cap = cfg.maxConsecutiveNonCursorUnderrun;
+          if (cap > 1 && consecutiveNonCursorUnderruns < cap) {
+            ++st.transientUnderruns;
+            hw.note("watch: transient underrun %08x (%u/%u, wake=1, total %llu): staying ready",
+                    u, consecutiveNonCursorUnderruns, cap, (unsigned long long)st.transientUnderruns);
+          } else {
+            cursorFaults.record(cursor::FaultKind::underrun, false);
+            cursorState = cursor::State::failed;
+            hw.note("watch: underrun %08x while a surface was shown", u);
+            revert("an underrun while a surface was shown");
+          }
         } else {
+          cursorFaults.record(cursor::FaultKind::underrun, false);
           cursorState = cursor::State::failed;
           hw.note("watch: underrun %08x while a surface was shown", u);
           revert("an underrun while a surface was shown");
@@ -1821,7 +1891,7 @@ class Flipper {
     hw.note("flips: %llu in the last %llu s (%llu in all: latch mean %llu us max %llu us; %llu shown again; %llu maps mean %llu us; "
             "%llu cleans mean %llu us, %llu without; %llu back to the boot framebuffer); refused: format %llu planes %llu size %llu stride %llu "
             "align %llu memory %llu slots %llu clean %llu off %llu cursor-off %llu cursor-transient %llu; "
-            "revert-mismatch %llu missed-latch %llu nonfatal-underrun %llu; copies avoided %llu, CPU time saved ~%llu ms (copies at %llu us mean "
+            "revert-mismatch %llu missed-latch %llu nonfatal-underrun %llu underrun-transient %llu; copies avoided %llu, CPU time saved ~%llu ms (copies at %llu us mean "
             "minus %llu ms of flip work); vsync interrupts %llu (%s); state %s",
             (unsigned long long)st.windowFlips, (unsigned long long)((now - st.windowStartUs) / 1000000), (unsigned long long)st.flips,
             (unsigned long long)(st.flips ? st.latchUs / st.flips : 0), (unsigned long long)st.latchMaxUs, (unsigned long long)st.reshows,
@@ -1832,8 +1902,10 @@ class Flipper {
             (unsigned long long)st.refused[kPianoDpuFlipAlign], (unsigned long long)st.refused[kPianoDpuFlipMemory],
             (unsigned long long)st.refused[kPianoDpuFlipSlots], (unsigned long long)st.refused[kPianoDpuFlipClean],
             (unsigned long long)st.refused[kPianoDpuFlipOff], (unsigned long long)st.refused[kPianoDpuFlipCursorOff],
-            (unsigned long long)st.refused[kPianoDpuFlipCursorTransient], (unsigned long long)st.revertReadbackMismatches,
+            (unsigned long long)st.refused[kPianoDpuFlipCursorTransient],
+            (unsigned long long)st.revertReadbackMismatches,
             (unsigned long long)cursorFaults.stats.missedLatchFrames, (unsigned long long)cursorFaults.stats.nonFatalUnderruns,
+            (unsigned long long)st.transientUnderruns,
             (unsigned long long)(st.flips + st.reshows), (unsigned long long)(saved / 1000),
             (unsigned long long)(st.flips + st.reshows ? st.copyUs / (st.flips + st.reshows) : 0), (unsigned long long)(st.workUs / 1000),
             (unsigned long long)hw.irqCount(), hw.irqLive() ? "live" : "polled",
@@ -1855,6 +1927,7 @@ class Flipper {
   void revert(const char *why)
   {
     revertComplete = false;
+    wakeGraceFlips = 0;
     cursorState = cursor::State::failed;
     hw.note("revert: %s: the pipes back to the boot framebuffer", why);
     fail(why);

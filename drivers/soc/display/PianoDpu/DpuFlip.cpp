@@ -1096,12 +1096,15 @@ void flipPanelBegin()
   }
 }
 
-void flipPanelEnd(bool paused)
+void flipPanelEnd(bool paused, bool woke)
 {
   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     IOLockLock(lock);
     __atomic_store_n(&gPanelPaused, paused, __ATOMIC_RELEASE);
-    if (!paused) gFlipper.invalidateCleanEpochs();
+    if (!paused) {
+      gFlipper.invalidateCleanEpochs();
+      if (woke) gFlipper.notePanelWake();
+    }
     IOLockUnlock(lock);
     gWatch.kick();
   }
@@ -1438,6 +1441,8 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
       gFlipper.revertComplete = false;
       gFlipper.rearmDeferredLogged = false;
       gFlipper.cursorFaults.resetAll();
+      gFlipper.consecutiveNonCursorUnderruns = 0;
+      gFlipper.wakeGraceFlips = 0;
       labRearmed = gFlipper.ladder(s, m, identity);
       note("B1b: cursor lab rearm %s", labRearmed ? "ready" : "failed");
     }
