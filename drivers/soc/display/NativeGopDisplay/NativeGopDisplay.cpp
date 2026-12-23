@@ -3379,13 +3379,16 @@ bool NativeGopDisplay::hasGpuUbwcCompanion(IOSurface *surface)
     const uint32_t format = ioSurfacePixelFormat(surface);
     if (format != gopcompose::kFormatBGRALossless && format != gopcompose::kFormatBGRA)
         return false;
-    auto failClosed = [&](const char *why, IOReturn rc) -> bool {
-        if (!gopcompose::ubwcCompanionFailClosed(gopcompose::UbwcQueryOutcome::QueryFailed, ubwcEver))
-            return false;
+    auto logFailClosed = [&](const char *why, IOReturn rc) {
         const uint32_t count = ++gUbwcQueryFailClosed;
         if (count <= 8u || (count % 100u) == 0u)
             GOPLOG("UBWC companion query fail-closed (%s rc=%#x fmt=%#x count=%u); refusing CPU linear read\n",
                    why, unsigned(rc), format, count);
+    };
+    auto failClosed = [&](const char *why, IOReturn rc) -> bool {
+        if (!gopcompose::ubwcCompanionFailClosed(gopcompose::UbwcQueryOutcome::QueryFailed, ubwcEver))
+            return false;
+        logFailClosed(why, rc);
         return true;
     };
     if (!gopcompose::shouldQueryGpuUbwcCompanion(true, fGpuUbwcSymbol != nullptr,
@@ -3405,11 +3408,13 @@ bool NativeGopDisplay::hasGpuUbwcCompanion(IOSurface *surface)
     const IOReturn callRc = gpu->callPlatformFunction(fGpuUbwcSymbol, false, &q, nullptr, nullptr, nullptr);
     if (q.companion)
         static_cast<OSObject *>(q.companion)->release();
-    if (callRc != kIOReturnSuccess)
-        return failClosed("call-failed", callRc);
-    return gopcompose::ubwcCompanionFailClosed(
-        q.found ? gopcompose::UbwcQueryOutcome::ConfirmedUbwc : gopcompose::UbwcQueryOutcome::ConfirmedLinear,
-        ubwcEver);
+    static_assert(static_cast<int32_t>(kIOReturnSuccess) == gopcompose::kIOReturnSuccessCode, "kIOReturnSuccess drift");
+    static_assert(static_cast<int32_t>(kIOReturnNotFound) == gopcompose::kIOReturnNotFoundCode, "kIOReturnNotFound drift");
+    const char *why = nullptr;
+    const bool block = gopcompose::ubwcQueryShouldBlockCpu(int32_t(callRc), q.found, ubwcEver, &why);
+    if (block && why)
+        logFailClosed(why, callRc);
+    return block;
 }
 
 // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
