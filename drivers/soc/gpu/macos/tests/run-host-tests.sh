@@ -106,3 +106,22 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TESTS_DIR/muyu_mailbox_backoff_host.cpp" \
   -o "$TMP/muyu_mailbox_backoff_host"
 "$TMP/muyu_mailbox_backoff_host"
+
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  -c "$GPU_DIR/kits/ArmSmmu4K/ArmSmmu4KStreams.c" -o "$TMP/ArmSmmu4KStreams.o"
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$TESTS_DIR/stubs_mem" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/ArmSmmu4K" \
+  "$TESTS_DIR/muyu_smmu_collapse_restore_host.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoSmmuContext.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoSmmuMemory.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoGmuContext.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoGmuMemory.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoMemory.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoVm.cpp" \
+  "$TMP/ArmSmmu4KLive.o" \
+  "$TMP/ArmSmmu4KStreams.o" \
+  "$TMP/ArmSmmu4KProgram.o" \
+  "$TMP/ArmSmmu4KContext.o" \
+  -o "$TMP/muyu_smmu_collapse_restore_host"
+"$TMP/muyu_smmu_collapse_restore_host"

@@ -274,7 +274,7 @@ static inline void gpb_read_gmu_clocks(const struct gpb_io *io, struct gpb_resul
 //   3 alpha_pll_lucid_evo_enable for PLL1 (RESET_N, OPMODE RUN, LOCK_DET within 1500 us, USER_CTL outputs, OUTCTRL)
 //   4 gpu_cc_hub_clk_src 200 MHz (GPLL0 sel 5, div 3 -> 5) and 5 gpu_cc_gmu_clk_src 220 MHz (PLL1 sel 3, div 2 -> 3), each by
 //     clk_rcg2_shared_force_enable_clear: ROOT_EN, wait ROOT_OFF clear, CFG, CMD_UPDATE until it clears (500 us), ROOT_EN off
-//   6 qcom_branch_set_clk_en for the six DT GMU branches, waiting for cx_gmu CLK_OFF
+//   6 qcom_branch_set_clk_en for the seven DT GMU branches, waiting for cx_gmu and cc_smmu CLK_OFF
 // A PLL that already runs is not reconfigured; any timeout stops the sequence at its step.
 #define GPB_CC_PLL0 0x0000
 #define GPB_PLL_OUTCTRL (1u << 0)
@@ -290,7 +290,7 @@ struct gpb_gmu_clock_on {
     unsigned step;                       // last step started (1..6), 7 when all passed
     int failed;                          // 1 timeout or refusal at `step`, 2 I/O error
     unsigned lock_polls, hub_polls, gmu_polls;
-    uint32_t pll1_mode, pll1_opmode, hub_cfg, gmu_cfg, cx_gmu;
+    uint32_t pll1_mode, pll1_opmode, hub_cfg, gmu_cfg, cx_gmu, cc_smmu;
 };
 // lucid_ole configs from gpucc-sm8550.c: offsets L 0x10 .. TEST_CTL_U2 0x38; clk_alpha_pll_write_config skips zero values.
 static inline int gpb_pll_configure(const struct gpb_io *io, struct gpb_result *r, uint32_t base, uint32_t l, uint32_t alpha) {
@@ -382,11 +382,13 @@ static inline void gpb_gmu_clocks_on(const struct gpb_io *io, struct gpb_result 
     o->step = 6;
     if (gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK) ||
         gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK) || gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI) ||
-        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK)) goto io;
+        gpb_set_bit0(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX) || gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK) ||
+        gpb_set_bit0(io, r, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK)) goto io;
     e = 1;
     for (unsigned i = 0; i < 500; ++i) {
-        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK, &o->cx_gmu)) goto io;
-        if (gpb_clock_on(o->cx_gmu)) {e = 0; break;}
+        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK, &o->cx_gmu) ||
+            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &o->cc_smmu)) goto io;
+        if (gpb_clock_on(o->cx_gmu) && gpb_clock_on(o->cc_smmu)) {e = 0; break;}
         if (io->delay_us) io->delay_us(io->cookie, 1);
     }
     if (e) {o->failed = 1; goto out;}

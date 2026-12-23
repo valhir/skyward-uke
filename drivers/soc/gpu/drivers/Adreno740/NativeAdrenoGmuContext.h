@@ -41,6 +41,9 @@ public:
     /* One attempt per object. progress (may be null) is called before each step. */
     IOReturn bringUp(const ArmSmmu4KIo *io,unsigned bank,unsigned asid,unsigned slot,
         uint16_t sid,void (*progress)(uint32_t step),NativeAdrenoGmuContextReport *report);
+    /* Rebuilds the GMU SMMU context bank and stream route if CX collapse wiped SMMU state.
+     * Caller MUST hold GMU CM3_SYSRESET==1 and keep SMMU vote clock enabled. */
+    IOReturn reprogramAfterCollapse(NativeAdrenoSmmuCollapseDiag *diag = nullptr);
     bool ready() const {return ready_;}
     NativeAdrenoGmuAllocator &allocator() {return gmu_;}
     NativeAdrenoVm &vm() {return vm_;}
@@ -56,4 +59,7 @@ extern "C" IOReturn NativeAdrenoGmuContextBringup(volatile uint8_t *smmu,size_t 
  * the GMU buffers without IOMMU_CACHE; the caller gives the CPU a matching non-cacheable view. */
 struct NativeAdrenoGmuPayload {uint64_t physical,bytes,iova;};
 extern "C" IOReturn NativeAdrenoGmuContextPayloads(NativeAdrenoGmuPayload out[5]);
+/* Rebuilds the board GMU SMMU context bank and stream route after CX power collapse.
+ * Must run with GMU CM3_SYSRESET==1 and GPB_CC_SMMU_VOTE_CLK enabled before ShengGmuColdStart(). */
+extern "C" IOReturn NativeAdrenoGmuContextReprogramAfterCollapse(NativeAdrenoSmmuCollapseDiag *diag);
 #endif

@@ -12,6 +12,18 @@
  * retained and marks this object unusable for further programming. The bank
  * number, ASID and stream slots are required inputs and are never guessed.
  * No power, clock, reset, fault-interrupt or global SMMU setup is performed. */
+struct NativeAdrenoSmmuCollapseDiag {
+    uint32_t reprogrammed;
+    uint32_t id0;
+    uint32_t scr0_before;
+    uint32_t scr0_after;
+    uint32_t gfsr_before;
+    uint32_t gfsr_after;
+    uint32_t sctlr_before;
+    uint32_t sctlr_after;
+    uint32_t smr_before;
+    uint32_t s2cr_before;
+};
 class NativeAdrenoSmmuContext final {
     NativeAdrenoTablePages *tables_=nullptr;
     ArmSmmu4KLiveArena arena_{};
@@ -43,9 +55,10 @@ public:
     IOReturn observe() const;
     /* Only after attach; leaves streams faulted by the caller's own recovery. */
     IOReturn disable();
-    /* Rebuilds CB0 and re-attaches saved stream routes if CX power collapse wiped SMMU state.
-     * No-op when CB0 and streams still match the owned configuration. */
-    IOReturn reprogramAfterCollapse();
+    /* Rebuilds the owned context bank and re-attaches saved stream routes if CX power collapse wiped SMMU state.
+     * No-op when the owned context and streams still match. Restores saved sCR0 only if CX collapse reset it
+     * and clears latched sGFSR after recording it. Never clobbers an unknown/foreign bank or stream slot. */
+    IOReturn reprogramAfterCollapse(NativeAdrenoSmmuCollapseDiag *diag = nullptr);
     bool prepared() const {return prepared_;}
     bool programmed() const {return programmed_;}
     bool attached() const {return attached_;}
