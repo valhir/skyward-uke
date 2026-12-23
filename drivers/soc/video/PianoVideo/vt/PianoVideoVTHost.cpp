@@ -677,10 +677,11 @@ void worker(void *arg,wait_result_t){
       }
     }
     const bool chosenNoOutput=(chosen>=0)&&((s->frames.frames[chosen].flags&2u)!=0u);
+    const bool hasOutputInFlight=(oldestInFlight>=0)&&((s->frames.frames[oldestInFlight].flags&2u)==0u);
     const uint64_t prefetchTok=(chosen>=0&&!chosenNoOutput)?s->frames.frames[chosen].token
-                              :(oldestInFlight>=0)?s->frames.frames[oldestInFlight].token:0u;
+                              :hasOutputInFlight?s->frames.frames[oldestInFlight].token:0u;
     IOLockUnlock(s->lock);
-    if((chosen>=0||hasInFlight)&&s->zcState!=Session::ZcDisabled){
+    if((chosen>=0||hasOutputInFlight)&&s->zcState!=Session::ZcDisabled){
       if(!s->native){failure(s,70,kBadState);break;}
       if(!s->nativePrepared){
         const int prc=piano_video_native_prepare(s->native,&s->config);
@@ -691,7 +692,7 @@ void worker(void *arg,wait_result_t){
       const unsigned wantPrefetch = s->clock.targetPrefetchDepth(true, is4K);
       droidvm_vthost_prefetch_depth = wantPrefetch;
       if(pianovideo::stream::shouldPrefetchZc(true,s->zcQueued,wantPrefetch,
-            chosen>=0&&!chosenNoOutput,hasInFlight,finishNow,s->current,s->guest.type!=0,s->pendingPrefetch)){
+            chosen>=0&&!chosenNoOutput,hasOutputInFlight,finishNow,s->current,s->guest.type!=0,s->pendingPrefetch)){
         didWork=true;
         s->pendingPrefetch=true;
         s->prefetchToken=prefetchTok;

@@ -21,8 +21,10 @@ inline bool shouldPrefetchZc(bool zcEnabled, unsigned zcQueued, unsigned wantPre
   if (finishWanted) return hasInFlight && zcQueued == 0u;
   return hasChosen || hasInFlight;
 }
-inline bool canDestroyEncoderForSleep(bool hasActiveBsLoans) {
-  return !hasActiveBsLoans;
+inline bool canDestroyEncoderForSleep(bool hasActiveBsLoans, bool sleeping = true,
+                                      bool poisoned = false, uint32_t initialSid = 1u,
+                                      uint32_t currentSid = 1u) {
+  return sleeping && !hasActiveBsLoans && !poisoned && initialSid != 0u && initialSid == currentSid;
 }
 inline bool canPowerOffDecoderForSleep(bool anyDecoderBusy, bool hasQuarantine, unsigned activeLeft, bool encIdle) {
   return !anyDecoderBusy && !hasQuarantine && activeLeft == 0u && encIdle;

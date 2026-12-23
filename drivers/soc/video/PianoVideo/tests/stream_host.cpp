@@ -415,9 +415,13 @@ static void zcPrefetchAndErrorMappingTests() {
   CHECK(stream::externalDecodeError(-12909)==-12909);
   CHECK(stream::externalDecodeError(-12904)==-12904);
   CHECK(stream::externalDecodeError(-12910)==-12910);
-  // Sleep encoder bsLoans & decoder -16 power-off guards.
+  // Sleep encoder bsLoans, wake/ABA, poisoned-encoder, and decoder -16 power-off guards.
   CHECK(!stream::canDestroyEncoderForSleep(true));
-  CHECK(stream::canDestroyEncoderForSleep(false));
+  CHECK(!stream::canDestroyEncoderForSleep(false,false,false,0x56360001u,0x56360001u)); // woke during wait
+  CHECK(!stream::canDestroyEncoderForSleep(false,true,true,0x56360001u,0x56360001u));   // poisoned
+  CHECK(!stream::canDestroyEncoderForSleep(false,true,false,0u,0u));                    // no sid
+  CHECK(!stream::canDestroyEncoderForSleep(false,true,false,0x56360001u,0x56360002u));  // ABA sid mismatch
+  CHECK(stream::canDestroyEncoderForSleep(false,true,false,0x56360001u,0x56360001u));
   CHECK(!stream::canPowerOffDecoderForSleep(true,false,0u,true));
   CHECK(!stream::canPowerOffDecoderForSleep(false,true,0u,true));
   CHECK(!stream::canPowerOffDecoderForSleep(false,false,1u,true));

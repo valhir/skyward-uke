@@ -1457,49 +1457,72 @@ void idleOffCallback(thread_call_param_t, thread_call_param_t)
 void suspendVideoForSleepLocked()
 {
   cancelIdleOff();
+  if (!__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return;
   if (gNativeEncOwner) {
     NativeEncOwner *o = gNativeEncOwner;
-    bool encLoans = false;
-    // Wait boundedly for the VT encoder worker to return any live bitstream DMA
-    // loans; release gNativeOpLock during sleep so enc_release() cannot deadlock.
-    for (unsigned retry = 0; retry < 50u; ++retry) {
-      if (gNativeEncOwner != o) break;
-      encLoans = false;
-      for (bool b : o->bsLoans) encLoans |= b;
-      if (!encLoans) break;
-      if (gNativeOpLock) IOLockUnlock(gNativeOpLock);
-      IOSleep(5);
-      if (gNativeOpLock) IOLockLock(gNativeOpLock);
+    uint32_t initialEncSid = 0;
+    stream::Owner::Phase initialEncPhase = stream::Owner::Idle;
+    if (gNativeLock) {
+      IOLockLock(gNativeLock);
+      initialEncSid = gScheduler.encoder.id;
+      initialEncPhase = gScheduler.encoder.phase;
+      IOLockUnlock(gNativeLock);
     }
-    if (gNativeEncOwner == o) {
-      encLoans = false;
-      for (bool b : o->bsLoans) encLoans |= b;
-      uint32_t encSid = 0;
-      if (gNativeLock) {
-        IOLockLock(gNativeLock);
-        encSid = gScheduler.encoder.id;
-        IOLockUnlock(gNativeLock);
+    if (initialEncSid != 0u && initialEncPhase != stream::Owner::Poisoned) {
+      bool encLoans = false;
+      // Wait boundedly for the VT encoder worker to return any live bitstream DMA
+      // loans; release gNativeOpLock during sleep so enc_release() cannot deadlock.
+      for (unsigned retry = 0; retry < 50u; ++retry) {
+        if (!__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return;
+        if (gNativeEncOwner != o) break;
+        encLoans = false;
+        for (bool b : o->bsLoans) encLoans |= b;
+        if (!encLoans) break;
+        if (gNativeOpLock) IOLockUnlock(gNativeOpLock);
+        IOSleep(5);
+        if (gNativeOpLock) IOLockLock(gNativeOpLock);
+        if (!__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return;
       }
-      if (!stream::canDestroyEncoderForSleep(encLoans)) {
-        // Never free or tear down core.dma.arena while VT worker still holds bsLoans.
-        // Leave encoder phase in Running so enc_release() and enc_close() remain valid.
-        note("VEnc sleep deferred session %08x bsLoans-active 1 (dma retained)", encSid);
-      } else {
-        if (gNativeLock && encSid) {
-          IOLockLock(gNativeLock);
-          (void)gScheduler.closingEncoder(encSid, false);
-          IOLockUnlock(gNativeLock);
-        }
-        if (o->attempted) (void)o->enc.shutdown();
-        if (o->prepared) (void)o->core.teardown();
-        const bool held = o->core.dmaHeld;
-        if (held) gCoreQuarantineReason = gCoreQuarantineReason ? gCoreQuarantineReason : kErrSmmu;
-        note("VEnc sleep power-off session %08x dma-held %u", encSid, unsigned(held));
-        if (!held) { delete o; gNativeEncOwner = nullptr; }
+      if (gNativeEncOwner == o) {
+        encLoans = false;
+        for (bool b : o->bsLoans) encLoans |= b;
+        uint32_t encSid = 0;
+        stream::Owner::Phase encPhase = stream::Owner::Idle;
         if (gNativeLock) {
           IOLockLock(gNativeLock);
-          gScheduler.closedEncoder(held);
+          encSid = gScheduler.encoder.id;
+          encPhase = gScheduler.encoder.phase;
           IOLockUnlock(gNativeLock);
+        }
+        const bool sleepingNow = __atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE);
+        if (!sleepingNow) return;
+        const bool poisonedNow = (encPhase == stream::Owner::Poisoned);
+        if (!stream::canDestroyEncoderForSleep(encLoans, sleepingNow, poisonedNow, initialEncSid, encSid)) {
+          // Never free/tear down core.dma.arena while bsLoans are held, poisoned, or replaced (ABA).
+          note("VEnc sleep deferred session %08x (initial %08x) bsLoans %u phase %u (dma retained)",
+               encSid, initialEncSid, unsigned(encLoans), unsigned(encPhase));
+        } else {
+          int closeStartRc = -22;
+          if (gNativeLock) {
+            IOLockLock(gNativeLock);
+            closeStartRc = gScheduler.closingEncoder(encSid, false);
+            IOLockUnlock(gNativeLock);
+          }
+          if (closeStartRc != 0) {
+            note("VEnc sleep skipped session %08x closingEncoder rc %d (dma retained)", encSid, closeStartRc);
+          } else {
+            if (o->attempted) (void)o->enc.shutdown();
+            if (o->prepared) (void)o->core.teardown();
+            const bool held = o->core.dmaHeld;
+            if (held) gCoreQuarantineReason = gCoreQuarantineReason ? gCoreQuarantineReason : kErrSmmu;
+            note("VEnc sleep power-off session %08x dma-held %u", encSid, unsigned(held));
+            if (!held) { delete o; gNativeEncOwner = nullptr; }
+            if (gNativeLock) {
+              IOLockLock(gNativeLock);
+              gScheduler.closedEncoder(held);
+              IOLockUnlock(gNativeLock);
+            }
+          }
         }
       }
     }
@@ -1510,8 +1533,6 @@ void suspendVideoForSleepLocked()
     IOLockLock(gNativeLock);
     for (unsigned i = 0; i < stream::kMaxDecoderSlots; ++i) {
       if (gDecoders[i]) {
-        gDecoders[i]->tx.cleanup = true;
-        gDecoders[i]->tx.ledger.cancel();
         sids[count++] = gDecoders[i]->sid;
       }
     }
