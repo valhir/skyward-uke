@@ -1163,7 +1163,8 @@ static int mc_parse_kernel(struct mc_xml *x, struct muyu_core_config *cfg)
                 if (cfg->block_count < MUYU_CORE_MAX_BLOCKS) {
                     if (!mc_parse_kernel_block_entry(x, &cfg->blocks[cfg->block_count++])) return 0;
                 } else {
-                    if (!mc_xml_skip_value(x, &et, 4)) return 0;
+                    mc_xml_fail(x, MC_ERR_OVERFLOW);
+                    return 0;
                 }
             }
         } else if (mc_streq(key, "Patch")) {
@@ -1182,7 +1183,8 @@ static int mc_parse_kernel(struct mc_xml *x, struct muyu_core_config *cfg)
                 if (cfg->patch_count < MUYU_CORE_MAX_PATCHES) {
                     if (!mc_parse_kernel_patch_entry(x, &cfg->patches[cfg->patch_count++])) return 0;
                 } else {
-                    if (!mc_xml_skip_value(x, &et, 4)) return 0;
+                    mc_xml_fail(x, MC_ERR_OVERFLOW);
+                    return 0;
                 }
             }
         } else {
@@ -1278,11 +1280,15 @@ static int mc_parse_misc(struct mc_xml *x, struct muyu_core_config *cfg)
                         break;
                     }
                 }
-                if (!prof && cfg->profile_count < MUYU_CORE_MAX_PROFILES) {
+                if (!prof) {
+                    if (cfg->profile_count >= MUYU_CORE_MAX_PROFILES) {
+                        mc_xml_fail(x, MC_ERR_OVERFLOW);
+                        return 0;
+                    }
                     prof = &cfg->profiles[cfg->profile_count++];
                     mc_zero(prof, sizeof(*prof));
                 }
-                if (prof) mc_strcopy(prof->name, sizeof(prof->name), pname);
+                mc_strcopy(prof->name, sizeof(prof->name), pname);
                 if (pempty) continue;
                 for (;;) {
                     char pk[32];
@@ -1291,9 +1297,9 @@ static int mc_parse_misc(struct mc_xml *x, struct muyu_core_config *cfg)
                     if (pkdone) break;
                     struct mc_tag vt;
                     if (!mc_xml_read_tag(x, &vt) || vt.is_close) { mc_xml_fail(x, MC_ERR_XML_SYNTAX); return 0; }
-                    if (prof && mc_streq(pk, "BootArgs")) {
+                    if (mc_streq(pk, "BootArgs")) {
                         if (!mc_xml_read_string_val(x, &vt, prof->boot_args, sizeof(prof->boot_args))) return 0;
-                    } else if (prof && mc_streq(pk, "Description")) {
+                    } else if (mc_streq(pk, "Description")) {
                         if (!mc_xml_read_string_val(x, &vt, prof->description, sizeof(prof->description))) return 0;
                     } else {
                         if (!mc_xml_skip_value(x, &vt, 5)) return 0;
@@ -1799,6 +1805,16 @@ int muyu_core_merge_boot_args(
         base, override, out, out_cap, overridden_count, added_count, NULL);
 }
 
+static int mc_match_arg_key(const char *tok, mc_size len, const char *key)
+{
+    mc_size plen = mc_strlen(key);
+    if (plen == 0 || len < plen || !mc_memeq(tok, key, plen)) return 0;
+    // Explicit wildcard prefixes end with '-' (e.g. "ca-", "native-gop-display-").
+    if (key[plen - 1] == '-') return 1;
+    // Exact key names must match the full token or stop at '='.
+    return len == plen || tok[plen] == '=';
+}
+
 static int mc_is_early_head_priority(const char *tok, mc_size len)
 {
     // Critical early-boot XNU / kext keys placed first in head so they never
@@ -1811,8 +1827,7 @@ static int mc_is_early_head_priority(const char *tok, mc_size len)
         "pstore-console", "droidvm-timebase-hz",
     };
     for (mc_size i = 0; i < sizeof(kEarlyPriority) / sizeof(kEarlyPriority[0]); ++i) {
-        mc_size plen = mc_strlen(kEarlyPriority[i]);
-        if (len >= plen && mc_memeq(tok, kEarlyPriority[i], plen)) return 1;
+        if (mc_match_arg_key(tok, len, kEarlyPriority[i])) return 1;
     }
     return 0;
 }
@@ -1827,8 +1842,7 @@ static int mc_is_head_priority(const char *tok, mc_size len)
         "project-image", "piano-dpu", "piano-reset-after",
     };
     for (mc_size i = 0; i < sizeof(kPriority) / sizeof(kPriority[0]); ++i) {
-        mc_size plen = mc_strlen(kPriority[i]);
-        if (len >= plen && mc_memeq(tok, kPriority[i], plen)) return 1;
+        if (mc_match_arg_key(tok, len, kPriority[i])) return 1;
     }
     return 0;
 }
@@ -1839,8 +1853,7 @@ static int mc_is_tail_only(const char *tok, mc_size len)
         "piano-wifi-", "piano-video-", "piano-usbhost-", "sm8750-bt-",
     };
     for (mc_size i = 0; i < sizeof(kTail) / sizeof(kTail[0]); ++i) {
-        mc_size plen = mc_strlen(kTail[i]);
-        if (len >= plen && mc_memeq(tok, kTail[i], plen)) return 1;
+        if (mc_match_arg_key(tok, len, kTail[i])) return 1;
     }
     return 0;
 }

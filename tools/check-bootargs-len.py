@@ -22,7 +22,50 @@ MAX_BOOTARGS_BYTES = 1023  # XNU BOOT_LINE_LENGTH (1024) minus trailing NUL
 DEFAULT_TARGETS = (
     ROOT / "boards/muyu/profiles/winZ29-16k-daily.plist",
     ROOT / "boards/muyu/profiles/winZ29-16k-safe.plist",
+    ROOT / "boards/muyu/profiles/winZ39-16k-daily-quiet.plist",
 )
+
+
+def _boot_arg_key(tok: str) -> str:
+    return tok.split("=", 1)[0]
+
+
+def merge_boot_args(base: str, override: str) -> str:
+    """Merge override boot-args onto base matching MuyuCore merge semantics.
+
+    - Matching keys replace in place (last value wins).
+    - '!key' deletes an existing key.
+    - 'piano-boot-args' is reserved for ADT tail storage and ignored.
+    """
+    tokens: list[str] = []
+    index_by_key: dict[str, int] = {}
+
+    def put_token(tok: str) -> None:
+        key = _boot_arg_key(tok)
+        if key == "piano-boot-args":
+            return
+        if key in index_by_key:
+            tokens[index_by_key[key]] = tok
+        else:
+            index_by_key[key] = len(tokens)
+            tokens.append(tok)
+
+    for tok in base.split():
+        if not tok.startswith("!"):
+            put_token(tok)
+
+    for tok in override.split():
+        if tok.startswith("!"):
+            del_key = tok[1:]
+            if not del_key or "=" in del_key or del_key == "piano-boot-args":
+                continue
+            if del_key in index_by_key:
+                del_idx = index_by_key.pop(del_key)
+                tokens[del_idx] = ""
+            continue
+        put_token(tok)
+
+    return " ".join(t for t in tokens if t)
 
 
 def parse_simple_toml_entries(text: str) -> list[tuple[str, str]]:
@@ -73,11 +116,12 @@ def parse_toml_entries(text: str) -> list[tuple[str, str]]:
 
 
 def parse_plist_entries(data: bytes) -> list[tuple[str, str]]:
-    """Extract boot-args and Misc.Profiles.*.BootArgs strings from a MuyuCore plist."""
+    """Extract boot-args, profile BootArgs, and merged active profile boot-args."""
     doc = plistlib.loads(data)
     if not isinstance(doc, dict):
         raise ValueError("plist root must be a dict")
     entries: list[tuple[str, str]] = []
+    common_boot_args: str | None = None
     nvram_add = doc.get("NVRAM", {}).get("Add", {})
     if isinstance(nvram_add, dict):
         for guid, kv in nvram_add.items():
@@ -86,7 +130,10 @@ def parse_plist_entries(data: bytes) -> list[tuple[str, str]]:
                 if not isinstance(val, str):
                     raise ValueError(f"NVRAM.Add.{guid}.boot-args must be a string")
                 entries.append((f"NVRAM.Add.{guid}.boot-args", val))
+                if guid.upper() == APPLE_COMMON_GUID:
+                    common_boot_args = val
     profiles = doc.get("Misc", {}).get("Profiles", {})
+    profile_map: dict[str, tuple[str, str]] = {}
     if isinstance(profiles, dict):
         for name, cfg in profiles.items():
             if isinstance(cfg, dict) and "BootArgs" in cfg:
@@ -94,6 +141,16 @@ def parse_plist_entries(data: bytes) -> list[tuple[str, str]]:
                 if not isinstance(val, str):
                     raise ValueError(f"Misc.Profiles.{name}.BootArgs must be a string")
                 entries.append((f"Misc.Profiles.{name}.BootArgs", val))
+                profile_map[name.lower()] = (name, val)
+    active_name = doc.get("Misc", {}).get("Boot", {}).get("Profile")
+    if (
+        common_boot_args is not None
+        and isinstance(active_name, str)
+        and active_name.lower() in profile_map
+    ):
+        canon_name, prof_args = profile_map[active_name.lower()]
+        merged = merge_boot_args(common_boot_args, prof_args)
+        entries.append((f"merged(boot-args + Misc.Profiles.{canon_name})", merged))
     return entries
 
 
@@ -172,11 +229,38 @@ def self_test() -> int:
                 continue
             raise AssertionError(f"accepted ambiguous TOML: {bad_toml}")
 
-    # 4. Active repo profiles must pass
-    for target in DEFAULT_TARGETS:
-        if target.is_file():
-            count, max_seen, errors = check_file(target)
-            assert count >= 1 and not errors, f"{target}: {errors}"
+    # 4. Merged boot-args + active profile boundary, override, and deletion
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        merged_ok = root / "merged_ok.plist"
+        merged_ok.write_bytes(plistlib.dumps({
+            "Misc": {
+                "Boot": {"Profile": "Performance"},
+                "Profiles": {"Performance": {"BootArgs": "b=1"}},
+            },
+            "NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "a=" + ("x" * 1017)}}},
+        }))
+        count, max_seen, errors = check_file(merged_ok)
+        assert count == 3 and max_seen == 1023 and not errors, (count, max_seen, errors)
+
+        merged_bad = root / "merged_bad.plist"
+        merged_bad.write_bytes(plistlib.dumps({
+            "Misc": {
+                "Boot": {"Profile": "performance"},
+                "Profiles": {"Performance": {"BootArgs": "b=12"}},
+            },
+            "NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "a=" + ("x" * 1017)}}},
+        }))
+        _, max_seen, errors = check_file(merged_bad)
+        assert max_seen == 1024 and len(errors) == 1 and "merged(" in errors[0], (max_seen, errors)
+
+        assert merge_boot_args("a=1 b=2 c=3", "b=99 !c d=4") == "a=1 b=99 d=4"
+
+    # 5. Latest quiet profile must fit within 1023 B (and <= 895 B HEAD cap)
+    quiet = ROOT / "boards/muyu/profiles/winZ39-16k-daily-quiet.plist"
+    if quiet.is_file():
+        count, max_seen, errors = check_file(quiet)
+        assert count >= 1 and not errors and max_seen <= 895, (quiet, max_seen, errors)
     print("check-bootargs-len self-test passed")
     return 0
 

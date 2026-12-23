@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -12,6 +13,28 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
+
+
+class SkipTest(Exception):
+    """Raised when a host test requires external headers/tools not present."""
+
+
+# Tests under tests/ that are helper libraries or CLI harnesses driven by Python tests.
+_NON_STANDALONE_TESTS = frozenset({
+    Path("tests/boot/test_muyu_memory_fdt.c"),
+})
+
+_QUOTED_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
+
+
+def _missing_quoted_headers(path, include_dirs):
+    missing = []
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    for inc in _QUOTED_INCLUDE_RE.findall(text):
+        candidates = [path.parent / inc, *(Path(d) / inc for d in include_dirs)]
+        if not any(c.is_file() for c in candidates):
+            missing.append(inc)
+    return missing
 
 
 def discover():
@@ -26,6 +49,16 @@ def discover():
             continue
         for p in sorted(d.iterdir()):
             if p.suffix in (".cpp", ".c", ".py"):
+                yield p
+    menu_test = Path("boot/menu/test_config.py")
+    if menu_test.is_file():
+        yield menu_test
+    top_tests = Path("tests")
+    if top_tests.is_dir():
+        for p in sorted(top_tests.rglob("*")):
+            if (p.is_file() and p.name.startswith("test_")
+                    and p.suffix in (".cpp", ".c", ".py")
+                    and p not in _NON_STANDALONE_TESTS):
                 yield p
 
 
@@ -63,6 +96,21 @@ def run(path, tmp, sanitize, timeout):
     cmd += flags
     cmd += ["-O1", "-pthread", "-I", str(src), "-I", str(ROOT / "drivers/common/include"), str(path)]
     cmd += ["-I", str(tmp)]
+    if path.parts[0] == "tests":
+        extra_inc = [ROOT, ROOT / "boot/stage0", ROOT / "boot/guard",
+                     ROOT / "boot/darwin", ROOT / "drivers/common/power",
+                     ROOT / "drivers/common/include"]
+        for d in extra_inc:
+            cmd += ["-I", str(d)]
+        if path.parts[1] == "kernel":
+            missing = _missing_quoted_headers(path, extra_inc)
+            if missing:
+                raise SkipTest(f"missing external XNU header(s): {', '.join(missing)}")
+        if path.name == "test_muyu_guard.c":
+            cmd.append(str(ROOT / "boot/stage0/muyu_guard.c"))
+        elif path.name == "test_ufs_nvram_write.c":
+            cmd += ["-DDARWIN_IDENTITY_HOST_TEST", "-Wno-macro-redefined",
+                    str(ROOT / "boot/darwin/DarwinBundle.c")]
     if src.name == "PianoDpu":
         sys.path.insert(0, str(ROOT / "tools/build-support"))
         import dpu_board
@@ -104,17 +152,20 @@ def run(path, tmp, sanitize, timeout):
 def report(results, junit):
     # Never include runtime output, absolute paths, compiler arguments or env.
     print("Slowest entries (including compilation):")
-    for elapsed, path, _ in sorted(results, reverse=True)[:10]:
+    for elapsed, path, _, _ in sorted(results, reverse=True)[:10]:
         print(f"  {elapsed:.3f}s {path}")
     if junit:
         suite = ET.Element("testsuite", name="host", tests=str(len(results)),
-                           failures=str(sum(bool(r[2]) for r in results)),
+                           failures=str(sum(r[2] == "fail" for r in results)),
+                           skipped=str(sum(r[2] == "skip" for r in results)),
                            time=f"{sum(r[0] for r in results):.6f}")
-        for elapsed, path, reason in results:
+        for elapsed, path, status, reason in results:
             case = ET.SubElement(suite, "testcase", classname="host",
                                  name=str(path), time=f"{elapsed:.6f}")
-            if reason:
+            if status == "fail":
                 ET.SubElement(case, "failure", message=reason)
+            elif status == "skip":
+                ET.SubElement(case, "skipped", message=reason)
         junit.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=junit.parent, delete=False) as output:
             ET.ElementTree(suite).write(output, encoding="utf-8", xml_declaration=True)
@@ -159,19 +210,27 @@ def main():
         for p in tests:
             print(f"RUN {p}", flush=True)
             start = time.monotonic()
+            status = "pass"
             reason = None
             try:
                 run(p, Path(tmp), args.sanitize, args.timeout)
+            except SkipTest as skip:
+                print(f"SKIP {p} ({skip})", flush=True)
+                status = "skip"
+                reason = str(skip)
             except subprocess.TimeoutExpired:
                 print(f"{p} timed out after {args.timeout}s", file=sys.stderr)
+                status = "fail"
                 reason = "timeout"
             except (subprocess.CalledProcessError, OSError, ValueError) as error:
                 print(error, file=sys.stderr)
+                status = "fail"
                 reason = "execution failed"
-            results.append((time.monotonic() - start, p, reason))
+            results.append((time.monotonic() - start, p, status, reason))
     report(results, args.junit)
-    failures = [path for _, path, reason in results if reason]
-    print(f"{len(tests)} entries, {len(failures)} failed", *failures, sep="\n")
+    failures = [path for _, path, status, _ in results if status == "fail"]
+    skipped = [path for _, path, status, _ in results if status == "skip"]
+    print(f"{len(tests)} entries, {len(failures)} failed, {len(skipped)} skipped", *failures, sep="\n")
     return int(bool(failures))
 
 

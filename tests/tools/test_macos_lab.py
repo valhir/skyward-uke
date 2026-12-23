@@ -1011,15 +1011,18 @@ class MuyuLabDeltaTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             data = json.loads(proc.stdout)
             self.assertTrue(data["ok"])
+            self.assertEqual(data["mode"], "trial")
             self.assertEqual(data["method"], "delta")
             self.assertFalse(data["fallback_used"])
             self.assertTrue(data["boot_bin"]["verified"])
             self.assertEqual(data["boot_bin"]["base_sha256"], base_sha)
             self.assertEqual(data["boot_bin"]["readback_sha256"], target_sha)
             self.assertEqual(data["boot_bin"]["changed_blocks"], 2)
-            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), target_bytes)
-            self.assertEqual((darwin / "BOOT.PREV.BIN").read_bytes(), base_bytes)
-            self.assertFalse((darwin / "BOOT.BIN.new").exists())
+            # Without --legacy-swap, --delta must write BOOT.NEXT.BIN and preserve BOOT.BIN/BOOT.PREV.BIN.
+            self.assertEqual((darwin / "BOOT.NEXT.BIN").read_bytes(), target_bytes)
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), base_bytes)
+            self.assertFalse((darwin / "BOOT.PREV.BIN").exists())
+            self.assertFalse((darwin / "BOOT.NEXT.BIN.new").exists())
 
     def test_delta_deploy_zero_change_identical_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1150,10 +1153,11 @@ class MuyuLabDeltaTests(unittest.TestCase):
             self.assertEqual(d_fail["boot_bin"]["error_code"], "base_sha256_mismatch")
             self.assertEqual((darwin / "BOOT.BIN").read_bytes(), wrong_bytes)
 
-            # 2. Providing --boot-bin enables automatic fallback to full atomic deploy.
+            # 2. Providing --legacy-swap --boot-bin enables explicit legacy-swap fallback to full atomic deploy.
             p_fb = subprocess.run(
                 [
                     str(MUYU_LAB), "deploy",
+                    "--legacy-swap",
                     "--delta", str(patch),
                     "--boot-bin", str(target),
                     "--expect-sha256", target_sha,
@@ -1211,7 +1215,7 @@ class MuyuLabDeltaTests(unittest.TestCase):
 
             (darwin / "BOOT.BIN").write_bytes(small_bytes)
             p_dev_grow = subprocess.run(
-                [str(MUYU_LAB), "deploy", "--delta", str(grow_patch),
+                [str(MUYU_LAB), "deploy", "--legacy-swap", "--delta", str(grow_patch),
                  "--expect-sha256", large_sha, "--esp-mount", str(esp)],
                 capture_output=True, text=True, check=False,
             )
@@ -1221,7 +1225,7 @@ class MuyuLabDeltaTests(unittest.TestCase):
             self.assertEqual(d_dev_grow["boot_bin"]["readback_sha256"], large_sha)
             self.assertEqual((darwin / "BOOT.BIN").read_bytes(), large_bytes)
 
-            # 2. Shrink roundtrip: base_size > target_size via muyu-lab deploy --delta.
+            # 2. Shrink roundtrip: base_size > target_size via muyu-lab deploy --legacy-swap --delta.
             shrink_patch = root / "shrink.delta.gz"
             p_shrink = subprocess.run(
                 [str(MUYU_LAB), "delta", "generate", str(large), str(small), str(shrink_patch)],
@@ -1229,7 +1233,7 @@ class MuyuLabDeltaTests(unittest.TestCase):
             )
             self.assertEqual(p_shrink.returncode, 0, p_shrink.stderr + p_shrink.stdout)
             p_dev_shrink = subprocess.run(
-                [str(MUYU_LAB), "deploy", "--delta", str(shrink_patch),
+                [str(MUYU_LAB), "deploy", "--legacy-swap", "--delta", str(shrink_patch),
                  "--expect-sha256", small_sha, "--esp-mount", str(esp)],
                 capture_output=True, text=True, check=False,
             )
@@ -1248,17 +1252,18 @@ class MuyuLabDeltaTests(unittest.TestCase):
                 base_sha=small_sha_raw, target_sha=small_sha_raw, entries=[],
             ))
             p_dev = subprocess.run(
-                [str(MUYU_LAB), "deploy", "--delta", str(bad_patch), "--esp-mount", str(esp)],
+                [str(MUYU_LAB), "deploy", "--legacy-swap", "--delta", str(bad_patch), "--esp-mount", str(esp)],
                 capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(p_dev.returncode, 0)
             d_dev = json.loads(p_dev.stdout)
             self.assertFalse(d_dev["ok"])
 
-            # 4. With --boot-bin present, corrupt/mismatched delta falls back to full stream.
+            # 4. With --legacy-swap --boot-bin present, corrupt/mismatched delta falls back to full stream.
             p_fb = subprocess.run(
                 [
                     str(MUYU_LAB), "deploy",
+                    "--legacy-swap",
                     "--delta", str(bad_patch),
                     "--boot-bin", str(large),
                     "--expect-sha256", large_sha,
@@ -1345,7 +1350,7 @@ class MuyuLabDeltaTests(unittest.TestCase):
             self.assertIn("delta ESP deploy verified", d1["steps"]["deploy"]["detail"])
             self.assertEqual((darwin / "BOOT.BIN").read_bytes(), target_bytes)
             log1 = cmd_log.read_text(encoding="utf-8")
-            self.assertIn("--delta", log1)
+            self.assertIn("--legacy-swap --delta", log1)
 
             # 2. Tablet has unknown base SHA -> falls back cleanly to full stream.
             cmd_log.write_text("", encoding="utf-8")
