@@ -634,17 +634,19 @@ static void testUnderrunAndDeadIrqFallback() {
     req.height = kPanelHeight;
     req.format = flip::kFourccBgra;
     req.planes = 1;
-    CHECK(f.request(req, true) == (mode == 2 ? kPianoDpuFlipLatch : kPianoDpuFlipUnderrunTransient));
+    CHECK(f.request(req, true) == (mode == 2 ? kPianoDpuFlipLatch : kPianoDpuFlipShown));
     CHECK(m.faultHeaders == 1);
     CHECK(strstr(m.faultHeader, mode == 2 ? "timeout" : mode ? "intf1=0 intf2=1" : "intf1=1 intf2=0"));
     if (mode == 2) { CHECK(f.state == flip::State::failed); continue; }
+    CHECK(req.latched == 1 && (req.outFlags & kPianoDpuFlipOutTransientUnderrun));
     CHECK(f.state == flip::State::ready && f.smmuOn && f.slots.shown == 0 && f.slots.pending == -1);
     CHECK(f.st.transientUnderruns == 1 && f.consecutiveNonCursorUnderruns == 1);
-    // 2nd consecutive underrun stays ready; 3rd escalates to permanent revert.
+    // 2nd consecutive underrun stays ready (kept latched); 3rd escalates to permanent revert.
     if (!mode) m.topIntrStatus |= 1u << 26;
     else m.stickyBits |= 1u << 28;
     req.surface = &s1;
-    CHECK(f.request(req, true) == kPianoDpuFlipUnderrunTransient);
+    CHECK(f.request(req, true) == kPianoDpuFlipShown);
+    CHECK(req.latched == 1 && (req.outFlags & kPianoDpuFlipOutTransientUnderrun));
     CHECK(f.state == flip::State::ready && f.st.transientUnderruns == 2 && f.consecutiveNonCursorUnderruns == 2);
     if (!mode) m.topIntrStatus |= 1u << 26;
     else m.stickyBits |= 1u << 28;
@@ -2632,7 +2634,8 @@ static void testCursorWarmupAndReuseSafety() {
     for (int hit = 0; hit < 2; ++hit) {
       m.topIntrStatus |= 1u << 26;
       auto r = makeUbwcReq(bases[hit], &baseMem0, 0x24000u, true, &cur0, &curMem0, 200, 100, false);
-      CHECK(f.request(r, true) == kPianoDpuFlipUnderrunTransient);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK(r.latched == 1 && (r.outFlags & kPianoDpuFlipOutTransientUnderrun));
       CHECK(f.state == flip::State::ready);
       CHECK(f.st.cursorTransientRefusals == 0);
       CHECK(f.st.transientUnderruns == uint64_t(hit + 1));
@@ -2968,10 +2971,9 @@ static void testRefresh30HzAndPccUbwcCoexistence() {
 }
 
 static void testPostWakeAndTransientUnderrunTolerance() {
-  // 1. Client header contract: kPianoDpuFlipUnderrunTransient is named and non-fatal for UBWC.
-  CHECK(strcmp(pianoDpuFlipResultName(kPianoDpuFlipUnderrunTransient), "underrun-transient") == 0);
-  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUnderrunTransient, false));
-  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUnderrunTransient, true));
+  // 1. Client header contract: output flag distinct from kPianoDpuFlipOutCursorShown.
+  CHECK(kPianoDpuFlipOutTransientUnderrun != 0u);
+  CHECK((kPianoDpuFlipOutTransientUnderrun & kPianoDpuFlipOutCursorShown) == 0u);
   CHECK(pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUnderrun, false));
   CHECK(pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUnderrun, true));
 
@@ -3034,6 +3036,10 @@ static void testPostWakeAndTransientUnderrunTolerance() {
     CHECK(!res.vblSeen && res.waitedMs == 20u && stallIo.slept == 20u);
     CHECK(res.clearedHw == slices::kUnderrunBits && stallIo.topStatus == 0u);
     CHECK(res.clearedSticky == (1u << 28) && sticky == 0u);
+    // Zero pollStepMs guard: clamps to 1 ms instead of spinning forever.
+    stallIo.slept = 0;
+    const auto res0 = slices::settleAfterColdWake(stallIo, []() { return 0u; }, 3u, 0u);
+    CHECK(!res0.vblSeen && res0.waitedMs == 3u && stallIo.slept == 3u);
   }
 
   // 4. Post-wake single transient underrun, 1-2 consecutive + clean-flip reset, 3-hit escalation.
@@ -3069,41 +3075,52 @@ static void testPostWakeAndTransientUnderrunTolerance() {
     f.notePanelWake();
     CHECK(f.st.panelWakes == 1 && f.wakeGraceFlips == f.cfg.wakeGraceFlips);
 
-    // Single transient underrun on first post-wake flip: clears status, keeps slots.shown aligned, stays ready!
+    // Single transient underrun on first post-wake flip: clears status, keeps frame latched & slots.shown aligned, stays ready!
     m.topIntrStatus |= 1u << 26;
     m.stickyBits |= 1u << 28;
     auto r = makeReq(0);
-    CHECK(f.request(r, true) == kPianoDpuFlipUnderrunTransient);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(r.latched == 1 && (r.outFlags & kPianoDpuFlipOutTransientUnderrun));
     CHECK(f.state == flip::State::ready && f.smmuOn && f.failure == nullptr);
     CHECK(f.slots.shown == 0 && f.slots.pending == -1);
     CHECK(f.current.surface && f.current.base == smmu::slotIova(0));
     CHECK((m.topIntrStatus & flip::kUnderrunBits) == 0u && (m.stickyBits & flip::kUnderrunBits) == 0u);
-    CHECK(f.st.transientUnderruns == 1 && f.consecutiveNonCursorUnderruns == 1);
+    CHECK(f.st.transientUnderruns == 1 && f.st.flips == 1 && f.consecutiveNonCursorUnderruns == 1);
     CHECK(f.st.cursorTransientRefusals == 0);
     CHECK(f.wakeGraceFlips == f.cfg.wakeGraceFlips - 1);
 
-    // Clean flip resets consecutive counter to 0 and keeps service ready.
+    // watch() during post-wake grace window also tolerates a transient underrun (clears status, stays ready).
+    m.topIntrStatus |= 1u << 26;
+    f.watch();
+    CHECK(f.state == flip::State::ready && (m.topIntrStatus & flip::kUnderrunBits) == 0u);
+    CHECK(f.st.transientUnderruns == 2 && f.consecutiveNonCursorUnderruns == 2);
+
+    // Clean flip resets consecutive counter to 0 and keeps service ready without transient flag.
     r = makeReq(1);
     CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(r.latched == 1 && !(r.outFlags & kPianoDpuFlipOutTransientUnderrun));
     CHECK(f.consecutiveNonCursorUnderruns == 0 && f.state == flip::State::ready);
 
     // 2 consecutive underruns followed by a clean flip -> counter resets again, stays ready.
     for (int i = 0; i < 2; ++i) {
       m.topIntrStatus |= 1u << 26;
       r = makeReq(2 + i);
-      CHECK(f.request(r, true) == kPianoDpuFlipUnderrunTransient);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK(r.latched == 1 && (r.outFlags & kPianoDpuFlipOutTransientUnderrun));
       CHECK(f.state == flip::State::ready && f.slots.shown == f.slots.find(&surfs[2 + i], &m0) && f.slots.pending == -1);
       CHECK(f.consecutiveNonCursorUnderruns == uint32_t(i + 1));
     }
     r = makeReq(4);
     CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(r.latched == 1 && !(r.outFlags & kPianoDpuFlipOutTransientUnderrun));
     CHECK(f.consecutiveNonCursorUnderruns == 0 && f.state == flip::State::ready);
 
     // 3 consecutive underruns with zero clean flips -> 3rd escalates to permanent revert!
     for (int i = 0; i < 2; ++i) {
       m.topIntrStatus |= 1u << 26;
       r = makeReq(5 + i);
-      CHECK(f.request(r, true) == kPianoDpuFlipUnderrunTransient);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK(r.latched == 1 && (r.outFlags & kPianoDpuFlipOutTransientUnderrun));
       CHECK(f.state == flip::State::ready);
     }
     m.topIntrStatus |= 1u << 28;
@@ -3111,7 +3128,7 @@ static void testPostWakeAndTransientUnderrunTolerance() {
     CHECK(f.request(r, true) == kPianoDpuFlipUnderrun);
     CHECK(f.state == flip::State::failed && !f.smmuOn && f.revertComplete);
     CHECK(f.failure && strcmp(f.failure, "an underrun at a flip") == 0);
-    CHECK(f.st.transientUnderruns == 5 && f.st.cursorTransientRefusals == 0);
+    CHECK(f.st.transientUnderruns == 6 && f.st.cursorTransientRefusals == 0);
   }
 }
 

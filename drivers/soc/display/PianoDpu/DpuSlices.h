@@ -414,6 +414,7 @@ template <class Io, class ClearSticky>
 inline WakeSettleResult settleAfterColdWake(Io &io, ClearSticky clearSticky,
                                             uint32_t maxWaitMs = 50u, uint32_t pollStepMs = 2u)
 {
+  if (!pollStepMs) pollStepMs = 1u;
   WakeSettleResult res{};
   const uint64_t intfFramePa = intfReg(1u, kIntfFrameCount);
   res.startFrame = io.rd(intfFramePa);
