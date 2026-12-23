@@ -39,7 +39,7 @@ uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the in
 
 // The panel worker calls these as a pair after the flip ladder has finished.
 void flipPanelBegin();
-void flipPanelEnd(bool paused);
+void flipPanelEnd(bool paused, bool woke = false);
 
 // Idle refresh activity kinds signaled from DpuFlip.cpp into DpuSlices.cpp.
 enum DpuIdleEventKind : unsigned {

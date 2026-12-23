@@ -398,5 +398,41 @@ CounterInit initCounters(Io &io, LivePath &p)
   return result;
 }
 
+// Wait for at least one INTF1 frame-counter advance after cold wake (bounded timeout, fail-safe)
+// and clear any stale INTF1/INTF2 underflow status (both hardware TOP INTR_CLEAR and IRQ-sticky
+// bits) so a cold-wake transient is never billed to the first desktop flip.
+struct WakeSettleResult {
+  bool vblSeen = false;
+  uint32_t waitedMs = 0;
+  uint32_t clearedHw = 0;
+  uint32_t clearedSticky = 0;
+  uint32_t startFrame = 0;
+  uint32_t endFrame = 0;
+};
+
+template <class Io, class ClearSticky>
+inline WakeSettleResult settleAfterColdWake(Io &io, ClearSticky clearSticky,
+                                            uint32_t maxWaitMs = 50u, uint32_t pollStepMs = 2u)
+{
+  WakeSettleResult res{};
+  const uint64_t intfFramePa = intfReg(1u, kIntfFrameCount);
+  res.startFrame = io.rd(intfFramePa);
+  res.endFrame = res.startFrame;
+  while (res.waitedMs < maxWaitMs) {
+    const uint32_t step = (maxWaitMs - res.waitedMs) < pollStepMs ? (maxWaitMs - res.waitedMs) : pollStepMs;
+    io.sleepMs(step);
+    res.waitedMs += step;
+    res.endFrame = io.rd(intfFramePa);
+    if (res.endFrame != res.startFrame) {
+      res.vblSeen = true;
+      break;
+    }
+  }
+  const uint32_t hwStatus = io.rd(kMdp + kTopIntrStatus) & kUnderrunBits;
+  if (hwStatus && io.wr(kMdp + kTopIntrClear, hwStatus)) res.clearedHw = hwStatus;
+  res.clearedSticky = clearSticky();
+  return res;
+}
+
 }  // namespace slices
 }  // namespace pianodpu

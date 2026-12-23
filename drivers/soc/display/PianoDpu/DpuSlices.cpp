@@ -989,6 +989,12 @@ bool panelWake()
       const bool liveOk = cold::verifyLiveness(gColdIo, *gColdSnap, on, 40u);
       cold::formatDiagSummary(on, gColdDiagBuf, sizeof gColdDiagBuf);
       if (liveOk) {
+        // Wait for at least 1 clean VBL (bounded, fail-safe) and clear any stale cold-wake
+        // INTF1/INTF2 underflow status before unpausing flips so a wake transient is never
+        // billed to the first desktop flip. Then atomically arm DpuFlip's post-wake grace window.
+        const WakeSettleResult settle =
+            settleAfterColdWake(gIo, []() { return flipPendingUnderruns(true); });
+        const uint32_t mdpCbcr = gIo.rd(kDispCc + kCcMdp);
         gAsleep = false;
         gEnginesStopped = false;
         gScanoutActive = true;
@@ -996,9 +1002,11 @@ bool panelWake()
         gColdFailReasonBuf[0] = '\0';
         gColdMismatchBuf[0] = '\0';
         gColdLastBusy = false;
-        flipPanelEnd(false);
-        note("panel: cold wake ok (dcs=%u, stores=%u, refused=%u, %llu us, 0x1d4=[%s], diag=[%s])", on.dcsSent, on.stores, on.refused,
-             (unsigned long long)on.us, gColdDsiProbeBuf, gColdDiagBuf);
+        flipPanelEnd(false, /*woke=*/true);
+        note("panel: cold wake ok (dcs=%u, stores=%u, refused=%u, %llu us, settle vbl=%u %u ms clr=%#x/%#x mdp=%08x, 0x1d4=[%s], diag=[%s])",
+             on.dcsSent, on.stores, on.refused, (unsigned long long)on.us,
+             unsigned(settle.vblSeen), settle.waitedMs, settle.clearedHw, settle.clearedSticky,
+             mdpCbcr, gColdDsiProbeBuf, gColdDiagBuf);
         reread("cold-wake");
         if (gA.pcc || gA.nightShift) pccUpdate(true, "re-applied at cold wake", true);
         if (gLastCabcMode >= 0 && gPath.ok) {
@@ -1077,7 +1085,7 @@ bool panelWake()
   gAsleep = false;
   gEnginesStopped = false;
   gScanoutActive = r.ok;
-  flipPanelEnd(!r.ok);
+  flipPanelEnd(!r.ok, /*woke=*/r.ok);
   if (!r.ok) {
     gPanelBroken = true;
     note("panel: wake failed (%s)", r.why ? r.why : "?");

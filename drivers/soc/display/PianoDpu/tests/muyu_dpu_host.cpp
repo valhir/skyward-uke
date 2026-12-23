@@ -623,7 +623,7 @@ static void testUnderrunAndDeadIrqFallback() {
     if (!mode) m.topIntrStatus |= 1u << 26;
     else if (mode == 1) m.stickyBits |= 1u << 28;
     else m.stuckFlush = true;
-    int s0 = 1, m0 = 2;
+    int s0 = 1, s1 = 2, s2 = 3, m0 = 10;
     PianoDpuFlipRequest req{};
     req.size = sizeof(req);
     req.version = kPianoDpuFlipVersion;
@@ -634,10 +634,22 @@ static void testUnderrunAndDeadIrqFallback() {
     req.height = kPanelHeight;
     req.format = flip::kFourccBgra;
     req.planes = 1;
-    CHECK(f.request(req, true) == (mode == 2 ? kPianoDpuFlipLatch : kPianoDpuFlipUnderrun));
+    CHECK(f.request(req, true) == (mode == 2 ? kPianoDpuFlipLatch : kPianoDpuFlipUnderrunTransient));
     CHECK(m.faultHeaders == 1);
     CHECK(strstr(m.faultHeader, mode == 2 ? "timeout" : mode ? "intf1=0 intf2=1" : "intf1=1 intf2=0"));
     if (mode == 2) { CHECK(f.state == flip::State::failed); continue; }
+    CHECK(f.state == flip::State::ready && f.smmuOn && f.slots.shown == 0 && f.slots.pending == -1);
+    CHECK(f.st.transientUnderruns == 1 && f.consecutiveNonCursorUnderruns == 1);
+    // 2nd consecutive underrun stays ready; 3rd escalates to permanent revert.
+    if (!mode) m.topIntrStatus |= 1u << 26;
+    else m.stickyBits |= 1u << 28;
+    req.surface = &s1;
+    CHECK(f.request(req, true) == kPianoDpuFlipUnderrunTransient);
+    CHECK(f.state == flip::State::ready && f.st.transientUnderruns == 2 && f.consecutiveNonCursorUnderruns == 2);
+    if (!mode) m.topIntrStatus |= 1u << 26;
+    else m.stickyBits |= 1u << 28;
+    req.surface = &s2;
+    CHECK(f.request(req, true) == kPianoDpuFlipUnderrun);
     CHECK(f.state == flip::State::failed && !f.smmuOn);
   }
   // 2. Dead IRQ -> MissGuard falls back to polling cleanly without breaking flips
@@ -2596,8 +2608,8 @@ static void testCursorWarmupAndReuseSafety() {
     }
   }
 
-  // 3. During warmup, a deferred cursor request is NOT cursor-involved: an underrun stays strict
-  //    and reverts immediately on the first hit rather than absorbing transient cursor refusals.
+  // 3. During warmup, a deferred cursor request is NOT cursor-involved: underruns use the
+  //    non-cursor path (never cursorTransientRefusals) and escalate to revert on the 3rd hit.
   {
     Sm8635Model m;
     m.useVigSplash();
@@ -2615,9 +2627,18 @@ static void testCursorWarmupAndReuseSafety() {
     f.cfg.ubwcEnabled = true;
     CHECK(f.ladder(s, sm, false));
 
-    int base0 = 1, baseMem0 = 11, cur0 = 100, curMem0 = 110;
+    int base0 = 1, base1 = 2, base2 = 3, baseMem0 = 11, cur0 = 100, curMem0 = 110;
+    void *bases[3] = {&base0, &base1, &base2};
+    for (int hit = 0; hit < 2; ++hit) {
+      m.topIntrStatus |= 1u << 26;
+      auto r = makeUbwcReq(bases[hit], &baseMem0, 0x24000u, true, &cur0, &curMem0, 200, 100, false);
+      CHECK(f.request(r, true) == kPianoDpuFlipUnderrunTransient);
+      CHECK(f.state == flip::State::ready);
+      CHECK(f.st.cursorTransientRefusals == 0);
+      CHECK(f.st.transientUnderruns == uint64_t(hit + 1));
+    }
     m.topIntrStatus |= 1u << 26;
-    auto r = makeUbwcReq(&base0, &baseMem0, 0x24000u, true, &cur0, &curMem0, 200, 100, false);
+    auto r = makeUbwcReq(bases[2], &baseMem0, 0x24000u, true, &cur0, &curMem0, 200, 100, false);
     CHECK(f.request(r, true) == kPianoDpuFlipUnderrun);
     CHECK(f.state == flip::State::failed && f.revertComplete);
     CHECK(f.st.cursorTransientRefusals == 0);
@@ -2946,6 +2967,154 @@ static void testRefresh30HzAndPccUbwcCoexistence() {
   CHECK(!flip::readCleanSkip(3u, [](const char *, uint32_t fb) { return fb; }));
 }
 
+static void testPostWakeAndTransientUnderrunTolerance() {
+  // 1. Client header contract: kPianoDpuFlipUnderrunTransient is named and non-fatal for UBWC.
+  CHECK(strcmp(pianoDpuFlipResultName(kPianoDpuFlipUnderrunTransient), "underrun-transient") == 0);
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUnderrunTransient, false));
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUnderrunTransient, true));
+  CHECK(pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUnderrun, false));
+  CHECK(pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUnderrun, true));
+
+  // 2. settleAfterColdWake() waits for 1 VBL and clears both HW & IRQ-sticky underflow bits.
+  {
+    Sm8635Model m;
+    m.framePeriodUs = 8333;
+    m.topIntrStatus |= slices::kUnderrunBits;
+    m.stickyBits |= 1u << 26;
+    struct SettleIo {
+      Sm8635Model &m;
+      uint32_t cleared = 0;
+      uint32_t rd(uint64_t pa) { return m.rd(pa); }
+      bool wr(uint64_t pa, uint32_t v) {
+        if (!slices::storeAllowed(pa, v)) return false;
+        if (pa == kMdp + slices::kTopIntrClear) cleared |= v;
+        m.wr(pa, v);
+        return true;
+      }
+      void sleepMs(uint32_t ms) { m.advanceTo(m.nowUsVal + uint64_t(ms) * 1000u); }
+    } sio{m};
+    const auto res = slices::settleAfterColdWake(sio, [&]() {
+      const uint32_t b = m.stickyBits & slices::kUnderrunBits;
+      m.stickyBits &= ~slices::kUnderrunBits;
+      return b;
+    }, 50u, 2u);
+    CHECK(res.vblSeen && res.endFrame != res.startFrame && res.waitedMs <= 16u);
+    CHECK(res.clearedHw == slices::kUnderrunBits && sio.cleared == slices::kUnderrunBits);
+    CHECK(res.clearedSticky == (1u << 26));
+    CHECK((m.topIntrStatus & slices::kUnderrunBits) == 0u);
+    CHECK((m.stickyBits & slices::kUnderrunBits) == 0u);
+  }
+
+  // 3. settleAfterColdWake() bounded timeout fail-safe when INTF1 frame counter stalls.
+  {
+    struct StallIo {
+      uint32_t topStatus = slices::kUnderrunBits;
+      uint32_t cleared = 0;
+      uint32_t slept = 0;
+      uint32_t rd(uint64_t pa) {
+        if (pa == kMdp + kTopIntrStatus) return topStatus;
+        return 42u;  // frame counter stuck
+      }
+      bool wr(uint64_t pa, uint32_t v) {
+        if (!slices::storeAllowed(pa, v)) return false;
+        if (pa == kMdp + slices::kTopIntrClear) {
+          cleared |= v;
+          topStatus &= ~v;
+        }
+        return true;
+      }
+      void sleepMs(uint32_t ms) { slept += ms; }
+    } stallIo;
+    uint32_t sticky = 1u << 28;
+    const auto res = slices::settleAfterColdWake(stallIo, [&]() {
+      const uint32_t b = sticky & slices::kUnderrunBits;
+      sticky &= ~slices::kUnderrunBits;
+      return b;
+    }, 20u, 5u);
+    CHECK(!res.vblSeen && res.waitedMs == 20u && stallIo.slept == 20u);
+    CHECK(res.clearedHw == slices::kUnderrunBits && stallIo.topStatus == 0u);
+    CHECK(res.clearedSticky == (1u << 28) && sticky == 0u);
+  }
+
+  // 4. Post-wake single transient underrun, 1-2 consecutive + clean-flip reset, 3-hit escalation.
+  {
+    Sm8635Model m;
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+    flip::Flipper<Sm8635Model> f(m);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    CHECK(f.ladder(s, sm, false));
+
+    int surfs[8] = {1, 2, 3, 4, 5, 6, 7, 8}, m0 = 20;
+    auto makeReq = [&](int idx) {
+      PianoDpuFlipRequest req{};
+      req.size = sizeof(req);
+      req.version = kPianoDpuFlipVersion;
+      req.surface = &surfs[idx];
+      req.memory = &m0;
+      req.offset = 0;
+      req.rowBytes = kSplashStride;
+      req.width = kPanelWidth;
+      req.height = kPanelHeight;
+      req.format = flip::kFourccBgra;
+      req.planes = 1;
+      return req;
+    };
+
+    // Arm post-wake grace window (cold wake completion hook).
+    f.notePanelWake();
+    CHECK(f.st.panelWakes == 1 && f.wakeGraceFlips == f.cfg.wakeGraceFlips);
+
+    // Single transient underrun on first post-wake flip: clears status, keeps slots.shown aligned, stays ready!
+    m.topIntrStatus |= 1u << 26;
+    m.stickyBits |= 1u << 28;
+    auto r = makeReq(0);
+    CHECK(f.request(r, true) == kPianoDpuFlipUnderrunTransient);
+    CHECK(f.state == flip::State::ready && f.smmuOn && f.failure == nullptr);
+    CHECK(f.slots.shown == 0 && f.slots.pending == -1);
+    CHECK(f.current.surface && f.current.base == smmu::slotIova(0));
+    CHECK((m.topIntrStatus & flip::kUnderrunBits) == 0u && (m.stickyBits & flip::kUnderrunBits) == 0u);
+    CHECK(f.st.transientUnderruns == 1 && f.consecutiveNonCursorUnderruns == 1);
+    CHECK(f.st.cursorTransientRefusals == 0);
+    CHECK(f.wakeGraceFlips == f.cfg.wakeGraceFlips - 1);
+
+    // Clean flip resets consecutive counter to 0 and keeps service ready.
+    r = makeReq(1);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.consecutiveNonCursorUnderruns == 0 && f.state == flip::State::ready);
+
+    // 2 consecutive underruns followed by a clean flip -> counter resets again, stays ready.
+    for (int i = 0; i < 2; ++i) {
+      m.topIntrStatus |= 1u << 26;
+      r = makeReq(2 + i);
+      CHECK(f.request(r, true) == kPianoDpuFlipUnderrunTransient);
+      CHECK(f.state == flip::State::ready && f.slots.shown == f.slots.find(&surfs[2 + i], &m0) && f.slots.pending == -1);
+      CHECK(f.consecutiveNonCursorUnderruns == uint32_t(i + 1));
+    }
+    r = makeReq(4);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.consecutiveNonCursorUnderruns == 0 && f.state == flip::State::ready);
+
+    // 3 consecutive underruns with zero clean flips -> 3rd escalates to permanent revert!
+    for (int i = 0; i < 2; ++i) {
+      m.topIntrStatus |= 1u << 26;
+      r = makeReq(5 + i);
+      CHECK(f.request(r, true) == kPianoDpuFlipUnderrunTransient);
+      CHECK(f.state == flip::State::ready);
+    }
+    m.topIntrStatus |= 1u << 28;
+    r = makeReq(7);
+    CHECK(f.request(r, true) == kPianoDpuFlipUnderrun);
+    CHECK(f.state == flip::State::failed && !f.smmuOn && f.revertComplete);
+    CHECK(f.failure && strcmp(f.failure, "an underrun at a flip") == 0);
+    CHECK(f.st.transientUnderruns == 5 && f.st.cursorTransientRefusals == 0);
+  }
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -2954,6 +3123,7 @@ int main() {
   testConditionalCleanEpoch();
   testToBootInvalidatesCleanEpochs();
   testUnderrunAndDeadIrqFallback();
+  testPostWakeAndTransientUnderrunTolerance();
   testHwCursorAndUbwc4();
   testCursorWarmupAndReuseSafety();
   testDmaSplashSpareCursor();

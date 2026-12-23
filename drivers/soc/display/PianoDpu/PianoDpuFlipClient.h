@@ -111,6 +111,7 @@ enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipCursorOff,        // HW cursor disabled or no spare cursor pipes (service stays ready; base UBWC unaffected)
   kPianoDpuFlipCursorTransient,  // single-frame cursor missed latch or non-fatal underrun (frame rejected; service stays ready)
   kPianoDpuFlipUbwcTransient,    // single-frame UBWC decode error (cleared & rejected; previous safe frame kept; service stays ready)
+  kPianoDpuFlipUnderrunTransient,// non-fatal transient underrun (cleared; slot ownership kept; service stays ready)
   kPianoDpuFlipResults
 };
 
@@ -162,13 +163,13 @@ inline const char *pianoDpuFlipResultName(uint32_t r)
 {
   static const char *const names[kPianoDpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
                                                            "slots", "clean", "latch", "fault", "underrun", "version", "paused", "ubwc",
-                                                           "cursor-off", "cursor-transient", "ubwc-transient"};
+                                                           "cursor-off", "cursor-transient", "ubwc-transient", "underrun-transient"};
   return r < kPianoDpuFlipResults ? names[r] : "?";
 }
 
 // True only when a flip failure indicates a DPU/hardware revert or service-level shutdown
 // that must disable UBWC zero-copy scanout. Non-fatal refusals (cursor-off, cursor-transient,
-// ubwc-transient) keep State::ready and never disable base UBWC scanout.
+// ubwc-transient, underrun-transient) keep State::ready and never disable base UBWC scanout.
 inline bool pianoDpuFlipIsFatalForUbwc(uint32_t result, bool ubwc)
 {
   return result == kPianoDpuFlipUbwc ||
