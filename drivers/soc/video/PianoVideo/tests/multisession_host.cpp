@@ -140,6 +140,38 @@ void testSchedulerAdmissionAndEviction()
     CHECK(errDual4k == stream::AdmitError::OverBudget && int(errDual4k) == -12910);
   }
 
+  // 4. Multi-victim eviction for 8K30: evict ALL idle-drained sessions oldest-first until admit() succeeds.
+  {
+    stream::SessionScheduler sched;
+    const auto req1080 = makeReq(session::Codec::Avc, 1920u, 1080u, 8u, 8u);
+    const auto req8k = makeReq(session::Codec::Hevc, 7680u, 4320u, 8u, 8u);
+    uint32_t s[3] = {}, s8k = 0;
+    for (unsigned i = 0; i < 3; ++i)
+      CHECK(sched.admit(req1080, 1000000ull, &s[i]) == stream::AdmitError::Ok && sched.start(s[i]));
+    CHECK(sched.admit(req8k, 2000000ull, &s8k) == stream::AdmitError::OverBudget);
+
+    uint32_t vSids[stream::kMaxDecoderSlots] = {};
+    unsigned vSlots[stream::kMaxDecoderSlots] = {};
+    unsigned vCount = 0;
+    // Only 2 of 3 idle-drained -> cannot evict to fit 8K30; plan must return false.
+    sched.touch(s[0], 1000000ull, true);
+    sched.touch(s[1], 1002000ull, true);
+    CHECK(!sched.findEvictPlan(req8k, 2000000ull, vSids, vSlots, &vCount));
+    CHECK(vCount == 0u);
+
+    // All 3 idle-drained >= 500ms -> plan returns all 3 ordered oldest-first (s[2] oldest, then s[0], s[1]).
+    sched.touch(s[2], 999000ull, true);
+    CHECK(sched.findEvictPlan(req8k, 2000000ull, vSids, vSlots, &vCount));
+    CHECK(vCount == 3u && vSids[0] == s[2] && vSids[1] == s[0] && vSids[2] == s[1]);
+    for (unsigned i = 0; i < vCount; ++i) {
+      unsigned closedSlot = 0;
+      CHECK(sched.closing(vSids[i], false, &closedSlot) == 0);
+      sched.closed(closedSlot, false);
+    }
+    CHECK(sched.admit(req8k, 2000000ull, &s8k) == stream::AdmitError::Ok && sched.start(s8k));
+    CHECK(sched.activeDecoderCount() == 1u && sched.has8K());
+  }
+
   // 4. 8K exclusive & encoder mutual exclusion & quarantine.
   {
     stream::SessionScheduler sched;
@@ -420,13 +452,31 @@ void testSharedDispatcherAndHfiProperties()
 
 void testIrisTp10AndAv1Capacity()
 {
-  // pad8pro aa16d12a: bitwise ALIGN(192) is non-monotonic around 1984 vs 2048.
-  CHECK(session::irisTp10Width(1984u) == 2112u);
-  CHECK(session::irisTp10Width(2048u) == 2048u);
+  // Exact arithmetic ALIGN_UP(w, 192) (replaces buggy non-power-of-2 bitmask (w + 191u) & ~191u).
+  CHECK(session::irisTp10Width(1280u) == 1344u && (1344u % 192u) == 0u);
+  CHECK(session::irisTp10Width(1920u) == 1920u && (1920u % 192u) == 0u);
+  CHECK(session::irisTp10Width(1984u) == 2112u && (2112u % 192u) == 0u);
+  CHECK(session::irisTp10Width(2048u) == 2112u && (2112u % 192u) == 0u);
+  CHECK(session::irisTp10Width(3840u) == 3840u && (3840u % 192u) == 0u);
+  CHECK(session::irisTp10Width(4096u) == 4224u && (4224u % 192u) == 0u);
+  CHECK(session::irisTp10Width(7680u) == 7680u && (7680u % 192u) == 0u);
   CHECK(session::irisTp10WidestWidth(2048u) >= session::irisTp10Width(1984u));
+  CHECK(session::irisTp10WidestWidth(4096u) == session::irisTp10Width(4096u));
   CHECK(session::partialBytesFor(session::Codec::Av1, 2048u, 1080u, true) >=
         session::partialBytesFor(session::Codec::Av1, 1984u, 1080u, false));
   CHECK(session::partialBytesFor(session::Codec::Vp9, 3840u, 2160u, true) == 0u);
+  // VideoGeometry.h and VideoBuffers.h agree on 10-bit dpbCap for every codec.
+  for (session::Codec c : {session::Codec::Avc, session::Codec::Hevc, session::Codec::Av1}) {
+    const uint32_t dims[4][2] = {{1280u, 720u}, {1920u, 1080u}, {3840u, 2160u}, {4096u, 2160u}};
+    for (const auto &d : dims) {
+      const unsigned n = (c == session::Codec::Av1) ? 11u : 8u;
+      const auto g = geometry::compute({c, d[0], d[1], 10u, n, true, 0u});
+      CHECK(g.valid);
+      auto lay = std::make_unique<session::Layout>();
+      CHECK(lay->init(c, g.codedW, g.codedH, g.dpbCount, 0u, 0u, true, true, true));
+      CHECK(g.dpbCap == lay->dpbCap);
+    }
+  }
   // 4K AV1 Main10 N=11 fits within 448 MiB Direct Output cap thanks to Persist=1865728 + exact COMV.
   const auto pAv1_4k = geometry::compute({session::Codec::Av1, 3840u, 2160u, 10u, 11u, true, 0u});
   CHECK(pAv1_4k.valid && pAv1_4k.dpbCount == 11u && pAv1_4k.peakWiredBytes <= geometry::kMuyuDirectSessionCapBytes);

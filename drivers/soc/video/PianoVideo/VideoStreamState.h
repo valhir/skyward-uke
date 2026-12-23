@@ -5,6 +5,28 @@
 #include <stdint.h>
 namespace pianovideo { namespace stream {
 constexpr unsigned Credits = 8, Inputs = 2, Raws = 64, ZcSlots = 16;
+constexpr int kVtBadState = -12903, kVtDecodeError = -12911;
+inline int externalDecodeError(int err) {
+  // Never leak raw negative native/HFI errors (e.g. -20 kErrHfiTimeout) or
+  // misreport internal worker stops as kBadState (-12903) to VideoToolbox.
+  if (err == 0 || err == kVtBadState) return kVtDecodeError;
+  if (err <= -12900 && err >= -12999) return err;
+  return kVtDecodeError;
+}
+inline bool shouldPrefetchZc(bool zcEnabled, unsigned zcQueued, unsigned wantPrefetch,
+                             bool hasChosen, bool hasInFlight, bool finishWanted,
+                             bool hasCurrent, bool hasGuest, bool pendingPrefetch) {
+  if (!zcEnabled || hasCurrent || hasGuest || pendingPrefetch) return false;
+  if (zcQueued >= wantPrefetch) return false;
+  if (finishWanted) return hasInFlight && zcQueued == 0u;
+  return hasChosen || hasInFlight;
+}
+inline bool canDestroyEncoderForSleep(bool hasActiveBsLoans) {
+  return !hasActiveBsLoans;
+}
+inline bool canPowerOffDecoderForSleep(bool anyDecoderBusy, bool hasQuarantine, unsigned activeLeft, bool encIdle) {
+  return !anyDecoderBusy && !hasQuarantine && activeLeft == 0u && encIdle;
+}
 enum class FinishDecision { Schedule, Failed, BadState };
 inline FinishDecision finishDecision(bool started, bool invalidating, bool failed, bool running, bool stopping, bool pending) {
   // A decoder error ends native work, but the PV session still owns its error
@@ -211,7 +233,7 @@ struct SessionScheduler {
   }
   bool owns(uint32_t sid) const { return findSlot(sid) >= 0; }
 
-  bool allocArenaSlice(uint32_t bytes, uint32_t &outBase, int ignoreSlot = -1) const {
+  bool allocArenaSlice(uint32_t bytes, uint32_t &outBase, uint32_t ignoreMask) const {
     if (!bytes || (bytes & 0x1fffffu) != 0 || bytes > arenaPoolBytes) return false;
     uint64_t cursor = arenaPoolBase;
     const uint64_t poolEnd = uint64_t(arenaPoolBase) + uint64_t(arenaPoolBytes);
@@ -220,7 +242,7 @@ struct SessionScheduler {
       bool overlap = false;
       uint64_t nextCursor = cursor;
       for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
-        if (int(i) == ignoreSlot || slots[i].phase == Owner::Idle || !slots[i].arenaBytes) continue;
+        if ((ignoreMask & (1u << i)) || slots[i].phase == Owner::Idle || !slots[i].arenaBytes) continue;
         const uint64_t sStart = slots[i].arenaBase;
         const uint64_t sEnd = sStart + slots[i].arenaBytes;
         if (cursor < sEnd && cursor + bytes > sStart) {
@@ -237,8 +259,11 @@ struct SessionScheduler {
       cursor = nextCursor;
     }
   }
+  bool allocArenaSlice(uint32_t bytes, uint32_t &outBase, int ignoreSlot = -1) const {
+    return allocArenaSlice(bytes, outBase, (ignoreSlot >= 0 && ignoreSlot < int(kMaxDecoderSlots)) ? (1u << ignoreSlot) : 0u);
+  }
 
-  bool allocZcWindow(uint32_t bytes, uint32_t &outBase, int ignoreSlot = -1) const {
+  bool allocZcWindow(uint32_t bytes, uint32_t &outBase, uint32_t ignoreMask) const {
     if (!bytes) return false;
     uint64_t cursor = zcLowBase;
     const uint64_t poolEnd = zcLowEnd;
@@ -247,7 +272,7 @@ struct SessionScheduler {
       bool overlap = false;
       uint64_t nextCursor = cursor;
       for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
-        if (int(i) == ignoreSlot || slots[i].phase == Owner::Idle || !slots[i].zcBytes) continue;
+        if ((ignoreMask & (1u << i)) || slots[i].phase == Owner::Idle || !slots[i].zcBytes) continue;
         const uint64_t sStart = slots[i].zcBase;
         const uint64_t sEnd = sStart + slots[i].zcBytes;
         if (cursor < sEnd && cursor + bytes > sStart) {
@@ -264,9 +289,12 @@ struct SessionScheduler {
       cursor = nextCursor;
     }
   }
+  bool allocZcWindow(uint32_t bytes, uint32_t &outBase, int ignoreSlot = -1) const {
+    return allocZcWindow(bytes, outBase, (ignoreSlot >= 0 && ignoreSlot < int(kMaxDecoderSlots)) ? (1u << ignoreSlot) : 0u);
+  }
 
-  AdmitError canAdmitIgnoring(const SessionBudgetReq &req, int ignoreSlot,
-                              unsigned *outSlot, uint32_t *outArenaBase, uint32_t *outZcBase) const {
+  AdmitError canAdmitIgnoringMask(const SessionBudgetReq &req, uint32_t ignoreMask,
+                                  unsigned *outSlot, uint32_t *outArenaBase, uint32_t *outZcBase) const {
     if (quarantined) return AdmitError::Quarantined;
     if (!req.width || !req.height || !req.arenaBytes || !req.wiredBytes) return AdmitError::InvalidArg;
     if (encoder.phase != Owner::Idle) return AdmitError::OverBudget;
@@ -274,10 +302,9 @@ struct SessionScheduler {
     unsigned activeCount = 0, active4K = 0;
     bool active8K = false;
     uint64_t usedPixels = 0, usedWired = 0;
-    int freeIdx = (ignoreSlot >= 0 && ignoreSlot < int(kMaxDecoderSlots)) ? ignoreSlot : -1;
+    int freeIdx = -1;
     for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
-      if (int(i) == ignoreSlot) continue;
-      if (slots[i].phase == Owner::Idle) {
+      if ((ignoreMask & (1u << i)) || slots[i].phase == Owner::Idle) {
         if (freeIdx < 0) freeIdx = int(i);
         continue;
       }
@@ -299,7 +326,7 @@ struct SessionScheduler {
     }
 
     uint32_t aBase = 0, zBase = 0;
-    if (!allocArenaSlice(req.arenaBytes, aBase, ignoreSlot)) return AdmitError::OverBudget;
+    if (!allocArenaSlice(req.arenaBytes, aBase, ignoreMask)) return AdmitError::OverBudget;
     if (req.directOutput) {
       if (req.is8K) {
         zBase = zcLowBase; // 8K uses exclusive dual-window [0x28000000, ...) + [0xd2000000, ...)
@@ -307,13 +334,19 @@ struct SessionScheduler {
         if (zcLowEnd < zcLowBase) return AdmitError::OverBudget;
         const uint64_t zBytes64 = uint64_t(ZcSlots) * uint64_t(req.zcSlotStride);
         if (zBytes64 > uint64_t(zcLowEnd - zcLowBase)) return AdmitError::OverBudget;
-        if (!allocZcWindow(uint32_t(zBytes64), zBase, ignoreSlot)) return AdmitError::OverBudget;
+        if (!allocZcWindow(uint32_t(zBytes64), zBase, ignoreMask)) return AdmitError::OverBudget;
       }
     }
     if (outSlot) *outSlot = unsigned(freeIdx);
     if (outArenaBase) *outArenaBase = aBase;
     if (outZcBase) *outZcBase = zBase;
     return AdmitError::Ok;
+  }
+
+  AdmitError canAdmitIgnoring(const SessionBudgetReq &req, int ignoreSlot,
+                              unsigned *outSlot, uint32_t *outArenaBase, uint32_t *outZcBase) const {
+    const uint32_t mask = (ignoreSlot >= 0 && ignoreSlot < int(kMaxDecoderSlots)) ? (1u << ignoreSlot) : 0u;
+    return canAdmitIgnoringMask(req, mask, outSlot, outArenaBase, outZcBase);
   }
 
   AdmitError canAdmit(const SessionBudgetReq &req, unsigned *outSlot, uint32_t *outArenaBase, uint32_t *outZcBase) const {
@@ -351,6 +384,45 @@ struct SessionScheduler {
     *outSid = sid;
     if (outSlot) *outSlot = slot;
     return AdmitError::Ok;
+  }
+
+  bool findEvictPlan(const SessionBudgetReq &req, uint64_t nowUs,
+                     uint32_t outSids[kMaxDecoderSlots], unsigned outSlots[kMaxDecoderSlots],
+                     unsigned *outCount) const {
+    if (outCount) *outCount = 0;
+    if (quarantined) return false;
+    unsigned order[kMaxDecoderSlots] = {};
+    unsigned n = 0;
+    for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
+      const SlotState &s = slots[i];
+      if (s.phase != Owner::Running || !s.idleDrained) continue;
+      if (nowUs < s.lastActivityUs || (nowUs - s.lastActivityUs) < kEvictIdleUs) continue;
+      order[n++] = i;
+    }
+    // Sort oldest idle-drained first (insertion sort, at most 4 elements).
+    for (unsigned i = 1; i < n; ++i) {
+      const unsigned key = order[i];
+      unsigned j = i;
+      while (j > 0 && slots[order[j - 1]].lastActivityUs > slots[key].lastActivityUs) {
+        order[j] = order[j - 1];
+        --j;
+      }
+      order[j] = key;
+    }
+    uint32_t ignoreMask = 0;
+    unsigned chosen = 0;
+    for (unsigned i = 0; i < n; ++i) {
+      const unsigned slot = order[i];
+      ignoreMask |= (1u << slot);
+      if (outSids) outSids[chosen] = slots[slot].sid;
+      if (outSlots) outSlots[chosen] = slot;
+      ++chosen;
+      if (canAdmitIgnoringMask(req, ignoreMask, nullptr, nullptr, nullptr) == AdmitError::Ok) {
+        if (outCount) *outCount = chosen;
+        return true;
+      }
+    }
+    return false;
   }
 
   bool findEvictVictim(const SessionBudgetReq &req, uint64_t nowUs, uint32_t *outVictimSid, unsigned *outVictimSlot) const {

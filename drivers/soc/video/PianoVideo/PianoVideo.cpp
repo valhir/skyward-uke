@@ -1459,22 +1459,49 @@ void suspendVideoForSleepLocked()
   cancelIdleOff();
   if (gNativeEncOwner) {
     NativeEncOwner *o = gNativeEncOwner;
-    uint32_t encSid = 0;
-    if (gNativeLock) {
-      IOLockLock(gNativeLock);
-      encSid = gScheduler.encoder.id;
-      IOLockUnlock(gNativeLock);
+    bool encLoans = false;
+    // Wait boundedly for the VT encoder worker to return any live bitstream DMA
+    // loans; release gNativeOpLock during sleep so enc_release() cannot deadlock.
+    for (unsigned retry = 0; retry < 50u; ++retry) {
+      if (gNativeEncOwner != o) break;
+      encLoans = false;
+      for (bool b : o->bsLoans) encLoans |= b;
+      if (!encLoans) break;
+      if (gNativeOpLock) IOLockUnlock(gNativeOpLock);
+      IOSleep(5);
+      if (gNativeOpLock) IOLockLock(gNativeOpLock);
     }
-    if (o->attempted) (void)o->enc.shutdown();
-    if (o->prepared) (void)o->core.teardown();
-    const bool held = o->core.dmaHeld;
-    if (held) gCoreQuarantineReason = gCoreQuarantineReason ? gCoreQuarantineReason : kErrSmmu;
-    note("VEnc sleep power-off session %08x dma-held %u", encSid, unsigned(held));
-    if (!held) { delete o; gNativeEncOwner = nullptr; }
-    if (gNativeLock) {
-      IOLockLock(gNativeLock);
-      gScheduler.closedEncoder(held);
-      IOLockUnlock(gNativeLock);
+    if (gNativeEncOwner == o) {
+      encLoans = false;
+      for (bool b : o->bsLoans) encLoans |= b;
+      uint32_t encSid = 0;
+      if (gNativeLock) {
+        IOLockLock(gNativeLock);
+        encSid = gScheduler.encoder.id;
+        IOLockUnlock(gNativeLock);
+      }
+      if (!stream::canDestroyEncoderForSleep(encLoans)) {
+        // Never free or tear down core.dma.arena while VT worker still holds bsLoans.
+        // Leave encoder phase in Running so enc_release() and enc_close() remain valid.
+        note("VEnc sleep deferred session %08x bsLoans-active 1 (dma retained)", encSid);
+      } else {
+        if (gNativeLock && encSid) {
+          IOLockLock(gNativeLock);
+          (void)gScheduler.closingEncoder(encSid, false);
+          IOLockUnlock(gNativeLock);
+        }
+        if (o->attempted) (void)o->enc.shutdown();
+        if (o->prepared) (void)o->core.teardown();
+        const bool held = o->core.dmaHeld;
+        if (held) gCoreQuarantineReason = gCoreQuarantineReason ? gCoreQuarantineReason : kErrSmmu;
+        note("VEnc sleep power-off session %08x dma-held %u", encSid, unsigned(held));
+        if (!held) { delete o; gNativeEncOwner = nullptr; }
+        if (gNativeLock) {
+          IOLockLock(gNativeLock);
+          gScheduler.closedEncoder(held);
+          IOLockUnlock(gNativeLock);
+        }
+      }
     }
   }
   uint32_t sids[stream::kMaxDecoderSlots] = {};
@@ -1490,7 +1517,12 @@ void suspendVideoForSleepLocked()
     }
     IOLockUnlock(gNativeLock);
   }
-  for (unsigned i = 0; i < count; ++i) (void)closeDecoderLocked(sids[i]);
+  bool decoderBusy = false;
+  for (unsigned i = 0; i < count; ++i) {
+    bool busy = false;
+    const int crc = closeDecoderLocked(sids[i], &busy);
+    if (crc == -16 || busy) decoderBusy = true;
+  }
   unsigned activeLeft = 0;
   bool encIdle = true;
   if (gNativeLock) {
@@ -1499,8 +1531,12 @@ void suspendVideoForSleepLocked()
     encIdle = (gScheduler.encoder.phase == stream::Owner::Idle);
     IOLockUnlock(gNativeLock);
   }
-  if (!gCoreQuarantineReason && activeLeft == 0 && encIdle && gSharedCoreBooted) {
+  if (stream::canPowerOffDecoderForSleep(decoderBusy, gCoreQuarantineReason != 0, activeLeft, encIdle) && gSharedCoreBooted) {
     teardownSharedCoreLocked();
+  } else if (decoderBusy) {
+    publishVideoQuiesced(false);
+    note("V6 sleep suspend skipped power.off(): decoder close returned -16 (active loan/zcSlot held, active %u encIdle %u)",
+         activeLeft, unsigned(encIdle));
   } else if (gSharedCoreBooted && gBringup.power.st.on) {
     virq::hwArm(gHw, false);
     if (gBringup.fst.loaded) (void)gBringup.hw.scmRemoteState(kRemoteStateSuspend);
@@ -1913,14 +1949,15 @@ extern "C" int piano_video_native_open_budget(uint32_t *sessionId, const codec::
 
   const uint64_t now = ::nowUs();
   unsigned slot = 0;
-  uint32_t victimSid = 0;
-  unsigned victimSlot = 0;
+  uint32_t victimSids[stream::kMaxDecoderSlots] = {};
+  unsigned victimSlots[stream::kMaxDecoderSlots] = {};
+  unsigned victimCount = 0;
   bool tryEvict = false;
 
   IOLockLock(gNativeLock);
   stream::AdmitError err = gScheduler.admit(req, now, sessionId, &slot);
   if (err == stream::AdmitError::OverBudget)
-    tryEvict = gScheduler.findEvictVictim(req, now, &victimSid, &victimSlot);
+    tryEvict = gScheduler.findEvictPlan(req, now, victimSids, victimSlots, &victimCount);
   const unsigned activeN = gScheduler.activeDecoderCount();
   const uint64_t activePx = gScheduler.activePixels();
   const uint64_t activeWired = gScheduler.activeWiredBytes();
@@ -1928,23 +1965,28 @@ extern "C" int piano_video_native_open_budget(uint32_t *sessionId, const codec::
 
   if (tryEvict) {
     NativeOp op;
-    bool victimStillIdle = false;
-    IOLockLock(gNativeLock);
-    const auto &vs = gScheduler.slots[victimSlot];
-    if (vs.phase == stream::Owner::Running && vs.sid == victimSid && vs.idleDrained &&
-        now >= vs.lastActivityUs && (now - vs.lastActivityUs) >= stream::kEvictIdleUs) {
-      NativeSession *v = gDecoders[victimSlot];
-      bool busy = false;
-      if (v) {
-        for (auto *p : v->loans) busy |= (p != nullptr);
-        for (const auto &z : v->tx.zcSlots) busy |= (z.queued || z.held);
+    for (unsigned vi = 0; vi < victimCount && err != stream::AdmitError::Ok; ++vi) {
+      const uint32_t victimSid = victimSids[vi];
+      const unsigned victimSlot = victimSlots[vi];
+      bool victimStillIdle = false;
+      const uint64_t checkNow = ::nowUs();
+      IOLockLock(gNativeLock);
+      const auto &vs = gScheduler.slots[victimSlot];
+      if (vs.phase == stream::Owner::Running && vs.sid == victimSid && vs.idleDrained &&
+          checkNow >= vs.lastActivityUs && (checkNow - vs.lastActivityUs) >= stream::kEvictIdleUs) {
+        NativeSession *v = gDecoders[victimSlot];
+        bool busy = false;
+        if (v) {
+          for (auto *p : v->loans) busy |= (p != nullptr);
+          for (const auto &z : v->tx.zcSlots) busy |= (z.queued || z.held);
+        }
+        victimStillIdle = !busy;
       }
-      victimStillIdle = !busy;
-    }
-    IOLockUnlock(gNativeLock);
+      IOLockUnlock(gNativeLock);
 
-    if (victimStillIdle) {
-      note("V6 budget evicting idle LRU session %08x (slot %u) for %ux%u", victimSid, victimSlot, req.width, req.height);
+      if (!victimStillIdle) continue;
+      note("V6 budget evicting idle LRU session %08x (slot %u, %u/%u) for %ux%u",
+           victimSid, victimSlot, vi + 1u, victimCount, req.width, req.height);
       (void)closeDecoderLocked(victimSid);
       IOLockLock(gNativeLock);
       err = gScheduler.admit(req, ::nowUs(), sessionId, &slot);
@@ -2656,10 +2698,10 @@ class PianoVideo : public IOService {
       return sm8750power::kAckNow;
     }
     cancelIdleOff();
-    const bool needsWork = gSharedCoreBooted || gNativeEncOwner != nullptr;
-    if (!needsWork && IOLockTryLock(gNativeOpLock)) {
+    if (IOLockTryLock(gNativeOpLock)) {
+      const bool needsWork = gSharedCoreBooted || gNativeEncOwner != nullptr;
       IOLockUnlock(gNativeOpLock);
-      return sm8750power::kAckNow;
+      if (!needsWork) return sm8750power::kAckNow;
     }
     // Firmware drain and power-off can take several seconds; execute outside the PM thread.
     thread_t pmThread = nullptr;

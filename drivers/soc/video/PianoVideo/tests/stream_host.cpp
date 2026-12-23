@@ -361,10 +361,68 @@ static void capacityTests() {
   Fixture f;f.start(1);f.pump();const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
   for(unsigned token=2;token<=8;++token){CHECK(f.tx.streamSubmit(au,sizeof au,token)==0);f.pump();}
   CHECK(f.tx.ledger.pending==8&&f.tx.ledger.highWater==8&&f.tx.streamSubmit(au,sizeof au,9)==1&&f.tx.r.etb==8);
-  // Credits count pictures, not EBDs. An idle but firmware-pending picture
-  // still has a deadline; a completely idle session does not.
-  CHECK(f.tx.ledger.inputsEmpty());f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrHfiTimeout);
+  // Credits count pictures, not EBDs. In streaming Output with an empty input
+  // queue (only DPB holds reordered frames while paused/buffering), the 5s VPU
+  // watchdog must be suspended so healthy paused sessions are not killed.
+  CHECK(f.tx.ledger.inputsEmpty());f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==0&&f.tx.deadline==UINT64_MAX&&!f.tx.r.error);
   CHECK(f.peer.dma.arena==f.peer.arena.data());CHECK(f.tx.shutdown()==0);
+}
+static void pausedWatchdogResumeAndDrainTests() {
+  const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
+  // 1. Paused >10s with pending DPB frame stays alive; resuming with hung EBD times out after 5s.
+  {
+    Fixture f;f.start(1);f.pump();
+    CHECK(f.tx.ledger.pending==1&&f.tx.ledger.inputsEmpty()&&f.tx.r.stage==Output);
+    f.peer.hw.clock+=10000000;CHECK(f.tx.pump()==0&&f.tx.deadline==UINT64_MAX&&!f.tx.r.error);
+    f.peer.autoEbd=false;
+    CHECK(f.tx.streamSubmit(au,sizeof au,2)==0);
+    CHECK(!f.tx.ledger.inputsEmpty()&&f.tx.deadline!=UINT64_MAX);
+    f.peer.hw.clock+=4999999;CHECK(f.tx.pump()==0&&!f.tx.r.error);
+    f.peer.hw.clock+=2;CHECK(f.tx.pump()==kErrHfiTimeout&&f.tx.r.error==kErrHfiTimeout);
+    f.tx.shutdown();
+  }
+  // 2. Paused >10s then beginDrain() re-arms watchdog and times out after 5s if drain hangs.
+  {
+    Fixture f;f.start(1);f.pump();
+    f.peer.hw.clock+=10000000;CHECK(f.tx.pump()==0&&f.tx.deadline==UINT64_MAX&&!f.tx.r.error);
+    f.peer.autoDrainAck=false;f.peer.autoDrainLast=false;
+    CHECK(f.tx.beginDrain()==0);
+    CHECK(f.tx.ledger.draining&&f.tx.deadline!=UINT64_MAX);
+    f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrHfiTimeout&&f.tx.r.error==kErrHfiTimeout);
+    f.tx.shutdown();
+  }
+}
+static void zcPrefetchAndErrorMappingTests() {
+  // ZC prefetch allowed when (hasChosen || hasInFlight), including finishWanted && hasInFlight && zcQueued == 0.
+  CHECK(stream::shouldPrefetchZc(true,0,2,true,false,false,false,false,false));
+  CHECK(stream::shouldPrefetchZc(true,1,2,false,true,false,false,false,false));
+  CHECK(stream::shouldPrefetchZc(true,0,2,false,true,true,false,false,false));
+  CHECK(!stream::shouldPrefetchZc(true,1,2,false,true,true,false,false,false));
+  CHECK(!stream::shouldPrefetchZc(true,2,2,true,true,false,false,false,false));
+  CHECK(!stream::shouldPrefetchZc(true,0,2,false,false,true,false,false,false));
+  CHECK(!stream::shouldPrefetchZc(true,0,2,true,true,false,true,false,false));
+  CHECK(!stream::shouldPrefetchZc(true,0,2,true,true,false,false,true,false));
+  CHECK(!stream::shouldPrefetchZc(true,0,2,true,true,false,false,false,true));
+  CHECK(!stream::shouldPrefetchZc(false,0,2,true,true,false,false,false,false));
+  // External VT error mapping: never leak raw -20 or misreport -12903.
+  CHECK(stream::externalDecodeError(-20)==stream::kVtDecodeError);
+  CHECK(stream::externalDecodeError(-19)==stream::kVtDecodeError);
+  CHECK(stream::externalDecodeError(-22)==stream::kVtDecodeError);
+  CHECK(stream::externalDecodeError(-16)==stream::kVtDecodeError);
+  CHECK(stream::externalDecodeError(0)==stream::kVtDecodeError);
+  CHECK(stream::externalDecodeError(-12903)==stream::kVtDecodeError);
+  CHECK(stream::externalDecodeError(-12911)==-12911);
+  CHECK(stream::externalDecodeError(-12909)==-12909);
+  CHECK(stream::externalDecodeError(-12904)==-12904);
+  CHECK(stream::externalDecodeError(-12910)==-12910);
+  // Sleep encoder bsLoans & decoder -16 power-off guards.
+  CHECK(!stream::canDestroyEncoderForSleep(true));
+  CHECK(stream::canDestroyEncoderForSleep(false));
+  CHECK(!stream::canPowerOffDecoderForSleep(true,false,0u,true));
+  CHECK(!stream::canPowerOffDecoderForSleep(false,true,0u,true));
+  CHECK(!stream::canPowerOffDecoderForSleep(false,false,1u,true));
+  CHECK(!stream::canPowerOffDecoderForSleep(false,false,0u,false));
+  CHECK(stream::canPowerOffDecoderForSleep(false,false,0u,true));
 }
 static void negativeTests(unsigned kind) {
   Fixture f;f.start(0x123456789ull);f.pump();
@@ -526,6 +584,8 @@ int main() {
   admissionPublication();
   profileAbiTests();
   ledgerTests();guestTests();ownerTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();capacityTests();
+  pausedWatchdogResumeAndDrainTests();
+  zcPrefetchAndErrorMappingTests();
   for(unsigned i=0;i<16;++i)negativeTests(i);
   staleRetiredTests();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;

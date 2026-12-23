@@ -984,5 +984,19 @@ class Session {
   }
 };
 
+template <typename Job>
+inline bool reclaimSubmittedJob(Job *jobs, unsigned count, uint64_t token, Job *outJob = nullptr)
+{
+  if (!jobs) return false;
+  for (unsigned i = 0; i < count; ++i) {
+    if (jobs[i].active && jobs[i].submitted && jobs[i].token == token) {
+      if (outJob) *outJob = jobs[i];
+      jobs[i] = Job{};
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace encode
 } // namespace pianovideo
