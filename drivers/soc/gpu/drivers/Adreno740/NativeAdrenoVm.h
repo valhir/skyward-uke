@@ -214,6 +214,8 @@ public:
     /* Before a submission while write-combined BOs are trusted: every page of every mapped write-combined BO that XNU set back to the
      * default attribute is write-combined again (and its lines written back); *reset counts the pages. */
     IOReturn reassertWriteCombined(uint32_t *reset) const;
+    /* Read-only inspection of the mapping covering iova (never mutates page cache attributes). */
+    bool inspectAt(uint64_t iova,bool *is_system,unsigned int *cache_attr) const;
     /* Targeted WC reassertion on the single BO covering iova (including pageable system BOs),
      * optionally returning is_system and the page's prior pmap_cache_attributes (~0u if unavailable). */
     IOReturn reassertWriteCombinedAt(uint64_t iova,uint32_t *reset,bool *is_system=nullptr,unsigned int *cache_attr=nullptr) const;

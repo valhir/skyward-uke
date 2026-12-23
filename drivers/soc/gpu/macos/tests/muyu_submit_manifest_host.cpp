@@ -410,6 +410,7 @@ namespace {
 
 struct FakeRingHw {
     uint32_t wptr0 = 0;
+    uint32_t rptr0 = 0;
     uint32_t preempt_trig = 0;
     uint32_t preempt_cntl = 0;
     uint32_t bv_rptr = 0;
@@ -427,7 +428,7 @@ struct FakeRingHw {
 
     static int rd32(void *ctx, uint32_t reg, uint32_t *out) {
         auto *h = static_cast<FakeRingHw *>(ctx);
-        if (reg == 0x0802u) *out = 0;
+        if (reg == 0x0802u || reg == 0x0806u) *out = h ? h->rptr0 : 0;
         else if (reg == 0x0a66u && h) *out = h->bv_rptr;
         else if (reg == 0x0a70u && h) *out = h->bv_ib1_rem;
         else *out = 0;
@@ -435,7 +436,7 @@ struct FakeRingHw {
     }
     static int wr32(void *ctx, uint32_t reg, uint32_t val) {
         auto *h = static_cast<FakeRingHw *>(ctx);
-        if (reg == 0x0803u) {
+        if (reg == 0x0803u || reg == 0x0807u) {
             h->wptr0 = val;
             // Immediately retire fence by echoing last seqno issued into fence0[1] (completed timestamp).
             (void)val;
@@ -1521,6 +1522,141 @@ void testZ35PoisonRecoveryAndDiagnostics() {
     CHECK(ib.release() == kIOReturnSuccess);
 }
 
+static uint32_t gFakeDramWord = 0u;
+static uint32_t gFakeCachedWord = 0u;
+static bool gFakeCachedFlushesDram = false;
+
+static int fakeDramRead32(uint64_t, uint32_t *val) {
+    if (!val) return 1;
+    *val = gFakeDramWord;
+    return 0;
+}
+
+static int fakeCachedRead32(uint64_t, uint32_t *val) {
+    if (!val) return 1;
+    *val = gFakeCachedWord;
+    if (gFakeCachedFlushesDram) gFakeDramWord = gFakeCachedWord;
+    return 0;
+}
+
+void testZ37CoherenceSampleDiagnostics() {
+    const uint32_t saved_io = native_adreno_io_coherent;
+    const uint32_t saved_owned = native_adreno_owned_coherent;
+    auto saved_dram = native_adreno_dram_read32;
+    auto saved_cached = native_adreno_cached_read32;
+    const uint32_t saved_reset = gFakeReassertReset;
+    const unsigned int saved_attr = gFakeQueryCacheAttr;
+    native_adreno_dram_read32 = fakeDramRead32;
+    native_adreno_cached_read32 = fakeCachedRead32;
+
+    auto submitUntilSampled = [](EnvFixture &env, const NativeAdrenoSubmitBuffer &sb, uint32_t next_f) {
+        const uint32_t before = native_adreno_coherence[0];
+        for (uint32_t i = 0; i < 64u && native_adreno_coherence[0] == before; ++i) {
+            uint32_t f = next_f;
+            CHECK(env.submit.submit(&env.vm, &sb, 1, 1, &f, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+            env.hw.rptr0 = env.hw.wptr0;
+            env.hw.fence0[0] = env.hw.wptr0;
+            env.hw.fence0[1] = env.ring0.lastSubmitted();
+            CHECK(env.submit.waitAll(&env.rclock, 1000) == kIOReturnSuccess);
+            next_f = f;
+        }
+        CHECK(native_adreno_coherence[0] == before + 1u);
+    };
+
+    // 1. IO-coherent WB-IS non-WC IB with freshly dirty CPU cache line (c=0x70e30001 u=0 v=0x70e30001):
+    //    must stay m0 and must NOT trigger WC reassert or WC distrust.
+    {
+        EnvFixture env;
+        CHECK(env.init(false, 0, false));
+        native_adreno_io_coherent = 1u;
+        native_adreno_owned_coherent = 1u;
+        NativeAdrenoMemory ib;
+        CHECK(ib.allocateSystem(4096, 36, 4096, false, nullptr) == kIOReturnSuccess);
+        uint64_t ib_h = 0;
+        CHECK(env.vm.map(&ib, 0, 0x10000000ull, ArmSmmu4KRead, 1u, 3u, &ib_h) == kIOReturnSuccess);
+        bool isSystem = false;
+        unsigned int pmapAttr = 0u;
+        gFakeQueryCacheAttr = 0x2u;
+        CHECK(env.vm.inspectAt(0x10000000ull, &isSystem, &pmapAttr));
+        CHECK(isSystem && pmapAttr == 0x2u);
+        CHECK(!env.vm.inspectAt(0x20000000ull, &isSystem, &pmapAttr));
+        CHECK(!isSystem && pmapAttr == ~0u);
+        CHECK(env.vm.kindAt(0x10000000ull) == 0x19u); // system | mapping (host stub) | coherentMapping
+
+        const uint32_t m_before = native_adreno_coherence[4];
+        const uint32_t wc_before = native_adreno_wc_reassert_hits[0];
+        const uint32_t dist_before = native_adreno_wc_distrusted;
+        gFakeDramWord = 0u;
+        gFakeCachedWord = 0x70e30001u;
+        gFakeCachedFlushesDram = true;
+        NativeAdrenoSubmitBuffer sb{ib_h, 0x10000000ull, 64};
+        submitUntilSampled(env, sb, 1);
+        CHECK(native_adreno_coherence[1] == 0x70e30001u);
+        CHECK(native_adreno_coherence[2] == 0u);
+        CHECK(native_adreno_coherence[3] == 0x70e30001u);
+        CHECK(native_adreno_coherence[4] == m_before);
+        CHECK(native_adreno_wc_reassert_hits[0] == wc_before);
+        CHECK(native_adreno_wc_distrusted == dist_before);
+        CHECK(env.vm.unmap(ib_h) == kIOReturnSuccess);
+        CHECK(ib.release() == kIOReturnSuccess);
+    }
+
+    // 2. IO-coherent WB-IS non-WC IB where cached != before AND after != cached (stale clean / bad read):
+    //    must fail-closed and increment m.
+    {
+        EnvFixture env;
+        CHECK(env.init(false, 0, false));
+        native_adreno_io_coherent = 1u;
+        native_adreno_owned_coherent = 1u;
+        NativeAdrenoMemory ib;
+        CHECK(ib.allocateSystem(4096, 36, 4096, false, nullptr) == kIOReturnSuccess);
+        uint64_t ib_h = 0;
+        CHECK(env.vm.map(&ib, 0, 0x10000000ull, ArmSmmu4KRead, 1u, 3u, &ib_h) == kIOReturnSuccess);
+        const uint32_t m_before = native_adreno_coherence[4];
+        gFakeDramWord = 0u;
+        gFakeCachedWord = 0x70e30001u;
+        gFakeCachedFlushesDram = false; // DRAM stays 0 after dc civac
+        NativeAdrenoSubmitBuffer sb{ib_h, 0x10000000ull, 64};
+        submitUntilSampled(env, sb, 1);
+        CHECK(native_adreno_coherence[4] == m_before + 1u);
+        CHECK(env.vm.unmap(ib_h) == kIOReturnSuccess);
+        CHECK(ib.release() == kIOReturnSuccess);
+    }
+
+    // 3. WC IB (kind & 2u) with dirty CPU cache line (c=0x70e30001 u=0 v=0x70e30001):
+    //    must STILL trigger late dirty WC recovery and increment m.
+    {
+        EnvFixture env;
+        CHECK(env.init(false, 0, false));
+        native_adreno_io_coherent = 0u;
+        native_adreno_owned_coherent = 0u;
+        NativeAdrenoMemory ib;
+        CHECK(ib.allocateSystem(4096, 36, 4096, true, nullptr) == kIOReturnSuccess);
+        uint64_t ib_h = 0;
+        CHECK(env.vm.map(&ib, 0, 0x10000000ull, ArmSmmu4KRead, 0u, 2u, &ib_h) == kIOReturnSuccess);
+        const uint32_t m_before = native_adreno_coherence[4];
+        const uint32_t wc_before = native_adreno_wc_reassert_hits[0];
+        gFakeReassertReset = 1u;
+        gFakeDramWord = 0u;
+        gFakeCachedWord = 0x70e30001u;
+        gFakeCachedFlushesDram = true;
+        NativeAdrenoSubmitBuffer sb{ib_h, 0x10000000ull, 64};
+        submitUntilSampled(env, sb, 1);
+        CHECK(native_adreno_wc_reassert_hits[0] == wc_before + 1u);
+        CHECK(native_adreno_coherence[4] == m_before + 1u);
+        CHECK(env.vm.writeCombinedTrusted());
+        CHECK(env.vm.unmap(ib_h) == kIOReturnSuccess);
+        CHECK(ib.release() == kIOReturnSuccess);
+    }
+
+    native_adreno_io_coherent = saved_io;
+    native_adreno_owned_coherent = saved_owned;
+    native_adreno_dram_read32 = saved_dram;
+    native_adreno_cached_read32 = saved_cached;
+    gFakeReassertReset = saved_reset;
+    gFakeQueryCacheAttr = saved_attr;
+}
+
 } // namespace
 
 int main() {
@@ -1537,6 +1673,7 @@ int main() {
     testZ31CoherencyAndUpstreamRegressions();
     testZ33WcRecoveryAndRingRouting();
     testZ35PoisonRecoveryAndDiagnostics();
+    testZ37CoherenceSampleDiagnostics();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;
