@@ -72,8 +72,13 @@ IOReturn NativeAdrenoSmmuContext::reprogramAfterCollapse(NativeAdrenoSmmuCollaps
     ArmSmmu4KProgramResult prog{};
     ArmSmmu4KStreamResult obs{};
     if(ArmSmmu4KObserveOwnedContext(&io_,bank_,&config_,&prog)==ArmSmmu4KSuccess &&
-       ArmSmmu4KObserveOwnedStreams(&io_,&streams_,&config_,&obs)==ArmSmmu4KSuccess)
+       ArmSmmu4KObserveOwnedStreams(&io_,&streams_,&config_,&obs)==ArmSmmu4KSuccess) {
+        diag.id0=prog.id0;
+        diag.scr0_before=diag.scr0_after=obs.scr0;
+        diag.gfsr_before=diag.gfsr_after=obs.global_fault;
+        diag.sctlr_before=diag.sctlr_after=prog.readback.sctlr;
         return finish(kIOReturnSuccess);
+    }
 
     constexpr uint32_t kS2crFault=UINT32_C(2)<<16;
     constexpr uint32_t kScr0PolicyMask=0x407u;
@@ -82,6 +87,7 @@ IOReturn NativeAdrenoSmmuContext::reprogramAfterCollapse(NativeAdrenoSmmuCollaps
     constexpr uint32_t kId0ExidsBit=1u<<8;
     constexpr uint32_t kId0SmsBit=1u<<27;
 
+    if(io_.register_bytes<0xc04u)return finish(kIOReturnIOError);
     if(io_.read32(io_.cookie,0x20,&diag.id0) || io_.read32(io_.cookie,0x0,&diag.scr0_before) ||
        io_.read32(io_.cookie,0x48,&diag.gfsr_before))
         return finish(kIOReturnIOError);
@@ -93,11 +99,13 @@ IOReturn NativeAdrenoSmmuContext::reprogramAfterCollapse(NativeAdrenoSmmuCollaps
 
     const uint64_t cb_off=program_.context_offset?program_.context_offset:state_.context_offset;
     uint32_t sctlr=0u;
-    if(cb_off && io_.read32(io_.cookie,(size_t)cb_off,&sctlr)==0)
+    if(cb_off) {
+        if(io_.read32(io_.cookie,(size_t)cb_off,&sctlr)!=0)return finish(kIOReturnIOError);
         diag.sctlr_before=sctlr;
+    }
 
     /* Pre-flight every saved stream slot BEFORE mutating any register:
-     * refuse foreign live routes immediately without touching hardware or poisoning. */
+     * refuse foreign live routes or unexpected non-FAULT S2CRs without touching hardware or poisoning. */
     const unsigned exids_now=(diag.id0&kId0ExidsBit)?1u:0u;
     const uint32_t valid_smr=exids_now?0u:(UINT32_C(1)<<31);
     const uint32_t valid_s2cr=exids_now?(1u<<10):0u;
@@ -120,13 +128,23 @@ IOReturn NativeAdrenoSmmuContext::reprogramAfterCollapse(NativeAdrenoSmmuCollaps
         const bool exact_owned=live && (slot_smr[i]==exact_smr) && (slot_s2cr[i]==exact_s2cr);
         if(already_fault) {
             slot_needs_fault[i]=false;
-        } else if(!live || exact_owned) {
-            /* Invalid (wiped by CX collapse, e.g. SMR=0/S2CR=0) or still our exact owned route. */
+        } else if((!live && slot_s2cr[i]==0u) || exact_owned) {
+            /* Invalid reset state (SMR/EXIDVALID clear and S2CR=0) or still our exact owned route. */
             slot_needs_fault[i]=true;
         } else {
-            /* Foreign live route owns this slot: never clobber it. */
+            /* Foreign live route or unexpected non-zero S2CR: never clobber it. */
             return finish(kIOReturnBusy);
         }
+    }
+
+    /* Read-only context-bank ownership check BEFORE mutating global sCR0, sGFSR, or any S2CR. */
+    if(cb_off && (sctlr&1u)!=0u) {
+        ArmSmmu4KContextConfig check_cfg=config_;
+        check_cfg.ttbr0_switched=0;
+        ArmSmmu4KProgramResult owner{};
+        const ArmSmmu4KStatus ost=ArmSmmu4KObserveOwnedContext(&io_,bank_,&check_cfg,&owner);
+        if(ost!=ArmSmmu4KSuccess && ost!=ArmSmmu4KFault)
+            return finish(ost==ArmSmmu4KIoError?kIOReturnIOError:kIOReturnBusy);
     }
 
     /* Validate global sCR0 before enabling anything; only write if CX collapse reset it. */
@@ -193,6 +211,7 @@ IOReturn NativeAdrenoSmmuContext::reprogramAfterCollapse(NativeAdrenoSmmuCollaps
     attach_status_=st;
     config_.ttbr0_switched=saved_switched;
     if(st!=ArmSmmu4KSuccess) {
+        attached_=false;
         poisoned_=true;
         return finish(kIOReturnIOError);
     }

@@ -3804,10 +3804,12 @@ int pmColdRestart(void *) {
         // ShengGmuColdStart() releases the Cortex-M3 to fetch icache/log/hfi.
         NativeAdrenoSmmuCollapseDiag gmuSmmuDiag{};
         if (NativeAdrenoGmuContextReprogramAfterCollapse) {
-            uint32_t smmuClk = 0u;
-            (void)rd(nullptr, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &smmuClk);
-            if (!gpb_clock_on(smmuClk)) {
-                IOLog("MuyuGpu: pm cold-restart GPB_CC_SMMU_VOTE_CLK off try=%u clk=%#x\n", attempt, smmuClk);
+            uint32_t cxHw = 0u, smmuClk = 0u;
+            const bool cxOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_CX_GDS_HW_CTRL, &cxHw) == 0) && gpb_gdsc_on(cxHw);
+            const bool smmuOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &smmuClk) == 0) && gpb_clock_on(smmuClk);
+            if (!cxOn || !smmuOn) {
+                IOLog("MuyuGpu: pm cold-restart SMMU prereq off try=%u cx_hw=%#x smmu_clk=%#x\n",
+                      attempt, cxHw, smmuClk);
                 return -1;
             }
             const IOReturn gmuSmmuRc = NativeAdrenoGmuContextReprogramAfterCollapse(&gmuSmmuDiag);
@@ -3855,18 +3857,21 @@ int pmColdRestart(void *) {
         const AdrenoHfiStartupResult &p = gColdResult.protocol;
         uint32_t q0rw = 0u, q1rw = 0u;
         pmReadHfiQueueRw(&q0rw, &q1rw);
-        uint32_t failScr0 = 0u, failGfsr = 0u, failSmmuClk = 0u, failPll1 = 0u;
-        (void)rd(nullptr, GPB_WIN_SMMU, GPB_SMMU_SCR0, &failScr0);
-        (void)rd(nullptr, GPB_WIN_SMMU, GPB_SMMU_GFSR, &failGfsr);
-        (void)rd(nullptr, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &failSmmuClk);
+        uint32_t failScr0 = 0u, failGfsr = 0u, failCxHw = 0u, failSmmuClk = 0u, failPll1 = 0u;
+        const bool failCxOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_CX_GDS_HW_CTRL, &failCxHw) == 0) && gpb_gdsc_on(failCxHw);
+        const bool failSmmuOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &failSmmuClk) == 0) && gpb_clock_on(failSmmuClk);
+        if (failCxOn && failSmmuOn) {
+            (void)rd(nullptr, GPB_WIN_SMMU, GPB_SMMU_SCR0, &failScr0);
+            (void)rd(nullptr, GPB_WIN_SMMU, GPB_SMMU_GFSR, &failGfsr);
+        }
         (void)rd(nullptr, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &failPll1);
         IOLog("MuyuGpu: pm cold-restart ShengGmuColdStart failed try=%u st=%u proto=%u stage=%u "
               "tr=%u fwerr=%#x fwinit=%#x lph=%u ao=%#x cm3=%#x hfi=%#x skip=%u q0=%#x q1=%#x "
-              "scr0=%#x gfsr=%#x gmu_sctlr=%#x smmu_clk=%#x pll1=%#x\n",
+              "scr0=%#x gfsr=%#x gmu_sctlr=%#x cx_hw=%#x smmu_clk=%#x pll1=%#x\n",
               attempt, unsigned(st), unsigned(gColdResult.protocol_status), unsigned(p.stage),
               unsigned(p.transport_status), p.firmware_error, l.firmware_init_result, l.phase,
               l.ao_fault_status, l.cm3_fault_status, l.hfi_status, d.hfi.skipped, q0rw, q1rw,
-              failScr0, failGfsr, gmuSmmuDiag.sctlr_after, failSmmuClk, failPll1);
+              failScr0, failGfsr, gmuSmmuDiag.sctlr_after, failCxHw, failSmmuClk, failPll1);
         if (attempt == 0u) IODelay(1000);
     }
     if (!started) return -1;

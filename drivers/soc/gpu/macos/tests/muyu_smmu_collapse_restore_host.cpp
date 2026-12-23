@@ -71,7 +71,7 @@ class FakeBufDesc final : public IOBufferMemoryDescriptor {
     void *buf_;
 public:
     FakeBufDesc(size_t len, uint64_t pa) : len_(len), pa_(pa), buf_(nullptr) {
-        const size_t align = len < 4096 ? 4096 : 4096;
+        const size_t align = 4096u;
         const int rc = ::posix_memalign(&buf_, align, len);
         assert(rc == 0 && buf_ != nullptr);
         std::memset(buf_, 0, len);
@@ -128,6 +128,7 @@ struct FakeSmmu {
     uint32_t writes = 0;
     bool scr0ReadOnly = false;
     bool exids = false;
+    size_t failReadOff = SIZE_MAX;
 
     explicit FakeSmmu(bool useExids = false) : regs(kWindowBytes, 0), exids(useExids) {
         const uint32_t id0 = exids ? (kId0Base | (1u << 8)) : kId0Base;
@@ -174,7 +175,7 @@ struct FakeSmmu {
 
     static int sRead32(void *c, size_t off, uint32_t *out) {
         auto *s = static_cast<FakeSmmu *>(c);
-        if (off + 4 > s->regs.size()) return 1;
+        if (off + 4 > s->regs.size() || off == s->failReadOff) return 1;
         *out = s->get32(off);
         return 0;
     }
@@ -186,7 +187,7 @@ struct FakeSmmu {
     }
     static int sWrite32(void *c, size_t off, uint32_t val) {
         auto *s = static_cast<FakeSmmu *>(c);
-        if (off + 4 > s->regs.size()) return 1;
+        if (off + 4 > s->regs.size() || off == s->failReadOff) return 1;
         ++s->writes;
         if (off == 0x00 && s->scr0ReadOnly) return 0;  // silently dropped (hypervisor-locked)
         if (off == 0x48) {
@@ -234,11 +235,12 @@ static void testSmmuContextCollapseRestore() {
     const uint32_t expectedSctlr = ctx.programResult()->readback.sctlr;
     assert((expectedSctlr & 1u) == 1u);
 
-    // 1. Intact fast-path: no-op with 0 writes.
+    // 1. Intact fast-path: no-op with 0 writes, diag still populated.
     NativeAdrenoSmmuCollapseDiag diag{};
     smmu.writes = 0;
     assert(ctx.reprogramAfterCollapse(&diag) == kIOReturnSuccess);
     assert(diag.reprogrammed == 0u && smmu.writes == 0u);
+    assert(diag.scr0_after == FakeSmmu::kScr0Good && diag.sctlr_after == expectedSctlr);
     assert(!ctx.poisoned());
 
     // 2. Full CX collapse: sCR0 reset (CLIENTPD=1), sGFSR latched, CB wiped, SMR=0/S2CR=0.
@@ -280,12 +282,38 @@ static void testSmmuContextCollapseRestore() {
     smmu.put32(0x800u + 4u * slot, (UINT32_C(1) << 31) | sid);
     smmu.put32(0xc00u + 4u * slot, bank);
 
-    // 5. Refuse foreign enabled context bank (different TTBR0): kIOReturnBusy, NOT poisoned.
+    // 5. Refuse foreign enabled context bank (different TTBR0) even when sCR0 is reset AND sGFSR is set:
+    //    must perform ZERO writes to sCR0/sGFSR/S2CR and NOT poison.
+    smmu.put32(0x00, 0x002f0407u);
+    smmu.put32(0x48, 0x101u);
     smmu.put64(smmu.cbOff(bank) + 0x20u, expectedTtbr0 ^ UINT64_C(0x10000));
     smmu.put32(smmu.cbOff(bank), expectedSctlr);
     smmu.writes = 0;
     assert(ctx.reprogramAfterCollapse(&diag) == kIOReturnBusy);
     assert(smmu.writes == 0u);
+    assert(smmu.get32(0x00) == 0x002f0407u);
+    assert(smmu.get32(0x48) == 0x101u);
+    assert(!ctx.poisoned());
+
+    // 5b. Unreadable cb_off SCTLR: kIOReturnIOError, ZERO writes, NOT poisoned.
+    smmu.put32(0x00, FakeSmmu::kScr0Good);
+    smmu.put32(0x48, 0u);
+    smmu.put64(smmu.cbOff(bank) + 0x20u, expectedTtbr0);
+    smmu.put32(smmu.cbOff(bank), 0u);
+    smmu.failReadOff = smmu.cbOff(bank);
+    smmu.writes = 0;
+    assert(ctx.reprogramAfterCollapse(&diag) == kIOReturnIOError);
+    assert(smmu.writes == 0u);
+    assert(!ctx.poisoned());
+    smmu.failReadOff = SIZE_MAX;
+
+    // 5c. Non-zero non-FAULT S2CR on invalid slot must NOT be clobbered.
+    smmu.simulateFullCxCollapse(bank, slot, FakeSmmu::kScr0Good, 0u);
+    smmu.put32(0xc00u + 4u * slot, 0x3u);
+    smmu.writes = 0;
+    assert(ctx.reprogramAfterCollapse(&diag) == kIOReturnBusy);
+    assert(smmu.writes == 0u);
+    assert(smmu.get32(0xc00u + 4u * slot) == 0x3u);
     assert(!ctx.poisoned());
 
     // 6. Unwritable/hypervisor-locked bad sCR0 (CLIENTPD=1): kIOReturnIOError, CB untouched, NOT poisoned.
@@ -324,7 +352,41 @@ static void testExidsCollapseRestore() {
     assert(smmu.get32(0x800u + 4u * slot) == sid);
     assert(smmu.get32(0xc00u + 4u * slot) == (bank | (1u << 10)));
     assert(!ctx.poisoned());
-    std::puts("PASS: NativeAdrenoSmmuContext reprogramAfterCollapse (EXIDS mode)");
+
+    // Foreign live route in EXIDS mode: EXIDVALID=1 with different SID/bank must be refused with 0 writes.
+    smmu.put32(smmu.cbOff(bank), 0u);
+    smmu.put32(0x800u + 4u * slot, 0x77u);
+    smmu.put32(0xc00u + 4u * slot, 3u | (1u << 10));
+    smmu.writes = 0;
+    assert(ctx.reprogramAfterCollapse(&diag) == kIOReturnBusy);
+    assert(smmu.writes == 0u);
+    assert(!ctx.poisoned());
+    std::puts("PASS: NativeAdrenoSmmuContext reprogramAfterCollapse (EXIDS mode + foreign refusal)");
+}
+
+static void testMultiSlotCollapseRestore() {
+    FakeSmmu smmu(false);
+    ArmSmmu4KIo io = smmu.io();
+    NativeAdrenoTablePages tables;
+    NativeAdrenoSmmuContext ctx;
+    const unsigned bank = 0u, asid = 2u;
+    const ArmSmmu4KStream routes[2] = {{0u, 0x0u}, {1u, 0x1u}};
+    assert(ctx.prepare(&tables, 0, 0, GmuApertureBytes, GmuApertureBytes / 4096u, bank, asid, 64u, 40u, 32u) == kIOReturnSuccess);
+    assert(ctx.program(&io) == kIOReturnSuccess);
+    assert(ctx.attach(routes, 2u) == kIOReturnSuccess);
+
+    smmu.simulateFullCxCollapse(bank, 0u, 0x002f0407u, 0x4u);
+    smmu.put32(0x800u + 4u * 1u, 0u);
+    smmu.put32(0xc00u + 4u * 1u, 0u);
+    NativeAdrenoSmmuCollapseDiag diag{};
+    assert(ctx.reprogramAfterCollapse(&diag) == kIOReturnSuccess);
+    assert(diag.reprogrammed == 1u);
+    assert(smmu.get32(0x800u + 4u * 0u) == ((UINT32_C(1) << 31) | 0x0u));
+    assert(smmu.get32(0xc00u + 4u * 0u) == bank);
+    assert(smmu.get32(0x800u + 4u * 1u) == ((UINT32_C(1) << 31) | 0x1u));
+    assert(smmu.get32(0xc00u + 4u * 1u) == bank);
+    assert(!ctx.poisoned());
+    std::puts("PASS: NativeAdrenoSmmuContext reprogramAfterCollapse (2-slot multi-route)");
 }
 
 static void testGmuContextReprogramAfterCollapse() {
@@ -364,6 +426,7 @@ int main() {
     native_adreno_walk_coherent[0] = 1u;
     testSmmuContextCollapseRestore();
     testExidsCollapseRestore();
+    testMultiSlotCollapseRestore();
     testGmuContextReprogramAfterCollapse();
     std::puts("ALL muyu_smmu_collapse_restore_host tests passed");
     return 0;

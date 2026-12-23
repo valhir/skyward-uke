@@ -274,7 +274,7 @@ static inline void gpb_read_gmu_clocks(const struct gpb_io *io, struct gpb_resul
 //   3 alpha_pll_lucid_evo_enable for PLL1 (RESET_N, OPMODE RUN, LOCK_DET within 1500 us, USER_CTL outputs, OUTCTRL)
 //   4 gpu_cc_hub_clk_src 200 MHz (GPLL0 sel 5, div 3 -> 5) and 5 gpu_cc_gmu_clk_src 220 MHz (PLL1 sel 3, div 2 -> 3), each by
 //     clk_rcg2_shared_force_enable_clear: ROOT_EN, wait ROOT_OFF clear, CFG, CMD_UPDATE until it clears (500 us), ROOT_EN off
-//   6 qcom_branch_set_clk_en for the six DT GMU branches, waiting for cx_gmu CLK_OFF
+//   6 qcom_branch_set_clk_en for the seven DT GMU branches, waiting for cx_gmu and cc_smmu CLK_OFF
 // A PLL that already runs is not reconfigured; any timeout stops the sequence at its step.
 #define GPB_CC_PLL0 0x0000
 #define GPB_PLL_OUTCTRL (1u << 0)
