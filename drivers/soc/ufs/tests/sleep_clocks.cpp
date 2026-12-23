@@ -271,7 +271,7 @@ void testStage2bGdscAndTcsr ()
   assert ((hw.readTcsr () & kCbcrEnable) == 1U);
 }
 
-// 5. VOTABLE gcc_ufs_phy_gdsc kept powered by another voter does not abort suspend and restores cleanly on wake.
+// 5. VOTABLE gcc_ufs_phy_gdsc kept powered by another voter does not abort suspend, skips mem_phy collapse, and restores cleanly on wake.
 void testVotablePhyGdscOtherVoter ()
 {
   MockHw hw;
@@ -281,9 +281,11 @@ void testVotablePhyGdscOtherVoter ()
   const Io io = hw.makeIo ();
 
   assert (gate (io, st, true, &why));
-  assert (st.active && st.phyGdscCollapsed && st.phyGdscVotableBusy);
+  assert (st.active && st.phyGdscCollapsed && st.phyGdscVotableBusy && !st.memPhyCollapsed);
+  assert ((hw.readMemGdsc (0) & kGdscSwCollapse) == 0U);
+  for (const Op &op : hw.ops) assert (op.kind != OpKind::MemGdscDown);
   assert (ungate (io, st, &why));
-  assert (!st.active && !st.phyGdscCollapsed && !st.phyGdscVotableBusy);
+  assert (!st.active && !st.phyGdscCollapsed && !st.phyGdscVotableBusy && !st.memPhyCollapsed);
   assert ((hw.readGcc (kPhyGdscPageOff) & kGdscSwCollapse) == 0);
 }
 
@@ -515,9 +517,10 @@ void testGdscCollapseMaskBisect ()
   }
 }
 
-// 12. QMP PHY POWER_DOWN_CONTROL (0x0404)=0 + SW_RESET (0x0408)=1 + 10 us delay MUST run while
-//     PHY clocks and CX GDSC are still powered (before gating branches / collapsing CX/MX).
-//     On wake, PHY is restored (0x0404=1, 0x0408=0) after MX, CX, TCSR, and branches are back up.
+// 12. QMP PHY START_CONTROL (0x0400)=0 -> POWER_DOWN_CONTROL (0x0404)=0 -> SW_RESET (0x0408)=1 + 10 us delay MUST run
+//     while PHY clocks and CX GDSC are still powered (before gating branches / collapsing CX/MX).
+//     On wake, PHY is restored (0x0404=1, 0x0408=0) after MX, CX, TCSR, and branches are back up,
+//     leaving phyResetPending=true until caller completes cold PHY rebuild and calls clearPhyResetPending().
 void testPhyPowerDownBeforeMemPhyCollapse ()
 {
   MockHw hw;
@@ -527,13 +530,14 @@ void testPhyPowerDownBeforeMemPhyCollapse ()
 
   assert (gate (io, st, kGdscMaskAll, &why));
   assert (st.phyTornDown && !st.phyResetPending);
-  assert (hw.ops.size () == 2 + kBranchCount + 3);
-  assert (hw.ops[0].kind == OpKind::PhyWrite && hw.ops[0].off == kPhyPowerDownOff && hw.ops[0].val == 0U);
-  assert (hw.ops[1].kind == OpKind::PhyWrite && hw.ops[1].off == kPhySwResetOff && hw.ops[1].val == 1U);
-  assert (hw.ops[2].kind == OpKind::GccOff);
-  assert (hw.ops[2 + kBranchCount + 0].kind == OpKind::TcsrOff);
-  assert (hw.ops[2 + kBranchCount + 1].kind == OpKind::PhyGdscDown);
-  assert (hw.ops[2 + kBranchCount + 2].kind == OpKind::MemGdscDown);
+  assert (hw.ops.size () == 3 + kBranchCount + 3);
+  assert (hw.ops[0].kind == OpKind::PhyWrite && hw.ops[0].off == kPhyStartControlOff && hw.ops[0].val == 0U);
+  assert (hw.ops[1].kind == OpKind::PhyWrite && hw.ops[1].off == kPhyPowerDownOff && hw.ops[1].val == 0U);
+  assert (hw.ops[2].kind == OpKind::PhyWrite && hw.ops[2].off == kPhySwResetOff && hw.ops[2].val == 1U);
+  assert (hw.ops[3].kind == OpKind::GccOff);
+  assert (hw.ops[3 + kBranchCount + 0].kind == OpKind::TcsrOff);
+  assert (hw.ops[3 + kBranchCount + 1].kind == OpKind::PhyGdscDown);
+  assert (hw.ops[3 + kBranchCount + 2].kind == OpKind::MemGdscDown);
   // PHY power-down settle (10 us) + 8 non-HW_CTL branches (80 us) + TCSR (10 us).
   assert (hw.totalDelayUs == kPhyPowerDownDelayUs + 8 * kBranchDelayUs + kBranchDelayUs);
 
@@ -541,6 +545,7 @@ void testPhyPowerDownBeforeMemPhyCollapse ()
   hw.ops.clear ();
   assert (ungate (io, st, &why));
   assert (!st.phyTornDown);
+  assert (st.phyResetPending);
   assert (hw.ops.size () == 3 + kBranchCount + 2);
   assert (hw.ops[0].kind == OpKind::MemGdscUp);
   assert (hw.ops[1].kind == OpKind::PhyGdscUp);
@@ -550,6 +555,10 @@ void testPhyPowerDownBeforeMemPhyCollapse ()
   assert (hw.ops[3 + kBranchCount + 1].kind == OpKind::PhyWrite &&
           hw.ops[3 + kBranchCount + 1].off == kPhySwResetOff && hw.ops[3 + kBranchCount + 1].val == 0U);
 
+  // Clear sticky phyResetPending after cold PHY rebuild completes.
+  clearPhyResetPending (st);
+  assert (!st.phyResetPending);
+
   // When kGdscMaskMemPhy is not requested, PHY power-down writes must NOT occur.
   MockHw hw2;
   State st2;
@@ -557,6 +566,8 @@ void testPhyPowerDownBeforeMemPhyCollapse ()
   assert (gate (io2, st2, kGdscMaskTcsr | kGdscMaskPhy, &why));
   assert (!st2.phyTornDown && !st2.phyResetPending);
   for (const Op &op : hw2.ops) assert (op.kind != OpKind::PhyWrite);
+  assert (ungate (io2, st2, &why));
+  assert (!st2.phyResetPending);
 }
 
 // 13. Rollback on mem_phy_gdsc collapse timeout after PHY tear-down: ungate() restores MX, CX,
@@ -581,6 +592,38 @@ void testRollbackRestoresPhyOnMemGdscTimeout ()
   const Op &last0 = hw.ops[hw.ops.size () - 1];
   assert (last1.kind == OpKind::PhyWrite && last1.off == kPhyPowerDownOff && last1.val == 1U);
   assert (last0.kind == OpKind::PhyWrite && last0.off == kPhySwResetOff && last0.val == 0U);
+  clearPhyResetPending (st);
+  assert (!st.phyResetPending);
+}
+
+// 14. When gcc_ufs_phy_gdsc (0x177004) reports phyGdscVotableBusy, skip collapsing gcc_ufs_mem_phy_gdsc (0x19e000),
+//     still keep START_CONTROL=0 ordered before gating GCC branches, and mark phyResetPending on ungate().
+void testVotablePhyGdscSkipsMemPhyCollapseWithPhy ()
+{
+  MockHw hw;
+  hw.phyGdscOtherVoter = true;
+  State st;
+  const char *why = nullptr;
+  const Io io = hw.makeIo (true, true, true, true);
+
+  assert (gate (io, st, kGdscMaskAll, &why));
+  assert (st.active && st.phyGdscCollapsed && st.phyGdscVotableBusy);
+  assert (!st.memPhyCollapsed);
+  assert ((hw.readMemGdsc (0) & kGdscSwCollapse) == 0U);
+  assert (hw.ops.size () == 3 + kBranchCount + 2);
+  assert (hw.ops[0].kind == OpKind::PhyWrite && hw.ops[0].off == kPhyStartControlOff && hw.ops[0].val == 0U);
+  assert (hw.ops[1].kind == OpKind::PhyWrite && hw.ops[1].off == kPhyPowerDownOff && hw.ops[1].val == 0U);
+  assert (hw.ops[2].kind == OpKind::PhyWrite && hw.ops[2].off == kPhySwResetOff && hw.ops[2].val == 1U);
+  assert (hw.ops[3].kind == OpKind::GccOff);
+  for (const Op &op : hw.ops) assert (op.kind != OpKind::MemGdscDown);
+
+  hw.ops.clear ();
+  assert (ungate (io, st, &why));
+  assert (!st.active && !st.phyGdscCollapsed && !st.phyGdscVotableBusy && !st.memPhyCollapsed && !st.phyTornDown);
+  assert (st.phyResetPending);
+  for (const Op &op : hw.ops) assert (op.kind != OpKind::MemGdscUp);
+  clearPhyResetPending (st);
+  assert (!st.phyResetPending);
 }
 
 }  // namespace
@@ -600,6 +643,7 @@ int main ()
   testGdscCollapseMaskBisect ();
   testPhyPowerDownBeforeMemPhyCollapse ();
   testRollbackRestoresPhyOnMemGdscTimeout ();
-  std::printf ("ufs-sleep-clocks: all 13 host tests passed\n");
+  testVotablePhyGdscSkipsMemPhyCollapseWithPhy ();
+  std::printf ("ufs-sleep-clocks: all 14 host tests passed\n");
   return 0;
 }

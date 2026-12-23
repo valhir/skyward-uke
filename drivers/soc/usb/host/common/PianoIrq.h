@@ -132,10 +132,10 @@ struct RouteEntry {
   const char *name;
 };
 
-// Verified SM8635 peripheral SPIs balanced 4/4/4 across E-cluster CPU0, CPU1, CPU2:
+// Verified SM8635 peripheral SPIs balanced 4/4/5 across E-cluster CPU0, CPU1, CPU2:
 //   CPU0: ufs (265), adsp-ipcc (229), dwc3-pwr (130), qup1-se6 (363)
 //   CPU1: mdss (83), dwc3 (133), dwc3-hsphy (131), bt-uart14 (584)
-//   CPU2: tlmm (208), qup1-se2 (355), iris (174), gpu (300)
+//   CPU2: tlmm (208), qup1-se2 (355), qup0-se4 (357), iris (174), gpu (300)
 constexpr RouteEntry kRoutes[] = {
   {83u,  1u, 2u, DeviceClass::Display,   "mdss"},
   {130u, 0u, 1u, DeviceClass::Usb,       "dwc3-pwr"},
@@ -147,6 +147,7 @@ constexpr RouteEntry kRoutes[] = {
   {265u, 0u, 1u, DeviceClass::Ufs,       "ufs"},
   {300u, 2u, 3u, DeviceClass::Gpu,       "gpu"},
   {355u, 2u, 3u, DeviceClass::TouchTlmm, "qup1-se2"},
+  {357u, 2u, 3u, DeviceClass::TouchTlmm, "qup0-se4"},
   {363u, 0u, 1u, DeviceClass::Other,     "qup1-se6"},
   {584u, 1u, 2u, DeviceClass::Bluetooth, "bt-uart14"},
 };
@@ -332,8 +333,10 @@ inline size_t formatTableWith(char *buf, size_t size, FormatFn fmt)
 constexpr uint32_t kSpiDwc3 = 133;          // usb@a600000 "dwc_usb3": the core's event-buffer interrupt
 constexpr uint32_t kSpiDwc3PwrEvent = 130;  // "pwr_event" (QSCRATCH)
 constexpr uint32_t kSpiDwc3HsPhy = 131;     // "hs_phy_irq"
+constexpr uint32_t kSpiIris = 174;          // video-codec@aa00000 (SM8635 cliffs Iris 3.0 2P, GIC INTID 206, level-high)
 constexpr uint32_t kSpiTlmmSummary = 208;   // pinctrl@f100000: every TLMM GPIO whose INTR_CFG targets the apps processor (KPSS)
 constexpr uint32_t kSpiQup1Se2 = 355;       // spi@a88000 (the touch controller's serial engine)
+constexpr uint32_t kSpiQup0Se4 = 357;       // spi@a90000 (muyu touch controller's serial engine, INTID 389)
 constexpr uint32_t kSpiQup1Se6 = 363;       // i2c@a98000 (the keyboard cover's serial engine; PianoKeyboard bit-bangs the pins)
 
 // PDC (interrupt-controller@b220000, qcom,pdc-ranges <pin spi count>): a PDC input pin becomes GIC SPI `spi + (pin - first)`,

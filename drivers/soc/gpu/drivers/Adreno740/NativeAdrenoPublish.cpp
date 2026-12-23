@@ -921,7 +921,10 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     if(__atomic_load_n(&closing_,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     IOReturn status=kIOReturnNotFound;
     if(type==NativeAdrenoScanoutType) {
-        if(!live_ && !handoffOnly_)return kIOReturnNotReady;
+        IOLockLock(g.lock);
+        const bool ok=!closing_ && (live_ || handoffOnly_);
+        IOLockUnlock(g.lock);
+        if(!ok)return kIOReturnNotReady;
         IOMemoryDescriptor *scanout=native_gop_handoff_memory();
         if(!scanout)return kIOReturnNotReady;
         *memory=scanout;                        /* already retained for the caller */

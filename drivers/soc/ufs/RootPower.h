@@ -267,19 +267,24 @@ static bool hostLinkRestore (unsigned number, const char *what, bool hcRetained 
     }
   } port { number, what };
   ufs_reset::ResumeOutcome outcome;
-  const bool ok = ufs_reset::resumeLink (port, hcRetained, gdscCollapsed, &outcome);
+  const bool phyResetPending = hostPowerPhyResetPending ();
+  const bool tryWarm = hcRetained && !phyResetPending;
+  const bool needColdPhy = gdscCollapsed || phyResetPending;
+  const bool ok = ufs_reset::resumeLink (port, tryWarm, needColdPhy, &outcome);
   if (outcome.path == ufs_reset::ResumePath::ColdAfterHcLoss) ++gPower.hcLosses;
   else if (outcome.path == ufs_reset::ResumePath::ColdAfterExitFail) ++gPower.exitFallbacks;
   if (!ok) {
-    hostPowerLog ("%s %u: FAILED after %s (hcRetained=%u gdscCollapsed=%u coldPhy=%u coldAttempts=%u)",
+    hostPowerLog ("%s %u: FAILED after %s (hcRetained=%u gdscCollapsed=%u phyResetPending=%u coldPhy=%u coldAttempts=%u)",
                   what, number, outcome.attemptedLinkUp ? "Hibern8 exit + cold rebuild" : "direct cold rebuild",
-                  hcRetained ? 1U : 0U, gdscCollapsed ? 1U : 0U, outcome.coldPhy ? 1U : 0U, outcome.coldAttempts);
+                  hcRetained ? 1U : 0U, gdscCollapsed ? 1U : 0U, phyResetPending ? 1U : 0U,
+                  outcome.coldPhy ? 1U : 0U, outcome.coldAttempts);
     return false;
   }
   if (outcome.attemptedColdRebuild) {
-    hostPowerLog ("%s %u: recovered via full controller+PHY cold rebuild (path=%u hcRetained=%u gdscCollapsed=%u attempts=%u)",
+    if (outcome.coldPhy) hostPowerClearPhyReset ();
+    hostPowerLog ("%s %u: recovered via full controller+PHY cold rebuild (path=%u hcRetained=%u gdscCollapsed=%u phyResetPending=%u attempts=%u)",
                   what, number, static_cast<unsigned> (outcome.path), hcRetained ? 1U : 0U,
-                  gdscCollapsed ? 1U : 0U, outcome.coldAttempts);
+                  gdscCollapsed ? 1U : 0U, phyResetPending ? 1U : 0U, outcome.coldAttempts);
   }
   restoreAhit ();
   return true;
@@ -472,11 +477,12 @@ static bool hostResume (void)
   const bool retained = (hce & 1U) != 0 && hce == gPower.hceSaved && utrlba == gPower.utrlbaSaved &&
                         utrlbau == gPower.utrlbauSaved && utrlrsr == gPower.utrlrsrSaved;
   gPower.hcRetainedLast = retained;
-  hostPowerLog ("resume %u: HC sentinel %s (gdscCollapsed=%u HCE %08x->%08x UTRLBA %08x/%08x->%08x/%08x UTRLRSR %08x->%08x)%s", number,
-                retained ? "retained" : "CHANGED", gPower.gdscCollapsed ? 1U : 0U,
+  const bool phyReset = hostPowerPhyResetPending ();
+  hostPowerLog ("resume %u: HC sentinel %s (gdscCollapsed=%u phyResetPending=%u HCE %08x->%08x UTRLBA %08x/%08x->%08x/%08x UTRLRSR %08x->%08x)%s", number,
+                retained ? "retained" : "CHANGED", gPower.gdscCollapsed ? 1U : 0U, phyReset ? 1U : 0U,
                 gPower.hceSaved, hce, gPower.utrlbauSaved, gPower.utrlbaSaved,
                 utrlbau, utrlba, gPower.utrlrsrSaved, utrlrsr,
-                retained ? "" : "; skipping DME_HIBERNATE_EXIT -> full controller+PHY cold rebuild");
+                (retained && !phyReset) ? "" : "; skipping DME_HIBERNATE_EXIT -> full controller+PHY cold rebuild");
   if (!hostLinkRestore (number, "resume", retained, gPower.gdscCollapsed)) {
     hostLinkLost (number, "resume");
     return false;

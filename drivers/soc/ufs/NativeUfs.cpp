@@ -566,6 +566,8 @@ static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
 static bool hostPowerRestoreClocks (const char **why);
 static bool hostPowerClocksUp (void);
 static bool hostPowerGdscCollapsed (void);
+static bool hostPowerPhyResetPending (void);
+static void hostPowerClearPhyReset (void);
 static bool hostPowerSetIrqEnabled (bool on);
 static bool hostColdRebuild (const char *reason, bool coldPhy, unsigned *attempts);
 static uint32_t gPowerArg = 0;
@@ -4006,7 +4008,15 @@ static bool hostPowerClocksUp (void)
 static bool hostPowerGdscCollapsed (void)
 {
   return gPowerClockState.memPhyCollapsed || gPowerClockState.phyGdscCollapsed ||
-         gPowerClockState.tcsrGated || gPowerClockState.phyResetPending;
+         gPowerClockState.tcsrGated || __atomic_load_n (&gPowerClockState.phyResetPending, __ATOMIC_ACQUIRE);
+}
+static bool hostPowerPhyResetPending (void)
+{
+  return __atomic_load_n (&gPowerClockState.phyResetPending, __ATOMIC_ACQUIRE);
+}
+static void hostPowerClearPhyReset (void)
+{
+  ufs_sleep_clocks::clearPhyResetPending (gPowerClockState);
 }
 }
 #endif

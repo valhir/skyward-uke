@@ -82,7 +82,7 @@ AdrenoHfiStatus AdrenoHfiPoll(AdrenoHfi *h,uint32_t *payload,size_t capacity,
             const uint32_t word1=(available>=2)?data[(read+1)&(WORDS-1)]:0;
             const uint32_t word2=(available>=3)?data[(read+2)&(WORDS-1)]:0;
             const int firmware_error=(header&255)==100;
-            const int match=!firmware_error && count>=3 && (word1>>20)==(h->pending_header>>20);
+            const int match=h->pending_header!=0u && !firmware_error && count>=3 && (word1>>20)==(h->pending_header>>20);
             complete();v[10]=(read+padded)&(WORDS-1);publish();
             read=(read+padded)&(WORDS-1);
             if(match) {
