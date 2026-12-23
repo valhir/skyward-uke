@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 129
+local = 132
 platform = 3
 
 [categories]
@@ -1193,3 +1193,21 @@ classification = "sm8635_cliffs"
 summary = "[PATCH] arm64: cap normal cpuidle on APC1 (cpu3..7) to pc by default"
 risk = "洁净室修复（APSL-2.0）；针对 winZ36 B1 Boot 2 与 winZ38b-16k 上 APC1（cpu3..7，掩码 0xf8）在常规 cpuidle 进入 rail-pc（0x40000004）后全部卡死（pd=1、s2idle_pd=0、left=-1us、psci=0、affinity=0），新增 piano_cpuidle_cpu_max_level() 与默认 0 的 piano-cpuidle-apc1-railpc 启动参数（=1 恢复原行为用于 A/B 复测），仅在 piano_cpuidle_enter() 将 APC1 常规 cpuidle 钳位至 pc（level 1，0x40000003）；保持 APC0（cpu0..2）与 s2idle（piano_park_here/piano_s2idle_loop 含 piano-sleep-state=5 llcc-off/rail-pc）完全不变；在 machdep.piano_cpuidle 头部追加 apc1_railpc=%u（兼容现有解析正则）；待 colima XNU 编译与实机复测"
 duplicate_check = "与 #137/#158/#202 互补（#202 加固 PoC clean 与钳位，本补丁隔离 APC1 常规 cpuidle rail-pc）"
+
+[patches."local/muyu-sm8635-rpmh-fastpath-bcm-all.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: inspect SM8635 FAST_PATH TCS 7 and expand bcm-all cmd-db discovery"
+risk = "洁净室扩展（APSL-2.0）；对照 muyu-stock-dtb.dtb 核实 apps_rsc@17a00000 drv-2 qcom,tcs-config = <ACTIVE 3, SLEEP 2, WAKE 2, CTRL 0, FAST_PATH 1> 与 dcvs_fp（MC4/SH5）：将 PIANO_RPMH_TOTAL_TCS 由 7u 增至 8u，只读捕获 FAST_PATH TCS 7（piano_boot_active 与 fast-path-tcs 快照），禁止将其误作 WAKE 种子或在 flush 中清零；在 piano_rpmh_candidate_hlos_bcms() 补齐 IP0/MC4/SH5（20 项），移除 SM8750 遗留 QUP2/UBW0（同步移除 keepalives 中的 QUP2）与 gmxc.lvl/nsp2.lvl（11 项 ARC）；在 bcm-all 报告全量枚举 SM8635 cmd-db 的 SLV_BCM/SLV_ARC 并显式检查 qphy.lvl；待实机复测"
+duplicate_check = "与 #184/#194 互补（修正 TCS=8 与 SM8635 BCM/ARC 候选表并补充全量枚举）"
+
+[patches."local/muyu-sm8635-sys-pm-vx-ro.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: add default-off read-only sys-pm-vx@c320000 status dump"
+risk = "洁净室新增（APSL-2.0）；对照 muyu-stock-dtb.dtb 核实 sys-pm-vx@c320000（compatible=\"qcom,sys-pm-violators\",\"qcom,sys-pm-cliffs\"，reg=<0xc320000 0x400>）：默认 piano-sleep-vx=0（未映射、零 MMIO 读写、machdep.piano_sleep 输出 vx=off）；仅在 piano-sleep-vx=1 时通过 io_map(..., VM_WIMG_IO, VM_PROT_READ, true) 严格只读映射并采集状态摘要（零写回调、窗口校验与全 0xffffffff fail-closed）；待实机复测"
+duplicate_check = "无重复（#121 因 SM8750 dtsi 缺失跳过 sys-pm-vx，本补丁在核实 SM8635 DTB 后按默认关闭只读引入）"
+
+[patches."local/muyu-sm8635-rtc-sdam-collision-guard.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: guard piano-rtc-sdam-offset against reserved SDAM2 cell collisions"
+risk = "洁净室加固（APSL-2.0）；在 osfmk/arm64/piano_rtc.h 新增 piano_rtc_sdam_offset_valid()，校验 0060 路径的 piano-rtc-sdam-offset 位于 PMK8550 sdam@7100 用户区间 [0x40, 0x80) 且不与 restart@48、Stage 0 0x4a..0x4b、s2idle 0x50..0x57、wr_thermal-flag@58、USB trace 0x62..0x65、Stage 0 0x70..0x71 或 alarm-log@76..0x7b 碰撞（保留默认 0x72..0x75）；非法偏移打印告警并回退默认值；注：3 次进位校验读循环已在 #129 piano_rtc_read_count() 实现（对齐 W38-A piano_rtc_read_raw()）"
+duplicate_check = "与 #60/#92/#129/#203 互补（补齐 0060 路径 SDAM2 保留槽位碰撞守卫）"
