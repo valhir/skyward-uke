@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "piano_pdc.h"
 #include "piano_s2idle_policy.h"
 
 /* Non-PD reference table (e.g., retention-only platform) to verify prefix logic. */
@@ -341,6 +342,153 @@ test_cpuidle_clamp_level_guardrails(void)
 	assert(piano_cpuidle_clamp_level(99u, false, false) == 2u);
 }
 
+static void
+test_pon_rtc_spmi_priority_and_edge(void)
+{
+	/* SM8635 DTB verified constants (muyu-stock-dtb.dtb & muyu-live-fdt.dtb). */
+	assert(PIANO_PPID_PON == 0x013u);
+	assert(PIANO_PON_PWRKEY_IRQ_BIT == (1u << 7));
+	assert(PIANO_PON_PWRKEY_IRQ_TYPE == PIANO_IRQ_TYPE_EDGE_BOTH);
+	assert(PIANO_PON_RESIN_IRQ_BIT == (1u << 6));
+	assert(PIANO_PON_RESIN_IRQ_TYPE == PIANO_IRQ_TYPE_EDGE_BOTH);
+	assert(PIANO_RTC_ALARM_IRQ_BIT == (1u << 1));
+	assert(PIANO_RTC_ALARM_IRQ_TYPE == PIANO_IRQ_TYPE_EDGE_RISING);
+
+	/* QPNPINT edge configuration: preserve unrelated bits. */
+	uint8_t t[3] = { 0x04u, 0x04u, 0x02u };
+	piano_qpnpint_apply_edge(t, PIANO_PON_PWRKEY_IRQ_BIT, PIANO_PON_PWRKEY_IRQ_TYPE);
+	assert((t[0] & PIANO_PON_PWRKEY_IRQ_BIT) != 0u);
+	assert((t[1] & PIANO_PON_PWRKEY_IRQ_BIT) != 0u);
+	assert((t[2] & PIANO_PON_PWRKEY_IRQ_BIT) != 0u);
+	assert((t[0] & 0x04u) != 0u && (t[1] & 0x04u) != 0u);
+
+	piano_qpnpint_apply_edge(t, PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_TYPE);
+	assert((t[0] & PIANO_RTC_ALARM_IRQ_BIT) != 0u);
+	assert((t[1] & PIANO_RTC_ALARM_IRQ_BIT) != 0u);
+	assert((t[2] & PIANO_RTC_ALARM_IRQ_BIT) == 0u);
+
+	piano_qpnpint_apply_edge(t, 0x10u, PIANO_IRQ_TYPE_EDGE_FALLING);
+	assert((t[0] & 0x10u) != 0u && (t[1] & 0x10u) == 0u && (t[2] & 0x10u) != 0u);
+
+	/* Concurrent pon_hit && rtc_hit: PON MUST win and disarm RTC. */
+	bool clear_pon = false, disarm_rtc = false;
+	assert(piano_spmi_decide_action(true, true, false, true, &clear_pon, &disarm_rtc) ==
+	    PIANO_SPMI_ACT_PON_WAKE);
+	assert(clear_pon && disarm_rtc);
+
+	assert(piano_spmi_decide_action(true, true, true, true, &clear_pon, &disarm_rtc) ==
+	    PIANO_SPMI_ACT_PON_WAKE);
+	assert(clear_pon && disarm_rtc);
+
+	/* PON alone clears only PON. */
+	assert(piano_spmi_decide_action(true, false, false, false, &clear_pon, &disarm_rtc) ==
+	    PIANO_SPMI_ACT_PON_WAKE);
+	assert(clear_pon && !disarm_rtc);
+
+	/* RTC feed without PON or foreign APID stays suspended. */
+	assert(piano_spmi_decide_action(false, true, false, true, &clear_pon, &disarm_rtc) ==
+	    PIANO_SPMI_ACT_RTC_FEED);
+	assert(!clear_pon && disarm_rtc);
+
+	/* RTC + foreign APID must exit via RTC_WAKE (avoid level storm). */
+	assert(piano_spmi_decide_action(false, true, true, true, &clear_pon, &disarm_rtc) ==
+	    PIANO_SPMI_ACT_RTC_WAKE);
+	assert(!clear_pon && disarm_rtc);
+
+	/* RTC final deadline wakes. */
+	assert(piano_spmi_decide_action(false, true, false, false, &clear_pon, &disarm_rtc) ==
+	    PIANO_SPMI_ACT_RTC_WAKE);
+	assert(!clear_pon && disarm_rtc);
+
+	/* Foreign only (and all-false defensive case). */
+	assert(piano_spmi_decide_action(false, false, true, true, &clear_pon, &disarm_rtc) ==
+	    PIANO_SPMI_ACT_FOREIGN);
+	assert(!clear_pon && !disarm_rtc);
+	assert(piano_spmi_decide_action(false, false, false, false, &clear_pon, &disarm_rtc) ==
+	    PIANO_SPMI_ACT_FOREIGN);
+	assert(!clear_pon && !disarm_rtc);
+}
+
+static void
+test_rtc_longsleep_feeds_and_verify(void)
+{
+	/* 360+ consecutive 10 s WDT feeds across max=3600 (normal and UINT32_MAX wraparound). */
+	const uint32_t starts[] = { 100000u, 0xfffffff0u, 0xfffffff6u };
+	for (size_t s = 0u; s < sizeof(starts) / sizeof(starts[0]); s++) {
+		uint32_t now = starts[s];
+		const uint32_t final_s = piano_s2idle_rtc_final(now, 3600u);
+		assert(final_s != 0u);
+		uint32_t feeds = 0u;
+		for (uint32_t iter = 0u; iter < 400u; iter++) {
+			uint32_t target = piano_s2idle_rtc_target(now, final_s, true, PIANO_S2IDLE_RTC_FEED_S);
+			assert(target != 0u);
+			const int32_t step = (int32_t)(target - now);
+			assert(step >= 1 && step <= (int32_t)PIANO_S2IDLE_RTC_FEED_S + 1);
+			const uint8_t rw_rb[4] = {
+				(uint8_t)(target & 0xffu),
+				(uint8_t)((target >> 8) & 0xffu),
+				(uint8_t)((target >> 16) & 0xffu),
+				(uint8_t)((target >> 24) & 0xffu),
+			};
+			assert(piano_rtc_alarm_verify(target, rw_rb, PIANO_RTC_ALARM_EN_BIT,
+			    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, now));
+			now = target;
+			if (!piano_s2idle_rtc_is_feed(now, final_s, true)) {
+				assert(now == final_s);
+				break;
+			}
+			feeds++;
+		}
+		assert(feeds >= 358u && feeds <= 360u);
+		assert(piano_s2idle_rtc_target(now, final_s, true, PIANO_S2IDLE_RTC_FEED_S) == 0u);
+	}
+
+	/* Exact boundary: now_s + feed_s == final_s -> wakes instead of feeding. */
+	assert(PIANO_S2IDLE_RTC_MAX_DELTA_S == 0x7ffffffeu);
+	assert(piano_s2idle_rtc_target(1000u, 1010u, true, 10u) == 1010u);
+	assert(!piano_s2idle_rtc_is_feed(1010u, 1010u, true));
+	assert(piano_s2idle_rtc_final(100u, 0u) == 0u);
+	assert(piano_s2idle_rtc_final(0xffffffffu, 1u) == 1u);
+	assert(piano_s2idle_rtc_final(100u, UINT32_MAX) == 100u + 0x7ffffffeu);
+	/* Wraparound at INT32_MAX - 1 including 0->1 bump must keep signed delta > 0. */
+	const uint32_t f_wrap1 = piano_s2idle_rtc_final(0x80000001u, UINT32_MAX);
+	assert(f_wrap1 == 0xffffffffu);
+	assert((int32_t)(f_wrap1 - 0x80000001u) > 0);
+	const uint32_t f_wrap2 = piano_s2idle_rtc_final(0x80000002u, UINT32_MAX);
+	assert(f_wrap2 == 1u);
+	assert((int32_t)(f_wrap2 - 0x80000002u) > 0);
+
+	/* piano_rtc_alarm_verify failure cases (must fail safe to PIANO_WAKE_TIMER). */
+	const uint8_t good_rw[4] = { 0x10u, 0x04u, 0x00u, 0x00u }; /* 0x410 = 1040 */
+	const uint8_t bad_rw[4]  = { 0x0fu, 0x04u, 0x00u, 0x00u };
+	assert(piano_rtc_alarm_verify(1040u, good_rw, PIANO_RTC_ALARM_EN_BIT,
+	    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, 1030u));
+	assert(!piano_rtc_alarm_verify(0u, good_rw, PIANO_RTC_ALARM_EN_BIT,
+	    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, 1030u));
+	assert(!piano_rtc_alarm_verify(1040u, bad_rw, PIANO_RTC_ALARM_EN_BIT,
+	    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, 1030u));
+	assert(!piano_rtc_alarm_verify(1040u, good_rw, 0u,
+	    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, 1030u));
+	assert(!piano_rtc_alarm_verify(1040u, good_rw, PIANO_RTC_ALARM_EN_BIT,
+	    0u, PIANO_RTC_ALARM_IRQ_BIT, 1030u));
+	assert(!piano_rtc_alarm_verify(1040u, good_rw, PIANO_RTC_ALARM_EN_BIT,
+	    0x04u, PIANO_RTC_ALARM_IRQ_BIT, 1030u));
+	assert(!piano_rtc_alarm_verify(1040u, good_rw, PIANO_RTC_ALARM_EN_BIT,
+	    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, 1040u));
+	assert(!piano_rtc_alarm_verify(1040u, good_rw, PIANO_RTC_ALARM_EN_BIT,
+	    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, 1041u));
+
+	/* SDAM2 v1 decode masks off reset-cause high nibble (0xf0). */
+	const uint8_t sdam_raw[8] = { 0xe0u, 0x01u, 0x30u, 0x00u, 0x01u, 0x02u, 0x76u, 0x3bu };
+	struct piano_sdam2_forensics dec;
+	piano_sdam2_decode(sdam_raw, 0x0fu, &dec);
+	assert(dec.elapsed_s == 480u);
+	assert(dec.poll_count == 48u);
+	assert(dec.wake_irq == 513u);
+	assert(dec.reason == 6u);
+	assert(dec.flags == 0x3bu);
+}
+
 int
 main(void)
 {
@@ -353,6 +501,8 @@ main(void)
 	test_pd_probe_guards_and_verdicts();
 	test_pick_domain_deep_states();
 	test_cpuidle_clamp_level_guardrails();
+	test_pon_rtc_spmi_priority_and_edge();
+	test_rtc_longsleep_feeds_and_verify();
 	printf("test_piano_s2idle_pd: ALL PASSED\n");
 	return 0;
 }

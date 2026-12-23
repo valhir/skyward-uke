@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 202 项；另有 3 个独立平台补丁，共 205 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 127 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 203 项；另有 3 个独立平台补丁，共 206 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 128 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 127 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 128 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -113,3 +113,7 @@
 - `local/xnu-dev-no-assertions.patch`（`APSL-2.0`，洁净室参考 `AFK-surf/xnulinux#203`）：移除 `KERNEL_DEV` 中的 `mach_assert`（保留 `development`、`config_xnupost`、`config_proc_resource_limits`、`config_ext_paniclog` 及全部 `SYSCTL_*(_debug, ...)`；`proc_ref_debug` 已在 #146 移除），将 `iokit/conf/Makefile.template` 的 `CFLAGS_DEVELOPMENT` 改为 `-DIOASSERT=0`，并将 `osfmk/ipc/ipc_port.h` 的 `160`/`144` 静态断言改为 `#if MACH_ASSERT`。
 - `local/arm64e-workloop-active-eventsource.patch`（`APSL-2.0`，重锚自 `UniXNU` `patches/xnu-12377/arm64e-workloop-active-eventsource.patch`）：在 #93（`OSMetaClassBase::_ptmf2ptf` 14 指令 vfpthunk 解析）后补加纵深防御，确保 `IOInterruptEventSource` 与 `AppleUSBRequestCompleter` 在非 `kPassive` 时始终视为 active。
 - `local/sched-amp-keep-critical-tg-off-ecores.patch`（`APSL-2.0`）：因 `CONFIG_SCHED_EDGE_OPT_OUT=1`，当前启用 `sched_amp`（`ecore_set`=CPU0–2，`pcore_set`=CPU3–7），#157 中的 `sched_clutch_ui_critical_interactivity_floor()` 未编入；补齐 `recommended_pset_type()`、`should_spill_to_ecores()` 与 `sched_amp_steal_thread()` 对 `THREAD_GROUP_FLAGS_CRITICAL` 的无锁检查。
+
+## 长休眠 PON/RTC 与 SDAM2 启动回读加固注记（`series` #203）
+
+- `local/muyu-sm8635-s2idle-pon-rtc-hardening.patch`（`APSL-2.0`）：对照 `muyu-stock-dtb.dtb` 与 `muyu-live-fdt.dtb` 核实 `pon_hlos@1300/pwrkey`（`<0x00 0x13 0x07 0x03>`，`EDGE_BOTH`）与 `rtc@6100`（`<0x00 0x62 0x01 0x01>`，`EDGE_RISING`）；修复 `piano_handle_spmi_irq()` 中 `pon_hit` 优先于 `rtc_hit`（并发时清零 RTC 闹钟并重查 `PON_PIC_IRQ_STATUS`，并发外部 APID 时退出休眠）；校验 `piano_qpnpint_unmask()` 写入与 `EN_SET` 回读（失败时 `mask_clear` 防硬件残留武装）且仅成功后置 `piano_pdc_pon_armed`；加固 `piano_rtc_read_raw()`（3 次进位校验）与 `piano_rtc_alarm_next()`（RW/CTRL/EN 回读与 `now_after < target_s` 校验，失败回退 `PIANO_WAKE_TIMER`）；新增 `piano_s2idle_rtc_final()` 钳位 `<= INT32_MAX - 1`（`0x7ffffffeu`）；启动期快照并打印 `SDAM2` 8 字节取证并在 `machdep.piano_sleep` 追加 `rtc_feeds`/`rtc_fail` 与 `prev` 字段。
