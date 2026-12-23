@@ -19,6 +19,7 @@ struct NativeAdrenoSubmitBuffer {
 extern "C" volatile uint32_t native_adreno_coherence[8];
 /* The write-combine audit (int-100), see NativeAdrenoSubmit.cpp, and the submission (1-based) that ended the trust; 0 = never. */
 extern "C" volatile uint32_t native_adreno_wc_audit[6];
+extern "C" volatile uint32_t native_adreno_wc_reassert_hits[2];
 extern "C" volatile uint32_t native_adreno_wc_distrusted;
 /* Count of bounded CP_CONTEXT_SWITCH_YIELD nudges issued to unstick an idle-parked preemption switch. */
 extern "C" volatile uint32_t native_adreno_preempt_nudges;

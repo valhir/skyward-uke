@@ -27,12 +27,15 @@
 extern "C" {
 #endif
 
-/* SM8635 (muyu) idle state levels matching piano_pm_policy.h. */
-#define MUYU_CPUIDLE_GOV_LEVELS          4u
+/* SM8635 (muyu) idle state levels matching piano_pm_policy.h (verified against stock DTB). */
+#define MUYU_CPUIDLE_GOV_LEVELS          6u
 #define MUYU_CPUIDLE_STATE_WFI           0u
 #define MUYU_CPUIDLE_STATE_PC            1u
 #define MUYU_CPUIDLE_STATE_RAIL_PC       2u
 #define MUYU_CPUIDLE_STATE_L3_OFF        3u
+#define MUYU_CPUIDLE_STATE_CX_RET        4u
+#define MUYU_CPUIDLE_STATE_LLCC_OFF      5u
+#define MUYU_CPUIDLE_GOV_DEFAULT_MAX_LEVEL MUYU_CPUIDLE_STATE_L3_OFF
 
 /* Topology: cores 0..2 = E (dom0), 3..6 = P (dom1), 7 = X (dom2). */
 #define MUYU_CPUIDLE_GOV_MAX_CPUS        8u
@@ -59,7 +62,7 @@ extern "C" {
 /* Guard against timestamp wraparound or inverted deltas (half of uint64_t). */
 #define MUYU_CPUIDLE_GOV_MAX_SPAN_US     (UINT64_MAX >> 1)
 
-/* External blocker bitflags for l3-off (cluster/all-CPU domain state). */
+/* External blocker bitflags for domain states (l3-off, cx-ret, llcc-off). */
 #define MUYU_CPUIDLE_BLK_NONE            0u
 #define MUYU_CPUIDLE_BLK_LLCC            (1u << 0) /* SCID 12 not 0x1fff / bonus != 0 */
 #define MUYU_CPUIDLE_BLK_RPMH            (1u << 1) /* RPMh sleep vote / TCS busy */
@@ -77,10 +80,12 @@ static inline const struct muyu_cpuidle_gov_state *
 muyu_cpuidle_gov_states_e(void)
 {
 	static const struct muyu_cpuidle_gov_state k_states_e[MUYU_CPUIDLE_GOV_LEVELS] = {
-		{ "wfi",     0x00000000u, 0u,   0u,    0u },
-		{ "pc",      0x40000003u, 250u, 900u,  3200u },
-		{ "rail-pc", 0x40000004u, 550u, 1200u, 6700u },
-		{ "l3-off",  0x41000044u, 750u, 2350u, 9144u },
+		{ "wfi",      0x00000000u, 0u,    0u,    0u },
+		{ "pc",       0x40000003u, 250u,  900u,  3200u },
+		{ "rail-pc",  0x40000004u, 550u,  1200u, 6700u },
+		{ "l3-off",   0x41000044u, 750u,  2350u, 9144u },
+		{ "cx-ret",   0x41001344u, 1561u, 2801u, 8550u },
+		{ "llcc-off", 0x4100b344u, 2800u, 4400u, 10150u },
 	};
 	return k_states_e;
 }
@@ -89,18 +94,41 @@ static inline const struct muyu_cpuidle_gov_state *
 muyu_cpuidle_gov_states_p(void)
 {
 	static const struct muyu_cpuidle_gov_state k_states_p[MUYU_CPUIDLE_GOV_LEVELS] = {
-		{ "wfi",     0x00000000u, 0u,   0u,    0u },
-		{ "pc",      0x40000003u, 400u, 1100u, 4011u },
-		{ "rail-pc", 0x40000004u, 550u, 1250u, 7951u },
-		{ "l3-off",  0x41000044u, 750u, 2350u, 9144u },
+		{ "wfi",      0x00000000u, 0u,    0u,    0u },
+		{ "pc",       0x40000003u, 400u,  1100u, 4011u },
+		{ "rail-pc",  0x40000004u, 550u,  1250u, 7951u },
+		{ "l3-off",   0x41000044u, 750u,  2350u, 9144u },
+		{ "cx-ret",   0x41001344u, 1561u, 2801u, 8550u },
+		{ "llcc-off", 0x4100b344u, 2800u, 4400u, 10150u },
 	};
 	return k_states_p;
+}
+
+/* CPU7 (Cortex-X4 Prime) stock DTB latencies: gold-plus-c3 / gold-plus-cluster3-c4. */
+static inline const struct muyu_cpuidle_gov_state *
+muyu_cpuidle_gov_states_prime(void)
+{
+	static const struct muyu_cpuidle_gov_state k_states_prime[MUYU_CPUIDLE_GOV_LEVELS] = {
+		{ "wfi",      0x00000000u, 0u,    0u,    0u },
+		{ "pc",       0x40000003u, 450u,  1200u, 6230u },
+		{ "rail-pc",  0x40000004u, 500u,  1350u, 7480u },
+		{ "l3-off",   0x41000044u, 750u,  2350u, 9144u },
+		{ "cx-ret",   0x41001344u, 1561u, 2801u, 8550u },
+		{ "llcc-off", 0x4100b344u, 2800u, 4400u, 10150u },
+	};
+	return k_states_prime;
 }
 
 static inline const struct muyu_cpuidle_gov_state *
 muyu_cpuidle_gov_state_table(uint32_t cpu)
 {
-	return (cpu < 3u) ? muyu_cpuidle_gov_states_e() : muyu_cpuidle_gov_states_p();
+	if (cpu < 3u) {
+		return muyu_cpuidle_gov_states_e();
+	}
+	if (cpu < 7u) {
+		return muyu_cpuidle_gov_states_p();
+	}
+	return muyu_cpuidle_gov_states_prime();
 }
 
 static inline uint32_t
@@ -155,11 +183,11 @@ struct muyu_cpuidle_gov {
 /* Inputs for a single idle-state selection decision. */
 struct muyu_cpuidle_gov_input {
 	uint32_t cpu;
-	uint32_t max_level;        /* Deepest allowed level (0..3). */
+	uint32_t max_level;        /* Deepest allowed level (0..5; daily default 3). */
 	uint64_t timer_us;         /* Distance to this CPU's next timer tick (us). */
-	uint64_t all_timer_us;     /* Earliest timer across all CPUs (us), used for l3-off. */
+	uint64_t all_timer_us;     /* Earliest timer across all CPUs (us), used for domain states. */
 	uint32_t idle_mask;        /* Bitmask of idle CPUs including `cpu`. */
-	uint32_t all_mask;         /* Bitmask of all CPUs required for l3-off (0 => 0xff). */
+	uint32_t all_mask;         /* Bitmask of all CPUs required for domain states (0 => 0xff). */
 	uint32_t latency_limit_us; /* Tightest exit-latency hold (UINT32_MAX = none). */
 	uint32_t blocker_flags;    /* Bitmask of MUYU_CPUIDLE_BLK_*. */
 	uint8_t  disabled[MUYU_CPUIDLE_GOV_LEVELS]; /* Non-zero if PSCI disabled level. */
@@ -167,7 +195,7 @@ struct muyu_cpuidle_gov_input {
 
 /* Output of a single selection decision. */
 struct muyu_cpuidle_gov_decision {
-	uint32_t level;            /* Selected state index (0..3). */
+	uint32_t level;            /* Selected state index (0..5). */
 	uint32_t hard_level;       /* Deepest state allowed by non-predictive gates. */
 	uint32_t power_state;      /* PSCI extended power_state parameter. */
 	bool     predicted_capped; /* True if predictive governor capped below hard_level. */
@@ -222,7 +250,9 @@ muyu_cpuidle_gov_safe_delta_us(uint64_t start_us, uint64_t end_us, bool *invalid
 	return delta;
 }
 
-/* Classify an idle duration (us) into state residency bin 0..3. */
+/* Classify an idle duration (us) into state residency bin 0..5.
+ * Note: SM8635 stock DTB gives cx-ret min-residency 8550 us < l3-off 9144 us;
+ * require l3-off's residency gate before classifying into cx-ret/llcc-off. */
 static inline uint32_t
 muyu_cpuidle_gov_bin_for_us(const struct muyu_cpuidle_gov_state *table, uint64_t duration_us)
 {
@@ -234,6 +264,12 @@ muyu_cpuidle_gov_bin_for_us(const struct muyu_cpuidle_gov_state *table, uint64_t
 	}
 	if (duration_us < table[MUYU_CPUIDLE_STATE_L3_OFF].residency_us) {
 		return MUYU_CPUIDLE_STATE_RAIL_PC;
+	}
+	if (duration_us >= table[MUYU_CPUIDLE_STATE_LLCC_OFF].residency_us) {
+		return MUYU_CPUIDLE_STATE_LLCC_OFF;
+	}
+	if (duration_us >= table[MUYU_CPUIDLE_STATE_CX_RET].residency_us) {
+		return MUYU_CPUIDLE_STATE_CX_RET;
 	}
 	return MUYU_CPUIDLE_STATE_L3_OFF;
 }
@@ -416,7 +452,7 @@ muyu_cpuidle_gov_select(
 			ds->blocked_by_timer++;
 			break;
 		}
-		if (l == MUYU_CPUIDLE_STATE_L3_OFF) {
+		if (l >= MUYU_CPUIDLE_STATE_L3_OFF) {
 			if ((in->idle_mask & all_mask) != all_mask) {
 				c->stats.blocked_by_peer_busy++;
 				ds->blocked_by_peer_busy++;

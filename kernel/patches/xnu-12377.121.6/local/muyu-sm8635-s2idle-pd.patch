@@ -76,7 +76,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  	bool     ready;
  } __attribute__((aligned(128)));
  
-@@ -1002,57 +1033,223 @@
+@@ -1002,57 +1033,230 @@
  	}
  	return piano_llcc_live ? piano_pm_pick_domain_island(&p, param, piano_llcc_island_cb, NULL) :
  	       piano_pm_pick_domain(&p, param);
@@ -88,6 +88,9 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 +static _Atomic uint64_t piano_sleep_pd_resumes;
 +static _Atomic uint64_t piano_sleep_pd_denied;
 +static _Atomic uint64_t piano_sleep_pd_errors;
++static _Atomic uint64_t piano_sleep_pd_state_denied[PIANO_IDLE_LEVELS];
++static _Atomic uint64_t piano_sleep_pd_state_errors[PIANO_IDLE_LEVELS];
++static _Atomic int64_t  piano_sleep_pd_state_last_err[PIANO_IDLE_LEVELS];
 +
 +/*
 + * Clean-room AAPCS64 context save + PoC cache clean + PSCI CPU_SUSPEND64 SMC
@@ -293,6 +296,8 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 +				pc->denied[level]++;
 +				if (s2idle_pd) {
 +					os_atomic_inc(&piano_sleep_pd_denied, relaxed);
++					os_atomic_inc(&piano_sleep_pd_state_denied[level], relaxed);
++					os_atomic_store(&piano_sleep_pd_state_last_err[level], r, relaxed);
 +				}
 +				const bool retry_on_denied = pd_ok || ((power_state & PIANO_PM_POWER_DOWN) == 0);
 +				int next = piano_s2idle_pd_fallback_level(level, r, pc->disabled, retry_on_denied);
@@ -327,6 +332,8 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  			pc->rejected[level]++;
 +			if (s2idle_pd) {
 +				os_atomic_inc(&piano_sleep_pd_errors, relaxed);
++				os_atomic_inc(&piano_sleep_pd_state_errors[level], relaxed);
++				os_atomic_store(&piano_sleep_pd_state_last_err[level], r, relaxed);
 +			}
  			pc->last_error = r;
  			if (r == PSCI_E_INVALID && ++pc->consecutive[level] >= 16) {
@@ -474,25 +481,25 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  	if (reason == PIANO_WAKE_IRQ) {
  		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by interrupt %u; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
 -		    "%s +%llu (denied +%llu, rejected +%llu)\n", n, ms / 1000, ms % 1000, piano_sleep_last_irq,
-+		    "%s +%llu (denied +%llu, rejected +%llu); pd=%u wfi=%llu pc=%llu rail-pc=%llu l3-off=%llu res=%llu\n",
++		    "%s +%llu (denied +%llu, rejected +%llu); pd=%u wfi=%llu pc=%llu rail-pc=%llu l3-off=%llu cx-ret=%llu llcc-off=%llu res=%llu\n",
 +		    n, ms / 1000, ms % 1000, piano_sleep_last_irq,
  		    piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious, piano_sleep_last_ipcc,
 -		    piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
 +		    piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej, piano_sleep_pd,
-+		    s_ent[0], s_ent[1], s_ent[2], s_ent[3], s_res);
++		    s_ent[0], s_ent[1], s_ent[2], s_ent[3], s_ent[4], s_ent[5], s_res);
  	} else {
  		printf("piano-sleep: suspend %u: woke after %llu.%03llu s by %s; %llu polls, %llu IPIs, %llu spurious, %llu ipcc; "
 -		    "%s +%llu (denied +%llu, rejected +%llu)\n", n, ms / 1000, ms % 1000,
-+		    "%s +%llu (denied +%llu, rejected +%llu); pd=%u wfi=%llu pc=%llu rail-pc=%llu l3-off=%llu res=%llu\n",
++		    "%s +%llu (denied +%llu, rejected +%llu); pd=%u wfi=%llu pc=%llu rail-pc=%llu l3-off=%llu cx-ret=%llu llcc-off=%llu res=%llu\n",
 +		    n, ms / 1000, ms % 1000,
  		    piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis,
 -		    piano_sleep_last_spurious, piano_sleep_last_ipcc, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej);
 +		    piano_sleep_last_spurious, piano_sleep_last_ipcc, piano_idle_e[level].name, lvl_ent, lvl_den, lvl_rej,
-+		    piano_sleep_pd, s_ent[0], s_ent[1], s_ent[2], s_ent[3], s_res);
++		    piano_sleep_pd, s_ent[0], s_ent[1], s_ent[2], s_ent[3], s_ent[4], s_ent[5], s_res);
  	}
  	piano_rpmh_log("wake", n);
  	piano_rpmh_log_tcs_snap(n);
-@@ -3214,13 +3439,24 @@
+@@ -3214,13 +3439,32 @@
  size_t
  piano_sleep_format(char *buf, size_t len)
  {
@@ -508,11 +515,19 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  	}
 +	if (n < len) {
 +		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
-+		    "; states wfi=%llu pc=%llu rail-pc=%llu l3-off=%llu (pd_resumes=%llu, err=%llu, denied=%llu)",
++		    "; states wfi=%llu pc=%llu rail-pc=%llu l3-off=%llu cx-ret=%llu(err=%llu,den=%llu,last=%lld) llcc-off=%llu(err=%llu,den=%llu,last=%lld) (pd_resumes=%llu, err=%llu, denied=%llu)",
 +		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[0], relaxed),
 +		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[1], relaxed),
 +		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[2], relaxed),
 +		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[3], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[4], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_state_errors[4], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_state_denied[4], relaxed),
++		    (long long)os_atomic_load(&piano_sleep_pd_state_last_err[4], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_state_entries[5], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_state_errors[5], relaxed),
++		    (unsigned long long)os_atomic_load(&piano_sleep_pd_state_denied[5], relaxed),
++		    (long long)os_atomic_load(&piano_sleep_pd_state_last_err[5], relaxed),
 +		    (unsigned long long)os_atomic_load(&piano_sleep_pd_resumes, relaxed),
 +		    (unsigned long long)os_atomic_load(&piano_sleep_pd_errors, relaxed),
 +		    (unsigned long long)os_atomic_load(&piano_sleep_pd_denied, relaxed)));
@@ -568,7 +583,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
 --- a/osfmk/arm64/piano_s2idle_policy.h
 +++ b/osfmk/arm64/piano_s2idle_policy.h
-@@ -193,4 +193,98 @@
+@@ -193,4 +193,92 @@
  	return test != 0 && attempt == test;
  }
  
@@ -592,7 +607,7 @@ diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy
 +    bool resume_ready, const struct piano_pm_state *e_tbl, const struct piano_pm_state *p_tbl)
 +{
 +	uint32_t level = req_state < PIANO_PM_LEVELS ? req_state : PIANO_PM_LEVELS - 1u;
-+	if (level == 3u && !llcc_ok) {
++	if (level >= 3u && !llcc_ok) {
 +		level = 2u;
 +	}
 +	if (!allow_pd) {
@@ -651,17 +666,11 @@ diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy
 +	if (!retry_on_denied || err != -3 || failed_level < 2) {
 +		return 0;
 +	}
-+	if (failed_level >= 3) {
-+		if (!disabled[2]) {
-+			return 2;
++	int start = failed_level < PIANO_PM_LEVELS ? failed_level - 1 : PIANO_PM_LEVELS - 2;
++	for (int cand = start; cand >= 1; cand--) {
++		if (!disabled[cand]) {
++			return cand;
 +		}
-+		if (!disabled[1]) {
-+			return 1;
-+		}
-+		return 0;
-+	}
-+	if (!disabled[1]) {
-+		return 1;
 +	}
 +	return 0;
 +}
