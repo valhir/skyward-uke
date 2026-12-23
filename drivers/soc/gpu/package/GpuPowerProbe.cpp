@@ -3753,18 +3753,16 @@ int pmColdRestart(void *) {
     __atomic_store_n(&gGpuStartComplete, 0u, __ATOMIC_RELEASE);
     // Preserve monotonic fence seqno across cold restart (NEVER reset to 0!).
     const uint32_t completed = gSubmit.lastIssuedFence();
-    // Quiesce keepalive and IFPC OOB votes before resetting CM3/HFI so stale OOB_PERF/OOB_GPU_SET
-    // cannot stall prepareColdRestartPrereqs() or AdrenoHfiStageCoreStart (msg 14).
+    // Clear software IFPC state without writing write-only HOST2GMU_INTR_SET (0x1f994):
+    // gmuClearOobPerf() (1<<29) / gmuClearOobGpuSet() (1<<31) latch pending HOST2GMU IRQs
+    // that are NOT cleared by kG2hClr and trigger cm3=0x8000 (fwinit=0, lph=5) on CM3 boot.
+    // Asserting CM3_SYSRESET=1 and cold-reloading firmware discards stale OOB votes cleanly.
     {
         ScopedIrqDisable irqGuard;
         (void)gIfpcKeepaliveRef.reset(&kIfpcOps, nullptr);
     }
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
-    if (gIfpcPerfHeld) {
-        gmuClearOobPerf();
-        gIfpcPerfHeld = false;
-    }
-    gmuClearOobGpuSet();
+    gIfpcPerfHeld = false;
     __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
     if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
 
@@ -3858,6 +3856,7 @@ int pmColdRestart(void *) {
         uint32_t q0rw = 0u, q1rw = 0u;
         pmReadHfiQueueRw(&q0rw, &q1rw);
         uint32_t failScr0 = 0u, failGfsr = 0u, failCxHw = 0u, failSmmuClk = 0u, failPll1 = 0u;
+        uint32_t failHubCfg = 0u, failGmuCfg = 0u, failGpll0 = 0u, failGxGdsc = 0u;
         const bool failCxOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_CX_GDS_HW_CTRL, &failCxHw) == 0) && gpb_gdsc_on(failCxHw);
         const bool failSmmuOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &failSmmuClk) == 0) && gpb_clock_on(failSmmuClk);
         if (failCxOn && failSmmuOn) {
@@ -3865,13 +3864,19 @@ int pmColdRestart(void *) {
             (void)rd(nullptr, GPB_WIN_SMMU, GPB_SMMU_GFSR, &failGfsr);
         }
         (void)rd(nullptr, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &failPll1);
+        (void)rd(nullptr, GPB_WIN_GPUCC, GPB_CC_HUB_RCGR + 4u, &failHubCfg);
+        (void)rd(nullptr, GPB_WIN_GPUCC, GPB_CC_GMU_RCGR + 4u, &failGmuCfg);
+        (void)rd(nullptr, GPB_WIN_GPUCC, GPB_CC_GX_GDSCR, &failGxGdsc);
+        (void)rd(nullptr, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &failGpll0);
         IOLog("MuyuGpu: pm cold-restart ShengGmuColdStart failed try=%u st=%u proto=%u stage=%u "
               "tr=%u fwerr=%#x fwinit=%#x lph=%u ao=%#x cm3=%#x hfi=%#x skip=%u q0=%#x q1=%#x "
-              "scr0=%#x gfsr=%#x gmu_sctlr=%#x cx_hw=%#x smmu_clk=%#x pll1=%#x\n",
+              "scr0=%#x gfsr=%#x gmu_sctlr=%#x cx_hw=%#x gx=%#x smmu_clk=%#x pll1=%#x "
+              "hub=%#x gmu=%#x gpll0=%#x\n",
               attempt, unsigned(st), unsigned(gColdResult.protocol_status), unsigned(p.stage),
               unsigned(p.transport_status), p.firmware_error, l.firmware_init_result, l.phase,
               l.ao_fault_status, l.cm3_fault_status, l.hfi_status, d.hfi.skipped, q0rw, q1rw,
-              failScr0, failGfsr, gmuSmmuDiag.sctlr_after, failCxHw, failSmmuClk, failPll1);
+              failScr0, failGfsr, gmuSmmuDiag.sctlr_after, failCxHw, failGxGdsc, failSmmuClk, failPll1,
+              failHubCfg, failGmuCfg, failGpll0);
         if (attempt == 0u) IODelay(1000);
     }
     if (!started) return -1;
