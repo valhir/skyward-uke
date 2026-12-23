@@ -1,10 +1,17 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # The RAM seed pre-disables these jobs. Unregister any already loaded by launchd.
+# SAFETY: NEVER bootout com.apple.watchdogd — stopping a live watchdogd panics XNU.
 for label do
     target="system/$label"
-    if /bin/launchctl disable "$target" && /bin/launchctl print "$target" >/dev/null 2>&1; then
-        /bin/launchctl bootout "$target"
+    if /bin/launchctl disable "$target"; then
+        if [ "$label" = "com.apple.watchdogd" ]; then
+            printf 'muyu-offline-services: refusing bootout of %s (disabled for next boot)\n' "$target" >&2
+            continue
+        fi
+        if /bin/launchctl print "$target" >/dev/null 2>&1; then
+            /bin/launchctl bootout "$target"
+        fi
     fi
 done
 

@@ -1081,6 +1081,29 @@ IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const
     }
     return kIOReturnSuccess;
 }
+bool NativeAdrenoVm::inspectAt(uint64_t iova,bool *is_system,unsigned int *cache_attr) const
+{
+    if(is_system)*is_system=false;
+    if(cache_attr)*cache_attr=~0u;
+    if(!attached_ || poisoned_)return false;
+    for(size_t i=0;i<high_;++i) {
+        const Mapping &m=mappings_[i];
+        if(!m.memory || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
+        if(is_system)*is_system=m.memory->system();
+        if(cache_attr) {
+            const size_t offset=(size_t)(iova-m.iova);
+            for(size_t j=0;j<m.memory->spanCount();++j) {
+                const auto &span=m.memory->spans()[j];
+                if(offset<span.offset || offset-span.offset>=span.bytes)continue;
+                unsigned int attr=0;
+                if(NativeAdrenoQueryPageCacheAttr(span.physical+(offset-span.offset),&attr))*cache_attr=attr;
+                break;
+            }
+        }
+        return true;
+    }
+    return false;
+}
 IOReturn NativeAdrenoVm::reassertWriteCombinedAt(uint64_t iova,uint32_t *reset,bool *is_system,unsigned int *cache_attr) const
 {
     if(!reset)return kIOReturnBadArgument;

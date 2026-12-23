@@ -2210,7 +2210,7 @@ void gpuStart() {
     // 1. Board GPU context and buffers: bank 0, uke nonsecure DT user SID 0 only.
     // Ring count and process VM switching remain independent of the route count.
     NativeAdrenoGmuContextReport &q = native_gpu_context;
-    // Before the bring-up: owned BOs on the IO-coherent path are write-combined by default (sheng-gpu-owned-coherent=0 disables).
+    // Before the bring-up: owned BOs use the IO-coherent WB-IS path by default when io_coherent=1 (sheng-gpu-owned-coherent=0 forces WC).
     {unsigned owned = 1; PE_parse_boot_argn("sheng-gpu-owned-coherent", &owned, sizeof owned); native_adreno_owned_coherent = owned ? 1 : 0;}
     const IOReturn ctx = NativeAdrenoGpuContextBringup(reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
         kSmmuWindow, 0, 2, 0, 0, 1, UINT16_MAX, gpuCtxProgress, &q);

@@ -839,12 +839,19 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     }
     if(!status && sample) {
         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
+        const uint32_t pre_recover_after=after;
         /* Belt-and-suspenders: if a write-combined user BO still had genuinely dirty CPU lines past submission #16
          * (cachedRead32's DC CIVAC visibly changed DRAM from before to after==cached, ruling out failed reads or stale
          * clean lines), first re-assert WC on that BO and clean for this submission; only distrust the whole VM if
          * re-assertion fails, finds no page attribute drift (already WC yet cached), or repeats past 2 recoveries. */
         const unsigned kind=vm_->kindAt(buffers[0].iova);
-        if(cached!=before && after==cached && (kind&2u) && vm_->writeCombinedTrusted()) {
+        const bool wc_trusted_before=vm_->writeCombinedTrusted();
+        const bool coherent_expected_dirty=
+            (kind&16u) && !(kind&2u) && cached!=before && pre_recover_after==cached;
+        bool wc_recovery_attempted=false;
+        bool wc_recoverable=false;
+        if(cached!=before && after==cached && (kind&2u) && wc_trusted_before) {
+            wc_recovery_attempted=true;
             uint32_t boReset=0;
             bool isSystem=false;
             unsigned int pmapAttr=~0u;
@@ -856,8 +863,8 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
             }
             const uint32_t hit=vm_->noteWcDirtyRecovery();
             constexpr uint32_t kMaxWcDirtyRecoveries=3u;
-            const bool recoverable=(reassertRc==kIOReturnSuccess && boReset>0u && hit<kMaxWcDirtyRecoveries);
-            if(!recoverable) {
+            wc_recoverable=(reassertRc==kIOReturnSuccess && boReset>0u && hit<kMaxWcDirtyRecoveries);
+            if(!wc_recoverable) {
                 vm_->distrustWriteCombined();
                 native_adreno_wc_distrusted=native_adreno_coherence[0]+1;
             }
@@ -869,12 +876,32 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                 IOLog("NativeAdrenoSubmit: late dirty WC IB pid=%d asid=%u iova=%#llx kind=%#x sys=%u pmap_attr=%#x reset=%u rc=%#x hit=%u c=%#x u=%#x v=%#x -> %s\n",
                       proc_selfpid(),vm_->asid(),(unsigned long long)buffers[0].iova,kind,isSystem?1u:0u,pmapAttr,
                       boReset,(unsigned)reassertRc,hit,cached,before,after,
-                      recoverable?"reassert WC":"distrust WC");
+                      wc_recoverable?"reassert WC":"distrust WC");
+            }
+        }
+        const bool any_diff=(cached!=before || before!=pre_recover_after || before!=after);
+        if(any_diff) {
+            const char *action=wc_recovery_attempted?(wc_recoverable?"reassert WC":"distrust WC"):
+                coherent_expected_dirty?"coherent-wb-ok":
+                (kind&2u)?(wc_trusted_before?"wc-other":"wc-distrusted"):"noncoherent-diff";
+            bool isSystem=false;
+            unsigned int pmapAttr=~0u;
+            (void)vm_->inspectAt(buffers[0].iova,&isSystem,&pmapAttr);
+            /* Separate small budgets so expected IO-coherent WB-IS dirty lines never starve genuine mismatch logs. */
+            static unsigned coherentDiagLogged=0;
+            static unsigned mismatchDiagLogged=0;
+            unsigned &counter=coherent_expected_dirty?coherentDiagLogged:mismatchDiagLogged;
+            if(counter<4u) {
+                ++counter;
+                IOLog("NativeAdrenoSubmit: coherence sample pid=%d asid=%u iova=%#llx kind=%#x sys=%u wcTrusted=%u pmap_attr=%#x c=%#x u=%#x v=%#x after=%#x action=%s\n",
+                      proc_selfpid(),vm_->asid(),(unsigned long long)buffers[0].iova,kind,
+                      isSystem?1u:0u,wc_trusted_before?1u:0u,pmapAttr,
+                      cached,before,pre_recover_after,after,action);
             }
         }
         native_adreno_coherence[0]=native_adreno_coherence[0]+1;
         native_adreno_coherence[1]=cached;native_adreno_coherence[2]=before;native_adreno_coherence[3]=after;
-        if(cached!=before || before!=after) {
+        if((cached!=before || before!=after) && !coherent_expected_dirty) {
             if(!native_adreno_coherence[4]) {
                 native_adreno_coherence[5]=cached;native_adreno_coherence[6]=before;native_adreno_coherence[7]=after;
             }
