@@ -1222,6 +1222,143 @@ static void testKeepaliveRefcountRace() {
     puts("PASS: KeepaliveRef prevents premature kGmuRegKeepalive (0x1f8c3) drop on overlap");
 }
 
+static void testGpbGmuClocksOnSmmuVoteClk() {
+    struct ClockRig {
+        uint32_t gccVote = 0u;
+        uint32_t gccGpu[0x200 / 4]{};
+        uint32_t gpucc[0xa000 / 4]{};
+        unsigned smmuPollCount = 0u;
+        unsigned smmuClrAfterPolls = 3u;
+        bool smmuStuckOff = false;
+        bool smmuWriteSeen = false;
+        static int sRd(void *c, unsigned win, uint32_t off, uint32_t *out) {
+            auto *r = static_cast<ClockRig *>(c);
+            if (win == GPB_WIN_GCC_VOTE) {
+                *out = r->gccVote;
+                return 0;
+            }
+            if (win == GPB_WIN_GCC_GPU) {
+                *out = (off < sizeof r->gccGpu) ? r->gccGpu[off / 4u] : 0u;
+                return 0;
+            }
+            if (win == GPB_WIN_GPUCC) {
+                if (off == GPB_CC_SMMU_VOTE_CLK) {
+                    uint32_t v = r->gpucc[off / 4u];
+                    if ((v & GPB_CBCR_ENABLE) && !r->smmuStuckOff) {
+                        if (++r->smmuPollCount >= r->smmuClrAfterPolls) {
+                            v &= ~GPB_CBCR_CLK_OFF;
+                            r->gpucc[off / 4u] = v;
+                        }
+                    }
+                    *out = v;
+                    return 0;
+                }
+                if (off == GPB_CC_CX_GMU_CLK) {
+                    uint32_t v = r->gpucc[off / 4u];
+                    if (v & GPB_CBCR_ENABLE) v &= ~GPB_CBCR_CLK_OFF;
+                    *out = v;
+                    return 0;
+                }
+                if (off == GPB_CC_PLL1 + GPB_PLL_MODE) {
+                    uint32_t v = r->gpucc[off / 4u];
+                    if (r->gpucc[(GPB_CC_PLL1 + GPB_PLL_OPMODE) / 4u] & GPB_PLL_RUN) v |= GPB_PLL_LOCK_DET;
+                    *out = v;
+                    return 0;
+                }
+                if (off == GPB_CC_HUB_RCGR || off == GPB_CC_GMU_RCGR) {
+                    *out = r->gpucc[off / 4u] & ~(GPB_RCG_ROOT_OFF | GPB_RCG_UPDATE);
+                    return 0;
+                }
+                *out = (off < sizeof r->gpucc) ? r->gpucc[off / 4u] : 0u;
+                return 0;
+            }
+            return -1;
+        }
+        static int sWr(void *c, unsigned win, uint32_t off, uint32_t val) {
+            auto *r = static_cast<ClockRig *>(c);
+            if (win == GPB_WIN_GCC_VOTE) {
+                r->gccVote = val;
+                return 0;
+            }
+            if (win == GPB_WIN_GCC_GPU && off < sizeof r->gccGpu) {
+                r->gccGpu[off / 4u] = val;
+                return 0;
+            }
+            if (win == GPB_WIN_GPUCC && off < sizeof r->gpucc) {
+                if (off == GPB_CC_SMMU_VOTE_CLK && (val & GPB_CBCR_ENABLE)) r->smmuWriteSeen = true;
+                r->gpucc[off / 4u] = val;
+                return 0;
+            }
+            return -1;
+        }
+    };
+
+    // Case 1: CX collapsed -> GPB_CC_SMMU_VOTE_CLK disabled with CLK_OFF=1; clears after 3 polls.
+    {
+        ClockRig rig{};
+        rig.gpucc[GPB_CC_CX_GDSCR / 4u] = GPB_GDSC_PWR_ON;
+        rig.gpucc[GPB_CC_SMMU_VOTE_CLK / 4u] = GPB_CBCR_CLK_OFF;
+        rig.gpucc[GPB_CC_CX_GMU_CLK / 4u] = GPB_CBCR_CLK_OFF;
+        gpb_io io{&rig, ClockRig::sRd, ClockRig::sWr, nullptr};
+        gpb_result r{};
+        r.cc = GPB_DONE;
+        r.cfg_ahb_after = GPB_CBCR_ENABLE;
+        r.cx_gdscr = GPB_GDSC_PWR_ON;
+        gpb_gmu_clocks k{};
+        gpb_read_gmu_clocks(&io, &r, &k);
+        gpb_gmu_clock_on o{};
+        gpb_gmu_clocks_on(&io, &r, &k, &o);
+        assert(o.step == 7u && o.failed == 0);
+        assert(rig.smmuWriteSeen);
+        assert(gpb_clock_on(o.cc_smmu) && (o.cc_smmu & GPB_CBCR_ENABLE));
+        assert(gpb_clock_on(o.cx_gmu) && (o.cx_gmu & GPB_CBCR_ENABLE));
+        assert(rig.smmuPollCount >= 3u);
+        assert((rig.gccVote & GPB_GPLL0_VOTES) == GPB_GPLL0_VOTES);
+    }
+
+    // Case 2: GPB_CC_SMMU_VOTE_CLK stays CLK_OFF=1 -> step 6 times out with failed==1.
+    {
+        ClockRig rig{};
+        rig.smmuStuckOff = true;
+        rig.gpucc[GPB_CC_CX_GDSCR / 4u] = GPB_GDSC_PWR_ON;
+        rig.gpucc[GPB_CC_SMMU_VOTE_CLK / 4u] = GPB_CBCR_CLK_OFF;
+        rig.gpucc[GPB_CC_CX_GMU_CLK / 4u] = GPB_CBCR_CLK_OFF;
+        gpb_io io{&rig, ClockRig::sRd, ClockRig::sWr, nullptr};
+        gpb_result r{};
+        r.cc = GPB_DONE;
+        r.cfg_ahb_after = GPB_CBCR_ENABLE;
+        r.cx_gdscr = GPB_GDSC_PWR_ON;
+        gpb_gmu_clocks k{};
+        gpb_read_gmu_clocks(&io, &r, &k);
+        gpb_gmu_clock_on o{};
+        gpb_gmu_clocks_on(&io, &r, &k, &o);
+        assert(o.step == 6u && o.failed == 1);
+        assert(rig.smmuWriteSeen);
+        assert(!gpb_clock_on(o.cc_smmu));
+    }
+
+    // Case 3: GPB_CC_SMMU_VOTE_CLK already enabled and running -> succeeds immediately without write.
+    {
+        ClockRig rig{};
+        rig.gpucc[GPB_CC_CX_GDSCR / 4u] = GPB_GDSC_PWR_ON;
+        rig.gpucc[GPB_CC_SMMU_VOTE_CLK / 4u] = GPB_CBCR_ENABLE;
+        rig.gpucc[GPB_CC_CX_GMU_CLK / 4u] = GPB_CBCR_ENABLE;
+        gpb_io io{&rig, ClockRig::sRd, ClockRig::sWr, nullptr};
+        gpb_result r{};
+        r.cc = GPB_DONE;
+        r.cfg_ahb_after = GPB_CBCR_ENABLE;
+        r.cx_gdscr = GPB_GDSC_PWR_ON;
+        gpb_gmu_clocks k{};
+        gpb_read_gmu_clocks(&io, &r, &k);
+        gpb_gmu_clock_on o{};
+        gpb_gmu_clocks_on(&io, &r, &k, &o);
+        assert(o.step == 7u && o.failed == 0);
+        assert(!rig.smmuWriteSeen);
+        assert(gpb_clock_on(o.cc_smmu));
+    }
+    puts("PASS: Z35-C gpb_gmu_clocks_on enables GPB_CC_SMMU_VOTE_CLK and polls CLK_OFF==0");
+}
+
 int main() {
     testDefaultOffZeroWrites();
     testDrainTimeoutAndPoisonAbort();
@@ -1239,6 +1376,7 @@ int main() {
     testTelemetryFormatting();
     testPauseTimersBeforeDrainAndPoisonRecovery();
     testZ35bColdRestartDiagPostRecoveryAndTransientStop();
+    testGpbGmuClocksOnSmmuVoteClk();
     puts("ALL MuyuGpuSuspend host tests passed");
     return 0;
 }

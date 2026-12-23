@@ -88,6 +88,11 @@ IOReturn NativeAdrenoGmuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
     if(report->step>=Program)readBack(io,smmu_.programResult(),bank,slot,report);
     return status;
 }
+IOReturn NativeAdrenoGmuContext::reprogramAfterCollapse(NativeAdrenoSmmuCollapseDiag *diag)
+{
+    if(!ready_)return kIOReturnNotReady;
+    return smmu_.reprogramAfterCollapse(diag);
+}
 /* Lives for the rest of the boot: the context bank points at its tables. */
 static NativeAdrenoGmuContext *board_context;
 extern "C" IOReturn NativeAdrenoGmuContextBringup(volatile uint8_t *smmu,size_t bytes,
@@ -119,4 +124,9 @@ extern "C" IOReturn NativeAdrenoGmuContextPayloads(NativeAdrenoGmuPayload out[5]
         out[i]={m->spans()[0].physical,m->bytes(),iovas[i]};
     }
     return kIOReturnSuccess;
+}
+extern "C" IOReturn NativeAdrenoGmuContextReprogramAfterCollapse(NativeAdrenoSmmuCollapseDiag *diag)
+{
+    if(!board_context || !board_context->ready())return kIOReturnNotReady;
+    return board_context->reprogramAfterCollapse(diag);
 }
