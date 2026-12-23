@@ -13,6 +13,7 @@
  *      && /tmp/test_piano_s2idle_pd
  */
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -489,6 +490,90 @@ test_rtc_longsleep_feeds_and_verify(void)
 	assert(dec.flags == 0x3bu);
 }
 
+static void
+test_cpuidle_apc1_railpc_guard(void)
+{
+	assert(PIANO_PM_APC1_FIRST_CPU == 3);
+
+	/* APC0 (cpu0..2) is unaffected across all valid levels 0..5 regardless of boot-arg. */
+	for (int cpu = 0; cpu < 3; cpu++) {
+		for (int max = 0; max < PIANO_PM_LEVELS; max++) {
+			assert(piano_cpuidle_cpu_max_level(cpu, max, false) == max);
+			assert(piano_cpuidle_cpu_max_level(cpu, max, true) == max);
+		}
+		assert(piano_cpuidle_cpu_max_level(cpu, -1, false) == 0);
+		assert(piano_cpuidle_cpu_max_level(cpu, INT_MIN, false) == 0);
+		assert(piano_cpuidle_cpu_max_level(cpu, 6, false) == PIANO_PM_DEFAULT_MAX_LEVEL);
+		assert(piano_cpuidle_cpu_max_level(cpu, 99, true) == PIANO_PM_DEFAULT_MAX_LEVEL);
+		assert(piano_cpuidle_cpu_max_level(cpu, INT_MAX, false) == PIANO_PM_DEFAULT_MAX_LEVEL);
+	}
+
+	/* APC1 (cpu3..7): capped at pc (level 1, 0x40000003) by default; opt-in restores full depth. */
+	for (int cpu = 3; cpu < 8; cpu++) {
+		assert(piano_cpuidle_cpu_max_level(cpu, -1, false) == 0);
+		assert(piano_cpuidle_cpu_max_level(cpu, 0, false) == 0);
+		assert(piano_cpuidle_cpu_max_level(cpu, 1, false) == 1);
+		for (int max = 2; max < PIANO_PM_LEVELS; max++) {
+			assert(piano_cpuidle_cpu_max_level(cpu, max, false) == 1);
+			assert(piano_cpuidle_cpu_max_level(cpu, max, true) == max);
+		}
+		assert(piano_cpuidle_cpu_max_level(cpu, 6, false) == 1);
+		assert(piano_cpuidle_cpu_max_level(cpu, 99, false) == 1);
+		assert(piano_cpuidle_cpu_max_level(cpu, INT_MAX, false) == 1);
+		assert(piano_cpuidle_cpu_max_level(cpu, 6, true) == PIANO_PM_DEFAULT_MAX_LEVEL);
+		assert(piano_cpuidle_cpu_max_level(cpu, INT_MAX, true) == PIANO_PM_DEFAULT_MAX_LEVEL);
+	}
+
+	/* End-to-end with piano_pm_pick_domain(): APC1 selects pc (0x40000003) while APC0 still picks deeper states. */
+	const uint64_t res_p[PIANO_PM_LEVELS] = { 0, 4011, 7951, 9144, 8550, 10150 };
+	const uint64_t res_x[PIANO_PM_LEVELS] = { 0, 6230, 7480, 9144, 8550, 10150 };
+	const uint64_t res_e[PIANO_PM_LEVELS] = { 0, 3200, 6700, 9144, 8550, 10150 };
+	const uint8_t disabled[PIANO_PM_LEVELS] = { 0, 0, 0, 0, 0, 0 };
+	uint32_t param = 0;
+
+	struct piano_pm_pick p = {
+		.table = piano_pm_states_p,
+		.residency = res_p,
+		.disabled = disabled,
+		.max = piano_cpuidle_cpu_max_level(3, 3, false),
+		.now = 0,
+		.until = 50000,
+		.latency_us = UINT32_MAX,
+		.idle = 0xffu,
+		.cluster_mask = 0x78u,
+		.all_mask = 0xffu,
+		.cluster_until = 50000,
+		.all_until = 50000,
+		.ss3_ok = true,
+	};
+	assert(piano_pm_pick_domain(&p, &param) == 1 && param == 0x40000003u);
+
+	p.table = piano_pm_states_prime;
+	p.residency = res_x;
+	p.max = piano_cpuidle_cpu_max_level(7, 5, false);
+	assert(piano_pm_pick_domain(&p, &param) == 1 && param == 0x40000003u);
+
+	/* Opt-in = 1 restores rail-pc / l3-off / llcc-off on APC1. */
+	p.max = piano_cpuidle_cpu_max_level(7, 2, true);
+	assert(piano_pm_pick_domain(&p, &param) == 2 && param == 0x40000004u);
+	p.max = piano_cpuidle_cpu_max_level(7, 5, true);
+	assert(piano_pm_pick_domain(&p, &param) == 5 && param == 0x4100b344u);
+
+	/* APC0 continues reaching rail-pc and l3-off / llcc-off normally. */
+	p.table = piano_pm_states_e;
+	p.residency = res_e;
+	p.max = piano_cpuidle_cpu_max_level(0, 2, false);
+	assert(piano_pm_pick_domain(&p, &param) == 2 && param == 0x40000004u);
+	p.max = piano_cpuidle_cpu_max_level(0, 3, false);
+	assert(piano_pm_pick_domain(&p, &param) == 3 && param == 0x41000044u);
+
+	/* s2idle (piano-sleep-state=5) resolution is unaffected by the cpuidle APC1 guard. */
+	assert(piano_s2idle_resolve_level(5u, true, true, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 5u);
+	assert(piano_s2idle_resolve_level(5u, true, false, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 2u);
+}
+
 int
 main(void)
 {
@@ -503,6 +588,7 @@ main(void)
 	test_cpuidle_clamp_level_guardrails();
 	test_pon_rtc_spmi_priority_and_edge();
 	test_rtc_longsleep_feeds_and_verify();
+	test_cpuidle_apc1_railpc_guard();
 	printf("test_piano_s2idle_pd: ALL PASSED\n");
 	return 0;
 }

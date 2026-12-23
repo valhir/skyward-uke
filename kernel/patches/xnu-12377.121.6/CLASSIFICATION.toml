@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 128
+local = 129
 platform = 3
 
 [categories]
@@ -1187,3 +1187,9 @@ classification = "s2idle_rpmh_llcc"
 summary = "[PATCH] arm64: harden SM8635 s2idle PON edge/priority, RTC feed, and SDAM2 boot readback"
 risk = "洁净室加固（APSL-2.0）；对照 muyu-stock-dtb.dtb 与 muyu-live-fdt.dtb 核实 SM8635 PMK8550 pwrkey（0x0 0x13 0x7 0x3 = EDGE_BOTH）与 rtc（0x0 0x62 0x1 0x1 = EDGE_RISING）：修复 pon_hit 优先于 rtc_hit 并在并发时清零 RTC 与重查 PON；检查 qpnpint unmask/EN_SET 回读（失败时调用 piano_qpnpint_mask_clear 防止硬件残留武装）并仅在成功时置 piano_pdc_pon_armed；对 RTC 闹钟重装补充 3 次进位校验、RW/CTRL/EN 回读与 now_after < target_s 校验（失败回退 PIANO_WAKE_TIMER）；PIANO_S2IDLE_RTC_MAX_DELTA_S 钳位至 INT32_MAX-1（0x7ffffffeu）确保 0->1 回绕后有符号差仍为正；启动期读取并打印 SDAM2 8 字节遗留取证，在 machdep.piano_sleep 追加 rtc_feeds/rtc_fail 与 prev 字段（保持 standby-power-bench.sh 现有字段不变）"
 duplicate_check = "与 #122/#123/#130/#183/#192 互补（修复 PON 触发边沿、并发优先级、回读校验与启动期 SDAM2 读取缺口）"
+
+[patches."local/muyu-sm8635-cpuidle-apc1-railpc-guard.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: cap normal cpuidle on APC1 (cpu3..7) to pc by default"
+risk = "洁净室修复（APSL-2.0）；针对 winZ36 B1 Boot 2 与 winZ38b-16k 上 APC1（cpu3..7，掩码 0xf8）在常规 cpuidle 进入 rail-pc（0x40000004）后全部卡死（pd=1、s2idle_pd=0、left=-1us、psci=0、affinity=0），新增 piano_cpuidle_cpu_max_level() 与默认 0 的 piano-cpuidle-apc1-railpc 启动参数（=1 恢复原行为用于 A/B 复测），仅在 piano_cpuidle_enter() 将 APC1 常规 cpuidle 钳位至 pc（level 1，0x40000003）；保持 APC0（cpu0..2）与 s2idle（piano_park_here/piano_s2idle_loop 含 piano-sleep-state=5 llcc-off/rail-pc）完全不变；在 machdep.piano_cpuidle 头部追加 apc1_railpc=%u（兼容现有解析正则）；待 colima XNU 编译与实机复测"
+duplicate_check = "与 #137/#158/#202 互补（#202 加固 PoC clean 与钳位，本补丁隔离 APC1 常规 cpuidle rail-pc）"
