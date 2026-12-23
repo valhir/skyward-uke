@@ -53,6 +53,13 @@ struct WakeRetryState {
     nextRetryMs = 0u;
   }
 
+  void clear()
+  {
+    pending = false;
+    retries = 0u;
+    nextRetryMs = 0u;
+  }
+
   bool due(uint64_t nowMs) const { return pending && nowMs >= nextRetryMs; }
 
   // Called after systemWake() returns. Returns true when caller should schedule a
@@ -60,9 +67,7 @@ struct WakeRetryState {
   bool onResult(bool staleSuspend, uint64_t nowMs)
   {
     if (!staleSuspend) {
-      pending = false;
-      retries = 0u;
-      nextRetryMs = 0u;
+      clear();
       return false;
     }
     if (retries < kWakeRetryMax) {
@@ -71,9 +76,7 @@ struct WakeRetryState {
       nextRetryMs = nowMs + kWakeRetryDelayMs;
       return true;
     }
-    pending = false;
-    retries = 0u;
-    nextRetryMs = 0u;
+    clear();
     return false;
   }
 };

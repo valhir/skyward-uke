@@ -567,6 +567,13 @@ static void testWakeRaceBoundedRetry()
   assert(e.systemWake(in, WakeReason::powerKey, 12001u, 3u, true, out, &why, &stale) && !stale);
   assert(!retry.onResult(stale, 12001u) && !retry.pending);
 
+  // clear() cancels an armed retry (used on power-key transitions and stop()).
+  retry.armNewWake();
+  assert(!e.systemWake(in, WakeReason::powerKey, 15000u, 3u, true, out, &why, &stale) && stale);
+  assert(retry.onResult(stale, 15000u) && retry.pending && retry.retries == 1u);
+  retry.clear();
+  assert(!retry.pending && retry.retries == 0u && retry.nextRetryMs == 0u && !retry.due(16000u));
+
   // Non-acting level (sm8750-policy=1) never sets staleSuspend / never schedules retries.
   Config dry{};
   dry.act = false;
