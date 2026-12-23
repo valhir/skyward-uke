@@ -25,9 +25,10 @@ static unsigned failures = 0;
   } while (0)
 struct TestHw {
   uint64_t clock = 0;
+  int lastStage = 0;
   std::string log;
   void barrier() {}
-  void stage(int, const char *) {}
+  void stage(int n, const char *) { lastStage = n; }
   void sleepMs(unsigned n) { clock += uint64_t(n) * 1000; }
   uint64_t nowUs() { return clock; }
   void note(const char *fmt, ...)
@@ -407,6 +408,8 @@ static void negative(unsigned kind)
     CHECK(l.find(Bin, 0)->pendingRelease && !l.find(Bin, 0)->released);
   if (kind == 5)
     CHECK(!s.r.closed && s.r.close != 0);
+  // shutdown() must NOT overwrite piano_video_stage (o.hw.stage) once r.error != 0.
+  CHECK(p.hw.lastStage == 60 + int(s.r.failedStage));
 }
 static void malformed()
 {
@@ -514,11 +517,72 @@ static void dynamicMultiCodecTests()
   p.crop[1] = 8;
   CHECK(p.codedW() == 640 && p.codedH() == 368 && p.dispW() == 640 && p.dispH() == 360);
 }
+static void vp9InitResAndComvSkipTest()
+{
+  Peer p;
+  p.n = 4;
+  Layout l;
+  CHECK(l.init(Codec::Vp9, 3840, 2160, 9));
+  SelfTest<Peer> s(p, l);
+  s.codec = Codec::Vp9;
+  s.expectedWidth = 3840;
+  s.expectedHeight = 2160;
+  s.expectedCodedW = 3840;
+  s.expectedCodedH = 2160;
+  s.expectedProfile = 0;
+  s.expectedLevel = 9;
+  s.expectedBitDepth = 8;
+  s.deadline = 100000;
+  // Verify scratch() skips COMV_BUF_COUNT (0x03000193) when comvBytesFor == 0 (VP9).
+  CHECK(comvBytesFor(Codec::Vp9, 3840, 2160, 4) == 0u);
+  // Verify transaction() sends 128x128 initRes sentinel for VP9 (matching AV1) and skips COMV_BUF_COUNT.
+  struct Vp9Peer : Peer {
+    uint32_t seenInitRes = 0;
+    bool seenComvCount = false;
+    int send(unsigned bytes, const char *)
+    {
+      CHECK(hfi::write(mem, hfi::kCmdq, tx, bytes, [] {}) == 0);
+      uint32_t data[hfi::kBufferWords], size = 0;
+      CHECK(hfi::read(mem, hfi::kCmdq, data, sizeof data, &size, [] {}) == 0);
+      const uint32_t *p = data + 8;
+      const uint32_t type = p[1], port = p[4];
+      if (type == 0x01000003 && p[0] >= 36) activeSid = p[8];
+      if (type == 0x03000103 && port == 1 && p[0] >= 36) seenInitRes = p[8];
+      if (type == 0x03000193) seenComvCount = true;
+      return 0;
+    }
+  } vp;
+  vp.dropPsc = true;
+  SelfTest<Vp9Peer> vs(vp, l);
+  vs.codec = Codec::Vp9;
+  vs.expectedWidth = 3840;
+  vs.expectedHeight = 2160;
+  vs.expectedCodedW = 3840;
+  vs.expectedCodedH = 2160;
+  vs.expectedProfile = 0;
+  vs.expectedLevel = 9;
+  vs.expectedBitDepth = 8;
+  std::vector<uint8_t> vp9Au(16, 0x80u);
+  vs.accessUnit = vp9Au.data();
+  vs.accessUnitBytes = uint32_t(vp9Au.size());
+  vp.arena.resize(l.arenaBytes, 0);
+  vp.dma.arena = vp.arena.data();
+  vs.deadline = 100000;
+  (void)vs.transaction();
+  CHECK(vp.seenInitRes == ((128u << 16) | 128u));
+  CHECK(!vp.seenComvCount);
+  // And preserve hw.stage on error during shutdown().
+  const int errStage = vp.hw.lastStage;
+  CHECK(vs.r.error != 0 && errStage < 60 + int(StopRaw));
+  (void)vs.shutdown();
+  CHECK(vs.r.stage == Finished && vp.hw.lastStage == errStage);
+}
 int main()
 {
   nativeTests();
   layoutTests();
   dynamicMultiCodecTests();
+  vp9InitResAndComvSkipTest();
   for (unsigned n : {1u, 4u, 7u, 64u})
     happy(n);
   for (unsigned i = 0; i < 17; ++i)

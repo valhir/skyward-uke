@@ -505,13 +505,16 @@ struct EncMockOwner {
   }
 
   void postBufReply(uint32_t sid, uint32_t port, uint32_t btype, uint32_t idx, uint32_t size,
-                    uint32_t dataSize, uint64_t tok, uint32_t bflags, uint32_t picType = 0)
+                    uint32_t dataSize, uint64_t tok, uint32_t bflags, uint32_t picType = 0,
+                    uint32_t dataOffset = 0u, bool overrideIova = false, uint32_t customIova = 0u)
   {
     uint32_t msg[pianovideo::hfi::kBufferWords] = {};
     pianovideo::hfi::Ids fwIds;
     pianovideo::hfi::begin(msg, sid, fwIds);
     if (picType) pianovideo::hfi::add(msg, pianovideo::encode::kPropPictureType, 0u, 1u, &picType, 1u, fwIds, picTypePort);
-    uint32_t v[16] = {btype, idx, 0, 0, 0, size, 0, dataSize,
+    auto *buf = layout.find(btype, idx);
+    const uint32_t iova = overrideIova ? customIova : (buf ? buf->iova() : 0u);
+    uint32_t v[16] = {btype, idx, iova, 0, 0, size, dataOffset, dataSize,
                       uint32_t(tok), uint32_t(tok >> 32), bflags, 0, 0, 0, 0, 0};
     pianovideo::hfi::add(msg, pianovideo::encode::CmdBuffers, 1u, 5u, v, 16u, fwIds, port);
     (void)pianovideo::hfi::write(mem, pianovideo::hfi::kMsgq, msg, msg[0], [] {});
@@ -1078,6 +1081,105 @@ static void testReclaimJobOnConvertAnnexBFailure()
   CHECK(!pianovideo::encode::reclaimSubmittedJob(jobs, 4u, 102ull));
 }
 
+static void testCmdBuffersBoundsAndWraparound()
+{
+  namespace enc = pianovideo::encode;
+  namespace ses = pianovideo::session;
+
+  // Verify openAndStart() uses LCU-aligned cw/ch for stride/scanline (1920x1080 HEVC -> ch=1088).
+  {
+    enc::Config cfg{};
+    cfg.codec = enc::Codec::Hevc;
+    cfg.width = 1920u;
+    cfg.height = 1080u;
+    cfg.fps = 30u;
+    cfg.bitrate = 4000000u;
+    EncMockOwner owner;
+    CHECK(enc::initEncLayout(owner.layout, cfg));
+    owner.allocArena();
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    CHECK(s.openAndStart(0x56450077u, cfg) == 0);
+    auto *pStride = owner.findProp(enc::kPropLinearStrideScanline, enc::kPortRaw);
+    const uint32_t cw = ses::alignUp(cfg.width, 32u), ch = ses::alignUp(cfg.height, 32u);
+    CHECK(pStride && pStride->data.size() == 2u);
+    CHECK(pStride->data[0] == ((ses::nv12Stride(cw) << 16) | ses::nv12Scanlines(ch)));
+    CHECK(pStride->data[1] == ((ses::nv12Stride(cw) << 16) | ses::nv12UvScanlines(ch)));
+    CHECK(s.shutdown() == 0);
+  }
+
+  auto makeSession = [](EncMockOwner &owner, enc::Session<EncMockOwner> &s, enc::Config &cfg) {
+    cfg.codec = enc::Codec::Avc;
+    cfg.width = 320u;
+    cfg.height = 240u;
+    cfg.fps = 30u;
+    cfg.bitrate = 1000000u;
+    CHECK(enc::initEncLayout(owner.layout, cfg));
+    owner.allocArena();
+    CHECK(s.openAndStart(0x56450088u, cfg) == 0);
+  };
+
+  // 1. Mismatched IOVA (v[2] != buf->iova()) rejected fail-closed without clearing bsQueued or emitting output.
+  {
+    EncMockOwner owner; enc::Config cfg{};
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    makeSession(owner, s, cfg);
+    auto *bs0 = owner.layout.find(ses::Bitstream, 0u);
+    CHECK(bs0 && s.bsQueued[0]);
+    owner.postBufReply(0x56450088u, enc::kPortBitstream, ses::Bitstream, 0u, bs0->capacity, 64u, 1ull, 0u, 1u, 0u, true, bs0->iova() + 0x1000u);
+    CHECK(s.pump() == pianovideo::kErrHfi && s.bsQueued[0] && s.encoded == 0u && s.outCount == 0u);
+  }
+
+  // 2. v[6] (dataOffset) > buf->capacity rejected fail-closed.
+  {
+    EncMockOwner owner; enc::Config cfg{};
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    makeSession(owner, s, cfg);
+    auto *bs0 = owner.layout.find(ses::Bitstream, 0u);
+    owner.postBufReply(0x56450088u, enc::kPortBitstream, ses::Bitstream, 0u, bs0->capacity, 1u, 2ull, 0u, 1u, bs0->capacity + 1u);
+    CHECK(s.pump() == pianovideo::kErrHfi && s.bsQueued[0] && s.encoded == 0u);
+  }
+
+  // 3. v[7] (dataSize) > buf->capacity - v[6] (including uint32 wraparound) rejected fail-closed.
+  {
+    EncMockOwner owner; enc::Config cfg{};
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    makeSession(owner, s, cfg);
+    auto *bs0 = owner.layout.find(ses::Bitstream, 0u);
+    owner.postBufReply(0x56450088u, enc::kPortBitstream, ses::Bitstream, 0u, bs0->capacity, 0xffffffffu, 3ull, 0u, 1u, 16u);
+    CHECK(s.pump() == pianovideo::kErrHfi && s.bsQueued[0] && s.encoded == 0u);
+    s.error = 0;
+    owner.postBufReply(0x56450088u, enc::kPortBitstream, ses::Bitstream, 0u, bs0->capacity, bs0->capacity, 4ull, 0u, 1u, 1u);
+    CHECK(s.pump() == pianovideo::kErrHfi && s.bsQueued[0] && s.encoded == 0u);
+  }
+
+  // 4. Packet size wraparound in receive() (at + p[0] would wrap uint32).
+  {
+    EncMockOwner owner; enc::Config cfg{};
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    makeSession(owner, s, cfg);
+    uint32_t msg[16] = {};
+    msg[0] = 64u;
+    msg[1] = 0x56450088u;
+    msg[7] = 1u;
+    msg[8] = 0xfffffff0u; // >= 32, aligned to 4, wraps at + p[0]
+    CHECK(s.receive(msg, 64u) == pianovideo::kErrHfi);
+  }
+
+  // 5. Null o.dma.arena rejected cleanly in submit() and receive().
+  {
+    EncMockOwner owner; enc::Config cfg{};
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    makeSession(owner, s, cfg);
+    owner.dma.arena = nullptr;
+    std::vector<uint8_t> y(320u * 240u, 0x10u), uv(320u * 120u, 0x80u);
+    CHECK(s.submit(y.data(), 320u, uv.data(), 320u, 320u, 240u, 5ull, false) == pianovideo::kErrHfi);
+    s.error = 0;
+    auto *bs0 = owner.layout.find(ses::Bitstream, 0u);
+    owner.postBufReply(0x56450088u, enc::kPortBitstream, ses::Bitstream, 0u, bs0->capacity, 64u, 6ull, 0u, 1u);
+    CHECK(s.pump() == pianovideo::kErrHfi && s.encoded == 0u);
+  }
+}
+
 int main()
 {
   testLayout();
@@ -1088,6 +1190,7 @@ int main()
   testVtInventoryAndEncWire();
   testEncHfiGen2Contract();
   testReclaimJobOnConvertAnnexBFailure();
+  testCmdBuffersBoundsAndWraparound();
   if (failures) {
     std::printf("PianoVideo encode host tests: %d failed\n", failures);
     return 1;

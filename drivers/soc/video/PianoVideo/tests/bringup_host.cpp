@@ -1921,6 +1921,29 @@ static void testIdleClock()
   CHECK(c.leftUs(1000) == 0);
 }
 
+template <class Ops, class Hw>
+struct StickyGdscOps {
+  Ops &inner;
+  Hw &hw;
+  bool forceOn = false;
+  uint32_t rd(uint64_t pa) {
+    const uint32_t v = inner.rd(pa);
+    if (forceOn && pa == kVideoCc + kCcMvs0cGdsc) return v | kGdscPwrOn;
+    return v;
+  }
+  void wr(uint64_t pa, uint32_t v, const char *w) { inner.wr(pa, v, w); }
+  void set(uint64_t pa, uint32_t m, const char *w) { inner.set(pa, m, w); }
+  void clear(uint64_t pa, uint32_t m, const char *w) { inner.clear(pa, m, w); }
+  void update(uint64_t pa, uint32_t m, uint32_t v, const char *w) { inner.update(pa, m, v, w); }
+  bool poll(uint64_t pa, uint32_t m, uint32_t want, uint32_t us, uint32_t step, uint32_t *last = nullptr) {
+    return inner.poll(pa, m, want, us, step, last);
+  }
+  template <class P>
+  bool pollFor(uint64_t pa, P pred, uint32_t us, uint32_t step, uint32_t *last = nullptr) {
+    return inner.pollFor(pa, pred, us, step, last);
+  }
+};
+
 static void testOppPower()
 {
   {
@@ -1958,10 +1981,40 @@ static void testOppPower()
     CHECK(x.m->mmcx >= kMmcxNomL1); // display floor preserved
     CHECK(x.b->power.setOpp(0u) == kOk && x.b->power.st.currentOpp == 0u);
     CHECK((x.m->R(kVideoCc + kCcPll0 + kPllL) & 0xffffu) == kOppTable[0].pllL);
-    // Rollback on PLL lock failure keeps previous valid OPP active.
+    // Rollback on PLL lock failure keeps previous valid OPP active and rolls back raised rails and targetOpp.
     x.m->f.pllNoLock = true;
-    CHECK(x.b->power.setOpp(3u) == kErrPll && x.b->power.st.currentOpp == 0u);
+    CHECK(x.b->power.setOpp(3u) == kErrPll && x.b->power.st.currentOpp == 0u && x.b->power.targetOpp == 0u);
+    CHECK(x.m->mxc == kMxcSvs);
     x.m->f.pllNoLock = false;
+    // Rollback on RCG park failure after raising rails restores rails and does not commit targetOpp.
+    x.m->f.rcgStuck = true;
+    CHECK(x.b->power.setOpp(5u) == kErrRcg && x.b->power.st.currentOpp == 0u && x.b->power.targetOpp == 0u);
+    CHECK(x.m->mxc == kMxcSvs && x.m->mmcx == kMmcxNomL1);
+    x.m->f.rcgStuck = false;
+    CHECK(x.b->off() == kOk && x.m->allOff());
+  }
+  {
+    // off() must NOT lower MM1 or rails if GDSC collapse check fails (kErrOffCheck).
+    Run x(2);
+    uint32_t dbBytes = 0;
+    const uint8_t *db = x.m->cmdDb(&dbBytes);
+    x.b->opt = x.o;
+    x.b->res = rpmh::resources(db, dbBytes);
+    CHECK(x.b->on() == kOk && x.b->power.st.busOn && x.b->power.st.railsUp);
+    x.m->f.gdscStuck = false;
+    // Simulate GDSC failing to collapse by holding MVS0C power-on bit set during off check.
+    StickyGdscOps<decltype(x.b->ops), decltype(x.b->hw)> sops{x.b->ops, x.b->hw, true};
+    Power<StickyGdscOps<decltype(x.b->ops), decltype(x.b->hw)>> sp(sops, x.b->res, x.b->votes, x.b->power.st);
+    CHECK(sp.off() == kErrOffCheck);
+    CHECK(x.b->power.st.busOn && x.b->power.st.railsUp);
+    CHECK(x.m->mm1 == kBcmMm1On && x.m->mxc > 0u && x.m->mmcx > 0u);
+    sops.forceOn = false;
+    // off() must NOT lower MXC/MMCX rails if rpmh::bus(..., false) fails (st.busOn stays true).
+    x.m->f.drv2Busy = true;
+    CHECK(sp.off() == kErrRpmh);
+    CHECK(x.b->power.st.busOn && x.b->power.st.railsUp);
+    CHECK(x.m->mm1 == kBcmMm1On && x.m->mxc > 0u && x.m->mmcx > 0u);
+    x.m->f.drv2Busy = false;
     CHECK(x.b->off() == kOk && x.m->allOff());
   }
 }

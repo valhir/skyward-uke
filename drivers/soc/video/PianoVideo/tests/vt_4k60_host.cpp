@@ -540,7 +540,8 @@ void test8KDecodeContracts()
   CHECK(clk8k.targetIntervalUs == cadence::kDefault30Us && clk8k.highRate);
 }
 
-std::vector<uint8_t> makeAv1ReducedSeqObu(uint32_t w, uint32_t h, uint32_t level, bool highBd)
+std::vector<uint8_t> makeAv1ReducedSeqObu(uint32_t w, uint32_t h, uint32_t level, bool highBd,
+                                         bool stillPicture = true, bool superres = false)
 {
   std::vector<uint8_t> payload(7, 0);
   unsigned bitPos = 0;
@@ -552,7 +553,7 @@ std::vector<uint8_t> makeAv1ReducedSeqObu(uint32_t w, uint32_t h, uint32_t level
     }
   };
   pushBits(0u, 3);      // seq_profile = 0 (Main / Main10)
-  pushBits(0u, 1);      // still_picture = 0
+  pushBits(stillPicture ? 1u : 0u, 1); // still_picture (must be 1 when reduced_still_picture_header=1)
   pushBits(1u, 1);      // reduced_still_picture_header = 1
   pushBits(level, 5);   // seq_level_idx[0]
   pushBits(11u, 4);     // frame_width_bits_minus_1 = 11 -> 12 bits
@@ -562,7 +563,7 @@ std::vector<uint8_t> makeAv1ReducedSeqObu(uint32_t w, uint32_t h, uint32_t level
   pushBits(1u, 1);      // use_128x128_superblock = 1
   pushBits(0u, 1);      // enable_filter_intra
   pushBits(0u, 1);      // enable_intra_edge_filter
-  pushBits(0u, 1);      // enable_superres
+  pushBits(superres ? 1u : 0u, 1); // enable_superres
   pushBits(1u, 1);      // enable_cdef
   pushBits(0u, 1);      // enable_restoration
   pushBits(highBd ? 1u : 0u, 1); // high_bitdepth
@@ -651,6 +652,36 @@ void testAv1Main10AndVp9Profiles()
   const uint8_t badSfLen[]    = {0x90u, 0x00u, 0x94u, 0x00u, 0xc1u, 3u, 2u, 0xc1u};
   CHECK(!vp9::accessUnit(badSfMarker, sizeof badSfMarker, vc, &vpic));
   CHECK(!vp9::accessUnit(badSfLen, sizeof badSfLen, vc, &vpic));
+
+  // VP9 MaxAu bumped to 12 MiB and UHD level <= 50 promoted to L5.1 (9).
+  CHECK(vp9::MaxAu == (12u << 20));
+  const uint8_t rawUhdL50[8] = {2, 50, 0xa0, 1, 1, 1, 0, 0};
+  CHECK(vp9::config(rawUhdL50, sizeof rawUhdL50, 3840u, 2160u, vc) && vc.hfiLevel() == 9u);
+  const uint8_t raw1080L50[8] = {0, 50, 0x80, 1, 1, 1, 0, 0};
+  CHECK(vp9::config(raw1080L50, sizeof raw1080L50, 1920u, 1080u, vc) && vc.hfiLevel() == 8u);
+
+  // AV1 reduced_still_picture_header: reject still_picture=0, record superres, treat frame MSB=1 as keyframe,
+  // reject 0-byte frame OBU and duplicate SeqHdr in config() and accessUnit().
+  const auto badReduced = makeAv1ReducedSeqObu(3840u, 2160u, 13u, true, false, false);
+  av1::SeqHdr sh{};
+  CHECK(!av1::parseSeqHdr(badReduced.data() + 2, uint32_t(badReduced.size() - 2), sh));
+  const auto seqSuperres = makeAv1ReducedSeqObu(3840u, 2160u, 13u, true, true, true);
+  CHECK(av1::parseSeqHdr(seqSuperres.data() + 2, uint32_t(seqSuperres.size() - 2), sh) && sh.superres && sh.reduced);
+  std::vector<uint8_t> reducedFrameMsb1{0x32u, 0x02u, 0x80u, 0x00u};
+  std::vector<uint8_t> auReduced = seq10;
+  auReduced.insert(auReduced.end(), reducedFrameMsb1.begin(), reducedFrameMsb1.end());
+  CHECK(av1::accessUnit(auReduced.data(), uint32_t(auReduced.size()), ac10, &apic) && apic.keyframe);
+  const std::vector<uint8_t> zeroFrameObu{0x32u, 0x00u};
+  std::vector<uint8_t> auZero = seq10;
+  auZero.insert(auZero.end(), zeroFrameObu.begin(), zeroFrameObu.end());
+  CHECK(!av1::accessUnit(auZero.data(), uint32_t(auZero.size()), ac10, &apic));
+  std::vector<uint8_t> dupCfg = av1c10;
+  dupCfg.insert(dupCfg.end(), seq10.begin(), seq10.end());
+  CHECK(!av1::config(dupCfg.data(), uint32_t(dupCfg.size()), 3840u, 2160u, acBad));
+  std::vector<uint8_t> dupAu = seq10;
+  dupAu.insert(dupAu.end(), seq10.begin(), seq10.end());
+  dupAu.insert(dupAu.end(), keyFrameObu.begin(), keyFrameObu.end());
+  CHECK(!av1::accessUnit(dupAu.data(), uint32_t(dupAu.size()), ac10, &apic));
 }
 
 }  // namespace

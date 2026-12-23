@@ -227,10 +227,11 @@ public:
     sessionId = sid; token = callerToken; accessUnit = bytes; accessUnitBytes = size; checkGolden = false;
     return true;
   }
-  void stage(Stage s)
+  void stage(Stage s, bool preserveHwOnError = false)
   {
     r.stage = s;
-    o.hw.stage(60 + int(s), "V4 single-frame transaction");
+    if (!(preserveHwOnError && r.error != 0))
+      o.hw.stage(60 + int(s), "V4 single-frame transaction");
     o.hw.note("V4 phase %u", unsigned(s));
   }
   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0, uint32_t id = 0, uint32_t header = 0)
@@ -610,7 +611,8 @@ public:
           if (streaming && (codec == Codec::Av1 || codec == Codec::Vp9) && !frameError) {
             ++hiddenRawRequeues;
             deadline = o.hw.nowUs() + 5000000;
-            if (!ro && !(r.drainAck && r.last)) (void)sendZcBuffer(slot);
+            if (!ro && !(r.drainAck && r.last) && sendZcBuffer(slot) && !r.error)
+              fail(kErrHfi, Buffers);
             return;
           }
           o.hw.note("V4 buffer-fail why=zc-empty idx=%u v10=%08x pic=%x err=%u ro=%u", slot, v[10], picture, unsigned(frameError), unsigned(ro));
@@ -625,7 +627,8 @@ public:
       if ((codec == Codec::Av1 || codec == Codec::Vp9) && (picture & kPictureNoshow) && !frameError) {
         ++hiddenRawRequeues;
         deadline = o.hw.nowUs() + 5000000;
-        if (!ro && !(v[10] & 0x10000000u) && !(r.drainAck && r.last)) (void)sendZcBuffer(slot);
+        if (!ro && !(v[10] & 0x10000000u) && !(r.drainAck && r.last) && sendZcBuffer(slot) && !r.error)
+          fail(kErrHfi, Buffers);
         return;
       }
       const bool tenBit = (psc.depth == 0x000a000au) || (expectedBitDepth == 10u);
@@ -735,7 +738,8 @@ public:
                       b->index, v[10], picture, (unsigned long long)(uint64_t(v[8]) | (uint64_t(v[9]) << 32)));
           ++hiddenRawRequeues;
           deadline = o.hw.nowUs() + 5000000;
-          if (!b->readonly && !(r.drainAck && r.last)) (void)buffer(*b);
+          if (!b->readonly && !(r.drainAck && r.last) && buffer(*b) && !r.error)
+            fail(kErrHfi, Buffers);
           return;
         }
         o.hw.note("V4 buffer-fail why=empty-raw type=%u idx=%u v6=%u v7=%u ts=%llu v10=%08x pic=%x err=%u ro=%u",
@@ -755,7 +759,8 @@ public:
                     b->index, v[7], v[10], picture, (unsigned long long)returnedToken);
         ++hiddenRawRequeues;
         deadline = o.hw.nowUs() + 5000000;
-        if (!b->readonly && !(v[10] & 0x10000000u) && !(r.drainAck && r.last)) (void)buffer(*b);
+        if (!b->readonly && !(v[10] & 0x10000000u) && !(r.drainAck && r.last) && buffer(*b) && !r.error)
+          fail(kErrHfi, Buffers);
         return;
       }
       // Gen2 picture is a bitmask. Like the pinned Iris/sheng references,
@@ -824,11 +829,13 @@ public:
   }
   int scratch(unsigned set, unsigned n)
   {
-    if (!n || n > layout.maxN || property(0x03000193, n, 1))
+    if (!n || n > layout.maxN)
       return r.error ? r.error : fail(kErrHfi);
     unsigned queued = 0;
     const uint32_t cw = psc.codedW(), ch = psc.codedH();
     const uint32_t comv = comvBytesFor(codec, cw, ch, n);
+    if (comv && property(0x03000193, n, 1))
+      return r.error ? r.error : fail(kErrHfi);
     for (unsigned i = 0; i < 5; ++i) {
       const uint32_t sc = scratchBytesFor(codec, i, cw, ch, n, false);
       if (!sc) continue;
@@ -881,7 +888,7 @@ public:
     if (property(0x03000100, uint32_t(codec), 0, 9) || property(0x03000168, 0, 1) ||
         (streaming && property(0x0300015b, 1, 1)))
       return r.error;
-    const uint32_t initRes = (codec == Codec::Av1)
+    const uint32_t initRes = (codec == Codec::Av1 || codec == Codec::Vp9)
         ? ((expectedCodedW == 128u && expectedCodedH == 128u) ? ((256u << 16) | 256u) : ((128u << 16) | 128u))
         : psc.resolution;
     if (property(0x03000103, initRes, 1) || pair(0x03000105, psc.crop[0], psc.crop[1], 1) ||
@@ -1146,7 +1153,7 @@ public:
     cleanup = true;
     int rc = 0;
     if (rawStarted) {
-      stage(StopRaw);
+      stage(StopRaw, true);
       stopPending = 2;
       int got = tx(Stop, 7, 2, 0);
       if (!got)
@@ -1155,7 +1162,7 @@ public:
         rc = got;
     }
     if (inputStarted) {
-      stage(StopInput);
+      stage(StopInput, true);
       stopPending = 1;
       int got = tx(Stop, 7, 1, 0);
       if (!got)
@@ -1164,7 +1171,7 @@ public:
         rc = got;
     }
     if (openSent) {
-      stage(Closing);
+      stage(Closing, true);
       closeSent = true;
       int got = tx(Close, 7, 0, 0);
       if (!got)
@@ -1189,7 +1196,7 @@ public:
     }
     o.hw.note("V4 session end closed %u close-error %d queued %u readonly %u pending %u arena-retained 1", unsigned(r.closed), r.close,
               queued, refs, pending);
-    stage(Finished);
+    stage(Finished, true);
     return rc;
   }
   int run()

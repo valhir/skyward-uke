@@ -406,7 +406,8 @@ inline bool convertAnnexB(Codec codec, const uint8_t *src, uint32_t srcLen,
   }
 
   if (cfgOut && cfgCap) {
-    if (codec == Codec::Avc && spsPtr && spsLen >= 4u && ppsPtr && ppsLen >= 1u) {
+    if (codec == Codec::Avc && spsPtr && spsLen >= 4u && ppsPtr && ppsLen >= 1u &&
+        spsLen <= 0xffffu && ppsLen <= 0xffffu) {
       const uint32_t need = 8u + spsLen + 3u + ppsLen;
       if (need <= cfgCap) {
         uint32_t o = 0;
@@ -423,7 +424,8 @@ inline bool convertAnnexB(Codec codec, const uint8_t *src, uint32_t srcLen,
         memcpy(cfgOut + o, ppsPtr, ppsLen); o += ppsLen;
         cfgLen = o;
       }
-    } else if (codec == Codec::Hevc && vpsPtr && spsPtr && ppsPtr) {
+    } else if (codec == Codec::Hevc && vpsPtr && spsPtr && ppsPtr &&
+               vpsLen <= 0xffffu && spsLen <= 0xffffu && ppsLen <= 0xffffu) {
       const uint32_t need = 23u + 5u + vpsLen + 5u + spsLen + 5u + ppsLen;
       if (need <= cfgCap) {
         memset(cfgOut, 0, 23u);
@@ -665,10 +667,10 @@ class Session {
     const uint32_t w = cfg.width, h = cfg.height;
     const uint32_t cw = session::alignUp(w, lcu), ch = session::alignUp(h, lcu);
     const uint32_t colorFmt = tenBit ? kColorFmtP010 : kColorFmtNv12;
-    const uint32_t yStrBytes = tenBit ? session::p010Stride(w) : session::nv12Stride(w);
+    const uint32_t yStrBytes = tenBit ? session::p010Stride(cw) : session::nv12Stride(cw);
     const uint32_t yStr = tenBit ? (yStrBytes / 2u) : yStrBytes;
-    const uint32_t yScan = tenBit ? session::p010Scanlines(h) : session::nv12Scanlines(h);
-    const uint32_t uvScan = tenBit ? session::p010UvScanlines(h) : session::nv12UvScanlines(h);
+    const uint32_t yScan = tenBit ? session::p010Scanlines(ch) : session::nv12Scanlines(ch);
+    const uint32_t uvScan = tenBit ? session::p010UvScanlines(ch) : session::nv12UvScanlines(ch);
     const uint32_t rawRes = (w << 16) | h;
     const uint32_t bsRes = (cw << 16) | ch;
     const uint32_t cropRight = (cw > w) ? (cw - w) : 0u;
@@ -770,7 +772,7 @@ class Session {
       if (!rawOwned[i]) { freeIdx = int(i); break; }
     if (freeIdx < 0) return 1; // back-pressure
     auto *rb = layout.find(session::Raw, unsigned(freeIdx));
-    if (!rb || rb->queued) return fail(kErrHfi);
+    if (!rb || rb->queued || !o.dma.arena) return fail(kErrHfi);
 
     const bool tenBit = cfg.tenBit;
     const uint32_t bpp = tenBit ? 2u : 1u;
@@ -850,7 +852,7 @@ class Session {
     const uint32_t before = uint32_t(error != 0);
     for (unsigned at = 32u; at < bytes; at += b[at / 4u]) {
       const uint32_t *p = b + at / 4u;
-      if (p[0] < 32u || (p[0] & 3u) || at + p[0] > bytes) return fail(kErrHfi);
+      if (p[0] < 32u || (p[0] & 3u) || p[0] > bytes - at) return fail(kErrHfi);
       const uint32_t type = p[1], flags = p[2], port = p[4];
       const uint32_t payload0 = (p[0] >= 36u) ? p[8] : 0u;
       const bool isSysErr = (flags & kHfiFwSystemError) || (type > kHfiSysErrorBegin && type < kHfiSysErrorEnd);
@@ -905,6 +907,12 @@ class Session {
         const uint32_t *v = p + 8u;
         auto *buf = layout.find(v[0], v[1]);
         if (!buf) continue;
+        if (v[2] != buf->iova() || v[6] > buf->capacity || v[7] > buf->capacity - v[6]) {
+          o.hw.note("VEnc CmdBuffers reject type %u idx %u iova %08x/%08x off %u sz %u cap %u",
+                    v[0], v[1], v[2], buf->iova(), v[6], v[7], buf->capacity);
+          fail(kErrHfi);
+          continue;
+        }
         buf->queued = false;
         if (v[0] == session::Raw && port == kPortRaw && v[1] < kEncSlots) {
           rawOwned[v[1]] = false;
@@ -912,9 +920,8 @@ class Session {
           bsQueued[v[1]] = false;
           if (v[10] & 0x10000000u) lastSeen = true;
           if (v[7] > 0u && !cleanup) {
-            if (outCount == kEncSlots) { fail(kErrHfi); continue; }
-            if (v[7] <= buf->capacity)
-              cleanDmaRangeIfNonCoherent(o.hw, const_cast<const uint8_t *>(o.dma.arena) + buf->off, v[7]);
+            if (!o.dma.arena || outCount == kEncSlots) { fail(kErrHfi); continue; }
+            cleanDmaRangeIfNonCoherent(o.hw, const_cast<const uint8_t *>(o.dma.arena) + buf->off + v[6], v[7]);
             const uint64_t tok = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
             outputs[(outHead + outCount) % kEncSlots] = {tok, v[1], v[7], lastPicture, (lastPicture & 1u) != 0};
             ++outCount; ++encoded;
