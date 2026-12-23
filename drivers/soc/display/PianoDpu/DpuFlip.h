@@ -67,7 +67,7 @@ constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiple
 constexpr uint32_t kCursorFormatBgra = cursor::kFormatBgra;
 constexpr uint32_t kCursorUnpackBgra = cursor::kUnpackBgra;
 constexpr uint32_t kUbwcUnpackRgba = 0x03010002u;     // R=2, G=0, B=1, A=3 (Adreno TILE6_3 / UBWC4 WZYX order)
-constexpr uint32_t kLmBlendOpPremul = cursor::kBlendOpPlaceholder;      // straight-alpha coverage candidate 0x602; live opaque LM0/1=0x00000400u (kBlendModeVerified=false)
+constexpr uint32_t kLmBlendOpPremul = cursor::kBlendOpPlaceholder;      // premul-alpha candidate 0x600; live opaque LM0/1=0x00000400u (kBlendModeVerified=false)
 constexpr uint32_t kLmConstAlphaFull = cursor::kConstAlphaPlaceholder;  // live SM8635 8-bit FG=0xff, BG=0x00 (0x00ff0000u)
 constexpr uint32_t kUbwcStaticRgb4 = 0x40000000u;     // DPU 10.x / UBWC 4.0 RGB static control
 constexpr uint32_t kOpModeBwcEn = 1u << 0;            // SSPP_SRC_OP_MODE MDSS_MDP_OP_BWC_EN
@@ -630,7 +630,8 @@ class Flipper {
       rearmDeferredLogged = false;
     }
   }
-  void faultSnapshot(const char *why, uint32_t f, uint32_t u, uint32_t ue = 0, bool cursorOnlyReuse = false) {
+  void faultSnapshot(const char *why, uint32_t f, uint32_t u, uint32_t ue = 0, bool cursorOnlyReuse = false,
+                     bool prevFrameUbwc = false) {
     const bool ubwc = ue != 0;
     if ((!ubwc && (!cfg.cursorDiagnostics || faultLogged)) || (ubwc && ubwcFaultLogged) || !path.ok) return;
     if (ubwc) ubwcFaultLogged = true;
@@ -638,8 +639,9 @@ class Flipper {
     const auto &ct = programmedCursor;
     const uint64_t cb = kMdp + kCtlBase + kCtlStride * unsigned(path.ctl);
     const uint32_t flush = hw.rd(path.flushPa()), fetch = hw.rd(cb + kCtlFetchActive);
-    hw.note("cursor fault %s top=%#x irq=%#x underrun=%#x intf1=%u intf2=%u fsr=%#x fetch=%#x flush=%#x mask=%#x ubwc=%#x cursor-only-fFlippedSurface=%u",
-            why, lastTop, lastIrq, u, (u >> 26) & 1u, (u >> 28) & 1u, f, fetch, flush, lastFlushMask, ue, cursorOnlyReuse);
+    hw.note("cursor fault %s top=%#x irq=%#x underrun=%#x intf1=%u intf2=%u fsr=%#x fetch=%#x flush=%#x mask=%#x ubwc=%#x cursor-only-fFlippedSurface=%u prev-frame-ubwc=%u",
+            why, lastTop, lastIrq, u, (u >> 26) & 1u, (u >> 28) & 1u, f, fetch, flush, lastFlushMask, ue, cursorOnlyReuse,
+            unsigned(prevFrameUbwc));
     hw.note("cursor fault dst=%d,%d src=%d,%d %dx%d split=%u prior-split=%llu A=%u B=%u C=%u ubwc=%#x cursor-only-fFlippedSurface=%u",
             ct.dstX, ct.dstY, ct.srcX, ct.srcY, ct.srcW, ct.srcH, unsigned(split(ct)),
             (unsigned long long)splitFrames, cfg.cursorRewriteCtl, cfg.cursorFullClean, cfg.cursorCopyQos, ue, cursorOnlyReuse);
@@ -892,7 +894,7 @@ class Flipper {
     if (!l.ok && cfg.cursorDiagnostics && !faultLogged) faultSnapshot("timeout", fsr(), underruns());
     if (l.ok) {
       current = t;
-      currentCursor = ct;
+      currentCursor = forceRestore ? CursorTarget{} : ct;
     }
     return l;
   }
@@ -1456,6 +1458,17 @@ class Flipper {
     const bool wasCursorActive = currentCursor.active;
     const bool cursorInvolved = cursorStageWanted || wasCursorActive;
     const bool cursorOnlyReuse = (r.flags & kPianoDpuFlipFlagCursorOnlyReuse) != 0;
+    // When cursorOnlyReuse will skip reprogramming primary SSPP (and thus skip clearing kUbwcError),
+    // sample & clear any sticky UBWC_ERR before flushTo() so a previous frame's error is not
+    // misattributed to this cursor-only flip.
+    uint32_t prePipeErr[4] = {};
+    const uint32_t preUe = (cursorOnlyReuse && t.ubwc && programmedValid &&
+                            sameTarget(programmed, t) && sameTarget(current, t))
+                               ? ubwcErrors()
+                               : 0u;
+    if (preUe) {
+      for (unsigned i = 0; i < 4; ++i) prePipeErr[i] = lastUbwcPipeErrors[i];
+    }
     cursorFaults.policy = cfg.cursorFaultPolicy;
     const Latch l = flushTo(t, ct, false, cursorOnlyReuse);
     r.latchUs = l.us;
@@ -1479,7 +1492,12 @@ class Flipper {
       revert("a flip did not latch");
       return refuse(r, kPianoDpuFlipLatch);
     }
-    const uint32_t f = fsr(), u = underruns(), ue = t.ubwc ? ubwcErrors() : 0u;
+    const uint32_t f = fsr(), u = underruns(), postUe = t.ubwc ? ubwcErrors() : 0u;
+    const uint32_t ue = preUe | postUe;
+    const bool ubwcFromPrevFrame = (preUe != 0u && postUe == 0u);
+    if (ubwcFromPrevFrame) {
+      for (unsigned i = 0; i < 4; ++i) lastUbwcPipeErrors[i] = prePipeErr[i];
+    }
     if ((f & smmu::kFsrFaults) || (cfg.underrun && u))
       faultSnapshot((f & smmu::kFsrFaults) ? "smmu" : "underrun", f, u);
     if (!faultLogged && cfg.cursorDiagnostics && cursorInvolved && path.cursorPlan.capable && cursorDiagnosticLines < 16) {
@@ -1531,18 +1549,23 @@ class Flipper {
     if (ue) {
       cursorWarmup.reset();
       cursorFaults.policy = cfg.cursorFaultPolicy;
-      const auto act = cursorFaults.record(cursor::FaultKind::ubwcError, cursorInvolved);
-      faultSnapshot("ubwc", f, u, ue, cursorOnlyReuse);
+      const auto act = cursorFaults.record(cursor::FaultKind::ubwcError, cursorInvolved && !ubwcFromPrevFrame);
+      if (ubwcFromPrevFrame) {
+        hw.note("flip: pre-existing UBWC error %08x from previous frame latched before cursor-only reuse flip", preUe);
+      }
+      faultSnapshot("ubwc", f, u, ue, cursorOnlyReuse, ubwcFromPrevFrame);
       if (act == cursor::FaultAction::rejectFrame) {
         // Transient UBWC_ERR: ubwcErrors() already wrote kUbwcErrorClear on each affected pipe.
         // Reject only this frame and keep the previous safe frame on screen instead of killing B1B.
         bool restored = true;
-        if (!sameTarget(prevTarget, t) || !(prevCursor == ct)) {
-          const Latch rl = flushTo(prevTarget, prevCursor, /*forceRestore=*/!prevTarget.ubwc);
+        const bool restoreForce = !prevTarget.ubwc;
+        const CursorTarget restoreCursor = restoreForce ? CursorTarget{} : prevCursor;
+        if (!sameTarget(prevTarget, t) || !(restoreCursor == ct)) {
+          const Latch rl = flushTo(prevTarget, restoreCursor, /*forceRestore=*/restoreForce);
           restored = rl.ok;
           if (restored) {
             slots.shown = prevSlotShown;
-            cursorSlots.shown = prevCursorSlotShown;
+            cursorSlots.shown = restoreForce ? -1 : prevCursorSlotShown;
             ubwcCursorOnlyReuse = prevUbwcCursorOnlyReuse;
           }
         }
