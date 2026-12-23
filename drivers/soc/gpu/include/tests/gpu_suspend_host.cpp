@@ -776,10 +776,14 @@ static void testTelemetryFormatting() {
     s.enabled = 1; s.state = 0; s.suspends = 5; s.resumes = 5; s.cold_restarts = 1;
     s.cx_collapsed = 4; s.cx_mask_saved = 0x80000000u; s.last_ms = 18;
     s.hfi_st = 7; s.hfi_err = 0xdeadu; s.busy_reason = BusyPhaseFailed; s.fail_stage = FailHfi;
+    s.first_err = static_cast<int32_t>(ErrorCode::ColdRestartFailed);
+    s.first_fail_stage = FailColdRestart;
+    s.first_busy_reason = BusyDrainPending;
     n = Machine::formatStatsLine(buf, sizeof buf, s);
     assert(n > 0 && n < 400);
     assert(strstr(buf, "sus=5") && strstr(buf, "res=5") && strstr(buf, "cold=1"));
     assert(strstr(buf, "hst=7") && strstr(buf, "herr=0xdead") && strstr(buf, "br=3") && strstr(buf, "fs=4"));
+    assert(strstr(buf, "ferr=15") && strstr(buf, "ffs=10") && strstr(buf, "fbr=4"));
     puts("PASS: telemetry lines fit < 220 B and stats line includes all counters & HFI/Busy diag");
 }
 
@@ -813,15 +817,21 @@ static void testPauseGuardAndBusyPhasePreservation() {
     assert(m.stats().hfi_q0_rw == 0x00040004u && m.stats().hfi_q1_rw == 0x00000004u);
     assert(m.stats().gx_status == 0x3u && m.stats().oob_ifpc == 0x5u);
     assert(m.stats().fail_stage == FailColdRestart && m.stats().pause_stuck == 0u);
+    assert(m.stats().first_err == static_cast<int32_t>(ErrorCode::ColdRestartFailed));
+    assert(m.stats().first_fail_stage == FailColdRestart);
     const uint32_t firstMs = m.stats().last_ms;
 
     // Second suspend attempt returns Busy while keeping Phase::Failed and cleared pause flag.
+    rig.diag.hfi_pending = 0xdeadbeefu;  // MUST NOT overwrite original failure diag snapshot
     assert(m.suspend(rig.ops(), &rig) == ErrorCode::Busy);
     assert(m.phase() == Phase::Failed);
     assert(m.stats().failures == 2u);
     assert(m.stats().last_err == static_cast<int32_t>(ErrorCode::Busy));
     assert(m.stats().busy_reason == BusyPhaseFailed);
     assert(m.stats().busy_detail == static_cast<uint32_t>(ErrorCode::ColdRestartFailed));
+    assert(m.stats().first_err == static_cast<int32_t>(ErrorCode::ColdRestartFailed));
+    assert(m.stats().first_fail_stage == FailColdRestart);
+    assert(m.stats().hfi_pending == 0u);
     assert(m.stats().last_ms == firstMs);
     assert(!rig.isPaused && !m.isPaused() && rig.unpauses == 2u);
 
@@ -987,7 +997,179 @@ static void testColdRestartPrereqsHandlesLatchedHfiBit0() {
     stuck.hfiStuck = true;
     assert(!prepareColdRestartPrereqs(ops, &stuck, 300u, &rst, &tcm, &rscc, &hfi));
     assert((hfi & 1u) == 1u);
-    puts("PASS: prepareColdRestartPrereqs clears latched HFI_CTRL_STATUS[0] when CX stayed up");
+
+    // Simulate SM8635 read-only HFI_CTRL_STATUS[0] that clears ONLY when HFI_CTRL_INIT (0x1f986) is cleared.
+    struct RoStatusRig {
+        uint32_t reset = 0u;
+        uint32_t tcm = 1u;
+        uint32_t rsccBusy = 0u;
+        uint32_t hfiStatus = 0x1u;
+        uint32_t hfiInit = 0x1u;
+        uint32_t keepalive = 1u;
+        uint32_t pwrCtr = 1u;
+        static int sRd(void *c, RegWin win, uint32_t off, uint32_t *out) {
+            auto *r = static_cast<RoStatusRig *>(c);
+            if (win == WinGmu && off == gmuRegByte(kGmuRegCm3SysReset)) *out = r->reset;
+            else if (win == WinCxMisc && off == kCxMiscRegTcmRetCntl * 4u) *out = r->tcm;
+            else if (win == WinRscc && off == kRsccRegSeqBusyDrv0 * 4u) *out = r->rsccBusy;
+            else if (win == WinGmu && off == gmuRegByte(kGmuRegHfiCtrlStatus)) *out = r->hfiStatus;
+            else if (win == WinGmu && off == gmuRegByte(kGmuRegHfiCtrlInit)) *out = r->hfiInit;
+            else *out = 0u;
+            return 0;
+        }
+        static int sWr(void *c, RegWin win, uint32_t off, uint32_t val) {
+            auto *r = static_cast<RoStatusRig *>(c);
+            if (win == WinGmu && off == gmuRegByte(kGmuRegCm3SysReset)) r->reset = val;
+            else if (win == WinCxMisc && off == kCxMiscRegTcmRetCntl * 4u) r->tcm = val;
+            else if (win == WinGmu && off == gmuRegByte(kGmuRegKeepalive)) r->keepalive = val;
+            else if (win == WinGmu && off == gmuRegByte(kGmuRegPowerCounterEnable)) r->pwrCtr = val;
+            else if (win == WinGmu && off == gmuRegByte(kGmuRegHfiCtrlInit)) {
+                r->hfiInit = val;
+                if (val == 0u) r->hfiStatus = 0u;
+            }
+            // Writes to kGmuRegHfiCtrlStatus are intentionally ignored (read-only status).
+            return 0;
+        }
+        static void sBar(void *) {}
+    } ro{};
+    Ops roOps{};
+    roOps.readReg = RoStatusRig::sRd;
+    roOps.writeReg = RoStatusRig::sWr;
+    roOps.barrier = RoStatusRig::sBar;
+    assert(prepareColdRestartPrereqs(roOps, &ro, 500u, &rst, &tcm, &rscc, &hfi));
+    assert(ro.hfiInit == 0u && ro.keepalive == 0u && ro.pwrCtr == 0u && ro.reset == 1u && ro.tcm == 0u);
+    assert((hfi & 1u) == 0u);
+    puts("PASS: prepareColdRestartPrereqs clears HFI_CTRL_INIT/keepalive/pwrCtr and read-only HFI_CTRL_STATUS[0]");
+}
+
+static void testZ35bColdRestartDiagPostRecoveryAndTransientStop() {
+    struct RecRig : MockRig {
+        std::vector<bool> postRecCalls;
+        bool flipGxOffOnColdRestart = false;
+        static int sColdFlip(void *c) {
+            auto *r = static_cast<RecRig *>(c);
+            ++r->coldRestarts;
+            r->log.push_back("cold_restart");
+            if (r->coldRestartRc == 0) {
+                r->poisoned = false;
+                if (r->flipGxOffOnColdRestart) r->gxOn = false;
+            }
+            return r->coldRestartRc;
+        }
+        static void sPostRec(void *c, bool ok) {
+            auto *r = static_cast<RecRig *>(c);
+            r->postRecCalls.push_back(ok);
+            r->log.push_back(ok ? "post_rec_ok" : "post_rec_fail");
+        }
+        Ops recOps() const {
+            Ops o = ops();
+            o.coldRestart = sColdFlip;
+            o.postRecovery = sPostRec;
+            return o;
+        }
+    };
+
+    Config cfg{};
+    cfg.enabled = true;
+
+    // 1. Transient stopTimers timeout inside recoverFromPoisoned stays Phase::Active (NEVER st=4!).
+    {
+        RecRig rig;
+        rig.poisoned = true;
+        rig.stopTimersOk = false;
+        rig.diag.oob_ifpc = 0x5u;
+        Machine m;
+        m.configure(cfg);
+        assert(m.suspend(rig.recOps(), &rig) == ErrorCode::TimerTimeout);
+        assert(m.phase() == Phase::Active);
+        assert(m.stats().fail_stage == FailTimers);
+        assert(m.stats().cold_restarts == 0u && rig.coldRestarts == 0u);
+        assert(m.stats().first_err == static_cast<int32_t>(ErrorCode::TimerTimeout));
+        assert(m.stats().first_fail_stage == FailTimers);
+        assert(rig.timerStarts == 1u && !rig.isPaused && !rig.suspendFailed);
+        assert(rig.postRecCalls.empty());
+    }
+
+    // 2. Poisoned recovery releases OOB votes BEFORE coldRestart (for oobi=0x5) and fires
+    //    postRecovery(true) strictly AFTER gxReady/rbbm_mask_restore is confirmed.
+    {
+        RecRig rig;
+        rig.drainRc = -1;
+        rig.diag.oob_ifpc = 0x5u;
+        rig.diag.hfi_poisoned = 1u;
+        rig.diag.hfi_pending = 0x60020eu;
+        Machine m;
+        m.configure(cfg);
+        assert(m.suspend(rig.recOps(), &rig) == ErrorCode::Poisoned);
+        assert(m.phase() == Phase::Active);
+        assert(rig.postRecCalls.size() == 1u && rig.postRecCalls[0] == true);
+        assert(indexOf(rig.log, "oob_release") < indexOf(rig.log, "cold_restart"));
+        assert(indexOf(rig.log, "rbbm_mask_restore") < indexOf(rig.log, "post_rec_ok"));
+        assert(indexOf(rig.log, "post_rec_ok") < indexOf(rig.log, "start_timers"));
+    }
+
+    // 3. coldRestart succeeds (returns 0) BUT gxReady==false afterwards: postRecovery(false) MUST fire
+    //    (NEVER postRecovery(true)!), and first_err preserves ColdRestartFailed across 200+ Busy sleeps.
+    {
+        RecRig rig;
+        rig.drainRc = -1;
+        rig.diag.oob_ifpc = 0x5u;
+        rig.diag.hfi_poisoned = 1u;
+        rig.diag.hfi_pending = 0x60020eu;
+        rig.flipGxOffOnColdRestart = true;
+        Machine m;
+        m.configure(cfg);
+        assert(m.suspend(rig.recOps(), &rig) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(rig.postRecCalls.size() == 1u && rig.postRecCalls[0] == false);
+        assert(m.stats().first_err == static_cast<int32_t>(ErrorCode::ColdRestartFailed));
+        assert(m.stats().first_fail_stage == FailColdRestart);
+        assert(m.stats().hfi_pending == 0x60020eu && m.stats().oob_ifpc == 0x5u);
+
+        // Simulate 215 subsequent Busy sleeps (Sample 2: fail=216, err=6, br=3, bd=6).
+        rig.diag.hfi_pending = 0u;
+        rig.diag.oob_ifpc = 0u;
+        assert(m.resume(rig.recOps(), &rig) == ErrorCode::Busy);
+        for (int i = 0; i < 215; ++i) {
+            assert(m.suspend(rig.recOps(), &rig) == ErrorCode::Busy);
+        }
+        assert(m.stats().failures == 216u);
+        assert(m.stats().last_err == static_cast<int32_t>(ErrorCode::Busy));
+        assert(m.stats().busy_reason == BusyPhaseFailed);
+        assert(m.stats().busy_detail == static_cast<uint32_t>(ErrorCode::Busy));
+        assert(m.stats().first_err == static_cast<int32_t>(ErrorCode::ColdRestartFailed));
+        assert(m.stats().first_fail_stage == FailColdRestart);
+        assert(m.stats().hfi_pending == 0x60020eu && m.stats().oob_ifpc == 0x5u);
+    }
+
+    // 4. resume() coldRestart succeeds (returns 0) BUT gxReady==false afterwards: postRecovery(false) fires.
+    {
+        RecRig rig;
+        rig.wakeRc = -1;
+        rig.flipGxOffOnColdRestart = true;
+        Machine m;
+        m.configure(cfg);
+        assert(m.suspend(rig.recOps(), &rig) == ErrorCode::Ok);
+        assert(m.resume(rig.recOps(), &rig) == ErrorCode::WakeFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(rig.postRecCalls.size() == 1u && rig.postRecCalls[0] == false);
+        assert(m.stats().first_err == static_cast<int32_t>(ErrorCode::WakeFailed));
+        assert(m.stats().first_fail_stage == FailPostWakeGx);
+    }
+
+    // 5. rollbackBeforeCxGate() coldRestart succeeds BUT gxReady==false afterwards: postRecovery(false) fires.
+    {
+        RecRig rig;
+        rig.hfiRc = -1;
+        rig.wakeRc = -1;
+        rig.flipGxOffOnColdRestart = true;
+        Machine m;
+        m.configure(cfg);
+        assert(m.suspend(rig.recOps(), &rig) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(rig.postRecCalls.size() == 1u && rig.postRecCalls[0] == false);
+    }
+    puts("PASS: Z35-B cold-restart OOB release, postRecovery gated on gxReady, transient abort, and first_err preservation");
 }
 
 static void testKeepaliveRefcountRace() {
@@ -1056,6 +1238,7 @@ int main() {
     testPauseGuardAndBusyPhasePreservation();
     testTelemetryFormatting();
     testPauseTimersBeforeDrainAndPoisonRecovery();
+    testZ35bColdRestartDiagPostRecoveryAndTransientStop();
     puts("ALL MuyuGpuSuspend host tests passed");
     return 0;
 }

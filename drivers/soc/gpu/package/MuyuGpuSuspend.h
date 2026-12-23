@@ -35,6 +35,7 @@ static constexpr uint32_t kGmuRegSptpracPwrClkStatus = 0x1f8d0u;  // GpuPowerPro
 static constexpr uint32_t kGmuRegFalIntf = 0x1f8f0u;
 static constexpr uint32_t kGmuRegFalNextIntf = 0x1f8f1u;
 static constexpr uint32_t kGmuRegHfiCtrlStatus = 0x1f980u;
+static constexpr uint32_t kGmuRegHfiCtrlInit = 0x1f986u;
 static constexpr uint32_t kGmuRegGmu2HostClr = 0x1f991u;
 static constexpr uint32_t kGmuRegGmu2HostInfo = 0x1f992u;
 static constexpr uint32_t kGmuRegGmu2HostMask = 0x1f993u;
@@ -218,6 +219,9 @@ struct Stats {
     uint32_t busy_detail = 0;
     uint32_t fail_stage = 0;
     uint32_t pause_stuck = 0;
+    int32_t first_err = 0;         // Root ErrorCode (never overwritten by subsequent BusyPhaseFailed)
+    uint32_t first_fail_stage = 0; // Root FailStage
+    uint32_t first_busy_reason = 0;// Root BusyReason
 };
 
 // Window IDs passed to Ops::readReg / writeReg (abstracted for host testing).
@@ -274,6 +278,9 @@ struct Ops {
     // IFPC collapse while keeping IRQ, mailbox, and retirement alive).
     bool (*pauseTimersForDrain)(void *ctx, uint32_t timeoutUs) = nullptr;
     void (*resumeTimersAfterDrain)(void *ctx) = nullptr;
+    // Optional post-recovery fence-page notification: called with ok=true ONLY after gxReady==true
+    // is confirmed post-coldRestart, or ok=false if coldRestart or post-restart gxReady failed.
+    void (*postRecovery)(void *ctx, bool ok) = nullptr;
 };
 
 // Pure helper: park a single GPUCC RCG on XO (src_sel=0, hid_div=0, mode=0),
@@ -344,19 +351,24 @@ inline int restoreCxGdsc(const gpb_io *io) {
 
 // Pure helper: enforce ShengGmu.c cold-restart preconditions before ShengGmuColdStart():
 //   CM3_SYSRESET == 1, TCM_RET_CNTL == 0, RSCC_SEQ_BUSY_DRV0 == 0, HFI_CTRL_STATUS[0] == 0.
-// When CX did NOT collapse, CM3 may leave HFI_CTRL_STATUS bit 0 (HFI_READY) latched high
-// across suspend/reset; clear bit 0 explicitly and poll briefly before failing.
+// REG_GMU_HFI_CTRL_STATUS (0x1f980) is read-only status on SM8635; clear REG_GMU_HFI_CTRL_INIT
+// (0x1f986), keepalive (0x1f8c3), and busy counter (0x1f840) as well as asserting CM3_SYSRESET=1
+// so a latched HFI_READY bit clears cleanly when CX did NOT collapse.
 inline bool prepareColdRestartPrereqs(const Ops &ops, void *ctx, uint32_t timeoutUs = 10000u,
                                       uint32_t *resetOut = nullptr, uint32_t *tcmOut = nullptr,
                                       uint32_t *rsccBusyOut = nullptr, uint32_t *hfiOut = nullptr,
                                       void (*delayUs)(void *ctx, uint32_t us) = nullptr) {
     if (!ops.readReg || !ops.writeReg) return false;
+    (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegPowerCounterEnable), 0u);
+    (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegKeepalive), 0u);
+    (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegHfiCtrlInit), 0u);
     (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegCm3SysReset), 1u);
     (void)ops.writeReg(ctx, WinCxMisc, kCxMiscRegTcmRetCntl * 4u, 0u);
     if (ops.barrier) ops.barrier(ctx);
 
     uint32_t hfiInit = 0u;
     if (ops.readReg(ctx, WinGmu, gmuRegByte(kGmuRegHfiCtrlStatus), &hfiInit) == 0 && (hfiInit & 1u)) {
+        (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegHfiCtrlInit), 0u);
         (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegHfiCtrlStatus), hfiInit & ~1u);
         if (ops.barrier) ops.barrier(ctx);
     }
@@ -377,6 +389,7 @@ inline bool prepareColdRestartPrereqs(const Ops &ops, void *ctx, uint32_t timeou
             return true;
         }
         if ((hfi & 1u) != 0u) {
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegHfiCtrlInit), 0u);
             (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegHfiCtrlStatus), hfi & ~1u);
             if (ops.barrier) ops.barrier(ctx);
         }
@@ -426,8 +439,10 @@ public:
             // If power is NOT collapsed, guarantee pause waiters are woken on Busy.
             if (phase_ == Phase::Failed && !cxPowerDown_) {
                 setPaused(ops, ctx, false);
+            } else {
+                captureDiagIntoStats(ops, ctx);
             }
-            captureDiagIntoStats(ops, ctx);
+            recordFirstFailure(ErrorCode::Busy, stats_.fail_stage, stats_.busy_reason);
             return ErrorCode::Busy;
         }
         if (ops.isReady && !ops.isReady(ctx)) {
@@ -473,8 +488,15 @@ public:
             stats_.fail_stage = FailDrain;
             captureDiagIntoStats(ops, ctx);
             if (ops.coldRestart) {
-                if (!recoverFromPoisoned(ops, ctx, /*timersStopped=*/false)) {
+                const RecoverResult rr = recoverFromPoisoned(ops, ctx, /*timersStopped=*/false);
+                if (rr == RecoverResult::TransientAbort) {
+                    stats_.fail_stage = FailTimers;
+                    pauseGuard.releaseNow();
+                    return failKeepOn(ErrorCode::TimerTimeout, t0, ops, ctx);
+                }
+                if (rr == RecoverResult::HardFail) {
                     stats_.fail_stage = FailColdRestart;
+                    captureDiagIntoStats(ops, ctx);
                     if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
                     pauseGuard.releaseNow();
                     return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
@@ -506,8 +528,15 @@ public:
                 if (drc == -1 && ops.coldRestart) {
                     // Do NOT leave poisoned_=true and return Phase::Active via bare failKeepOn;
                     // run full stopTimers -> disable IRQ -> mask -> coldRestart -> restore.
-                    if (!recoverFromPoisoned(ops, ctx, /*timersStopped=*/false)) {
+                    const RecoverResult rr = recoverFromPoisoned(ops, ctx, /*timersStopped=*/false);
+                    if (rr == RecoverResult::TransientAbort) {
+                        stats_.fail_stage = FailTimers;
+                        pauseGuard.releaseNow();
+                        return failKeepOn(ErrorCode::TimerTimeout, t0, ops, ctx);
+                    }
+                    if (rr == RecoverResult::HardFail) {
                         stats_.fail_stage = FailColdRestart;
+                        captureDiagIntoStats(ops, ctx);
                         if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
                         pauseGuard.releaseNow();
                         return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
@@ -688,6 +717,7 @@ public:
             if (phase_ == Phase::Failed && !cxPowerDown_) {
                 setPaused(ops, ctx, false);
             }
+            recordFirstFailure(ErrorCode::Busy, stats_.fail_stage, stats_.busy_reason);
             return ErrorCode::Busy;
         }
 
@@ -720,7 +750,9 @@ public:
                 ++stats_.failures;
                 stats_.fail_stage = FailColdRestart;
                 stats_.last_err = static_cast<int32_t>(ErrorCode::ColdRestartFailed);
+                recordFirstFailure(ErrorCode::ColdRestartFailed, FailColdRestart, stats_.busy_reason);
                 captureDiagIntoStats(ops, ctx);
+                if (ops.postRecovery) ops.postRecovery(ctx, false);
                 if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
                 setPaused(ops, ctx, false);  // CX is ON; never strand clientClose().
                 recordDuration(t0, ops, ctx);
@@ -752,7 +784,9 @@ public:
                 ++stats_.failures;
                 stats_.fail_stage = FailPostWakeGx;
                 stats_.last_err = static_cast<int32_t>(ErrorCode::WakeFailed);
+                recordFirstFailure(ErrorCode::WakeFailed, FailPostWakeGx, stats_.busy_reason);
                 captureDiagIntoStats(ops, ctx);
+                if (didColdRestart && ops.postRecovery) ops.postRecovery(ctx, false);
                 if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
                 setPaused(ops, ctx, false);  // CX is ON; never strand clientClose().
                 recordDuration(t0, ops, ctx);
@@ -760,6 +794,7 @@ public:
                 return ErrorCode::WakeFailed;
             }
         }
+        if (didColdRestart && ops.postRecovery) ops.postRecovery(ctx, true);
         if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, true);
 
         // 5. Resume DCVS / mailbox / hangcheck timers and re-open submissions.
@@ -805,13 +840,15 @@ public:
         return snprintf(buf, size,
                         "en=%u st=%u sus=%u res=%u fail=%u abort=%u cold=%u cxcol=%u mask=%#x err=%d ms=%u "
                         "hst=%d herr=%#x hpois=%u hctrl=%#x hpend=%#x hskip=%u hskc=%#x "
-                        "q0=%#x q1=%#x g2h=%#x aob=%#x gxs=%#x ahbf=%#x oobi=%#x br=%u bd=%u fs=%u pst=%u",
+                        "q0=%#x q1=%#x g2h=%#x aob=%#x gxs=%#x ahbf=%#x oobi=%#x br=%u bd=%u fs=%u pst=%u "
+                        "ferr=%d ffs=%u fbr=%u",
                         s.enabled, s.state, s.suspends, s.resumes, s.failures, s.drain_aborts,
                         s.cold_restarts, s.cx_collapsed, s.cx_mask_saved, s.last_err, s.last_ms,
                         s.hfi_st, s.hfi_err, s.hfi_poisoned, s.hfi_ctrl, s.hfi_pending,
                         s.hfi_skipped, s.hfi_skip_code, s.hfi_q0_rw, s.hfi_q1_rw,
                         s.g2h_info, s.ao_busy, s.gx_status, s.ahb_fence, s.oob_ifpc,
-                        s.busy_reason, s.busy_detail, s.fail_stage, s.pause_stuck);
+                        s.busy_reason, s.busy_detail, s.fail_stage, s.pause_stuck,
+                        s.first_err, s.first_fail_stage, s.first_busy_reason);
     }
 
     uint32_t restoredCxMiscMaskValue() const {
@@ -830,9 +867,17 @@ private:
         stats_.last_ms = (t1 >= t0) ? static_cast<uint32_t>((t1 - t0) / 1000ull) : 0u;
     }
 
+    void recordFirstFailure(ErrorCode err, uint32_t failStage, uint32_t busyReason) {
+        if (stats_.first_err != 0) return;
+        stats_.first_err = static_cast<int32_t>(err);
+        stats_.first_fail_stage = failStage;
+        stats_.first_busy_reason = busyReason;
+    }
+
     ErrorCode failKeepOn(ErrorCode err, uint64_t t0 = 0ull, const Ops &ops = {}, void *ctx = nullptr) {
         ++stats_.failures;
         stats_.last_err = static_cast<int32_t>(err);
+        recordFirstFailure(err, stats_.fail_stage, stats_.busy_reason);
         if (t0 && ops.nowUs) recordDuration(t0, ops, ctx);
         setPhase(Phase::Active);
         return err;
@@ -841,6 +886,7 @@ private:
     ErrorCode failHard(ErrorCode err, uint64_t t0, const Ops &ops, void *ctx) {
         ++stats_.failures;
         stats_.last_err = static_cast<int32_t>(err);
+        recordFirstFailure(err, stats_.fail_stage, stats_.busy_reason);
         if (t0 && ops.nowUs) recordDuration(t0, ops, ctx);
         setPhase(Phase::Failed);
         return err;
@@ -891,11 +937,20 @@ private:
         stats_.oob_ifpc = d.oob_ifpc;
     }
 
+    enum class RecoverResult : uint8_t {
+        Ok = 0,
+        TransientAbort = 1,
+        HardFail = 2,
+    };
+
     // Full recovery path when suspend() encounters Poisoned before or during drain:
-    // stopTimers -> mask RBBM -> disable IRQ -> mask GMU/AO/CX_MISC -> coldRestart -> restore.
-    bool recoverFromPoisoned(const Ops &ops, void *ctx, bool timersStopped) {
+    // stopTimers -> mask RBBM -> disable IRQ -> release OOB -> mask GMU/AO/CX_MISC -> coldRestart -> restore.
+    // Transient stopTimers timeout returns TransientAbort (stay Phase::Active) instead of FailColdRestart.
+    RecoverResult recoverFromPoisoned(const Ops &ops, void *ctx, bool timersStopped) {
         if (!timersStopped && ops.stopTimers && !ops.stopTimers(ctx, cfg_.timerWaitTimeoutUs)) {
-            return false;
+            if (ops.startTimers) ops.startTimers(ctx);
+            else if (ops.resumeTimersAfterDrain) ops.resumeTimersAfterDrain(ctx);
+            return RecoverResult::TransientAbort;
         }
         savedRbbmMask_ = kGpuRbbmInt0MaskDefault;
         if (ops.readReg && ops.writeReg) {
@@ -912,6 +967,11 @@ private:
             if (ops.acquireGx && heldGx && ops.releaseGx) ops.releaseGx(ctx);
         }
         if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, false);
+        if (ops.writeReg) {
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegPowerCounterEnable), 0u);
+            if (ops.barrier) ops.barrier(ctx);
+        }
+        if (ops.releaseOobVotes) ops.releaseOobVotes(ctx);
         if (ops.writeReg) {
             (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegGmu2HostMask), 0xffffffffu);
             (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegAoIrqMask), 0xffffffffu);
@@ -933,7 +993,8 @@ private:
 
         ++stats_.cold_restarts;
         if (!ops.coldRestart || ops.coldRestart(ctx) != 0) {
-            return false;
+            if (ops.postRecovery) ops.postRecovery(ctx, false);
+            return RecoverResult::HardFail;
         }
         restoreCxMiscAndGmuIrqs(ops, ctx);
         if (ops.restoreOobVotes) ops.restoreOobVotes(ctx);
@@ -951,14 +1012,18 @@ private:
                 }
             }
             if (ops.acquireGx && heldGx && ops.releaseGx) ops.releaseGx(ctx);
-            if (!gxReady) return false;
+            if (!gxReady) {
+                if (ops.postRecovery) ops.postRecovery(ctx, false);
+                return RecoverResult::HardFail;
+            }
             if (ops.barrier) ops.barrier(ctx);
         }
+        if (ops.postRecovery) ops.postRecovery(ctx, true);
         if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, true);
         if (ops.startTimers) ops.startTimers(ctx);
         else if (ops.resumeTimersAfterDrain) ops.resumeTimersAfterDrain(ctx);
         if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, false);
-        return true;
+        return RecoverResult::Ok;
     }
 
     // Returns true iff hardware was cleanly returned to Active-safe state so timers and
@@ -974,11 +1039,16 @@ private:
                 return false;
             }
         }
+        bool didColdRestart = false;
         if (needGmuWake) {
             int wakeRc = ops.wakeGmu ? ops.wakeGmu(ctx, cfg_.gmuWakeTimeoutUs) : 0;
             if (wakeRc != 0) {
                 ++stats_.cold_restarts;
-                if (!ops.coldRestart || ops.coldRestart(ctx) != 0) return false;
+                didColdRestart = true;
+                if (!ops.coldRestart || ops.coldRestart(ctx) != 0) {
+                    if (ops.postRecovery) ops.postRecovery(ctx, false);
+                    return false;
+                }
             }
         }
         if (needCxMiscRestore) restoreCxMiscAndGmuIrqs(ops, ctx);
@@ -998,11 +1068,13 @@ private:
             }
             if (ops.acquireGx && heldGx && ops.releaseGx) ops.releaseGx(ctx);
             if (!gxReady) {
+                if (didColdRestart && ops.postRecovery) ops.postRecovery(ctx, false);
                 // GX is unexpectedly off after rollback; never touch WinGpu MMIO (SError risk).
                 return false;
             }
             if (ops.barrier) ops.barrier(ctx);
         }
+        if (didColdRestart && ops.postRecovery) ops.postRecovery(ctx, true);
         if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, true);
         if (ops.startTimers) ops.startTimers(ctx);
         if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, false);
