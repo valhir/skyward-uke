@@ -70,7 +70,7 @@ inline bool nextObu(const uint8_t *p, uint32_t n, uint32_t &at, Obu &o) {
 
 struct SeqHdr {
   uint32_t profile = 0, level = 0, tier = 0, width = 0, height = 0, bitDepth = 8;
-  bool superres = false, hasColorConfig = false, mono = false, superblock128 = false;
+  bool superres = false, hasColorConfig = false, mono = false, superblock128 = false, reduced = false;
 };
 
 inline bool parseSeqHdr(const uint8_t *payload, uint32_t n, SeqHdr &s) {
@@ -78,9 +78,11 @@ inline bool parseSeqHdr(const uint8_t *payload, uint32_t n, SeqHdr &s) {
   s = SeqHdr{};
   s.profile = b.read(3);
   if (s.profile != 0) return false; // Profile 0 covers Main 8-bit and Main10 10-bit 4:2:0
-  b.read(1); // still_picture
+  const bool stillPicture = b.read(1) != 0;
   const bool reduced = b.read(1) != 0;
+  s.reduced = reduced;
   if (reduced) {
+    if (!stillPicture) return false; // AV1 5.5.1: reduced_still_picture_header requires still_picture=1
     s.level = b.read(5);
   } else {
     const bool timing = b.read(1) != 0;
@@ -147,7 +149,7 @@ inline bool parseSeqHdr(const uint8_t *payload, uint32_t n, SeqHdr &s) {
     }
     if (orderHint) b.read(3); // order_hint_bits_minus_1
   }
-  b.read(1); // enable_superres
+  s.superres = b.read(1) != 0; // enable_superres
   b.read(1); // enable_cdef
   b.read(1); // enable_restoration
   const bool highBd = b.read(1) != 0;
@@ -170,11 +172,12 @@ struct Config {
   uint8_t seqHdr[MaxSeqHdr] = {};
   uint32_t seqHdrBytes = 0;
   uint32_t width = 0, height = 0, profile = 0, level = 0, tier = 0, bitDepth = 8;
+  bool reducedStill = false;
   bool valid() const { return width >= 64 && height >= 64 && profile == 0 && (bitDepth == 8 || bitDepth == 10); }
   bool same(const Config &v) const {
     return valid() && v.valid() && width == v.width && height == v.height && profile == v.profile &&
-      level == v.level && tier == v.tier && bitDepth == v.bitDepth && seqHdrBytes == v.seqHdrBytes &&
-      (!seqHdrBytes || !memcmp(seqHdr, v.seqHdr, seqHdrBytes));
+      level == v.level && tier == v.tier && bitDepth == v.bitDepth && reducedStill == v.reducedStill &&
+      seqHdrBytes == v.seqHdrBytes && (!seqHdrBytes || !memcmp(seqHdr, v.seqHdr, seqHdrBytes));
   }
   uint32_t hfiProfile() const { return profile; }
   uint32_t hfiLevel() const { return (level == 31u) ? 13u : level; }
@@ -199,6 +202,7 @@ inline bool config(const uint8_t *p, uint32_t n, uint32_t w, uint32_t h, Config 
     const uint32_t start = at;
     if (!nextObu(p, n, at, o)) return false;
     if (o.type == 1) {
+      if (c.seqHdrBytes) return false; // reject duplicate SeqHdr
       SeqHdr sh;
       if (!parseSeqHdr(o.payload, o.payloadBytes, sh)) return false;
       if (sh.width != w || sh.height != h) return false;
@@ -206,6 +210,7 @@ inline bool config(const uint8_t *p, uint32_t n, uint32_t w, uint32_t h, Config 
       if (at - start > MaxSeqHdr) return false;
       memcpy(c.seqHdr, p + start, at - start);
       c.seqHdrBytes = at - start;
+      c.reducedStill = sh.reduced;
     }
   }
   return c.width >= 64 && c.width <= 4096 && c.height >= 64 && c.height <= 4096 &&
@@ -215,19 +220,34 @@ inline bool config(const uint8_t *p, uint32_t n, uint32_t w, uint32_t h, Config 
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
   if (!p || !c.valid() || n < 2 || n > MaxAu - c.seqHdrBytes) return false;
   uint32_t at = 0, count = 0;
-  bool haveFrame = false, key = false, hasSeq = false;
+  bool haveFrame = false, key = false, hasSeq = false, reduced = c.reducedStill;
+  const uint8_t *firstSeq = nullptr;
+  uint32_t firstSeqBytes = 0;
   while (at < n) {
     if (++count > 256) return false;
     Obu o;
+    const uint32_t obuStart = at;
     if (!nextObu(p, n, at, o)) return false;
     if (o.type == 1) {
+      if (hasSeq) {
+        // AV1 §7.5 allows byte-identical repeated SeqHdr OBUs within a single temporal unit.
+        if (at - obuStart != firstSeqBytes || memcmp(p + obuStart, firstSeq, firstSeqBytes) != 0)
+          return false;
+        continue;
+      }
       SeqHdr sh;
       if (!parseSeqHdr(o.payload, o.payloadBytes, sh) || sh.width != c.width || sh.height != c.height) return false;
       if (sh.hasColorConfig && sh.bitDepth != c.bitDepth) return false;
       hasSeq = true;
+      reduced = sh.reduced;
+      firstSeq = p + obuStart;
+      firstSeqBytes = at - obuStart;
     } else if (o.type == 3 || o.type == 6) {
+      if (!o.payloadBytes) return false; // reject 0-byte frame OBU
       haveFrame = true;
-      if (o.payloadBytes >= 1) {
+      if (reduced) {
+        key = true; // AV1 5.9.2: reduced_still_picture_header omits show_existing_frame/frame_type; always KEY_FRAME
+      } else {
         Bits b{o.payload, o.payloadBytes};
         const bool showExisting = b.read(1) != 0;
         if (!showExisting && (b.read(2) == 0)) key = true; // KEY_FRAME = 0

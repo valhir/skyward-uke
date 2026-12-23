@@ -105,20 +105,43 @@ class Power {
   int setOpp(unsigned newOpp)
   {
     const unsigned want = newOpp < 6u ? newOpp : 5u;
-    targetOpp = want;
-    if (!st.on) return kOk;
-    if (want == st.currentOpp) return kOk;
+    if (!st.on) {
+      targetOpp = want;
+      return kOk;
+    }
+    if (want == st.currentOpp) {
+      targetOpp = want;
+      return kOk;
+    }
     const Opp &cur = kOppTable[st.currentOpp < 6u ? st.currentOpp : 0u];
     const Opp &nxt = kOppTable[want];
     const bool raisingRails = (nxt.mxcVlvl > cur.mxcVlvl) || (nxt.mmcxVlvl > cur.mmcxVlvl);
     const bool loweringRails = (nxt.mxcVlvl < cur.mxcVlvl) || (nxt.mmcxVlvl < cur.mmcxVlvl);
+    bool railsRaised = false;
+    const uint64_t p = kVideoCc + kCcPll0;
+    auto rollbackRails = [&]() {
+      if (railsRaised) {
+        (void)rpmh::railsUp(ops, res, votes, cur.mxcVlvl, cur.mmcxVlvl);
+        railsRaised = false;
+      }
+    };
+    auto rollbackPll = [&]() {
+      pllDisable();
+      ops.wr(p + kPllL, cur.pllL | kPllCalL, "pll0 L_VAL (OPP rollback)");
+      ops.wr(p + kPllAlpha, cur.pllAlpha, "pll0 ALPHA_VAL (OPP rollback)");
+      if (pllEnable(nullptr))
+        (void)rcgSet(kMvs0CfgLowest, "mvs0_clk_src CFG: PLL0 / 1 (rollback)", nullptr);
+    };
     if (raisingRails) {
       if (rpmh::railsUp(ops, res, votes, nxt.mxcVlvl, nxt.mmcxVlvl)) return kErrRpmh;
+      railsRaised = true;
     }
     uint32_t last = 0;
-    if (!rcgSet(kRcgCfgXo, "mvs0_clk_src CFG: XO (OPP transition)", &last)) return kErrRcg;
+    if (!rcgSet(kRcgCfgXo, "mvs0_clk_src CFG: XO (OPP transition)", &last)) {
+      rollbackRails();
+      return kErrRcg;
+    }
     pllDisable();
-    const uint64_t p = kVideoCc + kCcPll0;
     ops.wr(p + kPllL, nxt.pllL | kPllCalL, "pll0 L_VAL (dynamic OPP), CAL_L 0x44");
     ops.wr(p + kPllAlpha, nxt.pllAlpha, "pll0 ALPHA_VAL (dynamic OPP)");
     bool locked = pllEnable(&last);
@@ -127,19 +150,26 @@ class Power {
       locked = (l == nxt.pllL && alpha == nxt.pllAlpha);
     }
     if (!locked) {
-      // Restore previous OPP on failure before returning error.
-      pllDisable();
-      ops.wr(p + kPllL, cur.pllL | kPllCalL, "pll0 L_VAL (OPP rollback)");
-      ops.wr(p + kPllAlpha, cur.pllAlpha, "pll0 ALPHA_VAL (OPP rollback)");
-      (void)pllEnable(nullptr);
-      (void)rcgSet(kMvs0CfgLowest, "mvs0_clk_src CFG: PLL0 / 1 (rollback)", nullptr);
+      // Restore previous PLL and rail votes on failure before returning error.
+      rollbackPll();
+      rollbackRails();
       return kErrPll;
     }
-    if (!rcgSet(kMvs0CfgLowest, "mvs0_clk_src CFG: PLL0 / 1 (dynamic OPP)", &last)) return kErrRcg;
+    if (!rcgSet(kMvs0CfgLowest, "mvs0_clk_src CFG: PLL0 / 1 (dynamic OPP)", &last)) {
+      rollbackPll();
+      rollbackRails();
+      return kErrRcg;
+    }
     if (loweringRails) {
-      if (rpmh::railsUp(ops, res, votes, nxt.mxcVlvl, nxt.mmcxVlvl)) return kErrRpmh;
+      if (rpmh::railsUp(ops, res, votes, nxt.mxcVlvl, nxt.mmcxVlvl)) {
+        if (rcgSet(kRcgCfgXo, "mvs0_clk_src CFG: XO (OPP rollback)", nullptr))
+          rollbackPll();
+        rollbackRails();
+        return kErrRpmh;
+      }
     }
     const unsigned prev = st.currentOpp;
+    targetOpp = want;
     __atomic_store_n(&st.currentOpp, want, __ATOMIC_RELAXED);
     ops.hw.note("power: dynamic OPP %u (%u MHz) -> %u (%u MHz)", prev, cur.mhz, want, nxt.mhz);
     return kOk;
@@ -166,12 +196,22 @@ class Power {
       }
     }
     step(kStepVotesOff, "MM1 off, then the rails");
-    if (st.busOn && rpmh::bus(ops, res, votes, false) == kOk) st.busOn = false;
+    if (rc != kOk) {
+      ops.hw.note("power: keeping MM1 and rails voted because GDSC collapse check failed (rc %d)", rc);
+      return rc;
+    }
+    if (st.busOn) {
+      if (rpmh::bus(ops, res, votes, false) == kOk) st.busOn = false;
+      else rc = kErrRpmh;
+    }
+    if (st.busOn) {
+      ops.hw.note("power: keeping MXC/MMCX rails voted because MM1 off failed");
+      return rc ? rc : kErrRpmh;
+    }
     if (st.railsUp) {
       if (rpmh::railsDown(ops, res, votes) == kOk) st.railsUp = false;
       else rc = rc ? rc : kErrRpmh;
     }
-    if (st.busOn) rc = rc ? rc : kErrRpmh;
     return rc;
   }
 

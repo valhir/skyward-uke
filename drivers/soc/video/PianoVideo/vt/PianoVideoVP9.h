@@ -7,7 +7,7 @@
 
 namespace pianovideo { namespace vp9 {
 
-constexpr uint32_t MaxAu = 6u << 20;
+constexpr uint32_t MaxAu = 12u << 20;
 
 struct Picture {
   bool keyframe = false;
@@ -24,8 +24,8 @@ struct Config {
   }
   uint32_t hfiProfile() const { return profile; } // 0 = Profile 0 (8-bit), 2 = Profile 2 (10-bit)
   uint32_t hfiLevel() const {
-    // WebKit's WebM parser supplies L1.0 (10) even for UHD; promote unspecified/placeholder UHD to L5.1 (9).
-    if ((width > 1920u || height > 1080u) && (level == 0u || level == 10u)) return 9u;
+    // WebKit's WebM parser supplies L1.0 (10) or <= L5.0 even for UHD; promote UHD <= L5.0 to L5.1 (9).
+    if ((width > 1920u || height > 1080u) && level <= 50u) return 9u;
     switch (level) {
       case 10: return 0; case 11: return 1; case 20: return 2; case 21: return 3;
       case 30: return 4; case 31: return 5; case 40: return 6; case 41: return 7;

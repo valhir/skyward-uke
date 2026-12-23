@@ -1331,7 +1331,8 @@ void cancelIdleOff()
 // Only frees poisoned DMA backing and clears quarantine once PAS shutdown, SMMU detach, and power-off succeed.
 bool videoQuiescedLocked()
 {
-  return !gNativeEncOwner && !gCoreQuarantineReason && (!gSharedCoreBooted || gVideoSuspendedPower);
+  return !gNativeEncOwner && !gCoreQuarantineReason &&
+         (!gSharedCoreBooted || __atomic_load_n(&gVideoSuspendedPower, __ATOMIC_ACQUIRE));
 }
 
 void publishVideoQuiesced(bool quiesced)
@@ -1365,7 +1366,7 @@ bool recoverQuarantineLocked()
     coreOk = !gBringup.dmaHeld;
     if (coreOk) {
       gSharedCoreBooted = false;
-      gVideoSuspendedPower = false;
+      __atomic_store_n(&gVideoSuspendedPower, false, __ATOMIC_RELEASE);
     } else {
       note("V6 quarantine recovery deferred: core teardown rc %d dma-held 1", un);
     }
@@ -1406,16 +1407,17 @@ void teardownSharedCoreLocked()
   if (gCoreQuarantineReason || !gSharedCoreBooted) return;
   const int un = gBringup.teardown();
   gSharedCoreBooted = false;
-  gVideoSuspendedPower = false;
-  if (gBringup.dmaHeld) {
+  __atomic_store_n(&gVideoSuspendedPower, false, __ATOMIC_RELEASE);
+  if (gBringup.dmaHeld || un != 0) {
     gCoreQuarantineReason = un ? un : kErrSmmu;
     IOLockLock(gNativeLock);
     gScheduler.quarantine();
     IOLockUnlock(gNativeLock);
+    publishVideoQuiesced(false);
   } else {
     unmapAll();
+    publishVideoQuiesced(videoQuiescedLocked());
   }
-  publishVideoQuiesced(videoQuiescedLocked());
 }
 
 void armIdleOffLocked(uint64_t now)
@@ -1562,7 +1564,7 @@ void suspendVideoForSleepLocked()
     virq::hwArm(gHw, false);
     if (gBringup.fst.loaded) (void)gBringup.hw.scmRemoteState(kRemoteStateSuspend);
     const int offRc = gBringup.power.off();
-    if (offRc == 0) gVideoSuspendedPower = true;
+    if (offRc == 0) __atomic_store_n(&gVideoSuspendedPower, true, __ATOMIC_RELEASE);
     publishVideoQuiesced(videoQuiescedLocked());
     note("V6 sleep suspend power.off() rc %d active %u encIdle %u", offRc, activeLeft, unsigned(encIdle));
   } else if (!gSharedCoreBooted || !gBringup.power.st.on) {
@@ -1572,9 +1574,9 @@ void suspendVideoForSleepLocked()
 
 void resumeVideoFromSleepLocked()
 {
-  if (!gVideoSuspendedPower) return;
+  if (!__atomic_load_n(&gVideoSuspendedPower, __ATOMIC_ACQUIRE)) return;
   if (!gSharedCoreBooted || gBringup.power.st.on) {
-    gVideoSuspendedPower = false;
+    __atomic_store_n(&gVideoSuspendedPower, false, __ATOMIC_RELEASE);
     publishVideoQuiesced(videoQuiescedLocked());
     return;
   }
@@ -1582,7 +1584,7 @@ void resumeVideoFromSleepLocked()
   const int onRc = gBringup.power.on();
   if (!onRc && gBringup.fst.loaded) (void)gBringup.hw.scmRemoteState(kRemoteStateResume);
   if (!onRc && gArgs.irq != 0) virq::hwArm(gHw, true);
-  if (!onRc) gVideoSuspendedPower = false;
+  if (!onRc) __atomic_store_n(&gVideoSuspendedPower, false, __ATOMIC_RELEASE);
   publishVideoQuiesced(videoQuiescedLocked());
   note("V6 wake power.on() rc %d", onRc);
 }
@@ -1748,16 +1750,17 @@ int closeDecoderLocked(uint32_t sid, bool *outBusy)
       const int un = gBringup.teardown();
       if (!rc) rc = un;
       gSharedCoreBooted = false;
-      gVideoSuspendedPower = false;
-      if (gBringup.dmaHeld) {
+      __atomic_store_n(&gVideoSuspendedPower, false, __ATOMIC_RELEASE);
+      if (gBringup.dmaHeld || un != 0) {
         gCoreQuarantineReason = un ? un : kErrSmmu;
         IOLockLock(gNativeLock);
         gScheduler.quarantine();
         IOLockUnlock(gNativeLock);
+        publishVideoQuiesced(false);
       } else {
         unmapAll();
+        publishVideoQuiesced(videoQuiescedLocked());
       }
-      publishVideoQuiesced(videoQuiescedLocked());
     } else {
       updateSharedOppLocked(true);
       armIdleOffLocked(::nowUs());
@@ -2601,7 +2604,11 @@ extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncPacket *pkt)
 {
   NativeOp op;
   if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
-  if (!pkt || !gScheduler.encoder.owns(sid)) return -22;
+  if (!pkt || !gNativeLock) return -22;
+  IOLockLock(gNativeLock);
+  const bool ours = gScheduler.encoder.owns(sid);
+  IOLockUnlock(gNativeLock);
+  if (!ours) return -22;
   if (!gNativeEncOwner) return 1; // reserved via enc_open; first frame not submitted yet
   NativeEncOwner &o = *gNativeEncOwner;
   const int rc = o.enc.pump();
@@ -2610,9 +2617,11 @@ extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncPacket *pkt)
   encode::Session<Bringup<KernelHw>>::Output out;
   if (!o.enc.popOutput(out)) return 1;
   auto *bs = o.core.layout.find(session::Bitstream, out.index);
-  if (!bs || out.index >= encode::kEncSlots || o.bsLoans[out.index]) return kErrHfi;
+  if (!bs || !o.core.dma.arena || out.index >= encode::kEncSlots || o.bsLoans[out.index] ||
+      out.dataOffset > bs->capacity || out.bytes > bs->capacity - out.dataOffset)
+    return kErrHfi;
   o.bsLoans[out.index] = true;
-  pkt->bytes = const_cast<const uint8_t *>(o.core.dma.arena) + bs->off;
+  pkt->bytes = const_cast<const uint8_t *>(o.core.dma.arena) + bs->off + out.dataOffset;
   pkt->size = out.bytes;
   pkt->index = out.index;
   pkt->token = out.token;
@@ -2623,7 +2632,11 @@ extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncPacket *pkt)
 extern "C" int piano_video_native_enc_release(uint32_t sid, uint32_t index)
 {
   NativeOp op;
-  if (!gNativeEncOwner || !gScheduler.encoder.owns(sid) || index >= encode::kEncSlots) return -22;
+  if (!gNativeLock || index >= encode::kEncSlots) return -22;
+  IOLockLock(gNativeLock);
+  const bool ours = gScheduler.encoder.owns(sid);
+  IOLockUnlock(gNativeLock);
+  if (!gNativeEncOwner || !ours) return -22;
   NativeEncOwner &o = *gNativeEncOwner;
   if (!o.bsLoans[index]) return -22;
   o.bsLoans[index] = false;
@@ -2634,7 +2647,11 @@ extern "C" int piano_video_native_enc_drain(uint32_t sid)
 {
   NativeOp op;
   if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
-  if (!gScheduler.encoder.owns(sid)) return -22;
+  if (!gNativeLock) return -22;
+  IOLockLock(gNativeLock);
+  const bool ours = gScheduler.encoder.owns(sid);
+  IOLockUnlock(gNativeLock);
+  if (!ours) return -22;
   return gNativeEncOwner ? gNativeEncOwner->enc.beginDrain() : 0;
 }
 
@@ -2642,7 +2659,11 @@ extern "C" int piano_video_native_enc_drain_status(uint32_t sid)
 {
   NativeOp op;
   if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
-  if (!gScheduler.encoder.owns(sid)) return -22;
+  if (!gNativeLock) return -22;
+  IOLockLock(gNativeLock);
+  const bool ours = gScheduler.encoder.owns(sid);
+  IOLockUnlock(gNativeLock);
+  if (!ours) return -22;
   if (!gNativeEncOwner) return 1;
   if (gNativeEncOwner->enc.error) return gNativeEncOwner->enc.error;
   return gNativeEncOwner->enc.drainDone() ? 1 : 0;
