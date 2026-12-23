@@ -45,7 +45,7 @@ parse_jobs() {
     src_file="$1"
     tr -d '\r' < "$src_file" |
         sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' |
-        while IFS= read -r entry; do
+        while IFS= read -r entry || [ -n "$entry" ]; do
             [ -n "$entry" ] || continue
             case "$entry" in
                 gui/*)
@@ -90,6 +90,7 @@ desired="$tmp/desired"
 previous="$tmp/previous"
 to_disable="$tmp/to_disable"
 to_enable="$tmp/to_enable"
+applied="$tmp/applied"
 
 parse_jobs "$SRC" > "$desired"
 if [ -f "$STATE" ]; then
@@ -99,6 +100,7 @@ else
 fi
 
 # comm requires LC_ALL=C sorted inputs (guaranteed by parse_jobs).
+LC_ALL=C comm -12 "$previous" "$desired" > "$applied"
 LC_ALL=C comm -23 "$desired" "$previous" > "$to_disable"
 LC_ALL=C comm -13 "$desired" "$previous" > "$to_enable"
 
@@ -109,6 +111,7 @@ failed=0
 apply_action() {
     action="$1"
     entry="$2"
+    entry_failed=0
     case "$entry" in
         gui/*)
             label="${entry#gui/}"
@@ -124,6 +127,7 @@ apply_action() {
                     rc=$?
                     printf 'muyu-project-links: launchctl %s %s failed (rc=%d)\n' "$action" "$target" "$rc" >&2
                     failed=$((failed + 1))
+                    entry_failed=1
                 fi
             done
             ;;
@@ -139,34 +143,45 @@ apply_action() {
                 rc=$?
                 printf 'muyu-project-links: launchctl %s %s failed (rc=%d)\n' "$action" "$target" "$rc" >&2
                 failed=$((failed + 1))
+                entry_failed=1
             fi
             ;;
     esac
+    return "$entry_failed"
 }
 
-while IFS= read -r entry; do
+while IFS= read -r entry || [ -n "$entry" ]; do
     [ -n "$entry" ] || continue
-    apply_action disable "$entry"
+    if apply_action disable "$entry"; then
+        printf '%s\n' "$entry" >> "$applied"
+    fi
 done < "$to_disable"
 
-while IFS= read -r entry; do
+while IFS= read -r entry || [ -n "$entry" ]; do
     [ -n "$entry" ] || continue
-    apply_action enable "$entry"
+    if ! apply_action enable "$entry"; then
+        printf '%s\n' "$entry" >> "$applied"
+    fi
 done < "$to_enable"
 
 short_hash="$(printf '%.12s' "$current_hash")"
 printf 'muyu-project-links: disabled=%d enabled=%d failed=%d hash=%s\n' "$disabled" "$enabled" "$failed" "$short_hash" >&2
 
+# Always persist actually-applied entries to STATE so incremental system/*
+# disable/enable tracking stays accurate even when a gui/<uid> job fails at
+# early boot before the user domain exists. Only advance STATE_HASH when
+# every entry succeeded so deferred entries are retried on the next boot.
+mkdir -p "$STATE_DIR"
+state_tmp="${STATE}.tmp.$$"
+LC_ALL=C sort -u "$applied" > "$state_tmp"
+chmod 0644 "$state_tmp"
+mv -f "$state_tmp" "$STATE"
+
 if [ "$failed" -ne 0 ]; then
     exit 1
 fi
 
-mkdir -p "$STATE_DIR"
-state_tmp="${STATE}.tmp.$$"
 hash_tmp="${STATE_HASH}.tmp.$$"
-cp "$desired" "$state_tmp"
-chmod 0644 "$state_tmp"
-mv -f "$state_tmp" "$STATE"
 printf '%s\n' "$current_hash" > "$hash_tmp"
 chmod 0644 "$hash_tmp"
 mv -f "$hash_tmp" "$STATE_HASH"

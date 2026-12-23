@@ -179,13 +179,97 @@ class ProjectLinksTests(unittest.TestCase):
             self.assertEqual(res_missing.returncode, 0)
             self.assertEqual(log.read_text(), "")
 
-            # Failure prevents committing state/hash so next boot retries.
+            # Failure commits actually-applied entries to STATE, omits failed entry,
+            # and does NOT advance STATE_HASH so next boot retries the failed entry.
             src = root / "jobs"
-            src.write_text("com.apple.prngseedd\ncom.apple.mobileactivationd\n")
+            src.write_text("com.apple.prngseedd\ncom.apple.mobileactivationd")  # also no trailing newline
             res_fail = self._run(src, state_dir, lctl)
             self.assertNotEqual(res_fail.returncode, 0)
             self.assertFalse((state_dir / "muyu-disabled-jobs.sha256").exists())
-            self.assertFalse((state_dir / "muyu-disabled-jobs").exists())
+            self.assertEqual(
+                (state_dir / "muyu-disabled-jobs").read_text().splitlines(),
+                ["com.apple.mobileactivationd"],
+            )
+
+    def test_gui_failure_preserves_system_state_and_retries_then_commits_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            log = root / "calls.log"
+            log.write_text("")
+            lctl_fail = _make_fake_launchctl(root, log, fail_on="gui/501/com.apple.ModelCatalogAgent")
+
+            # Early boot: gui/501 fails, all 7 system/* jobs succeed and are committed to STATE.
+            res1 = self._run(DISABLED_JOBS, state_dir, lctl_fail)
+            self.assertNotEqual(res1.returncode, 0)
+            self.assertFalse((state_dir / "muyu-disabled-jobs.sha256").exists())
+            applied = (state_dir / "muyu-disabled-jobs").read_text().splitlines()
+            self.assertIn("com.apple.watchdogd", applied)
+            self.assertIn("com.apple.mobileactivationd", applied)
+            self.assertIn("com.apple.prngseedd", applied)
+            self.assertIn("com.apple.security.xprotectd", applied)
+            self.assertIn("com.apple.endpointsecurity.endpointsecurityd", applied)
+            self.assertIn("com.apple.modelcatalogd", applied)
+            self.assertIn("com.apple.security.cryptexd", applied)
+            self.assertNotIn("gui/com.apple.ModelCatalogAgent", applied)
+            self.assertEqual(len(applied), 7)
+
+            # Retry once gui/501 is available: only gui/501 is applied, then STATE_HASH is written.
+            log.write_text("")
+            lctl_ok = _make_fake_launchctl(root, log)
+            res2 = self._run(DISABLED_JOBS, state_dir, lctl_ok)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(
+                [ln for ln in log.read_text().splitlines() if ln],
+                ["disable gui/501/com.apple.ModelCatalogAgent"],
+            )
+            self.assertIn(
+                "gui/com.apple.ModelCatalogAgent",
+                (state_dir / "muyu-disabled-jobs").read_text().splitlines(),
+            )
+            self.assertEqual(
+                (state_dir / "muyu-disabled-jobs.sha256").read_text().strip(),
+                hashlib.sha256(DISABLED_JOBS.read_bytes()).hexdigest(),
+            )
+
+            # Removing a system/* job after a partial gui failure still re-enables it cleanly.
+            res3_src = root / "jobs-no-xprotect"
+            res3_src.write_text(
+                "\n".join(
+                    ln for ln in DISABLED_JOBS.read_text().splitlines()
+                    if "com.apple.security.xprotectd" not in ln
+                )
+            )
+            log.write_text("")
+            res3 = self._run(res3_src, state_dir, lctl_fail)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertEqual(
+                [ln for ln in log.read_text().splitlines() if ln],
+                ["enable system/com.apple.security.xprotectd"],
+            )
+            self.assertNotIn(
+                "com.apple.security.xprotectd",
+                (state_dir / "muyu-disabled-jobs").read_text().splitlines(),
+            )
+
+    def test_no_trailing_newline_is_not_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            log = root / "calls.log"
+            log.write_text("")
+            lctl = _make_fake_launchctl(root, log)
+            src = root / "jobs-no-eol"
+            src.write_bytes(b"com.apple.prngseedd\ncom.apple.mobileactivationd")
+            res = self._run(src, state_dir, lctl)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                [ln for ln in log.read_text().splitlines() if ln],
+                [
+                    "disable system/com.apple.mobileactivationd",
+                    "disable system/com.apple.prngseedd",
+                ],
+            )
 
 
 if __name__ == "__main__":
