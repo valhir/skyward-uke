@@ -569,6 +569,7 @@ static bool hostPowerSetIrqEnabled (bool on);
 static bool hostColdRebuild (const char *reason, bool coldPhy, unsigned *attempts);
 static uint32_t gPowerArg = 0;
 static uint32_t gGdscSleepArg = 0;
+static uint32_t gGdscMaskArg = ufs_sleep_clocks::kGdscMaskAll;
 static uint32_t gPhyColdArg = 0;
 static uint32_t gPhyProbeArg = 0;
 #include "RootPower.h"
@@ -3743,6 +3744,7 @@ static void nvramLogThread (void *, wait_result_t)
 #if !(defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635)
 static uint32_t gPowerArg = 0;
 static uint32_t gGdscSleepArg = 0;
+static uint32_t gGdscMaskArg = ufs_sleep_clocks::kGdscMaskAll;
 static uint32_t gPhyColdArg = 0;
 static uint32_t gPhyProbeArg = 0;
 #endif
@@ -3973,7 +3975,8 @@ static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount)
 {
   const bool collapseGdsc = gPowerGdscAllowed && ufs_phy_cold::canCollapseGdsc (
       gGdscSleepArg == 1, gPowerTcsrBootOk, gPhyColdArg == 1, gPhyColdLayout, gPhyColdSnapshot, nullptr);
-  const bool ok = ufs_sleep_clocks::gate (hostPowerClockIo (), gPowerClockState, collapseGdsc, why);
+  const bool ok = ufs_sleep_clocks::gate (hostPowerClockIo (), gPowerClockState,
+                                          collapseGdsc ? gGdscMaskArg : 0U, why);
   *gatedCount = ok ? ufs_sleep_clocks::gatedCount (gPowerClockState) : 0;
   if (!ok) IOLog ("NativeUfs: clock gate failed on %s (reg=%08x): %s\n", gPowerClockState.failedName, gPowerClockState.failedReg, why && *why ? *why : "error");
   return ok;
@@ -4004,9 +4007,9 @@ static void powerClockLine (const char *when)
   if (!gPowerGcc) return;
   const auto r = [] (unsigned offset) { return read32 (gPowerGcc, offset - GCC_UFS_PAGE_OFFSET); };
   erhai_log::logf ("NativeUfs: ",
-                   "%s: UFS clocks/GDSCs (gated %u, gdsc-sleep=%u, tcsr-ok=%u, tcsr=%08x): GDSC %08x/%08x, PHY GDSC %08x/%08x, AXI %08x, "
+                   "%s: UFS clocks/GDSCs (gated %u, gdsc-sleep=%u, gdsc-mask=%u, tcsr-ok=%u, tcsr=%08x): GDSC %08x/%08x, PHY GDSC %08x/%08x, AXI %08x, "
                    "AHB %08x, UniPro %08x, ICE %08x, TX symbol 0 %08x, RX symbol 0/1 %08x/%08x, PHY aux %08x, aggre AXI %08x", when,
-                   ufs_sleep_clocks::gatedCount (gPowerClockState), gGdscSleepArg == 1 ? 1u : 0u,
+                   ufs_sleep_clocks::gatedCount (gPowerClockState), gGdscSleepArg == 1 ? 1u : 0u, gGdscMaskArg,
                    gPowerTcsrBootOk ? 1u : 0u, gPowerTcsr ? read32 (gPowerTcsr, TCSR_UFS_CLKREF_OFF) : gPowerTcsrBootRaw,
                    r (GCC_UFS_PHY_GDSCR), r (GCC_UFS_PHY_GDSCR + 4),
                    gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 0) : 0, gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 4) : 0,
@@ -4135,6 +4138,7 @@ bool NativeUfs::start (IOService *provider)
   const unsigned rootMode = MuyuConfig::get ("native-ufs-root", uint32_t(1), ufsOpts);
   gPowerArg = MuyuConfig::get ("native-ufs-suspend", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gGdscSleepArg = MuyuConfig::get ("native-ufs-gdsc-sleep", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gGdscMaskArg = MuyuConfig::get ("native-ufs-gdsc-mask", uint32_t(7), ufsOpts) & ufs_sleep_clocks::kGdscMaskAll;
   gPhyColdArg = MuyuConfig::get ("native-ufs-phy-cold", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gPhyProbeArg = MuyuConfig::get ("native-ufs-phy-probe", uint32_t(0), ufsOpts);
   gCancelArg = MuyuConfig::get ("native-ufs-suspend-cancel", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
@@ -4148,9 +4152,9 @@ bool NativeUfs::start (IOService *provider)
   gWaitMode = ufsWaitModeNorm (MuyuConfig::get ("native-ufs-wait", kUfsWaitSpin, ufsOpts));
   gSpinUs = ufsClampSpinUs (MuyuConfig::get ("native-ufs-spin-us", kUfsDefaultSpinUs, ufsOpts));
   if (!gPowerArg) gPowerJoin = -1;
-  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u phy-cold=%u phy-probe=%u esp=%u gear5=%u wb=%u wait=%u spin-us=%u\n",
+  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u gdsc-mask=%u phy-cold=%u phy-probe=%u esp=%u gear5=%u wb=%u wait=%u spin-us=%u\n",
          provider ? provider->getName () : "?", rootMode, kRootName,
-         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gGdscSleepArg,
+         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gGdscSleepArg, gGdscMaskArg,
          gPhyColdArg, gPhyProbeArg, gEspArg, gGear5Arg, gWbArg,
          gWaitMode, gSpinUs);
   // Default: active for root mount (native-ufs-root=0 reverts to observation-only). Hardware work runs once,

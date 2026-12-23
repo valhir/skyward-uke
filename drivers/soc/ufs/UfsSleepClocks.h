@@ -21,6 +21,12 @@ constexpr uint32_t kBranchDelayUs = 10U, kBranchPollUs = 200U;
 constexpr uint32_t kGdscPollUs = 2000U;
 constexpr uint32_t kPhyGdscPageOff = GCC_UFS_PHY_GDSCR - GCC_UFS_PAGE_OFFSET;
 
+// Bisect bitmask for optional Stage 2B collapse targets (native-ufs-gdsc-mask, default 7).
+constexpr uint32_t kGdscMaskTcsr = 1U << 0;
+constexpr uint32_t kGdscMaskMemPhy = 1U << 1;
+constexpr uint32_t kGdscMaskPhy = 1U << 2;
+constexpr uint32_t kGdscMaskAll = 7U;
+
 struct Branch {
   const char *name;
   uint32_t pageOff;
@@ -142,7 +148,7 @@ inline bool ungate (const Io &io, State &st, const char **why)
   return true;
 }
 
-inline bool gate (const Io &io, State &st, bool collapseGdsc, const char **why)
+inline bool gate (const Io &io, State &st, uint32_t collapseMask, const char **why)
 {
   if (st.active || !io.hasGcc) return true;
   st = State{};
@@ -159,20 +165,20 @@ inline bool gate (const Io &io, State &st, bool collapseGdsc, const char **why)
     st.gatedMask |= (1U << i);
     if (!branchSet (io, kBranches[i], false, &lastVal)) return rollback (kBranches[i].name, lastVal, "UFS GCC clock did not halt");
   }
-  if (collapseGdsc) {
-    if (io.hasTcsr && io.tcsrRead && io.tcsrWrite && (io.tcsrRead (io.ctx) & kCbcrEnable)) {
-      io.tcsrWrite (io.ctx, io.tcsrRead (io.ctx) & ~kCbcrEnable);
-      // drivers/clk/qcom/tcsrcc-sm8750.c tcsr_ufs_clkref_en: BRANCH_HALT_DELAY (10 us).
-      io.delayUs (io.ctx, kBranchDelayUs);
-      st.tcsrGated = true;
+  if ((collapseMask & kGdscMaskTcsr) && io.hasTcsr && io.tcsrRead && io.tcsrWrite && (io.tcsrRead (io.ctx) & kCbcrEnable)) {
+    io.tcsrWrite (io.ctx, io.tcsrRead (io.ctx) & ~kCbcrEnable);
+    // drivers/clk/qcom/tcsrcc-sm8750.c tcsr_ufs_clkref_en: BRANCH_HALT_DELAY (10 us).
+    io.delayUs (io.ctx, kBranchDelayUs);
+    st.tcsrGated = true;
+  }
+  if ((collapseMask & kGdscMaskMemPhy) && io.hasPhyGdsc && io.phyGdscRead && io.phyGdscWrite) {
+    const uint32_t cur = io.phyGdscRead (io.ctx, 0U);
+    if (!(cur & kGdscSwCollapse) && (cur & kGdscPwrOn)) {
+      st.memPhyCollapsed = true;
+      if (!gdscSet (io, true, 0U, true, &lastVal)) return rollback ("gcc_ufs_mem_phy_gdsc", lastVal, "gcc_ufs_mem_phy_gdsc did not collapse");
     }
-    if (io.hasPhyGdsc && io.phyGdscRead && io.phyGdscWrite) {
-      const uint32_t cur = io.phyGdscRead (io.ctx, 0U);
-      if (!(cur & kGdscSwCollapse) && (cur & kGdscPwrOn)) {
-        st.memPhyCollapsed = true;
-        if (!gdscSet (io, true, 0U, true, &lastVal)) return rollback ("gcc_ufs_mem_phy_gdsc", lastVal, "gcc_ufs_mem_phy_gdsc did not collapse");
-      }
-    }
+  }
+  if (collapseMask & kGdscMaskPhy) {
     const uint32_t phyCur = io.gccRead (io.ctx, kPhyGdscPageOff);
     if (!(phyCur & kGdscSwCollapse) && (phyCur & kGdscPwrOn)) {
       st.phyGdscCollapsed = true;
@@ -182,6 +188,11 @@ inline bool gate (const Io &io, State &st, bool collapseGdsc, const char **why)
   }
   st.active = true;
   return true;
+}
+
+inline bool gate (const Io &io, State &st, bool collapseGdsc, const char **why)
+{
+  return gate (io, st, collapseGdsc ? kGdscMaskAll : 0U, why);
 }
 
 inline unsigned gatedCount (const State &st)
