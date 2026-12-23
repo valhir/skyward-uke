@@ -2795,21 +2795,36 @@ extern "C" IOReturn native_adreno_ubwc_register_inplace(uint64_t anchor_pa,
 extern "C" void native_adreno_ubwc_forget_pa(uint64_t pa)
 {
     if(!pa || !g.ubwc_lock)return;
-    IOMemoryDescriptor *toRelease[kUbwcSlots];
-    size_t releaseCount=0;
-    IOLockLock(g.ubwc_lock);
-    for(size_t i=0;i<kUbwcSlots;++i) {
-        if(!gUbwcSlots[i].valid)continue;
-        if(gUbwcSlots[i].anchorPa==pa || (gUbwcSlots[i].companion && gUbwcSlots[i].companionPa==pa)) {
-            if(gUbwcSlots[i].companion)toRelease[releaseCount++]=gUbwcSlots[i].companion;
-            gUbwcSlots[i]=UbwcSlot{};
+    constexpr size_t kReleaseBatch=16;
+    IOMemoryDescriptor *toRelease[kReleaseBatch];
+    size_t scanFrom=0;
+    for(;;) {
+        size_t releaseCount=0;
+        bool batchFull=false;
+        IOLockLock(g.ubwc_lock);
+        for(size_t i=scanFrom;i<kUbwcSlots;++i) {
+            if(!gUbwcSlots[i].valid)continue;
+            if(gUbwcSlots[i].anchorPa==pa || (gUbwcSlots[i].companion && gUbwcSlots[i].companionPa==pa)) {
+                if(gUbwcSlots[i].companion) {
+                    if(releaseCount==kReleaseBatch) {
+                        scanFrom=i;
+                        batchFull=true;
+                        break;
+                    }
+                    toRelease[releaseCount++]=gUbwcSlots[i].companion;
+                }
+                gUbwcSlots[i]=UbwcSlot{};
+            }
         }
+        if(!batchFull) {
+            for(size_t i=0;i<kDpuSeenPas;++i) {
+                if(gDpuSeenPas[i]==pa)gDpuSeenPas[i]=0;
+            }
+        }
+        IOLockUnlock(g.ubwc_lock);
+        for(size_t i=0;i<releaseCount;++i)toRelease[i]->release();
+        if(!batchFull)break;
     }
-    for(size_t i=0;i<kDpuSeenPas;++i) {
-        if(gDpuSeenPas[i]==pa)gDpuSeenPas[i]=0;
-    }
-    IOLockUnlock(g.ubwc_lock);
-    for(size_t i=0;i<releaseCount;++i)toRelease[i]->release();
 }
 extern "C" void native_adreno_dpu_note_pa(uint64_t anchor_pa)
 {

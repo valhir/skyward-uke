@@ -106,7 +106,7 @@ class NativeAdrenoVm final {
     unsigned budget_=0;
     uint64_t next_handle_=1;
     static constexpr uint32_t kQuarantineHangLimit=3u;
-    static constexpr uint64_t kQuarantineWindowUs=60000000ull; /* 60 s sliding window */
+    static constexpr uint64_t kQuarantineWindowUs=60000000ull; /* 60 s tumbling window */
     bool attached_=false,poisoned_=false,distrust_write_combined_=false,unusable_=false,render_server_=false;
     uint32_t audit_submissions_=0;
     uint32_t hang_window_count_=0;
