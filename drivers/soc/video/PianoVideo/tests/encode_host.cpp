@@ -1178,6 +1178,17 @@ static void testCmdBuffersBoundsAndWraparound()
     owner.postBufReply(0x56450088u, enc::kPortBitstream, ses::Bitstream, 0u, bs0->capacity, 64u, 6ull, 0u, 1u);
     CHECK(s.pump() == pianovideo::kErrHfi && s.encoded == 0u);
   }
+
+  // 6. Valid non-zero v[6] (dataOffset) is propagated in Output::dataOffset.
+  {
+    EncMockOwner owner; enc::Config cfg{};
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    makeSession(owner, s, cfg);
+    auto *bs0 = owner.layout.find(ses::Bitstream, 0u);
+    owner.postBufReply(0x56450088u, enc::kPortBitstream, ses::Bitstream, 0u, bs0->capacity, 64u, 7ull, 0u, 1u, 32u);
+    enc::Session<EncMockOwner>::Output out{};
+    CHECK(s.pump() == 0 && s.popOutput(out) && out.bytes == 64u && out.dataOffset == 32u && out.token == 7ull);
+  }
 }
 
 int main()

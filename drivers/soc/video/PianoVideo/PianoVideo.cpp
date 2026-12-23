@@ -1751,15 +1751,16 @@ int closeDecoderLocked(uint32_t sid, bool *outBusy)
       if (!rc) rc = un;
       gSharedCoreBooted = false;
       __atomic_store_n(&gVideoSuspendedPower, false, __ATOMIC_RELEASE);
-      if (gBringup.dmaHeld) {
+      if (gBringup.dmaHeld || un != 0) {
         gCoreQuarantineReason = un ? un : kErrSmmu;
         IOLockLock(gNativeLock);
         gScheduler.quarantine();
         IOLockUnlock(gNativeLock);
+        publishVideoQuiesced(false);
       } else {
         unmapAll();
+        publishVideoQuiesced(videoQuiescedLocked());
       }
-      publishVideoQuiesced(videoQuiescedLocked());
     } else {
       updateSharedOppLocked(true);
       armIdleOffLocked(::nowUs());
@@ -2616,9 +2617,11 @@ extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncPacket *pkt)
   encode::Session<Bringup<KernelHw>>::Output out;
   if (!o.enc.popOutput(out)) return 1;
   auto *bs = o.core.layout.find(session::Bitstream, out.index);
-  if (!bs || out.index >= encode::kEncSlots || o.bsLoans[out.index]) return kErrHfi;
+  if (!bs || !o.core.dma.arena || out.index >= encode::kEncSlots || o.bsLoans[out.index] ||
+      out.dataOffset > bs->capacity || out.bytes > bs->capacity - out.dataOffset)
+    return kErrHfi;
   o.bsLoans[out.index] = true;
-  pkt->bytes = const_cast<const uint8_t *>(o.core.dma.arena) + bs->off;
+  pkt->bytes = const_cast<const uint8_t *>(o.core.dma.arena) + bs->off + out.dataOffset;
   pkt->size = out.bytes;
   pkt->index = out.index;
   pkt->token = out.token;

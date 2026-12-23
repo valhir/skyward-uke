@@ -129,8 +129,8 @@ class Power {
       pllDisable();
       ops.wr(p + kPllL, cur.pllL | kPllCalL, "pll0 L_VAL (OPP rollback)");
       ops.wr(p + kPllAlpha, cur.pllAlpha, "pll0 ALPHA_VAL (OPP rollback)");
-      (void)pllEnable(nullptr);
-      (void)rcgSet(kMvs0CfgLowest, "mvs0_clk_src CFG: PLL0 / 1 (rollback)", nullptr);
+      if (pllEnable(nullptr))
+        (void)rcgSet(kMvs0CfgLowest, "mvs0_clk_src CFG: PLL0 / 1 (rollback)", nullptr);
     };
     if (raisingRails) {
       if (rpmh::railsUp(ops, res, votes, nxt.mxcVlvl, nxt.mmcxVlvl)) return kErrRpmh;
@@ -162,8 +162,8 @@ class Power {
     }
     if (loweringRails) {
       if (rpmh::railsUp(ops, res, votes, nxt.mxcVlvl, nxt.mmcxVlvl)) {
-        (void)rcgSet(kRcgCfgXo, "mvs0_clk_src CFG: XO (OPP rollback)", nullptr);
-        rollbackPll();
+        if (rcgSet(kRcgCfgXo, "mvs0_clk_src CFG: XO (OPP rollback)", nullptr))
+          rollbackPll();
         rollbackRails();
         return kErrRpmh;
       }

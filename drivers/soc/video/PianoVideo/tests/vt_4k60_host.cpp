@@ -678,10 +678,14 @@ void testAv1Main10AndVp9Profiles()
   std::vector<uint8_t> dupCfg = av1c10;
   dupCfg.insert(dupCfg.end(), seq10.begin(), seq10.end());
   CHECK(!av1::config(dupCfg.data(), uint32_t(dupCfg.size()), 3840u, 2160u, acBad));
-  std::vector<uint8_t> dupAu = seq10;
-  dupAu.insert(dupAu.end(), seq10.begin(), seq10.end());
-  dupAu.insert(dupAu.end(), keyFrameObu.begin(), keyFrameObu.end());
-  CHECK(!av1::accessUnit(dupAu.data(), uint32_t(dupAu.size()), ac10, &apic));
+  std::vector<uint8_t> dupAuSame = seq10;
+  dupAuSame.insert(dupAuSame.end(), seq10.begin(), seq10.end());
+  dupAuSame.insert(dupAuSame.end(), keyFrameObu.begin(), keyFrameObu.end());
+  CHECK(av1::accessUnit(dupAuSame.data(), uint32_t(dupAuSame.size()), ac10, &apic) && apic.hasSeqHdr && apic.keyframe);
+  std::vector<uint8_t> dupAuDiff = seq10;
+  dupAuDiff.insert(dupAuDiff.end(), seqSuperres.begin(), seqSuperres.end());
+  dupAuDiff.insert(dupAuDiff.end(), keyFrameObu.begin(), keyFrameObu.end());
+  CHECK(!av1::accessUnit(dupAuDiff.data(), uint32_t(dupAuDiff.size()), ac10, &apic));
 }
 
 }  // namespace

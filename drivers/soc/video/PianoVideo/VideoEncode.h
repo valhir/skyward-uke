@@ -533,6 +533,7 @@ class Session {
     uint64_t token = 0;
     uint32_t index = 0;
     uint32_t bytes = 0;
+    uint32_t dataOffset = 0;
     uint32_t picture = 0;
     bool isKey = false;
   };
@@ -923,7 +924,7 @@ class Session {
             if (!o.dma.arena || outCount == kEncSlots) { fail(kErrHfi); continue; }
             cleanDmaRangeIfNonCoherent(o.hw, const_cast<const uint8_t *>(o.dma.arena) + buf->off + v[6], v[7]);
             const uint64_t tok = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
-            outputs[(outHead + outCount) % kEncSlots] = {tok, v[1], v[7], lastPicture, (lastPicture & 1u) != 0};
+            outputs[(outHead + outCount) % kEncSlots] = {tok, v[1], v[7], v[6], lastPicture, (lastPicture & 1u) != 0};
             ++outCount; ++encoded;
           } else if (!(v[10] & 0x10000000u) && !cleanup && !draining && outputStarted) {
             if (queueBuf(*buf, 0u, 0u) == 0) bsQueued[v[1]] = true;

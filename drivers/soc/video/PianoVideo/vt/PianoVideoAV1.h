@@ -221,17 +221,27 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   if (!p || !c.valid() || n < 2 || n > MaxAu - c.seqHdrBytes) return false;
   uint32_t at = 0, count = 0;
   bool haveFrame = false, key = false, hasSeq = false, reduced = c.reducedStill;
+  const uint8_t *firstSeq = nullptr;
+  uint32_t firstSeqBytes = 0;
   while (at < n) {
     if (++count > 256) return false;
     Obu o;
+    const uint32_t obuStart = at;
     if (!nextObu(p, n, at, o)) return false;
     if (o.type == 1) {
-      if (hasSeq) return false; // reject duplicate SeqHdr
+      if (hasSeq) {
+        // AV1 §7.5 allows byte-identical repeated SeqHdr OBUs within a single temporal unit.
+        if (at - obuStart != firstSeqBytes || memcmp(p + obuStart, firstSeq, firstSeqBytes) != 0)
+          return false;
+        continue;
+      }
       SeqHdr sh;
       if (!parseSeqHdr(o.payload, o.payloadBytes, sh) || sh.width != c.width || sh.height != c.height) return false;
       if (sh.hasColorConfig && sh.bitDepth != c.bitDepth) return false;
       hasSeq = true;
       reduced = sh.reduced;
+      firstSeq = p + obuStart;
+      firstSeqBytes = at - obuStart;
     } else if (o.type == 3 || o.type == 6) {
       if (!o.payloadBytes) return false; // reject 0-byte frame OBU
       haveFrame = true;
