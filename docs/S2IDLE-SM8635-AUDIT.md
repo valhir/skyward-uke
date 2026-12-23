@@ -84,3 +84,20 @@ Live `winZ17` (`deb49fb9...`, `PME_Turn_Off` + `piano-usb-sleep-clk=1`):
   - Wake: `ok=1 gdsc=1(was=1) clk=1(8) to=0`, exact reverse restore, USB-NCM `480 Mb/s` re-enumerated with `0` errors / `0` `kHoUnsafe`.
 - **4/4 consecutive `15002 ms` `s2idle` cycles PASS** (`total 60007 ms`, `rail-pc=56 l3-off=14 pd_resumes=70 err=0 denied=0 flush 4 (s:19 w:13 busy:0 err:0)`), `LLCC 8729/8728`, `soc=42.4 °C`, `load_mW=2908 mW (ac=1)`.
 - **`aosd/cxsd/ddr` still `0/0/0`**: next candidates to audit (note SM8635 DTB has zero `soccp` nodes): `display`/`mmcx.lvl`/`DISP_RSC` active votes, `UFS`/`GPU GMU`/`Iris VPU`, `modem`/`cdsp`/`wpss`/`adsp_island` subsystem sleep stats, and verifying `0x50020` (`SN4`) withdrawal post-sleep with `PME=1`.
+
+## 6. `winZ36` Unplugged `ac=0` (`state=3/5`, `disp-rsc=1`, `gdsc-sleep=1`) & PMIC / `ACTIVE TCS` Audit (2026-12-23)
+
+Live unplugged (`ac=0`, `profile=battery`, Wi-Fi `192.168.31.98`, `28% -> 25%`) results on `winZ36` (`1613741c...`):
+
+| Test | Config | Outcome | `smem apss` | `disp-rsc` / `mmcx` | `rpmh aosd/cxsd/ddr` |
+|---|---|---|---|---|---|
+| Test 1 | `state=3, disp_rsc=0, gdsc=0` | 1×45s PASS (cum 9/9) | `0/0.000s` | `not mapped` / `0x6/0x0` | `0 / 0 / 0` |
+| Test 2 | `state=5 (llcc-off), disp_rsc=0, gdsc=0` | 1×45s PASS | **`9/44.976s (99.95%)`** | `not mapped` / `0x6/0x0` | `0 / 0 / 0` |
+| Test 3 | `state=5 (llcc-off), disp_rsc=1, gdsc=0` | **3×45s PASS** | **`27/134.930s (99.94%)`** | **`gdsc=0x22f801`, `slots(0): none`** / `0x6/0x0` | `0 / 0 / 0` |
+| Test 4 | `state=5, disp_rsc=1, gdsc-sleep=1` | **RESET at ~45s wake/sleep** (auto-rebooted safe to `state=3`) | — | — | — |
+
+Audit conclusions (source + `muyu-live-fdt.dtb` + live dumps):
+1. **`native-ufs-gdsc-sleep=1` reset root cause**: `muyu-live-fdt.dtb` confirms `gcc_ufs_phy_gdsc` (`0x177004`, parent `cx.lvl`) and `gcc_ufs_mem_phy_gdsc` (`0x19e000`, parent `mx.lvl`) both declare `qcom,retain-regs; qcom,support-cfg-gdscr` (live values `f822f800/04070000` and `f8222800/04070000` match `PianoDwc3`). `tcsr_ufs_clkref_en` (`0x01ff1110`) reads `00000001`. However, **`drivers/soc/ufs/NativeUfs.cpp:603` leaves `gPhyReinitFn = nullptr`** (no SM8635 `qcom,ufs-phy-qmp-v4-cliffs` SerDes cold-init sequence yet). When dual-GDSC collapse loses HC/PHY state (`!retained`), `RootPower.h` -> `hostColdRebuild()` -> `phyReinit()` is a no-op (`return true`), failing `DME_LINKSTARTUP` and resetting via `hostPowerPanic()`. Test 4 reproduced this reset (`14:12:46 -> 14:14:02`, auto-recovered cleanly onto pre-restored `config.z36-daily.plist`).
+2. **PMIC active-only VRM votes (`piano-rpmh cache (30.3)`)**: `ldob5+0x8 (0x41108)=0x7/-` (`pmxr2230_l5`), `smpe3 (0x43c00)=0x3ac/-`, `smpe3+0x4=0x1/-` (`pmr735a_s3`), `ldoe4 (0x41d00)=0x708/-`, `ldoe4+0x4=0x1/-` (`pmr735a_l4`) originate from `PianoWcnRails.h` (shared Wi-Fi/BT rails) as `ACTIVE`-only VRM votes (no sleep TCS entry). `ldob8+0x4 (0x41b04)=0x0/-` (display VDDIO) is already turned off by `DpuColdIo.h` under `panel=2`.
+3. **`ACTIVE TCS` & `DRV-2 SLEEP TCS`**: `muyu-sm8635-s2idle-bcm-all.patch` captures `ACTIVE TCS 0..2` once read-only at init and zeros sleep votes for all non-keepalive BCMs under `piano-sleep-bcm-all=1`. Live Test 3 R2 confirmed all 20 `DRV-2 SLEEP TCS` entries (`cx/mx/ebi/gfx/mss/mmcx/nsp/nsp2/xo` + all BCMs) are `0x0`, `disp-rsc-slots (0): none`, `PianoDwc3` double-GDSC collapsed, `MuyuGpu cxcol` OK, and `PianoWifi` woke in `4,411 ms`.
+4. **Remaining blockers for `rpmh aosd/cxsd/ddr > 0`**: (a) `NativeUfs` dual GDSCs (`0x177004`/`0x19e000`) + `tcsr_ufs_clkref_en` (`0x01ff1110`) held ON until SM8635 `qcom,ufs-phy-qmp-v4-cliffs` cold-init (`gPhyReinitFn`) is implemented; (b) non-HLOS / AOP voters (`adsp_island=0/0.000s`, `cdsp`/`modem`/`wpss`/`slpi` absent from SMEM sleep_stats).

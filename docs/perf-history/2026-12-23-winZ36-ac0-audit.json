@@ -1,0 +1,66 @@
+{
+  "build": "winZ36-16k",
+  "date": "2026-12-23",
+  "git_head": "c9a8550",
+  "mode": "unplugged_ac0_wifi_192_168_31_98",
+  "safe_daily_restored": "1a06196fda655d89a64c233a0409ab71a96faa288491a5f210a9fdc69cf5c353",
+  "tests": {
+    "test1_ac0_state3_disprsc0": {
+      "status": "PASS",
+      "suspends_cum": 9,
+      "aborted": 0,
+      "last_ms": 45001,
+      "l3_off_delta": 9,
+      "smem_apss": "0/0.000s",
+      "smem_adsp": "25161/1279.826s*",
+      "flush": "9 (s:20 w:14 busy:0 err:0)",
+      "mmcx_cache": "0x6/0x0",
+      "muyu_gpu_cxcol": "9/9 ms=80 err=0",
+      "rpmh_aosd_cxsd_ddr": "0/0/0"
+    },
+    "test2_ac0_state5_disprsc0": {
+      "status": "PASS",
+      "suspends": 1,
+      "aborted": 0,
+      "last_ms": 45002,
+      "llcc_off": "9(err=0,den=0,last=0)",
+      "smem_apss": "9/44.976s (99.95%)",
+      "smem_adsp": "1220/121.225s*",
+      "flush": "1 (s:20 w:14 busy:0 err:0)",
+      "muyu_gpu_cxcol": "1/1 ms=81 err=0",
+      "rpmh_aosd_cxsd_ddr": "0/0/0"
+    },
+    "test3_ac0_state5_disprsc1": {
+      "status": "PASS_3x45s",
+      "suspends": 3,
+      "aborted": 0,
+      "total_ms": 135006,
+      "llcc_off": "27(err=0,den=0,last=0)",
+      "smem_apss": "27/134.930s (99.94%)",
+      "smem_adsp": "1545/271.408s*",
+      "flush": "3 (s:20 w:14 busy:0 err:0)",
+      "pdc": "v0x30200 rtc:12 foreign:0",
+      "llcc": "441/440",
+      "disp_rsc": "id=0x30200 ver=3.2 cfg=0x80000002 (tcs=2 ncpt=12) irq=0x0/0x0 gdsc=0x22f801 ahb=0x1, disp-rsc-slots (0): none",
+      "piano_dpu_cold": "1/1 fail=0 mismatch=\"\" panel=\"awake\"",
+      "piano_dwc3_sleep_clk": "ok=1 gdsc=1(was=1) clk=1(8) g0022f801/04088000 p00222801/04088000 en00/offff t0/0",
+      "piano_wifi_wake_ms": 4411,
+      "native_ufs_gdsc_sleep0": "gdscCollapsed=0, resume 887 us",
+      "rpmh_aosd_cxsd_ddr": "0/0/0"
+    },
+    "test4_ac0_state5_disprsc1_ufsgdsc1": {
+      "status": "RESET_AUTO_RECOVERED_TO_STATE3",
+      "plist_sha256": "68a98cc33b73f1d42f62eb08dd1142675e923f5937ec8f7500fe7bbff711ce72",
+      "timeline": "pmset sleepnow ~14:12:46 -> reset -> auto-booted pre-restored config.z36-daily.plist (state=3) -> Wi-Fi online 14:14:02 (up 42s @ 14:14:44)",
+      "root_cause": "drivers/soc/ufs/NativeUfs.cpp:603 leaves gPhyReinitFn = nullptr (no SM8635 qcom,ufs-phy-qmp-v4-cliffs SerDes cold-init); dual-GDSC collapse losing HC/PHY state makes hostColdRebuild() skip PHY reinit -> DME_LINKSTARTUP fails -> hostPowerPanic()"
+    }
+  },
+  "pmic_and_active_tcs_audit": {
+    "pmic_active_only_votes": "ldob5+0x8=0x7/- (pmxr2230_l5), smpe3=0x3ac/- & +0x4=0x1/- (pmr735a_s3), ldoe4=0x708/- & +0x4=0x1/- (pmr735a_l4) from PianoWcnRails.h; ldob8+0x4=0x0/- (pmxr2230_l8) already off under panel=2",
+    "active_tcs_and_sleep_tcs": "muyu-sm8635-s2idle-bcm-all.patch captures TCS 0..2 RO at init and zeros sleep votes for non-keepalive BCMs; all 20 DRV-2 SLEEP TCS entries verified 0x0 live",
+    "remaining_aosd_cxsd_ddr_blockers": [
+      "Implement SM8635 qcom,ufs-phy-qmp-v4-cliffs SerDes cold-init (gPhyReinitFn) to safely enable native-ufs-gdsc-sleep=1",
+      "Non-HLOS / AOP voters (adsp_island=0/0.000s; cdsp/modem/wpss/slpi absent from SMEM sleep_stats)"
+    ]
+  }
+}
