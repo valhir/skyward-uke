@@ -123,3 +123,25 @@ Live results across `winZ37`..`winZ37d` (`7dd2f416...`, `main@c983b9e` + `91c78f
 5. **Stage 3 (`piano-sleep-max=3600`, `ac=0`) — HELD (`max=45` safe default)**:
    - Unplugged `ac=0` at `26%` entered `state=5, max=3600` sleep cleanly at `16:04:05`, but short power-key press at `~16:12` (~8 min) did not wake SoC (Wi-Fi ping/SSH unreachable). Forced reboot recovered macOS at `26%`.
    - `boards/muyu/profiles/winZ37-16k-daily.plist` and tablet ESP restored to safe **`piano-sleep-max=45`**. Next step: audit `piano_handle_spmi_irq` (`pon_hit` vs repeated `PIANO_RTC_FEED` re-arming) and `PianoDwc3` `1 MB` ring spam before re-enabling `max > 45`.
+
+## 8. `winZ38` Closeout: Longsleep Power-Key Wake (`622 s`, `1,367 mW`), `APC1 rail-pc` Freeze Fix & UFS GDSC 3-Way Bisect (2026-12-23)
+
+Live results across `winZ38` (`33568c65...`), `winZ38b` (`6bd550f6...`), and `winZ38c` (`4740fca6...`, local tag `v-z38`, `XNU 204`):
+
+1. **`W38-B Phase 1` (`61f075d`) — `PianoDwc3` Quiet Retry Logs — PASS**:
+   - `SETUP not armed` count dropped to `0` (`DBGC` live length `432,670 B / 1 MB` instead of overflowing).
+2. **`W38-B Phase 2` (`4bf9b45`) — `native-ufs-gdsc-mask` 3-Way Bisect — SOLVED**:
+   - `m7` (`all=7`, `disp_rsc=0`): hard-reset immediately inside `NativeUfs::setPowerState(kOff)` **before** `piano_s2idle_enter` (`sdam2` stayed `prev e:45s p:9 q:0 r:6 f:0x38`).
+   - `m1` (`tcsr_ufs_clkref_en` @ `0x01ff1110`): **PASS** (`tcsr=00000000`, woke in `963 us`, `HS-G5 2-lane + WB ON`).
+   - `m2` (`gcc_ufs_mem_phy_gdsc` @ `0x19e000`, `pm_v8_s8_level` / `VDD_MXA`): **HARD RESET** before `s2idle` (`sdam2` unchanged) — exact culprit!
+   - `m4` (`gcc_ufs_phy_gdsc` @ `0x177004`, `pm_v6c_s1_level` / `VDD_CX`): **PASS** (`GDSC 0022f801/04088000`, `AXI/AHB/UniPro/ICE=CLK_OFF`, woke in `888 us`).
+   - `m5` (`tcsr + gcc_ufs_phy_gdsc`, `3×45s`): **PASS** (`suspends=3 aborted=0 llcc-off=49(err=0) rtc_feeds=12 rtc_fail=0`, wake `988/978/860 us`, `MuyuGpu cxcol=3/3 err=0`, `WS PID 166`, 64 MB random SHA-256 `PASS`, `ufs-raw-bench-z27 --verify` `errors=0 / 3,623 blocks`). `rpmh aosd/cxsd/ddr` still `0/0/0`.
+3. **`W38-C` (`9a23d1d`, patch `#204`) — `APC1` (`cpu3..cpu7`, `0xf8`) `rail-pc` Freeze Fix — PASS**:
+   - Captured exact `piano-stuck` lines from `winZ38b` `disk8`: `cpu7` entered `rail-pc` (`0x40000004, pd=1, s2idle_pd=0`) `687,615 ms` ago, then `cpu3..6` entered within `481 us` (`687,170 ms` ago); all 5 stayed `left=-1us affinity=0 poke=+0/20ms`, making `WindowServer` unrunnable (`sched-amp-keep-critical-tg-off-ecores`).
+   - Patch `#204` (`muyu-sm8635-cpuidle-apc1-railpc-guard.patch`) defaults `apc1_railpc=0`, capping normal `cpuidle` on `cpu3..cpu7` at `pc` (`0x40000003`) while leaving `APC0` and `s2idle` (`llcc-off`) 100% untouched. Live on `winZ38c`: `66,682 / 61,405 / 41,875 / 33,934 / 22,113` `pc` resumes over 16 min, `0` freezes.
+4. **`W38-A` (`10ae2fe`, patch `#203`) — Longsleep Power-Key Wake Ladder & 10-min Pure Battery Standby — PASS**:
+   - `muyu-sm8635-s2idle-pon-rtc-hardening.patch`: fixed SM8635 `pon_pwrkey` trigger to `EDGE_BOTH (0x03)`, checked `EN_SET` readback with `piano_qpnpint_mask_clear` on failure, prioritized `pon_hit` over `rtc_hit`, clamped `PIANO_S2IDLE_RTC_MAX_DELTA_S` to `0x7ffffffeu`, and exposed `rtc_feeds`/`rtc_fail` + `sdam2` boot snapshot.
+   - `max=120` ladder: **3/3 PASS** — `101.284 s` woken by `power-key`, `120.002 s` woken by `timer`, `15.813 s` woken by `power-key` (`pdc pon:2 rtc:20 foreign:0 rtc_feeds:20 rtc_fail:0`, `MuyuGpu st=0 sus=3 res=3 cxcol=3 err=0 ms=69`, `PianoDpu cold 4/4 fail=0`, `WS PID 167`).
+   - `max=3600` pure battery (`ac=0`, `37% -> 36%`, `2,906 -> 2,843 mAh`, `delta=63 mAh` over `632 s` wall / **`622.043 s`** asleep): woken on a single short power-key press (**`pdc pon:1 rtc:56 foreign:0 rtc_feeds:56 rtc_fail:0`**, `llcc-off=114`, `smem apss 114/621.728s (99.95% asleep)`, `adsp 172/632.417s`, `MuyuGpu st=0 sus=1 res=1 cxcol=1 err=0`, `PianoDpu cold 1/1 fail=0`, `WS PID 166` unchanged). **True 10-min unplugged standby power: `1,366.7 mW` (`4.34 %/hr` raw, `5.70 %/hr` rounded)**.
+   - Polish note: with `-v` boot-arg enabled, brief console text lingered right after `power-key` wake before `WindowServer` painted its first frame (`caffeinate -u` immediately restored `panel="awake", brightness=911, piano-display-power=Yes`).
+
