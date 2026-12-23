@@ -1185,5 +1185,5 @@ duplicate_check = "与 #137/#158/#182/#183/#196 互补（修复跨补丁交互�
 [patches."local/muyu-sm8635-s2idle-pon-rtc-hardening.patch"]
 classification = "s2idle_rpmh_llcc"
 summary = "[PATCH] arm64: harden SM8635 s2idle PON edge/priority, RTC feed, and SDAM2 boot readback"
-risk = "洁净室加固（APSL-2.0）；对照 muyu-stock-dtb.dtb 与 muyu-live-fdt.dtb 核实 SM8635 PMK8550 pwrkey（0x0 0x13 0x7 0x3 = EDGE_BOTH）与 rtc（0x0 0x62 0x1 0x1 = EDGE_RISING）：修复 pon_hit 优先于 rtc_hit 并在并发时清零 RTC 与重查 PON；检查 qpnpint unmask/EN_SET 回读并仅在成功时置 piano_pdc_pon_armed；对 RTC 闹钟重装补充 3 次进位校验、RW/CTRL/EN 回读与 now_after < target_s 校验（失败回退 PIANO_WAKE_TIMER）；启动期读取并打印 SDAM2 8 字节遗留取证，在 machdep.piano_sleep 追加 rtc_feeds/rtc_fail 与 prev 字段（保持 standby-power-bench.sh 现有字段不变）"
+risk = "洁净室加固（APSL-2.0）；对照 muyu-stock-dtb.dtb 与 muyu-live-fdt.dtb 核实 SM8635 PMK8550 pwrkey（0x0 0x13 0x7 0x3 = EDGE_BOTH）与 rtc（0x0 0x62 0x1 0x1 = EDGE_RISING）：修复 pon_hit 优先于 rtc_hit 并在并发时清零 RTC 与重查 PON；检查 qpnpint unmask/EN_SET 回读（失败时调用 piano_qpnpint_mask_clear 防止硬件残留武装）并仅在成功时置 piano_pdc_pon_armed；对 RTC 闹钟重装补充 3 次进位校验、RW/CTRL/EN 回读与 now_after < target_s 校验（失败回退 PIANO_WAKE_TIMER）；PIANO_S2IDLE_RTC_MAX_DELTA_S 钳位至 INT32_MAX-1（0x7ffffffeu）确保 0->1 回绕后有符号差仍为正；启动期读取并打印 SDAM2 8 字节遗留取证，在 machdep.piano_sleep 追加 rtc_feeds/rtc_fail 与 prev 字段（保持 standby-power-bench.sh 现有字段不变）"
 duplicate_check = "与 #122/#123/#130/#183/#192 互补（修复 PON 触发边沿、并发优先级、回读校验与启动期 SDAM2 读取缺口）"

@@ -400,8 +400,11 @@ test_pon_rtc_spmi_priority_and_edge(void)
 	    PIANO_SPMI_ACT_RTC_WAKE);
 	assert(!clear_pon && disarm_rtc);
 
-	/* Foreign only. */
+	/* Foreign only (and all-false defensive case). */
 	assert(piano_spmi_decide_action(false, false, true, true, &clear_pon, &disarm_rtc) ==
+	    PIANO_SPMI_ACT_FOREIGN);
+	assert(!clear_pon && !disarm_rtc);
+	assert(piano_spmi_decide_action(false, false, false, false, &clear_pon, &disarm_rtc) ==
 	    PIANO_SPMI_ACT_FOREIGN);
 	assert(!clear_pon && !disarm_rtc);
 }
@@ -441,11 +444,19 @@ test_rtc_longsleep_feeds_and_verify(void)
 	}
 
 	/* Exact boundary: now_s + feed_s == final_s -> wakes instead of feeding. */
+	assert(PIANO_S2IDLE_RTC_MAX_DELTA_S == 0x7ffffffeu);
 	assert(piano_s2idle_rtc_target(1000u, 1010u, true, 10u) == 1010u);
 	assert(!piano_s2idle_rtc_is_feed(1010u, 1010u, true));
 	assert(piano_s2idle_rtc_final(100u, 0u) == 0u);
 	assert(piano_s2idle_rtc_final(0xffffffffu, 1u) == 1u);
-	assert(piano_s2idle_rtc_final(100u, UINT32_MAX) == 100u + 0x7fffffffu);
+	assert(piano_s2idle_rtc_final(100u, UINT32_MAX) == 100u + 0x7ffffffeu);
+	/* Wraparound at INT32_MAX - 1 including 0->1 bump must keep signed delta > 0. */
+	const uint32_t f_wrap1 = piano_s2idle_rtc_final(0x80000001u, UINT32_MAX);
+	assert(f_wrap1 == 0xffffffffu);
+	assert((int32_t)(f_wrap1 - 0x80000001u) > 0);
+	const uint32_t f_wrap2 = piano_s2idle_rtc_final(0x80000002u, UINT32_MAX);
+	assert(f_wrap2 == 1u);
+	assert((int32_t)(f_wrap2 - 0x80000002u) > 0);
 
 	/* piano_rtc_alarm_verify failure cases (must fail safe to PIANO_WAKE_TIMER). */
 	const uint8_t good_rw[4] = { 0x10u, 0x04u, 0x00u, 0x00u }; /* 0x410 = 1040 */
@@ -460,6 +471,8 @@ test_rtc_longsleep_feeds_and_verify(void)
 	    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, 1030u));
 	assert(!piano_rtc_alarm_verify(1040u, good_rw, PIANO_RTC_ALARM_EN_BIT,
 	    0u, PIANO_RTC_ALARM_IRQ_BIT, 1030u));
+	assert(!piano_rtc_alarm_verify(1040u, good_rw, PIANO_RTC_ALARM_EN_BIT,
+	    0x04u, PIANO_RTC_ALARM_IRQ_BIT, 1030u));
 	assert(!piano_rtc_alarm_verify(1040u, good_rw, PIANO_RTC_ALARM_EN_BIT,
 	    PIANO_RTC_ALARM_IRQ_BIT, PIANO_RTC_ALARM_IRQ_BIT, 1040u));
 	assert(!piano_rtc_alarm_verify(1040u, good_rw, PIANO_RTC_ALARM_EN_BIT,
