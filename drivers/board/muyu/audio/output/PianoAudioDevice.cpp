@@ -263,6 +263,7 @@ class PianoAudioUserClient : public IOUserClient {
     IOLock *notifyLock = nullptr;
     mach_port_t notificationPort = MACH_PORT_NULL;
     io_user_reference_t notificationRefCon = 0;
+    unsigned notifyInFlight = 0;
 public:
     bool start(IOService *provider) override;
     void free() override;
@@ -599,6 +600,7 @@ IOReturn PianoAudioDevice::startIO() {
             if (IOLockSleepDeadline(lock, &startResult, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
         }
         const bool ok = (startResult > 0) && !startCancel && !__atomic_load_n(&gDeviceSleep, __ATOMIC_ACQUIRE);
+        const bool cancelled = startCancel;
         if (ok) {
             running = true;
             setProperty("is running", kOSBooleanTrue);
@@ -606,12 +608,13 @@ IOReturn PianoAudioDevice::startIO() {
                   tp.ringFrames, tp.ioBufferFrames, tp.zeroTimePeriod, tp.safetyOffset, seed);
         } else {
             running = false;
+            startCancel = true;
+            IOLockWakeup(lock, &startResult, false);
             changeTransport(false);
-            IOLog("PianoAudio: output paced StartIO failed result %d cancel %d\n", startResult, startCancel ? 1 : 0);
+            IOLog("PianoAudio: output paced StartIO failed result %d cancel %d\n", startResult, cancelled ? 1 : 0);
         }
         starting = false;
         IOLockWakeup(lock, &starting, false);
-        const bool cancelled = startCancel;
         IOLockUnlock(lock);
         return ok ? kIOReturnSuccess : (cancelled ? kIOReturnAborted : kIOReturnNotReady);
     }
@@ -636,8 +639,10 @@ IOReturn PianoAudioDevice::startIO() {
         running = true;
         setProperty("is running", kOSBooleanTrue);
         changeTransport(true);
+        retain();
         if (kernel_thread_start(engineMain, this, &engine) == KERN_SUCCESS) thread_deallocate(engine);
         else {
+            release();
             running = false;
             setProperty("is running", kOSBooleanFalse);
             changeTransport(false);
@@ -797,7 +802,6 @@ void PianoAudioDevice::engineMain(void *self, wait_result_t) { static_cast<Piano
 // fills the period the HAL is about to read (safety-offset behind) with the transport's frames,
 // or silence. The zero time stamp moves at each wrap of the ring, as IOAudioFamily's engines do.
 void PianoAudioDevice::run() {
-    retain();
     thread_set_thread_name(current_thread(), isInput ? "piano-audio-in" : "piano-audio-out");
     int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
     const uint32_t ch = channels();
@@ -916,6 +920,7 @@ void PianoAudioUserClient::free() {
         mach_port_t old = notificationPort;
         notificationPort = MACH_PORT_NULL;
         notificationRefCon = 0;
+        while (notifyInFlight) IOLockSleep(notifyLock, &notifyInFlight, THREAD_UNINT);
         IOLockUnlock(notifyLock);
         if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
         IOLockFree(notifyLock);
@@ -1041,9 +1046,14 @@ mach_msg_return_t PianoAudioUserClient::sendControlNotification(uint32_t control
         IOLockUnlock(notifyLock);
         return MACH_SEND_INVALID_DEST;
     }
+    ++notifyInFlight;
+    IOLockUnlock(notifyLock);
     PianoAudio2NotificationMessage message;
     piano_audio_control_notification(&message, port, controlID, applied);
     const mach_msg_return_t sent = mach_msg_send_from_kernel(&message.header, message.header.msgh_size);
+    IOLockLock(notifyLock);
+    if (notifyInFlight) --notifyInFlight;
+    if (!notifyInFlight) IOLockWakeup(notifyLock, &notifyInFlight, false);
     IOLockUnlock(notifyLock);
     return sent;
 }
@@ -1060,6 +1070,7 @@ IOReturn PianoAudioUserClient::registerNotificationPort(mach_port_t port, UInt32
         notificationRefCon = 0;
         notificationPort = MACH_PORT_NULL;
     }
+    while (notifyInFlight) IOLockSleep(notifyLock, &notifyInFlight, THREAD_UNINT);
     IOLockUnlock(notifyLock);
     if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
     return kIOReturnSuccess;

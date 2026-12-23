@@ -494,9 +494,13 @@ int vrmDisableImpl(const char *resource)
 
 void dropVotes()
 {
-  if (gVoted) {
+  bool voted = false;
+  if (gStateLock) IOLockLock(gStateLock);
+  voted = gVoted;
+  gVoted = false;
+  if (gStateLock) IOLockUnlock(gStateLock);
+  if (voted) {
     (void)voteRails(0u, 0u, "proxy votes off");
-    gVoted = false;
   }
 }
 
@@ -537,8 +541,13 @@ void shutdownPas(uint32_t pas)
 
 void shutdownDsp(bool dtb, bool adsp)
 {
-  if (adsp && gOwnDsp) { shutdownPas(MUYU_ADSP_PAS_ADSP); gOwnDsp = false; }
-  if (dtb && gOwnDtb) { shutdownPas(MUYU_ADSP_PAS_DTB); gOwnDtb = false; }
+  bool doAdsp = false, doDtb = false;
+  if (gStateLock) IOLockLock(gStateLock);
+  if (adsp && gOwnDsp) { doAdsp = true; gOwnDsp = false; }
+  if (dtb && gOwnDtb) { doDtb = true; gOwnDtb = false; }
+  if (gStateLock) IOLockUnlock(gStateLock);
+  if (doAdsp) shutdownPas(MUYU_ADSP_PAS_ADSP);
+  if (doDtb) shutdownPas(MUYU_ADSP_PAS_DTB);
 }
 
 void cleanToPoc(const void *start, size_t length)
@@ -688,8 +697,10 @@ int startImage(Image &img, const char *name, uint32_t pas, uint64_t base, uint64
   if (!beginStep(firstStep + 1, name)) return 1;
   snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", name, pas);
   if (!secureCall(what, [&](Sm8750SmcResult *r) { return Sm8750ScmPasInitImage(&gScm, pas, phys, r); })) return -1;
+  if (gStateLock) IOLockLock(gStateLock);
   if (pas == MUYU_ADSP_PAS_DTB) gOwnDtb = true;
   else gOwnDsp = true;
+  if (gStateLock) IOLockUnlock(gStateLock);
   setStage(firstStep + 1);
 
   if (img.mdt.relocatable) {
@@ -1040,7 +1051,9 @@ bool coldStart(const MuyuAdspSurvey &surveyed)
       releaseImage(adsp);
       return false;
     }
+    if (gStateLock) IOLockLock(gStateLock);
     gVoted = true;
+    if (gStateLock) IOLockUnlock(gStateLock);
     if ((rc = voteRails(lcx, lmx, "proxy votes for ADSP start"))) {
       failStage(MuyuAdspRails, rc);
       dropVotes();
@@ -1120,19 +1133,24 @@ void stopTransport()
   __atomic_store_n(&gIrqBlocked, 1u, __ATOMIC_SEQ_CST);
   if (gIrqAttached) (void)armcpu_spi_set_enabled(MUYU_ADSP_IPCC_INTID, false);
   while (__atomic_load_n(&gIrqActive, __ATOMIC_SEQ_CST)) IOSleep(1); // no-poll-exempt: one-time IRQ drain on transport stop
-  bool ownDtb = false, ownDsp = false;
+  bool ownDtb = false, ownDsp = false, voted = false;
   if (gStateLock) IOLockLock(gStateLock);
   gIrqAttached = gDoorbellsOn = gGlinkStarted = false;
   gStatus.irqAttached = 0;
   ownDtb = gOwnDtb;
+  gOwnDtb = false;
   ownDsp = gOwnDsp;
+  gOwnDsp = false;
+  voted = gVoted;
+  gVoted = false;
   qcom_glink_deinit(&gGlink);
   gAudioChannel = gPmicChannel = nullptr;
   if (gStateLock) IOLockUnlock(gStateLock);
-  // Do not hold gStateLock across SMC/RPMh calls: shutdownDsp()->secureCall() locks gStateLock.
+  // Do not hold gStateLock across SMC/RPMh calls: secureCall() locks gStateLock.
   // Do not shut down an ADSP that was already running on entry.
-  shutdownDsp(ownDtb, ownDsp);
-  dropVotes();
+  if (ownDsp) shutdownPas(MUYU_ADSP_PAS_ADSP);
+  if (ownDtb) shutdownPas(MUYU_ADSP_PAS_DTB);
+  if (voted) (void)voteRails(0u, 0u, "proxy votes off");
   unmapAll();
 }
 

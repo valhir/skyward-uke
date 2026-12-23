@@ -22,12 +22,35 @@ class MuyuAudioOutput : public IOService {
     thread_call_t publishCall = nullptr;
     IONotifier *interest = nullptr;
     unsigned publishedMask = 0;
+    static constexpr unsigned kPmQueueCap = 16;
     bool pmJoined = false;
     bool pmSeenOn = false;
     bool pmSleeping = false;
-    bool pmRequestedSleep = false;
     bool pmStopping = false;
+    bool pmWorkerRunning = false;
+    bool pmQueue[kPmQueueCap] = {};
+    unsigned pmQueueHead = 0;
+    unsigned pmQueueCount = 0;
     unsigned pmThreadCount = 0;
+
+    void enqueuePowerLocked(bool wantSleep) {
+        if (pmQueueCount == kPmQueueCap) {
+            // Queue is full of alternating off/on transitions; drop the oldest pair so the
+            // remaining sequence stays bounded and ends at wantSleep.
+            pmQueueHead = (pmQueueHead + 2u) % kPmQueueCap;
+            pmQueueCount -= 2u;
+        }
+        pmQueue[(pmQueueHead + pmQueueCount) % kPmQueueCap] = wantSleep;
+        ++pmQueueCount;
+    }
+
+    bool dequeuePowerLocked(bool *outSleep) {
+        if (!pmQueueCount) return false;
+        *outSleep = pmQueue[pmQueueHead];
+        pmQueueHead = (pmQueueHead + 1u) % kPmQueueCap;
+        --pmQueueCount;
+        return true;
+    }
     static void publishLater(thread_call_param_t target, thread_call_param_t) {
         static_cast<MuyuAudioOutput *>(target)->publishReady();
     }
@@ -47,15 +70,40 @@ class MuyuAudioOutput : public IOService {
         }
     }
 
+    void drainPowerQueue(bool alwaysAck) {
+        unsigned handled = 0;
+        bool ackedExtra = false;
+        for (;;) {
+            bool sleep = false;
+            IOLockLock(publishLock);
+            if (!dequeuePowerLocked(&sleep)) {
+                if ((alwaysAck || (handled > 1u && !ackedExtra))) {
+                    IOLockUnlock(publishLock);
+                    acknowledgeSetPowerState();
+                    ackedExtra = true;
+                    alwaysAck = false;
+                    IOLockLock(publishLock);
+                    if (pmQueueCount) {
+                        IOLockUnlock(publishLock);
+                        continue;
+                    }
+                }
+                pmWorkerRunning = false;
+                if (pmThreadCount) --pmThreadCount;
+                if (!pmThreadCount) IOLockWakeup(publishLock, &pmThreadCount, false);
+                IOLockUnlock(publishLock);
+                break;
+            }
+            IOLockUnlock(publishLock);
+            handlePower(sleep);
+            ++handled;
+            ackedExtra = false;
+        }
+    }
+
     static void powerThread(void *target, wait_result_t) {
         auto *self = static_cast<MuyuAudioOutput *>(target);
-        const bool sleep = __atomic_load_n(&self->pmRequestedSleep, __ATOMIC_ACQUIRE);
-        self->handlePower(sleep);
-        self->acknowledgeSetPowerState();
-        IOLockLock(self->publishLock);
-        if (self->pmThreadCount) --self->pmThreadCount;
-        if (!self->pmThreadCount) IOLockWakeup(self->publishLock, &self->pmThreadCount, false);
-        IOLockUnlock(self->publishLock);
+        self->drainPowerQueue(true);
         self->release();
     }
 
@@ -125,7 +173,12 @@ public:
             return sm8750power::kAckNow;
         }
         pmSleeping = wantSleep;
-        __atomic_store_n(&pmRequestedSleep, wantSleep, __ATOMIC_RELEASE);
+        enqueuePowerLocked(wantSleep);
+        if (pmWorkerRunning) {
+            IOLockUnlock(publishLock);
+            return 3000000;
+        }
+        pmWorkerRunning = true;
         ++pmThreadCount;
         IOLockUnlock(publishLock);
         retain();
@@ -135,11 +188,7 @@ public:
             return 3000000;
         }
         release();
-        handlePower(wantSleep);
-        IOLockLock(publishLock);
-        if (pmThreadCount) --pmThreadCount;
-        if (!pmThreadCount) IOLockWakeup(publishLock, &pmThreadCount, false);
-        IOLockUnlock(publishLock);
+        drainPowerQueue(false);
         return sm8750power::kAckNow;
     }
 

@@ -342,10 +342,16 @@ void publishBatteryOutsideLock()
 
 void logPmicEvents(uint32_t events)
 {
+  IOLockLock(gStateLock);
   const PmicGlinkSnapshot snap = gPmic.snapshot();
+  const unsigned connectors = gPmic.ucsi.cap.connectors;
+  const auto failedStep = gPmic.ucsi.failedStep;
+  const char *failure = gPmic.ucsi.failure;
+  const auto lastError = gPmic.ucsi.lastError;
+  IOLockUnlock(gStateLock);
   if (events & pianoucsi::kEvReady) {
     say("UCSI ready (v%x.%02x, %u connector(s), connected=%u provider=%u partner=%s orient=%u)",
-        snap.ucsiVersion >> 8, snap.ucsiVersion & 0xffu, gPmic.ucsi.cap.connectors, snap.ucsiConnected, snap.ucsiProvider,
+        snap.ucsiVersion >> 8, snap.ucsiVersion & 0xffu, connectors, snap.ucsiConnected, snap.ucsiProvider,
         pianoucsi::partnerTypeName(snap.ucsiPartnerType), snap.effectiveOrientation);
   }
   if (events & pianoucsi::kEvStatus) {
@@ -355,8 +361,8 @@ void logPmicEvents(uint32_t events)
         snap.effectiveOrientation);
   }
   if (events & (pianoucsi::kEvFailed | pianoucsi::kEvError)) {
-    say("UCSI notice: step=\"%s\" err=\"%s\" (lastErr %#x)", pianoucsi::stepName(gPmic.ucsi.failedStep),
-        gPmic.ucsi.failure ? gPmic.ucsi.failure : "-", gPmic.ucsi.lastError);
+    say("UCSI notice: step=\"%s\" err=\"%s\" (lastErr %#x)", pianoucsi::stepName(failedStep),
+        failure ? failure : "-", lastError);
   }
 }
 

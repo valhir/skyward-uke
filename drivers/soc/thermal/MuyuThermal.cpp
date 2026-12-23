@@ -1568,9 +1568,13 @@ static void governorThread(void *context, wait_result_t)
                 const unsigned ceilingIdx = muyu_thermal::targetLutIndex(dom.count, ceilingTargets.pct[d]);
                 const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
                 const uint32_t thermalCapKhz = dom.levels[ceilingIdx].khz;
+                const uint32_t roleFloor = (!critical && !dark && edgeFrameRoleActive())
+                    ? frameRoleTracker.activeFloorKhz(d, nowAbs, schedState.maxKhz[d], thermalCapKhz)
+                    : 0u;
                 const uint32_t reqKhz = (!critical && !dark)
                     ? tracker.domainDemandKhz(schedState.domainMask[d], nowAbs, curKhz,
-                                              schedState.maxKhz[d], thermalCapKhz, d)
+                                              schedState.maxKhz[d], thermalCapKhz, d,
+                                              deadlineDvfsActive(), roleFloor)
                     : 0u;
                 bool shouldDumpFloor = false;
                 const volatile uint32_t *regs = nullptr;

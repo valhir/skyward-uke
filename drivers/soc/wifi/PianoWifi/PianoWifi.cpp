@@ -770,9 +770,12 @@ bool spmiObserverMapped()
   }
   IOMemoryMap *expected = nullptr;
   if (!__atomic_compare_exchange_n(&gObsvMap, &expected, map, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-    map->release();   // another thread's mapping won: wait for its address
-    while (!__atomic_load_n(&gObsvVa, __ATOMIC_ACQUIRE)) IODelay(1);
-    return true;
+    map->release();   // another thread's mapping won: wait bounded for its address
+    for (unsigned i = 0; i < 10000u; ++i) {
+      if (__atomic_load_n(&gObsvVa, __ATOMIC_ACQUIRE)) return true;
+      IODelay(1);
+    }
+    return false;
   }
   __atomic_store_n(&gObsvVa, uintptr_t(map->getVirtualAddress()), __ATOMIC_RELEASE);
   return true;

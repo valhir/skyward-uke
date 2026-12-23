@@ -291,6 +291,16 @@ struct IrqPumpPolicy {
         }
         return idleWaitMs;
     }
+
+    static unsigned clampWaitMs(unsigned waitMs)
+    {
+        return waitMs == 0u ? 1u : waitMs;
+    }
+
+    static bool shouldSkipReadOnLatchWake(bool wokeByIrq, bool waitedForLatch)
+    {
+        return !wokeByIrq && waitedForLatch;
+    }
 };
 
 // Active-move report rate divider: coalesces steady-state MOVE-only reports
