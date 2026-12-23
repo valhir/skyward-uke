@@ -32,7 +32,7 @@ inline Profile profile(const Power &p, bool dark, bool wasLow) {
     if (!p.valid) return Profile::Unknown;
     if (p.ac) return p.high ? Profile::Performance : Profile::AC;
     if (p.percent >= 0 && p.percent <= (wasLow ? 18 : 15)) return Profile::Low;
-    return Profile::Battery;
+    return p.high ? Profile::Performance : Profile::Battery;
 }
 
 inline const char *profileName(Profile mode) {
@@ -103,8 +103,10 @@ inline uint32_t applyPowerModeGpuCap(uint32_t thermalGpuCap, int powerMode) {
 }
 
 // Battery and unknown telemetry stay responsive (matching AC) instead of silently
-// slashing P/X4 to 70%/60% on unplug. Users select Low (48/48/40) or High (100/100/100)
-// via kern.muyu_power_mode; low-battery hysteresis and all thermal caps still win.
+// slashing P/X4 to 70%/60% on unplug. When muyu-thermal-performance=1 or
+// kern.muyu_power_mode=2 is enabled, profile()/applyPowerMode() selects Performance
+// (100/100/100 and 84/89/94 C smooth burst window) on both AC and battery;
+// low-battery hysteresis, SmoothThermalState, and hard 92/99/105 C limits still win.
 inline CpuEpssTargets limitTargets(CpuEpssTargets requested, Profile mode) {
     CpuEpssTargets limits{{100, 85, 80}}; // battery and unavailable telemetry
     switch (mode) {

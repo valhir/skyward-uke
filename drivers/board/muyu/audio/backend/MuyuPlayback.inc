@@ -568,7 +568,10 @@ struct Playback {
               curSink = outputSink;
               IOLockUnlock(gAudioLock);
             }
-            if (active && curSink.ready) {
+            if (!active) {
+              amps.muteOnly();
+              mutedOnStop = true;
+            } else if (curSink.ready) {
               readyNotified = true;
               curSink.ready(curSink.context, primeAnchor);
             }

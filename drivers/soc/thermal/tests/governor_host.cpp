@@ -48,9 +48,18 @@ static void profiles() {
     assert(profile(p, false, false) == Profile::Low);
     p.percent = 18;
     assert(profile(p, false, true) == Profile::Low);
+    // With explicit p.high=true (muyu-thermal-performance=1 / HighPowerMode=1),
+    // battery above low-battery hysteresis unlocks full Performance (100/100/100).
+    assert(profile(p, false, false) == Profile::Performance);
+    check(profile(p, false, false), 100,100,100);
+    p.percent = 19;
+    assert(profile(p, false, true) == Profile::Performance);
+    p.high = false;
+    p.percent = 18;
     assert(profile(p, false, false) == Profile::Battery);
     p.percent = 19;
     assert(profile(p, false, true) == Profile::Battery);
+    p.high = true;
     p.percent = 0;
     assert(profile(p, false, false) == Profile::Low);
     p.ac = true;

@@ -1120,17 +1120,19 @@ void stopTransport()
   __atomic_store_n(&gIrqBlocked, 1u, __ATOMIC_SEQ_CST);
   if (gIrqAttached) (void)armcpu_spi_set_enabled(MUYU_ADSP_IPCC_INTID, false);
   while (__atomic_load_n(&gIrqActive, __ATOMIC_SEQ_CST)) IOSleep(1); // no-poll-exempt: one-time IRQ drain on transport stop
+  bool ownDtb = false, ownDsp = false;
   if (gStateLock) IOLockLock(gStateLock);
   gIrqAttached = gDoorbellsOn = gGlinkStarted = false;
-  // Do not shut down an ADSP that was already running on entry.
-  shutdownDsp(gOwnDtb, gOwnDsp);
-  dropVotes();
+  gStatus.irqAttached = 0;
+  ownDtb = gOwnDtb;
+  ownDsp = gOwnDsp;
   qcom_glink_deinit(&gGlink);
   gAudioChannel = gPmicChannel = nullptr;
   if (gStateLock) IOLockUnlock(gStateLock);
-  IOLockLock(gStateLock);
-  gStatus.irqAttached = 0;
-  IOLockUnlock(gStateLock);
+  // Do not hold gStateLock across SMC/RPMh calls: shutdownDsp()->secureCall() locks gStateLock.
+  // Do not shut down an ADSP that was already running on entry.
+  shutdownDsp(ownDtb, ownDsp);
+  dropVotes();
   unmapAll();
 }
 

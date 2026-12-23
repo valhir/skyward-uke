@@ -470,7 +470,7 @@ void worker(void *arg,wait_result_t){
     // This pump runs even while waiting for a guest surface or Demt ACK.
     if(nativeStarted && s->native){
       const int rc=piano_video_native_poll(s->native,&s->frame);
-      if(rc<0){failure(s,70,rc);break;}
+      if(rc<0){IOLog("PianoVideoVT V6: poll failed rc=%d session=%u %ux%u\n",rc,s->native,s->config.width,s->config.height);failure(s,70,rc);break;}
       if(rc==0)didWork=true;
       uint64_t ebdTok=0, ebdUs=0;
       if(piano_video_native_last_ebd(s->native,&ebdTok,&ebdUs)) s->timing.onEbd(ebdTok,ebdUs);
@@ -682,10 +682,10 @@ void worker(void *arg,wait_result_t){
                               :hasOutputInFlight?s->frames.frames[oldestInFlight].token:0u;
     IOLockUnlock(s->lock);
     if((chosen>=0||hasOutputInFlight)&&s->zcState!=Session::ZcDisabled){
-      if(!s->native){failure(s,70,kBadState);break;}
+      if(!s->native){failure(s,71,kBadState);break;}
       if(!s->nativePrepared){
         const int prc=piano_video_native_prepare(s->native,&s->config);
-        if(prc<0){failure(s,70,prc);break;}
+        if(prc<0){IOLog("PianoVideoVT V6: prepare failed rc=%d session=%u %ux%u\n",prc,s->native,s->config.width,s->config.height);failure(s,71,prc);break;}
         s->nativePrepared=true;
       }
       const bool is4K = (uint64_t(s->config.width) * uint64_t(s->config.height) > 1920ull * 1088ull);
@@ -702,7 +702,7 @@ void worker(void *arg,wait_result_t){
       }
     }
     if(chosen>=0){
-      if(!s->native){failure(s,70,kBadState);break;}
+      if(!s->native){failure(s,72,kBadState);break;}
       auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
       // On frame 0 in ZcAuto, wait briefly (~20 ms) for first Dbuf reply so frame 0 starts Zero-Copy.
       if(!nativeStarted&&s->zcState==Session::ZcAuto&&s->pendingPrefetch){
@@ -716,7 +716,7 @@ void worker(void *arg,wait_result_t){
         continue;
       }
       const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config);
-      if(rc<0){failure(s,70,rc);break;}
+      if(rc<0){IOLog("PianoVideoVT V6: submit failed rc=%d session=%u %ux%u\n",rc,s->native,s->config.width,s->config.height);failure(s,72,rc);break;}
       if(!rc){
         didWork=true;
         nativeStarted=true;in.size=0;
@@ -1107,13 +1107,22 @@ void encFreeBufs(EncSession *s) {
   if (s->cfgBuf) { IOFreeData(s->cfgBuf, s->cfgCap); s->cfgBuf = nullptr; }
 }
 CachedSurface *encLookupSurface(EncSession *s, uint32_t id) {
-  if (!id) return nullptr;
+  if (!id) {
+    IOLog("PianoVideoVT VEnc: encLookupSurface reject id=0\n");
+    return nullptr;
+  }
   if (!s->surfaceRootSvc) {
     s->surfaceRootSvc = surfaceRoot();
-    if (!s->surfaceRootSvc) return nullptr;
+    if (!s->surfaceRootSvc) {
+      IOLog("PianoVideoVT VEnc: encLookupSurface reject id=%u reason=no-surface-root\n", id);
+      return nullptr;
+    }
   }
   IOSurface *surf = ioSurfaceRootLookup(reinterpret_cast<IOSurfaceRoot *>(s->surfaceRootSvc), id, s->client->task);
-  if (!surf) return nullptr;
+  if (!surf) {
+    IOLog("PianoVideoVT VEnc: encLookupSurface reject id=%u reason=root-lookup-failed\n", id);
+    return nullptr;
+  }
   IOMemoryDescriptor *mem = ioSurfaceMemory(surf);
   const uint64_t memLen = mem ? mem->getLength() : 0;
   for (unsigned i = 0; i < kSurfaceCacheSize; ++i) {
@@ -1150,12 +1159,36 @@ CachedSurface *encLookupSurface(EncSession *s, uint32_t id) {
   const bool fmtOk = cfgTenBit
       ? (v.format == cc("x420"))
       : (v.format == cc("420v") || v.format == cc("420f") || (allowX420 && v.format == cc("x420")));
-  const bool ok = mem != nullptr && fmtOk && contract::surface(v, s->cfg.width, s->cfg.height);
-  if (!ok) { reinterpret_cast<OSObject *>(surf)->release(); return nullptr; }
+  const bool surfContractOk = contract::surface(v, s->cfg.width, s->cfg.height);
+  const bool ok = mem != nullptr && fmtOk && surfContractOk;
+  if (!ok) {
+    IOLog("PianoVideoVT VEnc: encLookupSurface reject id=%u reason=%s mem=%u fmt=%08x(%c%c%c%c) planes=%u cfg=%ux%u tenBit=%u allowX420=%u fmtOk=%u contractOk=%u size=%llu maxSz=%llu alloc=%llu memLen=%llu p0(w=%llu h=%llu off=%llu str=%llu nl=%u) p1(w=%llu h=%llu off=%llu str=%llu nl=%u)\n",
+          id, !mem ? "no-mem" : (!fmtOk ? "bad-format" : "contract-fail"),
+          mem ? 1u : 0u, v.format,
+          char((v.format >> 24) & 0xffu), char((v.format >> 16) & 0xffu),
+          char((v.format >> 8) & 0xffu), char(v.format & 0xffu),
+          v.planes, s->cfg.width, s->cfg.height,
+          unsigned(cfgTenBit), unsigned(allowX420), unsigned(fmtOk), unsigned(surfContractOk),
+          (unsigned long long)v.size, (unsigned long long)contract::kMaxSurfaceBytes,
+          (unsigned long long)allocSize, (unsigned long long)memLen,
+          (unsigned long long)v.plane[0].width, (unsigned long long)v.plane[0].height,
+          (unsigned long long)v.plane[0].offset, (unsigned long long)v.plane[0].stride,
+          unsigned(v.plane[0].nonlinear),
+          (unsigned long long)v.plane[1].width, (unsigned long long)v.plane[1].height,
+          (unsigned long long)v.plane[1].offset, (unsigned long long)v.plane[1].stride,
+          unsigned(v.plane[1].nonlinear));
+    reinterpret_cast<OSObject *>(surf)->release();
+    return nullptr;
+  }
   IODirection prepDir = kIODirectionInOut;
   IOReturn prep = mem->prepare(prepDir);
   if (prep != kIOReturnSuccess) { prepDir = kIODirectionNone; prep = mem->prepare(prepDir); }
-  if (prep != kIOReturnSuccess) { reinterpret_cast<OSObject *>(surf)->release(); return nullptr; }
+  if (prep != kIOReturnSuccess) {
+    IOLog("PianoVideoVT VEnc: encLookupSurface reject id=%u reason=mem-prepare err=%#x size=%llu\n",
+          id, unsigned(prep), (unsigned long long)v.size);
+    reinterpret_cast<OSObject *>(surf)->release();
+    return nullptr;
+  }
   const bool dmaCoherent = piano_video_native_dma_coherent();
   const IOOptionBits mapOpts = pianovideo::direct::needsCopybackOverride(dmaCoherent)
       ? (kIOMapAnywhere | kIOMapCopybackCache)
@@ -1164,6 +1197,8 @@ CachedSurface *encLookupSurface(EncSession *s, uint32_t id) {
   if (!map && mapOpts != kIOMapAnywhere) map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
   uint8_t *dst = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
   if (!dst || map->getLength() < v.size) {
+    IOLog("PianoVideoVT VEnc: encLookupSurface reject id=%u reason=mem-map dst=%u mapLen=%llu need=%llu\n",
+          id, dst ? 1u : 0u, (unsigned long long)(map ? map->getLength() : 0ull), (unsigned long long)v.size);
     OSSafeReleaseNULL(map); mem->complete(prepDir); reinterpret_cast<OSObject *>(surf)->release(); return nullptr;
   }
   for(unsigned i=0;i<kSurfaceCacheSize;++i){
@@ -1389,6 +1424,12 @@ void encWorker(void *arg, wait_result_t) {
       submitCfg = s->cfg;
       IOLockUnlock(s->lock);
       if (fmtErr) {
+        IOLog("PianoVideoVT VEnc: fmt mismatch id=%u fmt=%08x surfIs10=%u tenBit=%u codec=%u started=%u enc10=%u %ux%u planes=%u p0str=%llu nl=%u/%u err=%d\n",
+              job.surfaceId, slot->meta.format, unsigned(surfIs10), unsigned(submitCfg.tenBit),
+              submitCfg.codec, unsigned(s->nativeStarted), unsigned(piano_video_native_enc10_enabled()),
+              submitCfg.width, submitCfg.height, slot->meta.planes,
+              (unsigned long long)slot->meta.plane[0].stride,
+              unsigned(slot->meta.plane[0].nonlinear), unsigned(slot->meta.plane[1].nonlinear), fmtErr);
         encFailure(s, 161, fmtErr);
         break;
       }

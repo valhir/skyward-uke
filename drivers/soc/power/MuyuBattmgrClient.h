@@ -23,6 +23,7 @@ struct BattmgrConfig {
     uint32_t chargeLimitPct = 0;
     uint32_t chargeCapMa = 0;
     bool inputSuspend = false;
+    bool bypassCharging = false;
     bool xmFastChargeUnlock = false;
     CurrentSignMode currentSignMode = CurrentSignMode::Auto;
 };
@@ -101,6 +102,7 @@ class MuyuBattmgrClient {
         policy.cfg.chargeLimitPct = MuyuChargePolicy::validLimitPct(c.chargeLimitPct) ? c.chargeLimitPct : 0u;
         policy.cfg.chargeCapMa = MuyuChargePolicy::validChargeCapMa(c.chargeCapMa) ? c.chargeCapMa : 0u;
         policy.cfg.inputSuspend = c.inputSuspend;
+        policy.cfg.bypassCharging = c.bypassCharging;
         policy.cfg.xmFastChargeUnlock = c.xmFastChargeUnlock;
     }
 
@@ -126,6 +128,14 @@ class MuyuBattmgrClient {
     {
         config.inputSuspend = suspend;
         policy.cfg.inputSuspend = suspend;
+        evaluatePolicy(nowMs);
+        refreshSnapshot(nowMs);
+    }
+
+    void setBypassCharging(bool bypass, uint64_t nowMs)
+    {
+        config.bypassCharging = bypass;
+        policy.cfg.bypassCharging = bypass;
         evaluatePolicy(nowMs);
         refreshSnapshot(nowMs);
     }

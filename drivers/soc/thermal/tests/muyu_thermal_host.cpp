@@ -628,12 +628,12 @@ int main() {
         };
         auto lvalMhz10 = [](uint32_t lval) { return lval * 192u; }; // MHz * 10
         constexpr uint32_t kDom0Lval[15] = {16, 22, 30, 38, 46, 54, 60, 65, 70, 77, 83, 89, 95, 100, 105};
-        constexpr uint32_t kDom1Lval[20] = {20, 28, 36, 44, 52, 60, 66, 73, 78, 83, 89, 95, 101, 108, 115, 121, 128, 134, 140, 146};
+        constexpr uint32_t kDom1Lval[20] = {20, 28, 36, 44, 52, 60, 66, 73, 78, 83, 89, 95, 101, 108, 115, 121, 128, 134, 141, 146};
         constexpr uint32_t kDom2Lval[18] = {32, 38, 44, 50, 56, 63, 69, 77, 86, 92, 101, 110, 120, 128, 136, 144, 151, 157};
 
         // Old 95% ceiling stopped one OPP short on every SM8635 cluster.
         CHECK(lvalMhz10(kDom0Lval[targetLutIndex(15, 95u)]) == 19200u);
-        CHECK(lvalMhz10(kDom1Lval[targetLutIndex(20, 95u)]) == 26880u);
+        CHECK(lvalMhz10(kDom1Lval[targetLutIndex(20, 95u)]) == 27072u);
         CHECK(lvalMhz10(kDom2Lval[targetLutIndex(18, 95u)]) == 28992u);
 
         // 100% maps to the exact SM8635 stock top OPP on all 3 domains.
