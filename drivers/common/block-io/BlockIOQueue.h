@@ -294,11 +294,15 @@ public:
     if (closed || !running) { IOLockUnlock(lock); return false; }
     UInt64 ticket = ++accepted;
     while (ticket != finished + 1) {
-      if (closed) {
-        IOLockUnlock(lock);
-        return false;
-      }
       IOLockSleep(lock, &head, THREAD_UNINT);
+    }
+    if (closed) {
+      // Fulfill our claimed ticket so later queued requests never stall across
+      // a ticket gap while stop() drains the queue.
+      ++finished;
+      IOLockWakeup(lock, &head, false);
+      IOLockUnlock(lock);
+      return false;
     }
     IOLockUnlock(lock);
     return true;

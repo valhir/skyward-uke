@@ -720,6 +720,65 @@ static void testDeliverFinalReleaseQueueMemorySanitized() {
   delete owner;
 }
 
+// Test 10: Ordered beginOrdered() claimed ticket + queued submit() + stop() never deadlocks on a ticket gap.
+static void testOrderedBeginStopNoTicketGap() {
+  resetWakeCounters();
+  BlockIOQueue<FakeDevice, 4, true> q{};
+  assert(q.start(1, "Test.OrdStop") == 1);
+  waitUntilSleepsAtLeast(1);
+  FakeDevice dev;
+  {
+    std::lock_guard<std::mutex> lk(dev.transferMu);
+    dev.holdTransfers = true;
+  }
+  IOMemoryDescriptor buf;
+  CompletionBox box;
+  IOStorageCompletion comp{&box, &CompletionBox::onDone, nullptr};
+
+  // Ticket 1: held in flight by worker.
+  assert(q.submit(&dev, &buf, 0, 1, comp, 0) == kIOReturnSuccess);
+  assert(waitForTransfers(dev, 1));
+
+  // Ticket 2: beginOrdered() claims ticket 2 and sleeps waiting for finished + 1 == 2.
+  const uint64_t sleepsBefore = gSleepCount.load(std::memory_order_relaxed);
+  std::atomic<bool> orderedReturned{false};
+  std::atomic<bool> orderedResult{true};
+  std::thread orderedTh([&] {
+    orderedResult.store(q.beginOrdered(), std::memory_order_release);
+    orderedReturned.store(true, std::memory_order_release);
+  });
+  assert(waitForSleepCount(sleepsBefore + 1));
+
+  // Ticket 3: queued behind ticket 2 before stop() is called.
+  assert(q.submit(&dev, &buf, 8, 1, comp, 0) == kIOReturnSuccess);
+
+  // stop() sets closed=true and wakes &head while ticket 2 is waiting and ticket 3 is queued.
+  std::atomic<bool> stopDone{false};
+  std::thread stopper([&] {
+    q.stop();
+    stopDone.store(true, std::memory_order_release);
+  });
+
+  // Release ticket 1, then release ticket 3 once it enters (proving no gap at ticket 2!).
+  releaseTransfers(dev, 1);
+  assert(waitForTransfers(dev, 2));
+  releaseTransfers(dev, 1);
+
+  for (int i = 0; i < 3000 && (!orderedReturned.load(std::memory_order_acquire) ||
+                                !stopDone.load(std::memory_order_acquire)); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  assert(orderedReturned.load(std::memory_order_acquire));
+  assert(!orderedResult.load(std::memory_order_acquire));
+  assert(stopDone.load(std::memory_order_acquire));
+
+  stopper.join();
+  orderedTh.join();
+  box.waitFor(2);
+  q.destroy();
+  assert(dev.retains.load(std::memory_order_relaxed) == 1);
+}
+
 } // namespace
 
 int main() {
@@ -732,6 +791,7 @@ int main() {
   testDeliverReleaseOrderingAndSelfDestruct();
   testStopWakesBlockedBarrier();
   testDeliverFinalReleaseQueueMemorySanitized();
+  testOrderedBeginStopNoTicketGap();
   std::printf("block-io-queue: all tests passed\n");
   return 0;
 }

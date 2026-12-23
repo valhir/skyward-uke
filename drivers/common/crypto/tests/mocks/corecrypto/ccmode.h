@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 struct cccbc_ctx { unsigned char b[1]; };
 struct cccbc_iv { unsigned char b[16]; };
@@ -13,6 +14,13 @@ struct ccmode_cbc {
   int (*cbc)(const cccbc_ctx *ctx, cccbc_iv *iv, size_t nblocks, const void *in, void *out);
   const void *custom;
 };
+
+inline int cccbc_set_iv(const struct ccmode_cbc *mode, cccbc_iv *iv, const void *data) {
+  if (!mode || !iv || mode->block_size != 16) return -1;
+  if (data) std::memcpy(iv->b, data, 16);
+  else std::memset(iv->b, 0, 16);
+  return 0;
+}
 
 inline int cccbc_init(const struct ccmode_cbc *mode, cccbc_ctx *ctx,
                       size_t key_len, const void *key) {

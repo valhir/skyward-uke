@@ -2,7 +2,6 @@
 #include "OriginalAESABI.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
-#include <libkern/crypto/aes.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wextern-c-compat"
 #include <libkern/crypto/crypto_internal.h>
@@ -174,18 +173,20 @@ public:
   }
 
   int update(const unsigned char *input, unsigned char *output, size_t bytes,
-             unsigned char iv[16]) const {
+             unsigned char iv[16]) {
     if (!ready_ || !bytes || (bytes & 15)) return -1;
     unsigned char nextIV[16];
+    alignas(16) unsigned char ivBuf[16];
+    cccbc_set_iv(mode_, reinterpret_cast<cccbc_iv *>(ivBuf), iv);
     if (decrypt_) memcpy(nextIV, input + bytes - 16, 16);
-    cccbc_ctx *ctx = reinterpret_cast<cccbc_ctx *>(
-        const_cast<unsigned char *>(heapBuf_ ? heapBuf_ : stackBuf_));
-    int result = cccbc_update(mode_, ctx, reinterpret_cast<cccbc_iv *>(iv),
+    cccbc_ctx *ctx = reinterpret_cast<cccbc_ctx *>(heapBuf_ ? heapBuf_ : stackBuf_);
+    int result = cccbc_update(mode_, ctx, reinterpret_cast<cccbc_iv *>(ivBuf),
                               bytes / 16, input, output);
     if (!result) {
       if (!decrypt_) memcpy(nextIV, output + bytes - 16, 16);
       memcpy(iv, nextIV, 16);
     }
+    cc_clear(sizeof(ivBuf), ivBuf);
     cc_clear(sizeof(nextIV), nextIV);
     return result;
   }
