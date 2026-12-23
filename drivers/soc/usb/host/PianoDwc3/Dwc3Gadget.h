@@ -181,6 +181,9 @@ public:
     ep0Since = lastSetupUs = h->nowUs();
     lastSnapshot = 0;
     snapshots = 0;
+    setupArmFails = 0;
+    setupArmSuppressed = 0;
+    suppressEp0CmdLogs = false;
     if (!cmd(0, CMD_DEPSTARTCFG, 0, 0, 0, nullptr)) return false;
     for (unsigned phys = 0; phys < 2; ++phys)
       if (!configureEp(phys, EP_CONTROL, ep0Mps, DEPCFG_ACTION_INIT, 0) || !cmd(phys, CMD_SETTRANSFRESOURCE, 1, 0, 0, nullptr)) return false;
@@ -340,7 +343,7 @@ public:
       pendLinePort = outPort = -1;
       armSetup();
     } else if (phase == kSetup && !ep[0].busy && now - ep0Since > 100000) {
-      snapshot("SETUP not armed: arming");
+      if (setupArmFails < kSetupArmVerbatim) snapshot("SETUP not armed: arming");
       armSetup();
     }
     if (!configured() && snapshots < 30 && now - lastSnapshot > 2000000) {
@@ -418,7 +421,18 @@ private:
   uint32_t recentPos;
   uint64_t ep0Since, lastSnapshot;    // EP0's last progress; the last periodic snapshot
   uint64_t lastSetupUs;               // the last SETUP packet
+  static constexpr uint32_t kSetupArmVerbatim = 8;
+  static bool shouldLogSetupArmSummary(uint32_t fails)
+  {
+    if (fails <= kSetupArmVerbatim) return false;
+    if (fails % 256 == 0) return true;
+    // Powers of two starting at 32 bound 300+ retries to <= 12 total messages (8 verbatim + 4 summaries).
+    return fails >= 32 && (fails & (fails - 1)) == 0;
+  }
+
   uint32_t snapshots, reconnects;
+  uint32_t setupArmFails = 0, setupArmSuppressed = 0;
+  bool suppressEp0CmdLogs = false;
   EpState ep[kPhys];
   uint32_t inEnded[kPorts] = {};   // takeInUnconfirmed(): bulk IN bytes ended unfinished
   Phase phase;
@@ -468,7 +482,8 @@ private:
         if (depcmdStatus(v)) {
           ++stats.cmdErrors;
           stats.lastCmdFailure = phys << 24 | (command & 0xf) << 16 | depcmdStatus(v);
-          h->note("ep %u command %#x: status %u (%08x)", phys, command, depcmdStatus(v), v);
+          if (!suppressEp0CmdLogs || phys != 0)
+            h->note("ep %u command %#x: status %u (%08x)", phys, command, depcmdStatus(v), v);
           return false;
         }
         return true;
@@ -477,7 +492,8 @@ private:
     }
     ++stats.cmdTimeouts;
     stats.lastCmdFailure = phys << 24 | (command & 0xf) << 16 | 0xffff;
-    h->note("ep %u command %#x: timeout", phys, command);
+    if (!suppressEp0CmdLogs || phys != 0)
+      h->note("ep %u command %#x: timeout", phys, command);
     return false;
   }
 
@@ -564,8 +580,24 @@ private:
     ep0Since = h->nowUs();
     volatile uint8_t *s = h->dma() + Layout::kSetup;
     for (unsigned i = 0; i < 8; ++i) s[i] = 0;
-    if (startXfer(0, Layout::kSetup, 8, dwc3::TRBCTL_CONTROL_SETUP, false)) return true;
-    h->note("SETUP could not be armed (DEPCMD0 %08x); tick() retries", h->rd(dwc3::depcmdBase(0) + 12));
+    const bool prevSuppress = suppressEp0CmdLogs;
+    suppressEp0CmdLogs = setupArmFails >= kSetupArmVerbatim;
+    const bool armed = startXfer(0, Layout::kSetup, 8, dwc3::TRBCTL_CONTROL_SETUP, false);
+    suppressEp0CmdLogs = prevSuppress;
+    if (armed) {
+      setupArmFails = 0;
+      setupArmSuppressed = 0;
+      return true;
+    }
+    ++setupArmFails;
+    if (setupArmFails <= kSetupArmVerbatim) {
+      h->note("SETUP could not be armed (DEPCMD0 %08x); tick() retries", h->rd(dwc3::depcmdBase(0) + 12));
+    } else {
+      ++setupArmSuppressed;
+      if (shouldLogSetupArmSummary(setupArmFails))
+        h->note("SETUP not armed: %u failures (%u suppressed); DEPCMD0 %08x DSTS %08x events %u",
+                setupArmFails, setupArmSuppressed, h->rd(dwc3::depcmdBase(0) + 12), h->rd(dwc3::DSTS), stats.events);
+    }
     return false;
   }
 
