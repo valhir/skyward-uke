@@ -17,23 +17,32 @@ static inline void clean(const volatile void *p)
     __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
 }
 
+static inline void clean_range(const volatile void *start, diag_u32 len)
+{
+    if (!len) return;
+    diag_u64 addr = (diag_u64)start & ~63ULL;
+    diag_u64 end  = ((diag_u64)start + (diag_u64)len + 63ULL) & ~63ULL;
+    for (; addr < end; addr += 64ULL) {
+        clean((const volatile void *)addr);
+    }
+}
+
 static inline void checkpoint(struct mailbox *box, const char *message)
 {
     // Linux persistent_ram_buffer: DBGC, next byte, valid length, data.
-    if (!box || box->size <= 12u || box->written >= box->size - 12u) return;
+    if (!box || !message || !box->base || box->size <= 12u || box->written >= box->size - 12u) return;
     volatile diag_u32 *header = (volatile diag_u32 *)box->base;
     volatile diag_u8 *data = (volatile diag_u8 *)(header + 3);
+    diag_u32 start = box->written;
     for (; *message && box->written < box->size - 12u; ++message) {
-        data[box->written] = *message;
-        clean(data + box->written++);
+        data[box->written++] = *message;
     }
+    clean_range(data + start, box->written - start);
     __asm__ volatile("dsb sy" ::: "memory");
     header[0] = 0x43474244;
     header[1] = box->written;
     header[2] = box->written;
-    clean(header);
-    clean(header + 1);
-    clean(header + 2);
+    clean_range(header, 12u);
     __asm__ volatile("dsb sy" ::: "memory");
 }
 

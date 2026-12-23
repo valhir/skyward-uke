@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <atomic>
 #include <cassert>
 #include <initializer_list>
 #include <map>
@@ -740,5 +741,61 @@ int main()
     secd501r->release();
     aksd2->release();
     destroyService(rebooted);
+
+    // 7. stop() while a UserClient is active must not tear down fStore underneath it,
+    //    must reject newUserClient() calls, and must tear down once the client closes.
+    auto *guarded = new AppleKeyStore;
+    assert(guarded->start(nullptr));
+    IOUserClient *active = openAs(guarded, systemSecd, 0);
+    guarded->stop(nullptr);
+    IOUserClient *rejected = reinterpret_cast<IOUserClient *>(1);
+    assert(guarded->newUserClient(&systemSecd, &systemSecd, 0, nullptr, &rejected) == kIOReturnNotReady && !rejected);
+    {
+        uint64_t bag = 0, outScalar = 0;
+        IOExternalMethodArguments lockArgs{&bag, 1, &outScalar, 1};
+        assert(active->externalMethod(7, &lockArgs) == kIOReturnSuccess && outScalar == 4);
+    }
+    assert(active->clientClose() == kIOReturnSuccess && active->terminated);
+    active->release();
+    guarded->free();
+    guarded->release();
+
+    // 8. Concurrent externalMethod() vs stop() and clientClose() stress test (no IOLock/fStore UAF or TOCTOU).
+    for (int iter = 0; iter < 50; ++iter) {
+        auto *svc = new AppleKeyStore;
+        assert(svc->start(nullptr));
+        IOUserClient *c = openAs(svc, systemSecd, 0);
+        std::atomic<bool> go{false};
+        std::vector<std::thread> workers;
+        for (int w = 0; w < 3; ++w) {
+            workers.emplace_back([&] {
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (int k = 0; k < 200; ++k) {
+                    uint64_t bag = 0, outScalar = 0;
+                    IOExternalMethodArguments lockArgs{&bag, 1, &outScalar, 1};
+                    IOReturn rc = c->externalMethod(7, &lockArgs);
+                    assert(rc == kIOReturnSuccess || rc == kIOReturnNotReady || rc == kAksError);
+                }
+            });
+        }
+        std::thread closer([&] {
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            svc->stop(nullptr);
+            assert(c->clientClose() == kIOReturnSuccess);
+            // Post-close calls must return kIOReturnNotReady cleanly.
+            uint64_t bag = 0, outScalar = 0;
+            IOExternalMethodArguments lockArgs{&bag, 1, &outScalar, 1};
+            assert(c->externalMethod(7, &lockArgs) == kIOReturnNotReady);
+        });
+        go.store(true, std::memory_order_release);
+        for (auto &t : workers)
+            t.join();
+        closer.join();
+        c->release();
+        svc->free();
+        svc->release();
+    }
     return 0;
 }

@@ -1000,6 +1000,9 @@ IOReturn MuyuDevProxyUserClient::sGetRange(OSObject *, void *ref, IOExternalMeth
       !args->structureOutput || args->structureOutputSize < sizeof(RangeOut)) {
     return kIOReturnBadArgument;
   }
+  if (args->scalarInput[0] > UINT32_MAX || args->scalarInput[1] > UINT32_MAX) {
+    return kIOReturnBadArgument;
+  }
   RangeOut out{};
   const uint32_t kind = static_cast<uint32_t>(args->scalarInput[0]);
   const uint32_t idx = static_cast<uint32_t>(args->scalarInput[1]);

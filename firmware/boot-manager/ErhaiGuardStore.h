@@ -18,7 +18,8 @@ ErhaiGuardIsPartition(CONST EFI_PARTITION_INFO_PROTOCOL *Info)
 {
     STATIC CONST UINT8 Type[16] = BOOT_GUARD_PART_TYPE_GPT;
     STATIC CONST CHAR8 Name[]   = BOOT_GUARD_PART_NAME;
-    if (Info->Type != PARTITION_TYPE_GPT ||
+    if (Info == NULL || Info->Revision < EFI_PARTITION_INFO_PROTOCOL_REVISION ||
+        Info->Type != PARTITION_TYPE_GPT ||
         CompareMem(&Info->Info.Gpt.PartitionTypeGUID, Type, sizeof(Type)) != 0) {
         return FALSE;
     }
@@ -34,6 +35,11 @@ ErhaiGuardIsPartition(CONST EFI_PARTITION_INFO_PROTOCOL *Info)
 STATIC EFI_STATUS
 ErhaiGuardTransfer(EFI_BLOCK_IO_PROTOCOL *Block, unsigned Slot, BOOLEAN Write)
 {
+    if (Block == NULL || Block->Media == NULL || Block->Media->BlockSize == 0 ||
+        Slot >= BOOT_GUARD_SLOTS ||
+        (Write ? Block->WriteBlocks == NULL : Block->ReadBlocks == NULL)) {
+        return EFI_INVALID_PARAMETER;
+    }
     EFI_LBA Lba = ((EFI_LBA)Slot * BOOT_GUARD_SLOT_BYTES) / Block->Media->BlockSize;
     return Write ? Block->WriteBlocks(Block, Block->Media->MediaId, Lba, sizeof(mErhaiGuardSlot), mErhaiGuardSlot)
                  : Block->ReadBlocks(Block, Block->Media->MediaId, Lba, sizeof(mErhaiGuardSlot), mErhaiGuardSlot);
@@ -42,7 +48,7 @@ ErhaiGuardTransfer(EFI_BLOCK_IO_PROTOCOL *Block, unsigned Slot, BOOLEAN Write)
 STATIC int
 ErhaiGuardRead(VOID *Ctx, unsigned Slot, boot_guard_u8 Record[BOOT_GUARD_RECORD_BYTES])
 {
-    if (EFI_ERROR(ErhaiGuardTransfer(Ctx, Slot, FALSE))) {
+    if (Ctx == NULL || Record == NULL || EFI_ERROR(ErhaiGuardTransfer(Ctx, Slot, FALSE))) {
         return -1;
     }
     CopyMem(Record, mErhaiGuardSlot, BOOT_GUARD_RECORD_BYTES);
@@ -52,6 +58,9 @@ ErhaiGuardRead(VOID *Ctx, unsigned Slot, boot_guard_u8 Record[BOOT_GUARD_RECORD_
 STATIC int
 ErhaiGuardWrite(VOID *Ctx, unsigned Slot, CONST boot_guard_u8 Record[BOOT_GUARD_RECORD_BYTES])
 {
+    if (Ctx == NULL || Record == NULL) {
+        return -1;
+    }
     ZeroMem(mErhaiGuardSlot, sizeof(mErhaiGuardSlot));
     CopyMem(mErhaiGuardSlot, Record, BOOT_GUARD_RECORD_BYTES);
     return EFI_ERROR(ErhaiGuardTransfer(Ctx, Slot, TRUE)) ? -1 : 0;
@@ -72,8 +81,10 @@ ErhaiGuardInit(struct boot_guard_io *Io)
         EFI_PARTITION_INFO_PROTOCOL *Info  = NULL;
         EFI_BLOCK_IO_PROTOCOL       *Block = NULL;
         if (EFI_ERROR(gBS->HandleProtocol(Handles[i], &gEfiPartitionInfoProtocolGuid, (VOID **)&Info)) ||
-            !ErhaiGuardIsPartition(Info) ||
-            EFI_ERROR(gBS->HandleProtocol(Handles[i], &gEfiBlockIoProtocolGuid, (VOID **)&Block))) {
+            Info == NULL || !ErhaiGuardIsPartition(Info) ||
+            EFI_ERROR(gBS->HandleProtocol(Handles[i], &gEfiBlockIoProtocolGuid, (VOID **)&Block)) ||
+            Block == NULL || Block->Media == NULL ||
+            Block->ReadBlocks == NULL || Block->WriteBlocks == NULL) {
             continue;
         }
         UINT32 Bytes = Block->Media->BlockSize;
@@ -82,7 +93,9 @@ ErhaiGuardInit(struct boot_guard_io *Io)
             Found = Block;
         }
     }
-    FreePool(Handles);
+    if (Handles != NULL) {
+        FreePool(Handles);
+    }
     if (Found == NULL) {
         return EFI_NOT_FOUND;
     }

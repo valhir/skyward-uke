@@ -138,25 +138,38 @@ STATIC EFI_STATUS SampleHardwareKeys(UINT8 *OutKeys)
 
 STATIC VOID PushKey(UINT16 ScanCode, CHAR16 UnicodeChar)
 {
+    EFI_KEY_NOTIFY_FUNCTION Callbacks[KEY_NOTIFY_CAP];
+    UINTN                   CallbackCount = 0;
+    BOOLEAN                 Queued        = FALSE;
+
+    EFI_TPL OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
     UINTN Next = (mTail + 1U) % KEY_QUEUE_CAP;
-    if (Next == mHead) {
+    if (Next != mHead) {
+        mQueue[mTail].ScanCode    = ScanCode;
+        mQueue[mTail].UnicodeChar = UnicodeChar;
+        mTail                     = Next;
+        Queued                    = TRUE;
+        for (UINTN i = 0; i < KEY_NOTIFY_CAP; ++i) {
+            if (mNotifies[i].Function != NULL &&
+                mNotifies[i].Key.Key.ScanCode == ScanCode &&
+                mNotifies[i].Key.Key.UnicodeChar == UnicodeChar) {
+                Callbacks[CallbackCount++] = mNotifies[i].Function;
+            }
+        }
+    }
+    gBS->RestoreTPL(OldTpl);
+
+    if (!Queued) {
         return;
     }
-    mQueue[mTail].ScanCode    = ScanCode;
-    mQueue[mTail].UnicodeChar = UnicodeChar;
-    mTail                     = Next;
     gBS->SignalEvent(mInput.WaitForKey);
 
     EFI_KEY_DATA Data;
     ZeroMem(&Data, sizeof(Data));
     Data.Key.ScanCode    = ScanCode;
     Data.Key.UnicodeChar = UnicodeChar;
-    for (UINTN i = 0; i < KEY_NOTIFY_CAP; ++i) {
-        if (mNotifies[i].Function != NULL &&
-            mNotifies[i].Key.Key.ScanCode == ScanCode &&
-            mNotifies[i].Key.Key.UnicodeChar == UnicodeChar) {
-            mNotifies[i].Function(&Data);
-        }
+    for (UINTN i = 0; i < CallbackCount; ++i) {
+        Callbacks[i](&Data);
     }
 }
 

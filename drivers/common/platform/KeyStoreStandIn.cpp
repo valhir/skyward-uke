@@ -13,6 +13,7 @@
 // kIOReturnNotReady on open(), and unauthorized -uid device-state queries return kIOReturnNotFound
 // (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
 #ifdef MUYU_KEYSTORE_HOST_TEST
+#include <sched.h>
 #include "tests/KeyStoreHostFixture.h"
 #else
 #include <IOKit/IODeviceTreeSupport.h>
@@ -248,6 +249,8 @@ class UserBagStore {
     IOLock *fLock = nullptr;
     Node *fHead = nullptr;
     Staging fStaging{false, false, 0};
+    uint32_t fActiveClients = 0;
+    bool fStopping = false;
 
     Node *findLocked(uint32_t uid) const
     {
@@ -276,29 +279,101 @@ class UserBagStore {
 public:
     bool init()
     {
+        __atomic_store_n(&fStopping, false, __ATOMIC_RELAXED);
+        fActiveClients = 0;
         fLock = IOLockAlloc();
         return fLock != nullptr;
     }
 
     void destroy()
     {
-        if (!fLock)
+        // Never call IOLockFree() here: concurrent callers may have loaded fLock.
+        // Only AppleKeyStore::free() calls freeLock() once IOKit guarantees zero callers.
+        IOLock *lk = fLock;
+        if (!lk)
             return;
-        IOLockLock(fLock);
+        IOLockLock(lk);
+        __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+        if (fActiveClients != 0) {
+            IOLockUnlock(lk);
+            return;
+        }
         Node *n = fHead;
         fHead = nullptr;
         fStaging = Staging{false, false, 0};
-        IOLockUnlock(fLock);
+        IOLockUnlock(lk);
         while (n) {
             Node *next = n->next;
             IOFree(n, sizeof(Node));
             n = next;
         }
-        IOLockFree(fLock);
-        fLock = nullptr;
     }
 
-    bool ready() const { return fLock != nullptr; }
+    void freeLock()
+    {
+        IOLock *lk = fLock;
+        if (!lk)
+            return;
+        IOLockLock(lk);
+        __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+        if (fActiveClients != 0) {
+            IOLockUnlock(lk);
+            return;
+        }
+        Node *n = fHead;
+        fHead = nullptr;
+        fStaging = Staging{false, false, 0};
+        fLock = nullptr;
+        IOLockUnlock(lk);
+        while (n) {
+            Node *next = n->next;
+            IOFree(n, sizeof(Node));
+            n = next;
+        }
+        IOLockFree(lk);
+    }
+
+    bool acquireClient()
+    {
+        IOLock *lk = fLock;
+        if (!lk)
+            return false;
+        IOLockLock(lk);
+        if (__atomic_load_n(&fStopping, __ATOMIC_RELAXED)) {
+            IOLockUnlock(lk);
+            return false;
+        }
+        ++fActiveClients;
+        IOLockUnlock(lk);
+        return true;
+    }
+
+    void releaseClient()
+    {
+        IOLock *lk = fLock;
+        if (!lk)
+            return;
+        Node *toFree = nullptr;
+        IOLockLock(lk);
+        if (fActiveClients > 0)
+            --fActiveClients;
+        if (__atomic_load_n(&fStopping, __ATOMIC_RELAXED) && fActiveClients == 0) {
+            toFree = fHead;
+            fHead = nullptr;
+            fStaging = Staging{false, false, 0};
+        }
+        IOLockUnlock(lk);
+        while (toFree) {
+            Node *next = toFree->next;
+            IOFree(toFree, sizeof(Node));
+            toFree = next;
+        }
+    }
+
+    bool ready() const
+    {
+        return fLock != nullptr && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE);
+    }
 
     IOReturn createBag(int32_t &handleOut)
     {
@@ -782,6 +857,32 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     UserBagStore *fStore = nullptr;
     uint32_t fCaps = 0;
     uint32_t fUid = 0;
+    bool fStoreHeld = false;
+    // Bit 0: closing; bits 1..31: number of in-flight externalMethod() calls.
+    static constexpr uint32_t kCallClosing = 1u;
+    uint32_t fCallState = 0;
+
+    void waitClosingDrain()
+    {
+        __atomic_fetch_or(&fCallState, kCallClosing, __ATOMIC_ACQ_REL);
+        while ((__atomic_load_n(&fCallState, __ATOMIC_ACQUIRE) >> 1) != 0) {
+#ifdef MUYU_KEYSTORE_HOST_TEST
+            sched_yield();
+#else
+            IOSleep(1);
+#endif
+        }
+    }
+
+    void releaseStoreClient()
+    {
+        waitClosingDrain();
+        if (__atomic_exchange_n(&fStoreHeld, false, __ATOMIC_ACQ_REL)) {
+            UserBagStore *store = __atomic_exchange_n(&fStore, nullptr, __ATOMIC_ACQ_REL);
+            if (store)
+                store->releaseClient();
+        }
+    }
 
     bool hasCap(uint32_t cap) const { return (fCaps & cap) != 0; }
 
@@ -943,20 +1044,44 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     }
 
 public:
+    ~AppleKeyStoreUserClient() override { releaseStoreClient(); }
+
     void configure(UserBagStore *store, uint32_t caps, uint32_t uid)
     {
         fStore = store;
         fCaps = caps;
         fUid = uid;
+        fStoreHeld = (store != nullptr);
     }
 
-    IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
+    IOReturn clientClose() override
+    {
+        releaseStoreClient();
+        terminate();
+        return kIOReturnSuccess;
+    }
 
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                             OSObject *, void *) override
     {
         if (!args)
             return kAksError;
+        uint32_t callState = __atomic_load_n(&fCallState, __ATOMIC_ACQUIRE);
+        for (;;) {
+            if (callState & kCallClosing)
+                return kIOReturnNotReady;
+            if (__atomic_compare_exchange_n(&fCallState, &callState, callState + 2u, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+        }
+        struct CallGuard {
+            uint32_t *state;
+            ~CallGuard() { __atomic_fetch_sub(state, 2u, __ATOMIC_RELEASE); }
+        } callGuard{&fCallState};
+        UserBagStore *const activeStore = __atomic_load_n(&this->fStore, __ATOMIC_ACQUIRE);
+        if (!activeStore)
+            return kIOReturnNotReady;
         switch (selector) {
         case 0: case 9: case 26: case 27: case 55: case 101: case 102:
             args->scalarOutputCount = 0;
@@ -1203,9 +1328,13 @@ class AppleKeyStore final : public IOService {
         }
         if (!caps)
             return kIOReturnNotReady;
+        if (!fStore.acquireClient())
+            return kIOReturnNotReady;
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
-        if (!client)
+        if (!client) {
+            fStore.releaseClient();
             return kIOReturnNoMemory;
+        }
         client->configure(&fStore, caps, static_cast<uint32_t>(kauth_getuid()));
         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
             client->release();
@@ -1228,6 +1357,7 @@ public:
         setName("Native keystore state service");
         if (!setProperty("NativeKeyStoreEvents", true) || !setProperty("KeyOperationsAvailable", true)) {
             fStore.destroy();
+            fStore.freeLock();
             IOService::stop(provider);
             return false;
         }
@@ -1244,6 +1374,7 @@ public:
     void free() override
     {
         fStore.destroy();
+        fStore.freeLock();
         IOService::free();
     }
 

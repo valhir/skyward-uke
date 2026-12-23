@@ -63,6 +63,9 @@ ErhaiSdamFindEe0Apid(UINT16 Ppid, UINT16 *OutApid)
 STATIC EFI_STATUS
 ErhaiSdamRead8(UINT16 Apid, UINT8 Offset, UINT8 *Value)
 {
+    if (Apid >= ERHAI_SPMI_MAX_APIDS || Value == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
     UINTN Obsv = ERHAI_SPMI_OBSERVER + (UINTN)ERHAI_SPMI_OBSV_STRIDE * Apid;
     MmioWrite32(Obsv + ERHAI_SPMI_REG_CMD, (ERHAI_SPMI_OP_EXT_READL << 27) | ((UINT32)Offset << 4));
     EFI_STATUS Status = ErhaiSpmiWaitChannel(Obsv);
@@ -75,6 +78,9 @@ ErhaiSdamRead8(UINT16 Apid, UINT8 Offset, UINT8 *Value)
 STATIC EFI_STATUS
 ErhaiSdamWriteVerified8(UINT16 Apid, UINT8 Offset, UINT8 Value)
 {
+    if (Apid >= ERHAI_SPMI_MAX_APIDS) {
+        return EFI_INVALID_PARAMETER;
+    }
     UINTN Chnl = ERHAI_SPMI_CHANNELS + (UINTN)ERHAI_SPMI_CHNL_STRIDE * Apid;
     MmioWrite32(Chnl + ERHAI_SPMI_REG_WDATA0, Value);
     MmioWrite32(Chnl + ERHAI_SPMI_REG_CMD, (ERHAI_SPMI_OP_EXT_WRITEL << 27) | ((UINT32)Offset << 4));
@@ -93,6 +99,9 @@ ErhaiSdamWriteVerified8(UINT16 Apid, UINT8 Offset, UINT8 Value)
 STATIC int
 ErhaiSdamIoRead8(VOID *Ctx, stage0_u8 Reg, stage0_u8 *Val)
 {
+    if (Ctx == NULL || Val == NULL) {
+        return -1;
+    }
     UINT16 Apid = *(CONST UINT16 *)Ctx;
     UINT8  V    = 0;
     if (EFI_ERROR(ErhaiSdamRead8(Apid, (UINT8)Reg, &V))) {
@@ -105,6 +114,9 @@ ErhaiSdamIoRead8(VOID *Ctx, stage0_u8 Reg, stage0_u8 *Val)
 STATIC int
 ErhaiSdamIoWrite8(VOID *Ctx, stage0_u8 Reg, stage0_u8 Val)
 {
+    if (Ctx == NULL) {
+        return -1;
+    }
     UINT16 Apid = *(CONST UINT16 *)Ctx;
     return EFI_ERROR(ErhaiSdamWriteVerified8(Apid, (UINT8)Reg, (UINT8)Val)) ? -1 : 0;
 }

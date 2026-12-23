@@ -101,6 +101,10 @@ STATIC VOID Note(CONST CHAR8 *Format, ...)
 STATIC VOID PublishFirmwareVendor(EFI_SYSTEM_TABLE *SystemTable)
 {
     CONST CHAR16 *Vendor = PcdGetPtr(PcdFirmwareVendor);
+    if (SystemTable == NULL || Vendor == NULL) {
+        Log("Firmware vendor string unavailable");
+        return;
+    }
     SystemTable->FirmwareVendor = AllocateRuntimeCopyPool(StrSize(Vendor), Vendor);
     if (SystemTable->FirmwareVendor == NULL) {
         Log("No memory for the firmware vendor string");
@@ -158,21 +162,25 @@ STATIC EFI_HANDLE FindEsp(VOID)
         return NULL;
     }
     for (UINTN i = 0; i < Count && Found == NULL; ++i) {
-        EFI_PARTITION_INFO_PROTOCOL *Info;
+        EFI_PARTITION_INFO_PROTOCOL *Info = NULL;
         if (!EFI_ERROR(gBS->HandleProtocol(Handles[i], &gEfiPartitionInfoProtocolGuid, (VOID **)&Info)) &&
+            Info != NULL && Info->Revision >= EFI_PARTITION_INFO_PROTOCOL_REVISION &&
             Info->Type == PARTITION_TYPE_GPT && CompareGuid(&Info->Info.Gpt.PartitionTypeGUID, &EspType) &&
             StrnCmp(Info->Info.Gpt.PartitionName, UFS_ESP_NAME, ARRAY_SIZE(Info->Info.Gpt.PartitionName)) == 0) {
             Found = Handles[i];
         }
     }
-    FreePool(Handles);
+    if (Handles != NULL) {
+        FreePool(Handles);
+    }
     return Found;
 }
 
 STATIC VOID DrawLines(VOID)
 {
-    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
-    if (EFI_ERROR(gBS->LocateProtocol(&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop))) {
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = NULL;
+    if (EFI_ERROR(gBS->LocateProtocol(&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) ||
+        Gop == NULL || Gop->Mode == NULL || Gop->Mode->Info == NULL || Gop->Blt == NULL) {
         return;
     }
     UINT32 Width = Gop->Mode->Info->HorizontalResolution;
@@ -298,6 +306,9 @@ STATIC VOID Stop(BOOLEAN EnterTerminal)
 
 EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
+    if (SystemTable == NULL || gBS == NULL || gRT == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
     VOID *Hob = GetFirstGuidHob(&gSiliciumEntryArgHobGuid);
     if (Hob != NULL && GET_GUID_HOB_DATA_SIZE(Hob) >= sizeof(UINT64)) {
         mBox = (VOID *)(UINTN)*(UINT64 *)GET_GUID_HOB_DATA(Hob);
