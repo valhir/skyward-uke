@@ -177,13 +177,14 @@ void seedTestPhy (MockPhyHw &hw)
   hw.hc[UFS_HC_REG_CFG1 >> 2] = 0x00a50001U;
 }
 
-void testDefaultCliffsLayoutFailsClosedAndProbeIsReadOnly ()
+void testUnverifiedLayoutFailsClosedAndProbeIsReadOnly ()
 {
-  const PhyLayout cliffs = cliffsLayout ();
-  assert (!layoutReadyForLive ());
+  PhyLayout unverified {};
+  unverified.allowUnverified = false;
+  unverified.layoutVerified = false;
 
   const char *why = "";
-  assert (!validateLayout (cliffs, &why));
+  assert (!validateLayout (unverified, &why));
   assert (why && why[0]);
 
   MockPhyHw hw;
@@ -192,7 +193,7 @@ void testDefaultCliffsLayoutFailsClosedAndProbeIsReadOnly ()
   const Io io = hw.makeIo ();
 
   ProbeReport rep;
-  assert (probeReadOnly (io, cliffs, rep));
+  assert (probeReadOnly (io, unverified, rep));
   assert (rep.totalWords == kPhyWindowBytes / 4U);
   assert (rep.nonZeroWords > 0U);
   assert (rep.firstNonZeroOff == 0x0000U);
@@ -204,14 +205,150 @@ void testDefaultCliffsLayoutFailsClosedAndProbeIsReadOnly ()
   assert (hw.writes.empty ());
 
   Snapshot snap;
-  assert (!capture (io, cliffs, snap, &why));
+  assert (!capture (io, unverified, snap, &why));
   assert (!snap.valid && hw.writes.empty ());
 
   Diag diag;
-  assert (!reinit (io, cliffs, snap, true, diag, &why));
+  assert (!reinit (io, unverified, snap, true, diag, &why));
   assert (!diag.ok && hw.writes.empty ());
 
-  assert (!canCollapseGdsc (true, true, true, cliffs, snap, &why));
+  assert (!canCollapseGdsc (true, true, true, unverified, snap, &why));
+}
+
+void testCliffsLayoutVerifiedCaptureAndReplay ()
+{
+  assert (layoutReadyForLive ());
+  const PhyLayout cliffs = cliffsLayout ();
+  const char *why = "";
+  assert (validateLayout (cliffs, &why));
+  assert (cliffs.layoutVerified && !cliffs.allowUnverified);
+  assert (cliffs.useHcPhySoftReset && cliffs.skipZeroOnCapture);
+  assert (cliffs.pcsStartOff == 0x0400U);
+  assert (cliffs.pcsPowerDownOff == 0x0404U);
+  assert (cliffs.pcsSwResetOff == 0x0408U);
+  assert (cliffs.pcsReadyStatusOff == 0x05a8U);
+  assert (cliffs.readyMask == 1U && cliffs.readyExpect == 1U);
+
+  MockPhyHw hw;
+  hw.readyOff = cliffs.pcsReadyStatusOff;
+  hw.hc[UFS_HC_REG_CFG1 >> 2] = 0x00a50001U;
+
+  // Populate representative static non-zero words matching live SM8635 geometry.
+  struct Seed { uint32_t off; uint32_t val; BlockId blk; };
+  const Seed staticSeeds[] = {
+    { 0x000cU, 0x1000000cU, BlockId::SerDes },
+    { 0x01c8U, 0x100001c8U, BlockId::SerDes },
+    { 0x1008U, 0x20001008U, BlockId::Tx0 },
+    { 0x13d4U, 0x200013d4U, BlockId::Tx0 },
+    { 0x1408U, 0x30001408U, BlockId::Rx0 },
+    { 0x1524U, 0x30001524U, BlockId::Rx0 },
+    { 0x1808U, 0x40001808U, BlockId::Tx1 },
+    { 0x1bd4U, 0x40001bd4U, BlockId::Tx1 },
+    { 0x1c08U, 0x50001c08U, BlockId::Rx1 },
+    { 0x1d24U, 0x50001d24U, BlockId::Rx1 },
+    { 0x0410U, 0x60000410U, BlockId::Pcs },
+    { 0x0600U, 0x60000600U, BlockId::Pcs },
+    { 0x07fcU, 0x600007fcU, BlockId::Pcs },
+    { 0x0800U, 0x60000800U, BlockId::Pcs },
+    { 0x09f0U, 0x600009f0U, BlockId::Pcs },
+  };
+  for (const auto &s : staticSeeds) hw.phy[s.off >> 2] = s.val;
+
+  // Handshake regs (auto-excluded).
+  hw.phy[0x0400U >> 2] = 0x00000001U;
+  hw.phy[0x0404U >> 2] = 0x00000001U;
+  hw.phy[0x0408U >> 2] = 0x00000000U;
+  hw.phy[0x05a8U >> 2] = 0x00000043U;
+
+  // Explicitly excluded PCS status/debug regs.
+  const uint32_t excludedPcs[] = {
+    0x0580U,
+    0x05ccU, 0x05d8U,
+    0x05e0U, 0x05e4U, 0x05e8U, 0x05ecU,
+    0x05f0U, 0x05f4U, 0x05f8U, 0x05fcU,
+  };
+  for (uint32_t off : excludedPcs) hw.phy[off >> 2] = 0xbeef0000U | off;
+
+  // Volatile regs outside static ranges (must NOT be captured/replayed).
+  hw.phy[0x01e4U >> 2] = 0x0000007eU;
+  for (uint32_t off = 0x1534U; off < 0x1600U; off += 4U) hw.phy[off >> 2] = 0xaaaa0000U | off;
+  for (uint32_t off = 0x1d34U; off < 0x1e00U; off += 4U) hw.phy[off >> 2] = 0xbbbb0000U | off;
+
+  // Zero holes (0x0200..0x03fc, 0x0a00..0x0ffc, 0x1600..0x17fc, 0x1e00..0x1ffc) remain 0.
+  const Io io = hw.makeIo (true, true);
+
+  Snapshot snap;
+  assert (capture (io, cliffs, snap, &why));
+  assert (snap.valid);
+  assert (snap.pcsReadyBoot == 0x00000043U);
+  assert (snap.swResetBoot == 0x00000000U);
+  assert (snap.powerDownBoot == 0x00000001U);
+  assert (snap.startBoot == 0x00000001U);
+  assert (snap.hcCfg1Boot == 0x00a50001U);
+  // 4 handshake + 11 explicit PCS excludes = 15 skipped.
+  assert (snap.skippedExcluded == 15U);
+  const uint32_t expectedCount = sizeof (staticSeeds) / sizeof (staticSeeds[0]);
+  assert (snap.count == expectedCount);
+  assert (snap.nonZeroCount == expectedCount);
+
+  for (uint32_t i = 0; i < snap.count; ++i) {
+    const RegEntry &e = snap.entries[i];
+    assert (e.off == staticSeeds[i].off);
+    assert (e.block == static_cast<uint8_t> (staticSeeds[i].blk));
+    assert (e.val == staticSeeds[i].val && e.val != 0U);
+    assert (e.off != 0x01e4U);
+    assert (!(e.off >= 0x1530U && e.off < 0x1600U));
+    assert (!(e.off >= 0x1d30U && e.off < 0x1e00U));
+    assert (!isExcludedOffset (cliffs, e.off));
+  }
+
+  // canCollapseGdsc fails closed on any missing prerequisite.
+  Snapshot emptySnap;
+  assert (!canCollapseGdsc (true, true, false, cliffs, snap, &why));
+  assert (!canCollapseGdsc (true, false, true, cliffs, snap, &why));
+  assert (!canCollapseGdsc (true, true, true, cliffs, emptySnap, &why));
+  assert (!canCollapseGdsc (false, true, true, cliffs, snap, &why));
+  assert (canCollapseGdsc (true, true, true, cliffs, snap, &why));
+
+  // Simulate cold collapse + replay.
+  std::memset (hw.phy, 0, sizeof (hw.phy));
+  hw.phy[0x05a8U >> 2] = 0x00000043U;
+  hw.hc[UFS_HC_REG_CFG1 >> 2] = 0x00a50001U;
+  hw.log.clear ();
+  hw.writes.clear ();
+
+  Diag diag;
+  assert (reinit (io, cliffs, snap, true, diag, &why));
+  assert (diag.ok && std::string (diag.step) == "ready");
+  assert (diag.replayed == expectedCount);
+  assert (diag.writes == expectedCount + 6U);
+  assert (hw.writes.size () == expectedCount + 6U);
+  assert (hw.writes[0].kind == AccessKind::HcWrite && hw.writes[0].off == UFS_HC_REG_CFG1 &&
+          hw.writes[0].val == (0x00a50001U | UFS_HC_CFG1_PHY_SOFT_RESET));
+  assert (hw.writes[1].kind == AccessKind::HcWrite && hw.writes[1].off == UFS_HC_REG_CFG1 &&
+          hw.writes[1].val == 0x00a50001U);
+  assert (hw.writes[2].kind == AccessKind::PhyWrite && hw.writes[2].off == 0x0408U && hw.writes[2].val == 1U);
+  assert (hw.writes[3].kind == AccessKind::PhyWrite && hw.writes[3].off == 0x0404U && hw.writes[3].val == 1U);
+  for (uint32_t i = 0; i < expectedCount; ++i) {
+    assert (hw.writes[4U + i].kind == AccessKind::PhyWrite);
+    assert (hw.writes[4U + i].off == staticSeeds[i].off && hw.writes[4U + i].val == staticSeeds[i].val);
+  }
+  assert (hw.writes[4U + expectedCount].kind == AccessKind::PhyWrite &&
+          hw.writes[4U + expectedCount].off == 0x0408U && hw.writes[4U + expectedCount].val == 0U);
+  assert (hw.writes[5U + expectedCount].kind == AccessKind::PhyWrite &&
+          hw.writes[5U + expectedCount].off == 0x0400U && hw.writes[5U + expectedCount].val == 1U);
+
+  // Volatile regs and excluded regs were never written during replay.
+  assert (hw.phy[0x01e4U >> 2] == 0U);
+  assert (hw.phy[0x0580U >> 2] == 0U);
+  assert (hw.phy[0x05ccU >> 2] == 0U);
+  assert (hw.phy[0x1534U >> 2] == 0U);
+  assert (hw.phy[0x1d34U >> 2] == 0U);
+
+  // Confirm probeReadOnly reports live PCS fields with cliffsLayout().
+  ProbeReport rep;
+  assert (probeReadOnly (io, cliffs, rep));
+  assert (rep.hasPcs && rep.readyStatus == 0x00000043U);
 }
 
 void testCaptureOrderingAndExclusions ()
@@ -443,9 +580,9 @@ void testExactColdWakeOrdering ()
     assert (diag.ok && diag.writes == snap.count + 6U);
     assert (hw.writes[0].kind == AccessKind::HcWrite && hw.writes[0].off == UFS_HC_REG_CFG1 &&
             hw.writes[0].val == (0x00a50001U | UFS_HC_CFG1_PHY_SOFT_RESET));
-    assert (hw.writes[1].kind == AccessKind::PhyWrite && hw.writes[1].off == l.pcsSwResetOff && hw.writes[1].val == 1U);
-    assert (hw.writes[2].kind == AccessKind::HcWrite && hw.writes[2].off == UFS_HC_REG_CFG1 &&
-            hw.writes[2].val == 0x00a50001U);
+    assert (hw.writes[1].kind == AccessKind::HcWrite && hw.writes[1].off == UFS_HC_REG_CFG1 &&
+            hw.writes[1].val == 0x00a50001U);
+    assert (hw.writes[2].kind == AccessKind::PhyWrite && hw.writes[2].off == l.pcsSwResetOff && hw.writes[2].val == 1U);
     assert (hw.writes[3].kind == AccessKind::PhyWrite && hw.writes[3].off == l.pcsPowerDownOff && hw.writes[3].val == 1U);
 
     // Missing HC MMIO when useHcPhySoftReset=true must fail closed with zero writes.
@@ -679,12 +816,13 @@ void testFullResumeLinkAndColdRebuildIntegration ()
 
 int main ()
 {
-  testDefaultCliffsLayoutFailsClosedAndProbeIsReadOnly ();
+  testUnverifiedLayoutFailsClosedAndProbeIsReadOnly ();
+  testCliffsLayoutVerifiedCaptureAndReplay ();
   testCaptureOrderingAndExclusions ();
   testInvalidAndCorruptedSnapshotsFailClosed ();
   testExactColdWakeOrdering ();
   testReadyStatusTimeoutAndDelayedReady ();
   testFullResumeLinkAndColdRebuildIntegration ();
-  std::puts ("ufs-phy-cold: PASS (6 test groups)");
+  std::puts ("ufs-phy-cold: PASS (7 test groups)");
   return 0;
 }

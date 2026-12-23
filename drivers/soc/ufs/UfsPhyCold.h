@@ -19,10 +19,11 @@
 //       SW_RESET=0 -> START_CONTROL -> bounded poll PCS_READY_STATUS.
 //
 // Fail-closed compile-time gate:
-//   Exact internal sub-block offsets and PCS control/status register offsets inside 0x1d80000..0x1d82000
-//   have NOT yet been verified via live SM8635 readback (`native-ufs-phy-probe=1`). While
-//   kCliffsPhyLayoutVerified is false, capture()/reinit()/canCollapseGdsc() fail closed with zero MMIO
-//   writes, and probeReadOnly() provides strictly read-only 256-byte bucket discovery.
+//   SM8635 ("cliffs") QMP v6 UFS PHY geometry, PCS handshake offsets, and RO/status exclusions were
+//   empirically verified on live silicon via MuyuDevProxy winZ37b (full 8 KiB read-only dump,
+//   2,048/2,048 words, 751 non-zero, 0 hangs, plus 2 full-window volatile diff sweeps).
+//   Flipping kCliffsPhyLayoutVerified back to false fails capture()/reinit()/canCollapseGdsc() closed
+//   with zero MMIO writes while keeping probeReadOnly() strictly read-only.
 #ifndef NATIVE_UFS_PHY_COLD_H
 #define NATIVE_UFS_PHY_COLD_H
 
@@ -31,9 +32,8 @@
 
 namespace ufs_phy_cold {
 
-// Flip to true ONLY after live SM8635 readback (native-ufs-phy-probe=1 / =2) confirms exact
-// SerDes/TX0/RX0/TX1/RX1/PCS ranges, PCS handshake offsets, ready mask/value, and RO/trigger exclusions.
-constexpr bool kCliffsPhyLayoutVerified = false;
+// Verified via live SM8635 readback (winZ37b MuyuDevProxy 0x1d80000..0x1d82000 + 2 diff sweeps).
+constexpr bool kCliffsPhyLayoutVerified = true;
 
 constexpr uint32_t kPhyWindowBytes = static_cast<uint32_t> (UFS_PHY_SIZE);  // 0x2000
 constexpr uint32_t kMaxSnapshotRegs = kPhyWindowBytes / 4U;                 // 2048 words
@@ -127,10 +127,65 @@ struct PhyLayout {
   unsigned minNonZero = 1U;
 };
 
-// Default SM8635 cliffs layout: intentionally unverified/empty until live readback confirms offsets.
+// PCS RO/status/debug registers excluded from capture and replay (in addition to the 4 PCS handshake
+// offsets, which are always auto-excluded). Live-verified via winZ37b MuyuDevProxy dump:
+//   - 0x0580: v4 ready status offset (live 0x03)
+//   - 0x05cc, 0x05d8, 0x05e0..0x05fc: PCS tail status/debug words
+constexpr uint32_t kCliffsExcludeOffs[] = {
+  0x0580U,
+  0x05ccU, 0x05d8U,
+  0x05e0U, 0x05e4U, 0x05e8U, 0x05ecU,
+  0x05f0U, 0x05f4U, 0x05f8U, 0x05fcU,
+};
+
+// Live-verified SM8635 ("cliffs") QMP v6 UFS PHY layout (winZ37b MuyuDevProxy 2,048/2,048 dump
+// across 0x01d80000..0x01d82000, 751 non-zero words, 0 hangs, 2 full-window diff sweeps):
+//   - SerDes: 0x0000 size 0x01d0 (excludes 0x01d0..0x01ff where 0x01e4 changed 0x7e->0x7f)
+//   - PCS:    0x0400 size 0x0600 (0x0400..0x05fc core + 0x0600..0x07fc + 0x0800..0x09f0 tables)
+//   - TX0:    0x1000 size 0x0400 (0x1008..0x13d4)
+//   - RX0:    0x1400 size 0x0130 (excludes 0x1530..0x15ff live RX adaptation/telemetry regs)
+//   - TX1:    0x1800 size 0x0400 (0x1808..0x1bd4, +0x800 stride from TX0)
+//   - RX1:    0x1c00 size 0x0130 (excludes 0x1d30..0x1dff live RX adaptation/telemetry regs)
+//   - Empty zero gaps: 0x0200..0x03ff, 0x0a00..0x0fff, 0x1600..0x17ff, 0x1e00..0x1fff
+//   - QMP v6 PCS handshake (PCS base 0x0400): START=0x0400 (live 1), POWER_DOWN=0x0404 (live 1),
+//     SW_RESET=0x0408 (live 0), READY_STATUS=0x05a8 (isolated live 0x43, bit 0 = 1).
 constexpr PhyLayout cliffsLayout ()
 {
-  return PhyLayout {};
+  PhyLayout l {};
+  l.allowUnverified = false;
+  l.layoutVerified = kCliffsPhyLayoutVerified;
+  l.windowSize = kPhyWindowBytes;
+  l.lanes = 2U;
+
+  l.pcsStartOff = 0x0400U;
+  l.pcsPowerDownOff = 0x0404U;
+  l.pcsSwResetOff = 0x0408U;
+  l.pcsReadyStatusOff = 0x05a8U;
+
+  l.swResetAssertVal = 1U;
+  l.swResetDeassertVal = 0U;
+  l.powerDownUpVal = 1U;
+  l.startVal = 1U;
+  l.readyMask = 1U;
+  l.readyExpect = 1U;
+
+  // Live FDT resets = <&ufshc_mem 0> (REG_UFS_CFG1 0xdc bit 1).
+  l.useHcPhySoftReset = true;
+  l.hcCfg1Off = UFS_HC_REG_CFG1;
+  l.hcPhySoftResetMask = UFS_HC_CFG1_PHY_SOFT_RESET;
+
+  // Deterministic replay order: SerDes -> TX0 -> RX0 -> TX1 -> RX1 -> PCS.
+  l.blocks[0] = { BlockId::SerDes, "serdes", 0x0000U, 0x01d0U };
+  l.blocks[1] = { BlockId::Tx0,    "tx0",    0x1000U, 0x0400U };
+  l.blocks[2] = { BlockId::Rx0,    "rx0",    0x1400U, 0x0130U };
+  l.blocks[3] = { BlockId::Tx1,    "tx1",    0x1800U, 0x0400U };
+  l.blocks[4] = { BlockId::Rx1,    "rx1",    0x1c00U, 0x0130U };
+  l.blocks[5] = { BlockId::Pcs,    "pcs",    0x0400U, 0x0600U };
+
+  l.excludeOffs = kCliffsExcludeOffs;
+  l.excludeCount = static_cast<unsigned> (sizeof (kCliffsExcludeOffs) / sizeof (kCliffsExcludeOffs[0]));
+  l.skipZeroOnCapture = true;
+  return l;
 }
 
 constexpr bool layoutReadyForLive ()
@@ -552,11 +607,22 @@ inline bool reinit (const Io &io, const PhyLayout &l, const Snapshot &s, bool en
     lastBlock = static_cast<int> (e.block);
   }
 
-  // Optional UFSHC REG_UFS_CFG1 UFS_PHY_SOFT_RESET assert (resets = <&ufshc_mem 0>).
-  uint32_t savedHcCfg1 = 0;
+  // Optional UFSHC REG_UFS_CFG1 UFS_PHY_SOFT_RESET pulse (resets = <&ufshc_mem 0>).
+  // Complete assert/delay/deassert BEFORE writing QMP SW_RESET=1 so the HC-level reset cannot
+  // drop or clear the QMP PCS SW_RESET register write.
   if (l.useHcPhySoftReset) {
-    savedHcCfg1 = io.hcRead (io.ctx, l.hcCfg1Off);
+    const uint32_t savedHcCfg1 = io.hcRead (io.ctx, l.hcCfg1Off);
+    diag.step = "UFS_PHY_SOFT_RESET assert";
+    diag.lastOff = l.hcCfg1Off;
+    diag.lastVal = savedHcCfg1 | l.hcPhySoftResetMask;
     io.hcWrite (io.ctx, l.hcCfg1Off, savedHcCfg1 | l.hcPhySoftResetMask);
+    ++diag.writes;
+    if (l.postResetDelayUs && io.delayUs) io.delayUs (io.ctx, l.postResetDelayUs);
+
+    diag.step = "UFS_PHY_SOFT_RESET deassert";
+    diag.lastOff = l.hcCfg1Off;
+    diag.lastVal = savedHcCfg1 & ~l.hcPhySoftResetMask;
+    io.hcWrite (io.ctx, l.hcCfg1Off, savedHcCfg1 & ~l.hcPhySoftResetMask);
     ++diag.writes;
   }
 
@@ -567,12 +633,6 @@ inline bool reinit (const Io &io, const PhyLayout &l, const Snapshot &s, bool en
   io.phyWrite (io.ctx, l.pcsSwResetOff, l.swResetAssertVal);
   ++diag.writes;
   if (l.postResetDelayUs && io.delayUs) io.delayUs (io.ctx, l.postResetDelayUs);
-
-  // Deassert UFSHC UFS_PHY_SOFT_RESET before powering up QMP PHY.
-  if (l.useHcPhySoftReset) {
-    io.hcWrite (io.ctx, l.hcCfg1Off, savedHcCfg1 & ~l.hcPhySoftResetMask);
-    ++diag.writes;
-  }
 
   // 2. Power up QMP PHY (POWER_DOWN_CONTROL = 1).
   diag.step = "POWER_DOWN_CONTROL up";
