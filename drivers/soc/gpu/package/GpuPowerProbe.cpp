@@ -3437,6 +3437,10 @@ bool pmPauseTimersForDrain(void *, uint32_t timeoutUs) {
     }
     if (native_adreno_suspend_wait_hangcheck_idle && !native_adreno_suspend_wait_hangcheck_idle(timeoutUs))
         return false;
+    // Wake GX out of IFPC collapse for drain (only if not already poisoned) so pending submits retire.
+    if (gIfpcWanted && !gIfpcPerfHeld && !pmIsPoisoned(nullptr)) {
+        ifpcHoldGx();
+    }
     return true;
 }
 
@@ -3733,50 +3737,111 @@ int pmWriteReg(void *, muyu_gpu_suspend::RegWin win, uint32_t byteOff, uint32_t 
 void pmBarrier(void *);
 void pmDelayUs(void *, uint32_t us) { IODelay(us); }
 
+void pmPostRecovery(void *, bool ok) {
+    if (native_adreno_fence_page_after_recovery) native_adreno_fence_page_after_recovery(ok);
+}
+
 int pmColdRestart(void *) {
     // Clean cold-restart fallback when warm slumber wake fails or times out.
-    if (!ShengGmuColdStart || !ShengGmuBindMmio) return -1;
+    if (!ShengGmuColdStart || !ShengGmuBindMmio) {
+        IOLog("MuyuGpu: pm cold-restart missing ShengGmu hooks\n");
+        return -1;
+    }
     __atomic_store_n(&gGpuStartComplete, 0u, __ATOMIC_RELEASE);
     // Preserve monotonic fence seqno across cold restart (NEVER reset to 0!).
     const uint32_t completed = gSubmit.lastIssuedFence();
+    // Quiesce keepalive and IFPC OOB votes before resetting CM3/HFI so stale OOB_PERF/OOB_GPU_SET
+    // cannot stall prepareColdRestartPrereqs() or AdrenoHfiStageCoreStart (msg 14).
+    {
+        ScopedIrqDisable irqGuard;
+        (void)gIfpcKeepaliveRef.reset(&kIfpcOps, nullptr);
+    }
+    if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+    if (gIfpcPerfHeld) {
+        gmuClearOobPerf();
+        gIfpcPerfHeld = false;
+    }
+    gmuClearOobGpuSet();
+    __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
+    if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+
     // Enforce ShengGmu.c preconditions: CM3_SYSRESET=1, TCM_RET_CNTL=0, RSCC_SEQ_BUSY=0, HFI_READY=0.
-    // Handles HFI_CTRL_STATUS bit 0 cleanly when CX did NOT collapse.
+    // Clears HFI_CTRL_INIT (0x1f986), keepalive (0x1f8c3), and power counter (0x1f840), with one clean retry.
     const muyu_gpu_suspend::Ops prereqOps{
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, pmReadReg, pmWriteReg, pmBarrier, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     };
-    uint32_t reset = 0u, tcm = 1u, rsccBusy = 1u, hfi = 1u;
-    if (!muyu_gpu_suspend::prepareColdRestartPrereqs(prereqOps, nullptr, 10000u,
-                                                     &reset, &tcm, &rsccBusy, &hfi, pmDelayUs)) {
-        IOLog("MuyuGpu: pm cold-restart prereq failed rst=%u tcm=%u rscc=%u hfi=%#x\n",
-              reset, tcm, rsccBusy, hfi);
-        return -1;
-    }
+    const ShengGmuStartupLimits limits = {2000, 100, 150000, 2000000};
     ShengGmuDevice &d = gColdDevice;
-    d = {};
-    if (ShengGmuBindMmio(&gColdMmio, &d.io) != ShengGmuSuccess) return -1;
-    d.services = {nullptr, coldSha256, coldNow, coldWait};
-    d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqClr, ~0u);
-    d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqMask, ~kAoFatal);
-    // Clear any latched GMU2HOST CM3_FAULT (bit 23) and AHB fence before ShengGmuColdStart():
-    // ShengGmu.c:110 check_faults() fails immediately with ShengGmuFault if bit 23 remained set.
-    d.io.write32(d.io.cookie, ShengGmuCore, kG2hClr, ~0u);
-    d.io.write32(d.io.cookie, ShengGmuCore,
-                 muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAoAhbFenceCtrl), 0u);
-    d.io.barrier(d.io.cookie);
-    const ShengGmuStartupLimits limits = {1000, 100, 50000, 2000000};
-    const ShengGmuStatus st = ShengGmuColdStart(&d, &gColdConfig, &gStartup, &limits, &gColdResult);
-    if (st != ShengGmuSuccess) {
-        IOLog("MuyuGpu: pm cold-restart ShengGmuColdStart failed st=%u\n", unsigned(st));
-        return -1;
+    bool started = false;
+    for (unsigned attempt = 0; attempt < 2u; ++attempt) {
+        uint32_t reset = 0u, tcm = 1u, rsccBusy = 1u, hfi = 1u, hfiInit = 0u;
+        if (!muyu_gpu_suspend::prepareColdRestartPrereqs(prereqOps, nullptr, 50000u,
+                                                         &reset, &tcm, &rsccBusy, &hfi, pmDelayUs)) {
+            (void)pmReadReg(nullptr, muyu_gpu_suspend::WinGmu,
+                            muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegHfiCtrlInit), &hfiInit);
+            IOLog("MuyuGpu: pm cold-restart prereq failed try=%u rst=%u tcm=%u rscc=%u hfi=%#x hinit=%#x\n",
+                  attempt, reset, tcm, rsccBusy, hfi, hfiInit);
+            if (attempt == 0u) {
+                (void)pmWriteReg(nullptr, muyu_gpu_suspend::WinGmu, kG2hClr, ~0u);
+                (void)pmWriteReg(nullptr, muyu_gpu_suspend::WinGmu, kAoIrqClr, ~0u);
+                (void)pmWriteReg(nullptr, muyu_gpu_suspend::WinGmu,
+                                 muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAoAhbFenceCtrl), 0u);
+                (void)pmWriteReg(nullptr, muyu_gpu_suspend::WinGmu,
+                                 muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAhbFenceStatusClr), 0x7u);
+                pmBarrier(nullptr);
+                IODelay(1000);
+                continue;
+            }
+            return -1;
+        }
+        d = {};
+        if (ShengGmuBindMmio(&gColdMmio, &d.io) != ShengGmuSuccess) {
+            IOLog("MuyuGpu: pm cold-restart ShengGmuBindMmio failed try=%u\n", attempt);
+            return -1;
+        }
+        d.services = {nullptr, coldSha256, coldNow, coldWait};
+        d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqClr, ~0u);
+        d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqMask, ~kAoFatal);
+        // Clear any latched GMU2HOST CM3_FAULT (bit 23) and AHB fence before ShengGmuColdStart():
+        // ShengGmu.c:110 check_faults() fails immediately with ShengGmuFault if bit 23 remained set.
+        d.io.write32(d.io.cookie, ShengGmuCore, kG2hClr, ~0u);
+        d.io.write32(d.io.cookie, ShengGmuCore,
+                     muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAoAhbFenceCtrl), 0u);
+        d.io.write32(d.io.cookie, ShengGmuCore,
+                     muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAhbFenceStatusClr), 0x7u);
+        d.io.barrier(d.io.cookie);
+        const ShengGmuStatus st = ShengGmuColdStart(&d, &gColdConfig, &gStartup, &limits, &gColdResult);
+        if (st == ShengGmuSuccess) {
+            started = true;
+            break;
+        }
+        const ShengGmuResult &l = gColdResult.load;
+        const AdrenoHfiStartupResult &p = gColdResult.protocol;
+        uint32_t q0rw = 0u, q1rw = 0u;
+        pmReadHfiQueueRw(&q0rw, &q1rw);
+        IOLog("MuyuGpu: pm cold-restart ShengGmuColdStart failed try=%u st=%u proto=%u stage=%u "
+              "tr=%u fwerr=%#x lph=%u ao=%#x cm3=%#x hfi=%#x skip=%u q0=%#x q1=%#x\n",
+              attempt, unsigned(st), unsigned(gColdResult.protocol_status), unsigned(p.stage),
+              unsigned(p.transport_status), p.firmware_error, l.phase,
+              l.ao_fault_status, l.cm3_fault_status, l.hfi_status, d.hfi.skipped, q0rw, q1rw);
+        if (attempt == 0u) IODelay(1000);
     }
+    if (!started) return -1;
     d.io.write32(d.io.cookie, ShengGmuCore, kG2hClr, ~0u);
     d.io.write32(d.io.cookie, ShengGmuCore, kG2hMask, ~(1u << 23));
     d.io.barrier(d.io.cookie);
     const unsigned lvl = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : 1u;
-    if (!gpuVote(lvl)) return -1;
-    if (!gmuSetOobGpuSet()) return -1;
+    if (!gpuVote(lvl)) {
+        IOLog("MuyuGpu: pm cold-restart gpuVote(%u) failed pois=%u pend=%#x\n",
+              lvl, d.hfi.poisoned, d.hfi.pending_header);
+        return -1;
+    }
+    if (!gmuSetOobGpuSet()) {
+        IOLog("MuyuGpu: pm cold-restart gmuSetOobGpuSet failed gxs=%u\n", gxOn() ? 1u : 0u);
+        return -1;
+    }
     // Rebuild GPU SMMU CB0 and re-attach streams if CX collapse wiped SMMU state, then restore ACTLR.
     if (NativeAdrenoGpuContext *gctx = (&NativeAdrenoGpuContextObject) ? NativeAdrenoGpuContextObject() : nullptr) {
         const IOReturn smmuRc = gctx->reprogramAfterCollapse();
@@ -3817,13 +3882,13 @@ int pmColdRestart(void *) {
         if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
     }
     if (subRc != kIOReturnSuccess) {
-        if (native_adreno_fence_page_after_recovery) native_adreno_fence_page_after_recovery(false);
         IOLog("MuyuGpu: pm cold-restart gSubmit reset failed rc=%#x\n", unsigned(subRc));
         return -1;
     }
     armGmuBusyCounter();
     __atomic_store_n(&gGpuStartComplete, 1u, __ATOMIC_RELEASE);
-    if (native_adreno_fence_page_after_recovery) native_adreno_fence_page_after_recovery(true);
+    // Do NOT call native_adreno_fence_page_after_recovery(true) here: Machine calls kPmOps.postRecovery
+    // strictly after gxReady == true is confirmed (or false on failure).
     return 0;
 }
 
@@ -3856,6 +3921,7 @@ const muyu_gpu_suspend::Ops kPmOps = {
     pmPendingSubmits,
     pmPauseTimersForDrain,
     pmResumeTimersAfterDrain,
+    pmPostRecovery,
 };
 
 }  // namespace
