@@ -2981,8 +2981,10 @@ class PianoUsbHost : public IOService {
     sleepRequest(true);
     for (unsigned i = 0; i < 80 && __atomic_load_n(&hostBusy, __ATOMIC_SEQ_CST) &&
          !__atomic_load_n(&sleepBlocked, __ATOMIC_ACQUIRE); ++i) IOSleep(10);
-    if (__atomic_load_n(&hostBusy, __ATOMIC_SEQ_CST) || __atomic_load_n(&sleepBlocked, __ATOMIC_ACQUIRE))
-      (void)sm8750power::cancelSystemSleep("PianoUsbHost", "media or controller still active");
+    if (__atomic_load_n(&hostBusy, __ATOMIC_SEQ_CST) || __atomic_load_n(&sleepBlocked, __ATOMIC_ACQUIRE)) {
+      const IOReturn cancelRet = sm8750power::cancelSystemSleep("PianoUsbHost", "media or controller still active");
+      if (pianousb::sleepCancelResetsFlag(cancelRet == kIOReturnSuccess, cancelRet == kIOReturnNotReady)) sleepRequest(false);
+    }
     return sm8750power::kAckNow;
   }
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,

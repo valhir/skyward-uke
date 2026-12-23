@@ -83,6 +83,7 @@ public:
     OSSafeReleaseNULL(fMediumSs);
     OSSafeReleaseNULL(fMedium);
     fTxQueue = nullptr;   // owned and released by IONetworkController::free()
+    OSSafeReleaseNULL(fWorkLoop);
     IOEthernetController::free();
   }
   IOWorkLoop *getWorkLoop() const override { return fWorkLoop; }

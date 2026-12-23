@@ -631,6 +631,62 @@ static void testDirectAsyncBatchStateMachine ()
   }
 }
 
+void testWriteRunSyncBarrier ()
+{
+  struct SyncOrderOps {
+    VolatileCacheDevice dev;
+    bool failSync = false;
+    explicit SyncOrderOps (uint64_t pages) : dev (pages) {}
+    bool read (uint64_t b, uint32_t c, void *d) { return dev.read (b, c, d); }
+    bool write (uint64_t b, uint32_t c, const void *s) { return dev.write (b, c, s, false); }
+    bool sync ()
+    {
+      if (failSync) return false;
+      return dev.sync ();
+    }
+  };
+
+  uint8_t seedHash[32] = {};
+  for (unsigned i = 0; i < 32; ++i) seedHash[i] = static_cast<uint8_t> (0x50 + i);
+
+  // Normal writeRun: data write -> sync barrier -> bitmap write.
+  {
+    SyncOrderOps ops (kTestPages);
+    std::vector<uint8_t> bm (static_cast<size_t> (persist::bitmapBlocks (kTestPages) * 4096), 0);
+    persist::Overlay ov;
+    assert (ov.open (ops, kTestPages, seedHash, false, bm.data ()) == persist::Open::Fresh);
+    ops.dev.log.clear ();
+
+    uint8_t page[4096];
+    memset (page, 0xA5, sizeof (page));
+    assert (ov.writeRun (ops, 5, 1, page));
+    assert (ops.dev.log.size () == 3);
+    assert (ops.dev.log[0].kind == VolatileCacheDevice::OpKind::WriteCached);
+    assert (ops.dev.log[0].block == persist::pageBlock (kTestPages, 5));
+    assert (ops.dev.log[1].kind == VolatileCacheDevice::OpKind::Sync);
+    assert (ops.dev.log[2].kind == VolatileCacheDevice::OpKind::WriteCached);
+    assert (ops.dev.log[2].block == 1);  // bitmap block
+  }
+
+  // If ops.sync() fails after writing data, bitmap block MUST NOT be written and bit stays clear.
+  {
+    SyncOrderOps ops (kTestPages);
+    std::vector<uint8_t> bm (static_cast<size_t> (persist::bitmapBlocks (kTestPages) * 4096), 0);
+    persist::Overlay ov;
+    assert (ov.open (ops, kTestPages, seedHash, false, bm.data ()) == persist::Open::Fresh);
+    ops.dev.log.clear ();
+    ops.failSync = true;
+
+    uint8_t page[4096];
+    memset (page, 0xB6, sizeof (page));
+    assert (!ov.writeRun (ops, 7, 1, page));
+    assert (!ov.has (7));
+    assert (ops.dev.log.size () == 1);
+    assert (ops.dev.log[0].kind == VolatileCacheDevice::OpKind::WriteCached);
+    assert (ops.dev.log[0].block == persist::pageBlock (kTestPages, 7));
+  }
+}
+
 } // namespace
 
 int main ()
@@ -639,6 +695,7 @@ int main ()
   testBatchRefusalFallbackVsIoError ();
   testHasRange ();
   testDirectAsyncBatchStateMachine ();
+  testWriteRunSyncBarrier ();
   std::printf ("ramblock-persist-writeback: all tests passed\n");
   return 0;
 }

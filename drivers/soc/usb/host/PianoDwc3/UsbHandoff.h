@@ -65,4 +65,11 @@ inline bool handoffSettled(uint32_t ask, uint32_t state)
 // The caller's view: may the core be switched to host now? (PianoDwc3 absent: yes; present: confirmed released only.)
 inline bool handoffCoreFree(bool present, uint32_t state) { return !present || state == kHoReleased; }
 
+// When cancelSystemSleep() returns kIOReturnSuccess (cancelled) or kIOReturnNotReady (no sleep
+// in progress), reset local suspending/sleepRequested flags so the driver does not wedge.
+constexpr bool sleepCancelResetsFlag(bool sleepCancelled, bool noSleepInProgress)
+{
+  return sleepCancelled || noSleepInProgress;
+}
+
 }  // namespace pianousb

@@ -1119,24 +1119,25 @@ static void setupArmRateLimit()
   const uint32_t eventsBefore = g.stats.events;
 
   // Trigger 1st failure via bus reset so tick() enters kSetup with !ep[0].busy.
+  // Failed CMD_STARTTRANSFER must NOT issue CMD_ENDTRANSFER (0x10808) with a stale resource.
   h.devEvent(DEVT_RESET);
   CHECK(g.poll() == 1);
   CHECK(g.stats.startErrors == startErrorsBefore + 1);
-  CHECK(g.stats.cmdTimeouts == timeoutsBefore + 2);
+  CHECK(g.stats.cmdTimeouts == timeoutsBefore + 1);
   CHECK(countPrefix(h.logs, "ep 0 command 0x6: timeout") == 1);
-  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 1);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 0);
   CHECK(countPrefix(h.logs, "SETUP could not be armed") == 1);
 
-  // Retries 2..8 via tick(): each logs verbatim (snapshot + cmd 0x6 + cmd 0x10808 + SETUP could not be armed).
+  // Retries 2..8 via tick(): each logs verbatim (snapshot + cmd 0x6 + SETUP could not be armed).
   for (unsigned i = 2; i <= 8; ++i) {
     h.now += 100001;
     g.tick();
   }
   CHECK(g.stats.startErrors == startErrorsBefore + 8);
-  CHECK(g.stats.cmdTimeouts == timeoutsBefore + 16);
+  CHECK(g.stats.cmdTimeouts == timeoutsBefore + 8);
   CHECK(countPrefix(h.logs, "SETUP not armed: arming") == 7);   // #1 came from busReset()
   CHECK(countPrefix(h.logs, "ep 0 command 0x6: timeout") == 8);
-  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 8);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 0);
   CHECK(countPrefix(h.logs, "SETUP could not be armed") == 8);
 
   // Verify total retries 1..320 stay bounded: 1st 8 verbatim, then only summaries at 32/64/128/256.
@@ -1145,11 +1146,11 @@ static void setupArmRateLimit()
     g.tick();
   }
   CHECK(g.stats.startErrors == startErrorsBefore + 320);
-  CHECK(g.stats.cmdTimeouts == timeoutsBefore + 640);
+  CHECK(g.stats.cmdTimeouts == timeoutsBefore + 320);
   CHECK(g.stats.events == eventsBefore + 1);
   CHECK(countPrefix(h.logs, "SETUP not armed: arming") == 7);
   CHECK(countPrefix(h.logs, "ep 0 command 0x6: timeout") == 8);
-  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 8);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 0);
   CHECK(countPrefix(h.logs, "SETUP could not be armed") == 8);
   const unsigned summaries = countPrefix(h.logs, "SETUP not armed: ");
   const unsigned retryLines = countPrefix(h.logs, "SETUP could not be armed") + (summaries - 7);
@@ -1182,9 +1183,74 @@ static void setupArmRateLimit()
   h.devEvent(DEVT_RESET);
   CHECK(g.poll() == 1);
   CHECK(countPrefix(h.logs, "ep 0 command 0x6: timeout") == 1);
-  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 1);
+  CHECK(countPrefix(h.logs, "ep 0 command 0x10808: timeout") == 0);
   CHECK(countPrefix(h.logs, "SETUP could not be armed") == 1);
   std::printf("SETUP arm rate limit: 8 verbatim + 4 summaries across 320 failures + reset passed\n");
+}
+
+static void startXferFailNoStaleEndXfer()
+{
+  const unsigned in0 = physOf(bulkEp(0), true);
+  struct FailStartHal : FakeHal {
+    unsigned watchPhys = 0;
+    bool failNextStart = false;
+    unsigned endXferCalls = 0;
+    void wr(uint32_t off, uint32_t v) override
+    {
+      if (off == depcmdBase(watchPhys) + 12) {
+        const uint32_t command = v & 0xf;
+        if (command == CMD_ENDTRANSFER) ++endXferCalls;
+        if (failNextStart && command == CMD_STARTTRANSFER) {
+          failNextStart = false;
+          regs[off] = v | DEPCMD_CMDACT;   // timeout on CMD_STARTTRANSFER
+          return;
+        }
+      }
+      FakeHal::wr(off, v);
+    }
+  };
+  FailStartHal h;
+  h.quiet = true;
+  h.watchPhys = in0;
+  G g{};
+  g.bind(&h, 1, kProduct, 0, false);
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  CHECK(g.init() && g.run(10));
+  h.devEvent(DEVT_RESET);
+  h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+  h.devEvent(DEVT_CONNECT_DONE);
+  step(g);
+  controlNoData(h, g, setupBytes(0x00, 5, 3, 0, 0));
+  controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
+  CHECK(g.configured());
+
+  // First bulk IN succeeds and leaves a stale resource index cached in ep[in0].resource.
+  h.tx[0] = "first";
+  g.pump();
+  CHECK(g.inBusy(0));
+  bool zlp = false;
+  CHECK(h.complete(in0, std::string(), &zlp) == "first");
+  step(g);
+  CHECK(!g.inBusy(0));
+
+  // Second bulk IN fails CMD_STARTTRANSFER: must NOT call endXfer() with the stale resource,
+  // must NOT count unconfirmed ended bytes, and must leave ep[in0] unbusy for retry.
+  const unsigned endBefore = h.endXferCalls;
+  const uint32_t errBefore = g.stats.startErrors;
+  CHECK(g.takeInUnconfirmed(0) == 0);
+  h.tx[0] = "retry";
+  h.failNextStart = true;
+  g.pump();
+  CHECK(g.stats.startErrors == errBefore + 1);
+  CHECK(h.endXferCalls == endBefore);
+  CHECK(!g.inBusy(0));
+  CHECK(g.takeInUnconfirmed(0) == 0);
+
+  // Subsequent pump retries cleanly and succeeds.
+  h.tx[0] = "retry";
+  g.pump();
+  CHECK(g.inBusy(0));
+  CHECK(h.complete(in0, std::string(), &zlp) == "retry");
 }
 
 int main(int argc, char **argv)
@@ -1194,6 +1260,7 @@ int main(int argc, char **argv)
   sleepCycle(argc < 2);
   repeatedSleepPark();
   setupArmRateLimit();
+  startXferFailNoStaleEndXfer();
   goldenDescriptors();
   scenario(2, false, argc < 2);
   scenario(3, false, argc < 2);

@@ -346,12 +346,14 @@ struct Overlay {
     return true;
   }
 
-  // Writes `count` consecutive pages starting at `index` (count * kBlock bytes at data), then the bitmap blocks that gained a bit.
+  // Writes `count` consecutive pages starting at `index` (count * kBlock bytes at data), syncs them durable on the medium,
+  // then writes the bitmap blocks that gained a bit so power loss can never persist bitmap ahead of data.
   // On false the run may be partly on the medium but no bit names a page that is not; the caller must stop using the overlay.
   template <class Ops> bool writeRun (Ops &ops, uint64_t index, uint32_t count, const void *data)
   {
     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
     if (!ops.write (pageBlock (pages, index), count, data)) return false;
+    if (!ops.sync ()) return false;
     return publishRange (ops, index, count);
   }
   template <class Ops> bool writePage (Ops &ops, uint64_t index, const void *page) { return writeRun (ops, index, 1, page); }

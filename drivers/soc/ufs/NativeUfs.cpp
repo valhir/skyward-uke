@@ -167,6 +167,7 @@ public:
   IOService *probe (IOService *provider, SInt32 *score) override;
   bool start (IOService *provider) override;
   void stop (IOService *provider) override;
+  void systemWillShutdown (IOOptionBits specifier) override;
   IOReturn setPowerState (unsigned long state, IOService *device) override;
   void cancelSleep (void);   // UniXNU-piano: native-ufs-suspend-cancel=1 (RootPower.h ufsCancelWanted)
 };
@@ -1053,6 +1054,7 @@ static bool hostRecoverRun (const char *reason, bool coldPhy, bool startedEngine
     gHost.ready = false;
   }
   if (outAttempts) *outAttempts = attempts;
+  if (ok || stopped) (void) hostSlotsReleaseQuarantined ();
   const unsigned rung = startedEngine ? gAsyncEngine.finishRecovery (ok, stopped) : 0U;
   __atomic_fetch_add (ok ? &native_ufs_recoveries : &native_ufs_recover_failures, 1, __ATOMIC_RELAXED);
   if (ok)
@@ -1113,7 +1115,7 @@ static bool hostRecoverFault (const char *) { return false; }
 //                            read by DMA straight into those pages (one command per 1 MiB, the pages cleaned before and invalidated
 //                            after by physical address), no bounce and no copy; any other read goes through a bounce as before.
 //                            Defaults to 1 on development (unverified) builds (0 disables); verified builds always bounce.
-//   native-ufs-fast=1        async 8, bounce 1024, maxio 1024, nap 25 (each explicit switch above wins; not direct).
+//   native-ufs-fast=1        async 8, bounce 1024, nap 25 (each explicit switch above wins; keeps maxio 4096 for hostReadSegmentsBatch; not direct).
 static bool gPerf = false, gDirect = false;
 static unsigned gReadWorkers = 0;
 static uint32_t gBounceBytes = kDataMax, gMaxIoBytes = 0;
@@ -3960,7 +3962,7 @@ static void probeAndCaptureUfsPhyBoot (void)
 }
 static ufs_sleep_clocks::Io hostPowerClockIo (void)
 {
-  return {
+  ufs_sleep_clocks::Io io = {
     nullptr, gPowerGcc != 0, gPowerPhyGdsc != 0, gPowerTcsr != 0 && gPowerGdscAllowed,
     [] (void *, uint32_t off) { return read32 (gPowerGcc, off); },
     [] (void *, uint32_t off, uint32_t v) { ufsMmioWrite (gPowerGcc, off, v); },
@@ -3970,6 +3972,11 @@ static ufs_sleep_clocks::Io hostPowerClockIo (void)
     [] (void *, uint32_t v) { ufsMmioWrite (gPowerTcsr, TCSR_UFS_CLKREF_OFF, v); },
     [] (void *, uint32_t us) { IODelay (us); },
   };
+  if (gPhyBase != 0) {
+    io.hasPhy = true;
+    io.phyWrite = [] (void *, uint32_t off, uint32_t v) { ufsMmioWrite (gPhyBase, off, v); };
+  }
+  return io;
 }
 static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount)
 {
@@ -3993,11 +4000,13 @@ static bool hostPowerClocksUp (void)
          !__atomic_load_n (&gPowerClockState.gatedMask, __ATOMIC_ACQUIRE) &&
          !__atomic_load_n (&gPowerClockState.tcsrGated, __ATOMIC_ACQUIRE) &&
          !__atomic_load_n (&gPowerClockState.memPhyCollapsed, __ATOMIC_ACQUIRE) &&
-         !__atomic_load_n (&gPowerClockState.phyGdscCollapsed, __ATOMIC_ACQUIRE);
+         !__atomic_load_n (&gPowerClockState.phyGdscCollapsed, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n (&gPowerClockState.phyTornDown, __ATOMIC_ACQUIRE);
 }
 static bool hostPowerGdscCollapsed (void)
 {
-  return gPowerClockState.memPhyCollapsed || gPowerClockState.phyGdscCollapsed || gPowerClockState.tcsrGated;
+  return gPowerClockState.memPhyCollapsed || gPowerClockState.phyGdscCollapsed ||
+         gPowerClockState.tcsrGated || gPowerClockState.phyResetPending;
 }
 }
 #endif
@@ -4174,7 +4183,7 @@ bool NativeUfs::start (IOService *provider)
   {
     const uint32_t fast = MuyuConfig::get ("native-ufs-fast", uint32_t(0), ufsOpts) == 1 ? 1u : 0u;
     uint32_t workers = 8, bounceKiB = 1024, maxioKiB = 4096;
-    if (fast) { workers = kSlots - 1; bounceKiB = 1024; maxioKiB = 1024; }
+    if (fast) { workers = kSlots - 1; bounceKiB = 1024; }
     const uint32_t perf = MuyuConfig::get ("native-ufs-perf", uint32_t(0), ufsOpts);
     workers = MuyuConfig::get ("native-ufs-async", workers, ufsOpts);
     bounceKiB = MuyuConfig::get ("native-ufs-bounce", bounceKiB, ufsOpts);
@@ -4389,6 +4398,14 @@ bool NativeUfs::startRoot (IOService *provider)
   }
 #endif
   return true;
+}
+
+void NativeUfs::systemWillShutdown (IOOptionBits specifier)
+{
+  if (gHost.ready && !gHost.poisoned && !hostAsyncPoisoned () && hostPowerClocksUp ()) {
+    (void) hostSyncCache ();
+  }
+  IOService::systemWillShutdown (specifier);
 }
 
 void NativeUfs::stop (IOService *provider)
