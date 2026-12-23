@@ -347,16 +347,18 @@ inline WakeReason parseWakeReasonName(const char *s)
 // Never reads the cumulative "wakes: power-key <C>" counters so a timer/aborted wake
 // after an earlier power-key wake is never misclassified as power-key.
 inline void parseSleepLastWake(const char *s, WakeReason *reason, uint32_t *suspends = nullptr,
-                               bool *hasSuspends = nullptr)
+                               bool *hasSuspends = nullptr, bool *hasLastBy = nullptr)
 {
   if (reason) *reason = WakeReason::none;
   if (suspends) *suspends = 0u;
   if (hasSuspends) *hasSuspends = false;
+  if (hasLastBy) *hasLastBy = false;
   if (!s) return;
 
   if (suspends && hasSuspends) {
     static const char kSuspends[] = "suspends ";
     for (const char *p = s; *p; ++p) {
+      if (p != s && !isWakeDelim(p[-1])) continue;
       unsigned i = 0u;
       while (kSuspends[i] && p[i] == kSuspends[i]) ++i;
       if (kSuspends[i]) continue;
@@ -366,9 +368,9 @@ inline void parseSleepLastWake(const char *s, WakeReason *reason, uint32_t *susp
       bool overflow = false;
       for (; *q >= '0' && *q <= '9'; ++q) {
         const uint32_t d = uint32_t(*q - '0');
-        if (overflow || v > (UINT32_MAX - d) / 10u) {
+        if (v > (UINT32_MAX - d) / 10u) {
           overflow = true;
-          continue;
+          break;
         }
         gotDigit = true;
         v = v * 10u + d;
@@ -381,10 +383,11 @@ inline void parseSleepLastWake(const char *s, WakeReason *reason, uint32_t *susp
     }
   }
 
-  if (!reason) return;
+  if (!reason && !hasLastBy) return;
   static const char kLast[] = "last ";
   static const char kMsBy[] = " ms by ";
   for (const char *p = s; *p; ++p) {
+    if (p != s && !isWakeDelim(p[-1])) continue;
     unsigned i = 0u;
     while (kLast[i] && p[i] == kLast[i]) ++i;
     if (kLast[i]) continue;
@@ -406,15 +409,17 @@ inline void parseSleepLastWake(const char *s, WakeReason *reason, uint32_t *susp
       ++n;
     }
     if (!isWakeDelim(r[n])) {
-      *reason = WakeReason::unknown;
+      if (hasLastBy) *hasLastBy = true;
+      if (reason) *reason = WakeReason::unknown;
       return;
     }
     if (n == 0u) {
-      *reason = WakeReason::none;
+      if (reason) *reason = WakeReason::none;
       return;
     }
     tok[n] = '\0';
-    *reason = parseWakeReasonName(tok);
+    if (hasLastBy) *hasLastBy = true;
+    if (reason) *reason = parseWakeReasonName(tok);
     return;
   }
 }

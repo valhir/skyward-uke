@@ -317,11 +317,18 @@ static void testSystemWakeAndDedup()
 {
   // Parse IOPMrootDomain strings (with and without "piano." prefix).
   assert(parseWakeReasonName("piano.power-key") == WakeReason::powerKey);
+  assert(parseWakeReasonName("  piano.power-key") == WakeReason::powerKey);
   assert(parseWakeReasonName("power-key") == WakeReason::powerKey);
   assert(parseWakeReasonName("piano.lid") == WakeReason::lid);
+  assert(parseWakeReasonName("piano.usb") == WakeReason::usb);
+  assert(parseWakeReasonName("piano.volume-down") == WakeReason::volumeDown);
   assert(parseWakeReasonName("piano.timer") == WakeReason::timer);
+  assert(parseWakeReasonName("piano.irq") == WakeReason::irq);
+  assert(parseWakeReasonName("piano.keyboard") == WakeReason::keyboard);
   assert(parseWakeReasonName("piano.aborted") == WakeReason::aborted);
   assert(parseWakeReasonName("piano.cancelled") == WakeReason::cancelled);
+  assert(parseWakeReasonName("piano.none") == WakeReason::none);
+  assert(parseWakeReasonName("piano.") == WakeReason::unknown);
   assert(parseWakeReasonName("power-key-extra") == WakeReason::unknown);
   assert(parseWakeReasonName("") == WakeReason::unknown);
   assert(parseWakeReasonName(nullptr) == WakeReason::unknown);
@@ -330,49 +337,59 @@ static void testSystemWakeAndDedup()
   WakeReason r = WakeReason::unknown;
   uint32_t suspends = 0u;
   bool hasSuspends = false;
+  bool hasLastBy = false;
 
   const char *pwrKeyStr =
       "on; state 3, pd=1, pdc=1, disp_rsc=0, rpmh_flush=1, bcm_all=1 (withdrawn=12), "
       "mmcx_rel=1(d=0,v=0), poll 100 ms, wake mask 0x1, max 3600 s; suspends 1 (aborted 0), "
       "last 622043 ms by power-key, total 622043 ms; wakes: power-key 1 lid 0 usb 0 "
       "volume-down 0 timer 0 irq 0 keyboard 0 cancelled 0\n";
-  parseSleepLastWake(pwrKeyStr, &r, &suspends, &hasSuspends);
-  assert(r == WakeReason::powerKey && hasSuspends && suspends == 1u);
+  parseSleepLastWake(pwrKeyStr, &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::powerKey && hasSuspends && suspends == 1u && hasLastBy);
 
   const char *timerAfterPwrStr =
       "on; state 3, pd=1, pdc=1; suspends 2 (aborted 0), last 120002 ms by timer, total 221286 ms; "
       "wakes: power-key 1 lid 0 timer 1\n";
-  parseSleepLastWake(timerAfterPwrStr, &r, &suspends, &hasSuspends);
-  assert(r == WakeReason::timer && hasSuspends && suspends == 2u);
+  parseSleepLastWake(timerAfterPwrStr, &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::timer && hasSuspends && suspends == 2u && hasLastBy);
 
   const char *abortedAfterPwrStr =
       "on; state 3; suspends 3 (aborted 1), last 0 ms by aborted, total 221286 ms; wakes: power-key 1\n";
-  parseSleepLastWake(abortedAfterPwrStr, &r, &suspends, &hasSuspends);
-  assert(r == WakeReason::aborted && hasSuspends && suspends == 3u);
+  parseSleepLastWake(abortedAfterPwrStr, &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::aborted && hasSuspends && suspends == 3u && hasLastBy);
 
   const char *cancelledStr =
       "on; state 3; suspends 4 (aborted 1), last 0 ms by cancelled, total 221286 ms; wakes: power-key 1 cancelled 1\n";
-  parseSleepLastWake(cancelledStr, &r, &suspends, &hasSuspends);
-  assert(r == WakeReason::cancelled && hasSuspends && suspends == 4u);
+  parseSleepLastWake(cancelledStr, &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::cancelled && hasSuspends && suspends == 4u && hasLastBy);
 
   const char *lidStr =
       "on; state 3; suspends 5 (aborted 1), last 3000 ms by lid, total 224286 ms; wakes: power-key 1 lid 1\n";
-  parseSleepLastWake(lidStr, &r, &suspends, &hasSuspends);
-  assert(r == WakeReason::lid && hasSuspends && suspends == 5u);
+  parseSleepLastWake(lidStr, &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::lid && hasSuspends && suspends == 5u && hasLastBy);
 
   // String omitting " by " must NOT match "power-key" inside cumulative "wakes:".
   const char *noByStr =
       "on; state 3; suspends 6 (aborted 0), last 1000 ms, total 6000 ms; wakes: power-key 1 timer 5\n";
-  parseSleepLastWake(noByStr, &r, &suspends, &hasSuspends);
-  assert(r == WakeReason::none && hasSuspends && suspends == 6u);
+  parseSleepLastWake(noByStr, &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::none && hasSuspends && suspends == 6u && !hasLastBy);
+
+  // Explicit "by none" / unknown token reports hasLastBy=true (avoid stale IOPMrootDomain fallback).
+  parseSleepLastWake("suspends 7, last 5 ms by none", &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::none && hasSuspends && suspends == 7u && hasLastBy);
+
+  // Leading delimiter guard: embedded prefixes must NOT match.
+  parseSleepLastWake("my_suspends 9, my_last 5 ms by power-key", &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::none && !hasSuspends && !hasLastBy);
 
   // Truncated / malformed / overflow safety.
-  parseSleepLastWake("suspends 999999999999999, last 5 ms by ", &r, &suspends, &hasSuspends);
-  assert(r == WakeReason::none && !hasSuspends);
-  parseSleepLastWake("last 5 ms by power-key", &r, &suspends, &hasSuspends);
-  assert(r == WakeReason::powerKey && !hasSuspends);
-  parseSleepLastWake("last 5 ms by very_long_unexpected_reason_token_name_overflow", &r, &suspends, &hasSuspends);
-  assert(r == WakeReason::unknown && !hasSuspends);
+  parseSleepLastWake("suspends 999999999999999, last 5 ms by ", &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::none && !hasSuspends && !hasLastBy);
+  parseSleepLastWake("last 5 ms by power-key", &r, &suspends, &hasSuspends, &hasLastBy);
+  assert(r == WakeReason::powerKey && !hasSuspends && hasLastBy);
+  parseSleepLastWake("last 5 ms by very_long_unexpected_reason_token_name_overflow", &r, &suspends, &hasSuspends,
+                     &hasLastBy);
+  assert(r == WakeReason::unknown && !hasSuspends && hasLastBy);
 
   // Decisions-only (act=false) never emits requestUserActive.
   {
@@ -419,6 +436,15 @@ static void testSystemWakeAndDedup()
     in.screen = Screen::on;
     assert(e.powerKey(in, kLongPressMs, out, &why, 10200u) == Key::passThrough && out.n == 0u);
 
+    // 4b. Unset/zero nowMs (< lastPowerKeyWakeMs_) does NOT suppress; in.blanked == true still wakes.
+    assert(e.powerKey(in, 200u, out, &why, 0u) == Key::sleep && str(out) == "root:1");
+    in.blanked = true;
+    in.screen = Screen::off;
+    assert(e.powerKey(in, 200u, out, &why, 10200u) == Key::wakeDisplay);
+    assert(str(out) == "blBlank:0 touchBlank:0 dispPwr:1 userActive");
+    in.blanked = false;
+    in.screen = Screen::on;
+
     // 5. After dedup window expires, short press sleeps normally again.
     assert(e.powerKey(in, 200u, out, &why, 10000u + kPostWakePowerKeyDedupMs) == Key::sleep);
     assert(str(out) == "root:1");
@@ -438,6 +464,14 @@ static void testSystemWakeAndDedup()
     assert(!e.systemWake(in, WakeReason::aborted, 16000u, 4u, true, out, &why) && out.n == 0u);
     assert(!e.systemWake(in, WakeReason::cancelled, 17000u, 5u, true, out, &why) && out.n == 0u);
     assert(!e.systemWake(in, WakeReason::none, 18000u, 6u, true, out, &why) && out.n == 0u);
+
+    // 9. hasSuspends == false / suspends == 0u must NOT poison lastWakeSuspends_.
+    assert(e.systemWake(in, WakeReason::powerKey, 19000u, 0u, false, out, &why));
+    assert(str(out) == "userActive");
+    assert(e.systemWake(in, WakeReason::powerKey, 20000u, 0u, true, out, &why));
+    assert(str(out) == "userActive");
+    assert(e.systemWake(in, WakeReason::powerKey, 21000u, 7u, true, out, &why));
+    assert(str(out) == "userActive");
   }
 
   // Lid semantics: power-key / lid wake when lid is closed stays dark; folded table_hall or open lid wakes.

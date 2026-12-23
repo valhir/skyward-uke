@@ -140,12 +140,13 @@ WakeReason readRootWakeReason()
   static const char *const kKeys[] = {"piano-wake-reason", kIOPMRootDomainWakeReasonKey};
   for (const char *key : kKeys) {
     OSObject *obj = root->copyProperty(key);
-    WakeReason r = WakeReason::unknown;
-    if (OSString *str = OSDynamicCast(OSString, obj)) {
-      r = parseWakeReasonName(str->getCStringNoCopy());
+    OSString *str = OSDynamicCast(OSString, obj);
+    if (str) {
+      const WakeReason r = parseWakeReasonName(str->getCStringNoCopy());
+      OSSafeReleaseNULL(obj);
+      return r;
     }
     OSSafeReleaseNULL(obj);
-    if (r != WakeReason::unknown && r != WakeReason::none) return r;
   }
   return WakeReason::none;
 }
@@ -250,7 +251,8 @@ class Sm8750Policy : public IOService {
 
   Inputs gather() const;
   bool syncSleepFromKernel(bool force, size_t *outLen = nullptr, WakeReason *outWakeReason = nullptr,
-                           uint32_t *outSuspends = nullptr, bool *outHasSuspends = nullptr);
+                           uint32_t *outSuspends = nullptr, bool *outHasSuspends = nullptr,
+                           int *outErr = nullptr, bool *outHasLastBy = nullptr);
   void processPendingWake();
   void formatStatusLocked(Screen screen, Power power, bool sleepOn, uint32_t wakeMask, bool blanked,
                           Lid lid, bool tableClosed) const;
@@ -263,6 +265,7 @@ class Sm8750Policy : public IOService {
   Engine fEngine{Config()};
   sm8750display::Follow fDisplay;
   thread_call_t fRefreshCall = nullptr;
+  IOLock *fWakeLock = nullptr;  // Ordered strictly outside gStatusLock; never acquired in sysctlStatus/rootInterest.
   IOLock *fLidLock = nullptr;
   IOMemoryMap *fLidMap = nullptr;
   IOMemoryMap *fTableMap = nullptr;
@@ -337,11 +340,14 @@ void Sm8750Policy::formatStatusLocked(Screen screen, Power power, bool sleepOn, 
 }
 
 bool Sm8750Policy::syncSleepFromKernel(bool force, size_t *outLen, WakeReason *outWakeReason,
-                                       uint32_t *outSuspends, bool *outHasSuspends)
+                                       uint32_t *outSuspends, bool *outHasSuspends,
+                                       int *outErr, bool *outHasLastBy)
 {
   if (outWakeReason) *outWakeReason = WakeReason::none;
   if (outSuspends) *outSuspends = 0u;
   if (outHasSuspends) *outHasSuspends = false;
+  if (outErr) *outErr = ENOENT;
+  if (outHasLastBy) *outHasLastBy = false;
   IOLockLock(gStatusLock);
   const bool need = force || shouldRetrySleepQuery(fSleepSource, fSleepOn, gArgs.sleep);
   const bool skipAlias = fSm8750SleepAbsent;
@@ -365,15 +371,18 @@ bool Sm8750Policy::syncSleepFromKernel(bool force, size_t *outLen, WakeReason *o
   WakeReason lastReason = WakeReason::none;
   uint32_t suspends = 0u;
   bool hasSuspends = false;
+  bool hasLastBy = false;
   const SleepSource newSrc = resolveSleep(err, sleep, gArgs.sleep, gArgs.sleepWake, &newOn, &newMask);
   if (err == 0 && sleep) {
-    parseSleepLastWake(sleep, &lastReason, &suspends, &hasSuspends);
+    parseSleepLastWake(sleep, &lastReason, &suspends, &hasSuspends, &hasLastBy);
   }
   if (sleep) IOFree(sleep, cap);
   if (outLen) *outLen = len;
   if (outWakeReason) *outWakeReason = lastReason;
   if (outSuspends) *outSuspends = suspends;
   if (outHasSuspends) *outHasSuspends = hasSuspends;
+  if (outErr) *outErr = err;
+  if (outHasLastBy) *outHasLastBy = hasLastBy;
 
   IOLockLock(gStatusLock);
   if (aliasAbsent) fSm8750SleepAbsent = true;
@@ -576,15 +585,22 @@ void Sm8750Policy::executeActions(const Actions &out)
 
 void Sm8750Policy::processPendingWake()
 {
-  if (__atomic_exchange_n(&fPendingSystemWake, 0u, __ATOMIC_ACQ_REL) == 0u) return;
+  if (!fWakeLock) return;
+  IOLockLock(fWakeLock);
+  if (__atomic_exchange_n(&fPendingSystemWake, 0u, __ATOMIC_ACQ_REL) == 0u) {
+    IOLockUnlock(fWakeLock);
+    return;
+  }
 
   WakeReason reason = WakeReason::none;
   uint32_t suspends = 0u;
   bool hasSuspends = false;
-  (void)syncSleepFromKernel(true, nullptr, &reason, &suspends, &hasSuspends);
-  if (reason == WakeReason::none || reason == WakeReason::unknown) {
-    const WakeReason rootReason = readRootWakeReason();
-    if (rootReason != WakeReason::none && rootReason != WakeReason::unknown) reason = rootReason;
+  int sleepErr = ENOENT;
+  bool hasLastBy = false;
+  (void)syncSleepFromKernel(true, nullptr, &reason, &suspends, &hasSuspends, &sleepErr, &hasLastBy);
+  // Only fall back to IOPMrootDomain when the kernel sleep sysctl failed or omitted "last <M> ms by ".
+  if (sleepErr != 0 || !hasLastBy) {
+    reason = readRootWakeReason();
   }
 
   const Inputs in = gather();
@@ -595,6 +611,7 @@ void Sm8750Policy::processPendingWake()
   fLastWakeReason = reason;
   const bool wake = fEngine.systemWake(in, reason, tMs, suspends, hasSuspends, wakeOut, &why);
   IOLockUnlock(gStatusLock);
+  IOLockUnlock(fWakeLock);
 
   if (wake && wakeOut.n > 0u) {
     __atomic_add_fetch(&fSystemWakes, 1u, __ATOMIC_ACQ_REL);
@@ -646,8 +663,9 @@ bool Sm8750Policy::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   gStatusLock = IOLockAlloc();
+  fWakeLock = IOLockAlloc();
   fRefreshCall = thread_call_allocate_with_options(refreshCall, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-  if (!gStatusLock || !fRefreshCall) {
+  if (!gStatusLock || !fWakeLock || !fRefreshCall) {
     note("FAILED: could not allocate lock or thread_call");
     return false;
   }
@@ -858,6 +876,10 @@ void Sm8750Policy::free()
   if (fRefreshCall) {
     thread_call_free(fRefreshCall);
     fRefreshCall = nullptr;
+  }
+  if (fWakeLock) {
+    IOLockFree(fWakeLock);
+    fWakeLock = nullptr;
   }
   if (gStatusLock) {
     IOLockFree(gStatusLock);
