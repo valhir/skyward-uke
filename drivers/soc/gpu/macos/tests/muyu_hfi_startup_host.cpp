@@ -315,6 +315,35 @@ int main() {
     CHECK(hfi.poisoned == 0u);
   }
 
+  // 9. Oversized unsolicited non-error packet (count=21, id!=100, word1=0) is skipped cleanly without poisoning or Corrupt.
+  {
+    MockHfiEnv env;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    uint32_t wire = 0, out[16] = {}, err = 0;
+    size_t count = 0;
+    CHECK(AdrenoHfiSend(&hfi, 30, nullptr, 0, &wire) == AdrenoHfiSuccess);
+    volatile uint32_t *q0 = env.mem.ptr + 6;
+    volatile uint32_t *q1 = env.mem.ptr + 6 + 12;
+    volatile uint32_t *data1 = env.mem.ptr + 2048;
+    q0[10] = q0[11];
+    uint32_t w1 = q1[11];
+    data1[(w1 + 0) & 1023u] = (0x042u << 20) | (21u << 8) | 102u;  // oversized unsolicited event packet
+    data1[(w1 + 1) & 1023u] = 0u;                                  // zero word1 must not falsely match
+    data1[(w1 + 2) & 1023u] = 0x88u;
+    w1 = (w1 + 24u) & 1023u;
+    const uint32_t seq = (wire >> 20) & 0xfffu;
+    data1[(w1 + 0) & 1023u] = (seq << 20) | (3u << 8) | 101u;
+    data1[(w1 + 1) & 1023u] = wire;
+    data1[(w1 + 2) & 1023u] = 0u;
+    data1[(w1 + 3) & 1023u] = 0xfafafafau;
+    w1 = (w1 + 4u) & 1023u;
+    q1[11] = w1;
+    CHECK(AdrenoHfiPoll(&hfi, out, 16, &count, &err) == AdrenoHfiSuccess);
+    CHECK(hfi.poisoned == 0u && hfi.skipped == 1u && hfi.skipped_code == 0x88u && err == 0u);
+  }
+
   if (gFails)
     return 1;
   std::puts("muyu_hfi_startup_host: ALL PASSED");

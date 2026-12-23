@@ -20,7 +20,8 @@ constexpr uint32_t kBranchDelayUs = 10U, kBranchPollUs = 200U;
 // Linux drivers/clk/qcom/gdsc.c STATUS_POLL_TIMEOUT_US (2000 us) for POLL_CFG_GDSCR.
 constexpr uint32_t kGdscPollUs = 2000U;
 constexpr uint32_t kPhyGdscPageOff = GCC_UFS_PHY_GDSCR - GCC_UFS_PAGE_OFFSET;
-// QMP v6 UFS PHY PCS power-down offsets (UfsPhyCold.h layout) applied before collapsing gcc_ufs_mem_phy_gdsc (0x19e000).
+// QMP v6 UFS PHY PCS power-down offsets (UfsPhyCold.h layout) applied before gating GCC branches / collapsing gcc_ufs_mem_phy_gdsc (0x19e000).
+constexpr uint32_t kPhyStartControlOff = 0x0400U;
 constexpr uint32_t kPhyPowerDownOff = 0x0404U;
 constexpr uint32_t kPhySwResetOff = 0x0408U;
 constexpr uint32_t kPhyPowerDownDelayUs = 10U;
@@ -137,6 +138,7 @@ inline bool ungate (const Io &io, State &st, const char **why)
   if (st.memPhyCollapsed) {
     if (!io.hasPhyGdsc || !gdscSet (io, true, 0U, false, &lastVal)) return fail ("gcc_ufs_mem_phy_gdsc", "gcc_ufs_mem_phy_gdsc did not power up");
     st.memPhyCollapsed = false;
+    __atomic_store_n (&st.phyResetPending, true, __ATOMIC_RELEASE);
   }
   if (st.phyGdscCollapsed) {
     if (!gdscSet (io, false, kPhyGdscPageOff, false, &lastVal)) return fail ("gcc_ufs_phy_gdsc", "gcc_ufs_phy_gdsc did not power up");
@@ -157,6 +159,7 @@ inline bool ungate (const Io &io, State &st, const char **why)
     st.gatedMask &= ~(1U << i);
   }
   // Restore QMP PHY out of power-down/reset only after MX/CX GDSCs and GCC clocks are back up.
+  // START_CONTROL remains 0 until cold PHY rebuild replays calibration (phyResetPending stays true).
   if (st.phyTornDown) {
     if (io.hasPhy && io.phyWrite) {
       io.phyWrite (io.ctx, kPhyPowerDownOff, 1U);
@@ -164,6 +167,7 @@ inline bool ungate (const Io &io, State &st, const char **why)
       if (io.delayUs) io.delayUs (io.ctx, kPhyPowerDownDelayUs);
     }
     st.phyTornDown = false;
+    __atomic_store_n (&st.phyResetPending, true, __ATOMIC_RELEASE);
   }
   st.active = false; st.failedName = ""; st.failedReg = 0;
   return true;
@@ -189,6 +193,7 @@ inline bool gate (const Io &io, State &st, uint32_t collapseMask, const char **w
       io.hasPhy && io.phyWrite) {
     const uint32_t cur = io.phyGdscRead (io.ctx, 0U);
     if (!(cur & kGdscSwCollapse) && (cur & kGdscPwrOn)) {
+      io.phyWrite (io.ctx, kPhyStartControlOff, 0U);
       io.phyWrite (io.ctx, kPhyPowerDownOff, 0U);
       io.phyWrite (io.ctx, kPhySwResetOff, 1U);
       if (io.delayUs) io.delayUs (io.ctx, kPhyPowerDownDelayUs);
@@ -216,7 +221,8 @@ inline bool gate (const Io &io, State &st, uint32_t collapseMask, const char **w
       if (!gdscSet (io, false, kPhyGdscPageOff, true, &lastVal)) st.phyGdscVotableBusy = true;
     }
   }
-  if ((collapseMask & kGdscMaskMemPhy) && io.hasPhyGdsc && io.phyGdscRead && io.phyGdscWrite) {
+  if ((collapseMask & kGdscMaskMemPhy) && !st.phyGdscVotableBusy &&
+      io.hasPhyGdsc && io.phyGdscRead && io.phyGdscWrite) {
     const uint32_t cur = io.phyGdscRead (io.ctx, 0U);
     if (!(cur & kGdscSwCollapse) && (cur & kGdscPwrOn)) {
       st.memPhyCollapsed = true;
@@ -237,6 +243,11 @@ inline unsigned gatedCount (const State &st)
   unsigned n = 0;
   for (unsigned i = 0; i < kBranchCount; ++i) if (st.gatedMask & (1U << i)) ++n;
   return n;
+}
+
+inline void clearPhyResetPending (State &st)
+{
+  __atomic_store_n (&st.phyResetPending, false, __ATOMIC_RELEASE);
 }
 
 // Fail-closed gate for SM8635 native-ufs-gdsc-sleep=1: cut TCSR + dual GDSCs only if

@@ -40,6 +40,8 @@ struct MockState {
   uint64_t nowUs = 1000;
   bool clocksUp = true;
   bool gdscCollapsed = false;
+  bool phyResetPending = false;
+  bool lastColdPhy = false;
   bool failIrqDisable = false;
   bool failIrqEnable = false;
   bool failGateClocks = false;
@@ -208,10 +210,13 @@ bool hostPowerRestoreClocks (const char **why)
 
 bool hostPowerClocksUp () { return gMock.clocksUp; }
 bool hostPowerGdscCollapsed () { return gMock.gdscCollapsed; }
+bool hostPowerPhyResetPending () { return gMock.phyResetPending; }
+void hostPowerClearPhyReset () { gMock.phyResetPending = false; }
 
-bool hostColdRebuild (const char *, bool, unsigned *attempts)
+bool hostColdRebuild (const char *, bool coldPhy, unsigned *attempts)
 {
   assert (gMock.clocksUp);
+  gMock.lastColdPhy = coldPhy;
   gMock.events.push_back (Event::ColdRebuild);
   gMock.txFsm = 2;
   gMock.regs[0x34 >> 2] = 1;
@@ -436,6 +441,29 @@ void testUnclockedEarlyReturns ()
   assert (gMock.mmioWritesWhileUnclocked == 0);
 }
 
+// 8. When phyResetPending is true after clock restore (e.g. mem_phy collapsed or START_CONTROL=0),
+//    resume skips DME_HIBERNATE_EXIT even if HC registers look retained, runs cold PHY rebuild
+//    with coldPhy=true, and clears phyResetPending once cold rebuild succeeds.
+void testPhyResetPendingSkipsLinkUpAndClearsAfterColdRebuild ()
+{
+  initHealthyController ();
+  gMock.gdscCollapsed = false;
+  gMock.hcRetained = true;
+  assert (hostSuspend ());
+  gMock.events.clear ();
+  gMock.phyResetPending = true;
+
+  assert (hostResume ());
+  assert (gPower.state == UfsPower::On);
+  assert (!gMock.phyResetPending);
+  assert (gMock.lastColdPhy);
+  assert (indexOf (Event::DmeHibern8Exit) < 0);
+  const int idxRestore = indexOf (Event::RestoreClocks);
+  const int idxCold = indexOf (Event::ColdRebuild);
+  const int idxEn = indexOf (Event::IrqEnable);
+  assert (idxRestore >= 0 && idxCold > idxRestore && idxEn > idxCold);
+}
+
 }  // namespace
 
 int main ()
@@ -447,6 +475,7 @@ int main ()
   testGateRollbackDownPanicsWithIrqMasked ();
   testEarlyAbortsNeverMaskIrq ();
   testUnclockedEarlyReturns ();
-  std::puts ("power_suspend: PASS (7 tests)");
+  testPhyResetPendingSkipsLinkUpAndClearsAfterColdRebuild ();
+  std::puts ("power_suspend: PASS (8 tests)");
   return 0;
 }
