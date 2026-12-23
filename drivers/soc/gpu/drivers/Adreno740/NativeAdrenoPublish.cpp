@@ -519,6 +519,7 @@ OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,IOService)
 class AGXDeviceUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AGXDeviceUserClient)
     bool live_=false;
+    bool closing_=false;
     bool handoffOnly_=false;
     bool kernel_=false;
     bool isCompositor_=false;
@@ -731,6 +732,7 @@ bool AGXDeviceUserClient::mount(bool kernel)
             if(row<4)g.rows[row]=true;
             core->setStatsSlot(row);
             core->setRenderServer(server);
+            if(!kernel)vm->setRenderServer(server);
             core_=core;core=nullptr;space_=space;space=nullptr;row_=row;kernel_=kernel;__atomic_store_n(&live_,true,__ATOMIC_RELEASE);ok=true;
             if(kernel)g.kernel_client=true;
             ++g.opened;
@@ -829,6 +831,9 @@ bool AGXDeviceUserClient::growViews(uint32_t token)
 }
 IOReturn AGXDeviceUserClient::clientClose()
 {
+    IOLockLock(g.lock);
+    __atomic_store_n(&closing_,true,__ATOMIC_RELEASE);
+    IOLockUnlock(g.lock);
     dropViews(0);
     IOLockLock(g.lock);
     if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
@@ -913,6 +918,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
 {
     if(memory)*memory=nullptr;
     if(!memory || !options)return kIOReturnBadArgument;
+    if(__atomic_load_n(&closing_,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     IOReturn status=kIOReturnNotFound;
     if(type==NativeAdrenoScanoutType) {
         if(!live_ && !handoffOnly_)return kIOReturnNotReady;
@@ -924,7 +930,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     }
     if(type==NativeAdrenoMailboxType) {
         IOLockLock(g.lock);
-        if(live_ && gMailbox && gMailboxOwner==this) {
+        if(!closing_ && live_ && gMailbox && gMailboxOwner==this) {
             if(!gPollerStarted) {
                 thread_t thread=nullptr;
                 if(kernel_thread_start(nativeAdrenoMailboxPoller,nullptr,&thread)==KERN_SUCCESS) {thread_deallocate(thread);gPollerStarted=true;}
@@ -942,7 +948,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     }
     if(type==NativeAdrenoFencePageType) {
         IOLockLock(g.lock);
-        if(live_ && gFencePage) {
+        if(!closing_ && live_ && gFencePage) {
             gFencePage->retain();
             *memory=gFencePage;
             *options=kIOMapAnywhere|kIOMapReadOnly;
@@ -954,7 +960,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     }
     if(type==NativeAdrenoStatusPageType) {
         IOLockLock(g.lock);
-        if(live_ && gStatusPage) {
+        if(!closing_ && live_ && gStatusPage) {
             gStatusPage->retain();
             *memory=gStatusPage;
             *options=kIOMapAnywhere|kIOMapReadOnly;
@@ -968,11 +974,13 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     /* [5]: threads inside this function right now (a thread stuck here, on the gate or in a mapping, shows as a non-zero count that stays). */
     struct Inside {Inside() {__atomic_fetch_add(&native_adreno_view_diag[5],1,__ATOMIC_RELAXED);} ~Inside() {__atomic_fetch_sub(&native_adreno_view_diag[5],1,__ATOMIC_RELAXED);}} inside;
     IOLockLock(g.lock);
+    if(closing_) {IOLockUnlock(g.lock);return kIOReturnNotReady;}
     if(!growViews(type)) {IOLockUnlock(g.lock);return kIOReturnNoMemory;}
     while(View *w=viewSlot(type)) {
         if(!w->dropping)break;
         IOLockSleep(g.lock,&g.viewDropWait,THREAD_UNINT);
     }
+    if(closing_) {IOLockUnlock(g.lock);return kIOReturnNotReady;}
     View *v=viewSlot(type);
     if(v && v->descriptor && v->token==type) {
         v->descriptor->retain();*memory=v->descriptor;*options=v->options?v->options:(kIOMapAnywhere|kIOMapInhibitCache);
@@ -1829,13 +1837,35 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
     if(arguments && arguments->structureInput && arguments->structureInputSize>=8 &&
         static_cast<const uint32_t *>(arguments->structureInput)[0]==NativeAdrenoTunnelMagic) {
         const uint32_t *header=static_cast<const uint32_t *>(arguments->structureInput);
-        if(header[1]==0xffffffffu) {
+        const uint32_t method=header[1];
+        if(method==0xffffffffu) {
             __atomic_fetch_add(&native_adreno_metal_diag.probes,1,__ATOMIC_RELAXED);
             return kIOReturnSuccess;
         }
+        const size_t tableCount=sizeof(table)/sizeof(table[0]);
+        if(!nativeAdrenoTunnelAllowed(handoffOnly_,isCompositor_,method,tableCount)) {
+            native_adreno_metal_diag.ext_status=uint32_t(kIOReturnUnsupported);
+            return kIOReturnUnsupported;
+        }
+        const size_t payloadIn=arguments->structureInputSize-8u;
+        const size_t payloadOut=arguments->structureOutputSize;
+        if(method>=1u && method<=tableCount && !handoffOnly_) {
+            const IOExternalMethodDispatch &spec=table[method-1u];
+            if((spec.checkStructureInputSize!=kIOUCVariableStructureSize && payloadIn!=spec.checkStructureInputSize) ||
+               (spec.checkStructureOutputSize!=kIOUCVariableStructureSize && payloadOut!=spec.checkStructureOutputSize)) {
+                native_adreno_metal_diag.ext_status=uint32_t(kIOReturnBadArgument);
+                return kIOReturnBadArgument;
+            }
+        }
+        if(handoffOnly_ && method==17u &&
+           (arguments->scalarInputCount || arguments->scalarOutputCount ||
+            payloadIn!=sizeof(NativeAdrenoAbiDisplayHold) || payloadOut!=sizeof(NativeAdrenoAbiDisplayHoldReply))) {
+            native_adreno_metal_diag.ext_status=uint32_t(kIOReturnBadArgument);
+            return kIOReturnBadArgument;
+        }
         __atomic_fetch_add(&native_adreno_metal_diag.tunnel_calls,1,__ATOMIC_RELAXED);
-        const IOReturn tunneled=run(header[1],reinterpret_cast<const uint8_t *>(arguments->structureInput)+8,
-            arguments->structureInputSize-8,arguments->structureOutput,arguments->structureOutputSize);
+        const IOReturn tunneled=run(method,reinterpret_cast<const uint8_t *>(arguments->structureInput)+8,
+            payloadIn,arguments->structureOutput,payloadOut);
         native_adreno_metal_diag.ext_status=uint32_t(tunneled);
         return tunneled;
     }
@@ -2673,7 +2703,7 @@ extern "C" IOService *native_adreno_published_service()
 }
 
 namespace {
-constexpr size_t kUbwcSlots=64;
+constexpr size_t kUbwcSlots=512;
 struct UbwcSlot {
     bool valid=false;
     uint64_t anchorPa=0;
@@ -2687,7 +2717,7 @@ struct UbwcSlot {
 };
 UbwcSlot gUbwcSlots[kUbwcSlots];
 uint64_t gUbwcSeq=0;
-constexpr size_t kDpuSeenPas=32;
+constexpr size_t kDpuSeenPas=256;
 uint64_t gDpuSeenPas[kDpuSeenPas];
 size_t gDpuSeenNext=0;
 
@@ -2714,6 +2744,9 @@ IOReturn ubwcRegisterSlot(uint64_t anchor_pa,IOMemoryDescriptor *companion_md,ui
     uint32_t pixel_offset,uint32_t pixel_pitch,uint32_t flag_pitch,uint32_t total_bytes)
 {
     if(!anchor_pa || !g.ubwc_lock)return kIOReturnBadArgument;
+    if(!total_bytes || total_bytes<=pixel_offset)return kIOReturnBadArgument;
+    if(companion_md && !companion_pa)return kIOReturnBadArgument;
+    if(!companion_md && companion_pa)return kIOReturnBadArgument;
     if(companion_md)companion_md->retain();
     IOMemoryDescriptor *displaced=nullptr;
     IOLockLock(g.ubwc_lock);

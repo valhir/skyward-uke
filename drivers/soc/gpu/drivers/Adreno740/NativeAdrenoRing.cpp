@@ -716,6 +716,7 @@ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
     if(!fence || !seqno_ || ringFenceAfter(fence,seqno_))return NativeAdrenoRingFenceArgument;
     uint64_t start=clock && clock->now_us?clock->now_us(clock->cookie):0;
     for(;;) {
+        const uint32_t irqSeq=(clock && clock->irq_seq)?__atomic_load_n(clock->irq_seq,__ATOMIC_ACQUIRE):0u;
         if(cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {poison();return NativeAdrenoRingFencePoisoned;}
         const uint32_t value=fence_[1];
         if(observed)*observed=value;
@@ -723,7 +724,9 @@ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
         if(value && ringFenceAtOrAfter(value,fence))return NativeAdrenoRingFenceComplete;
         if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
         if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
-        if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
+        if(clock->wait_irq && clock->irq_seq) {
+            if(clock->wait_irq(irqSeq))return NativeAdrenoRingFenceTimeout;
+        } else if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
     }
 }
 NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRingClock *clock,
@@ -734,6 +737,7 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
     if(!fence || !seqno_ || ringFenceAfter(fence,seqno_))return NativeAdrenoRingFenceArgument;
     uint64_t start=clock && clock->now_us?clock->now_us(clock->cookie):0;
     for(;;) {
+        const uint32_t irqSeq=(clock && clock->irq_seq)?__atomic_load_n(clock->irq_seq,__ATOMIC_ACQUIRE):0u;
         if(cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {poison();return NativeAdrenoRingFencePoisoned;}
         const uint32_t value=fence_[1];
         if(observed)*observed=value;
@@ -741,6 +745,8 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
         if(value && ringFenceAtOrAfter(value,fence)) {completed_=value;return NativeAdrenoRingFenceComplete;}
         if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
         if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
-        if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
+        if(clock->wait_irq && clock->irq_seq) {
+            if(clock->wait_irq(irqSeq))return NativeAdrenoRingFenceTimeout;
+        } else if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
     }
 }

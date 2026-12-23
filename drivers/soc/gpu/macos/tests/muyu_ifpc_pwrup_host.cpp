@@ -538,6 +538,23 @@ int main() {
         CHECK(ring.detach() == kIOReturnSuccess);
     }
 
+    // 8. Opt-in inter-frame IFPC (`muyu-gpu-ifpc-interframe`, default 0) and FaultIrqLatch reset.
+    {
+        CHECK(muyu_gpu_ifpc::shouldHoldOobPerf(false, false) == false);
+        CHECK(muyu_gpu_ifpc::shouldHoldOobPerf(true, false) == true);   // default: hold OOB_PERF
+        CHECK(muyu_gpu_ifpc::shouldHoldOobPerf(true, true) == false);   // opt-in interframe: decouple OOB_PERF
+
+        muyu_gpu_ifpc::FaultIrqLatch latch{};
+        uint32_t newMask = 0u;
+        for (unsigned i = 0; i < 4u; ++i)
+            CHECK(latch.record(1u << 9, &newMask) == true);
+        CHECK(latch.masked && latch.count == 4u);
+        latch = {};  // gpuRestart() reset
+        CHECK(!latch.masked && latch.count == 0u && latch.seenMask == 0u && latch.lastStatus == 0u);
+        CHECK(latch.record(1u << 9, &newMask) == true);
+        CHECK(latch.count == 1u && !latch.masked && newMask == 0u);
+    }
+
     if (gFails) {
         std::fprintf(stderr, "TOTAL FAILURES: %d\n", gFails);
         return 1;

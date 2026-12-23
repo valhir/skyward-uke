@@ -33,6 +33,10 @@ enum : size_t {
     GpuPreemptRecordBytes=4192*1024,
     GpuBufferCount=11
 };
+/* Permissions for the 11 global kernel buffers (SQE R+X, others R+W).
+ * Opt-in privileged marking (`muyu-gpu-priv-kbuf=1`, default 0) adds ArmSmmu4KPrivileged (8u). */
+inline unsigned nativeAdrenoKbufPermissions(unsigned index,bool privileged)
+{return (index?3u:5u)|(privileged?uint32_t(ArmSmmu4KPrivileged):0u);}
 struct NativeAdrenoGpuBuffer {uint64_t physical,bytes,iova;};
 /* One GPU process's own address space: a table of the kernel table's shape (the same 0..2^ias aperture and attributes) under its
  * own ASID, switched into the bank's TTBR0 while the GPU runs that process's work (NativeAdrenoSubmit table switching). The kernel

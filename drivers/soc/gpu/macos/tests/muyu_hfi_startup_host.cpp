@@ -204,6 +204,117 @@ int main() {
     CHECK(startup.poisoned == 0u && hfi.poisoned == 0u);
   }
 
+  // 5. Sequence numbers wrap 1..4095 -> 1 and NEVER emit seq=0.
+  {
+    MockHfiEnv env;
+    env.auto_ack = true;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    uint32_t out[16] = {};
+    size_t count = 0;
+    uint32_t err = 0;
+    uint32_t wire = 0;
+    for (unsigned step = 1; step <= 4096u; ++step) {
+      CHECK(AdrenoHfiSend(&hfi, 30, nullptr, 0, &wire) == AdrenoHfiSuccess);
+      const uint32_t seq = (wire >> 20) & 0xfffu;
+      CHECK(seq != 0u);
+      const uint32_t expected = ((step - 1u) % 4095u) + 1u;
+      CHECK(seq == expected);
+      CHECK(AdrenoHfiPoll(&hfi, out, 16, &count, &err) == AdrenoHfiSuccess);
+      CHECK(err == 0u && hfi.poisoned == 0u);
+    }
+  }
+
+  // 6. Non-fatal firmware error ACK returns AdrenoHfiFirmwareError WITHOUT poisoning.
+  {
+    MockHfiEnv env;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    uint32_t wire = 0, out[16] = {}, err = 0;
+    size_t count = 0;
+    CHECK(AdrenoHfiSend(&hfi, 30, nullptr, 0, &wire) == AdrenoHfiSuccess);
+    volatile uint32_t *q0 = env.mem.ptr + 6;
+    volatile uint32_t *q1 = env.mem.ptr + 6 + 12;
+    volatile uint32_t *data1 = env.mem.ptr + 2048;
+    q0[10] = q0[11];
+    const uint32_t w1 = q1[11];
+    const uint32_t seq = (wire >> 20) & 0xfffu;
+    data1[(w1 + 0) & 1023u] = (seq << 20) | (3u << 8) | 101u;
+    data1[(w1 + 1) & 1023u] = wire;
+    data1[(w1 + 2) & 1023u] = 0x55u;  // non-fatal firmware error code
+    data1[(w1 + 3) & 1023u] = 0xfafafafau;
+    q1[11] = (w1 + 4u) & 1023u;
+    CHECK(AdrenoHfiPoll(&hfi, out, 16, &count, &err) == AdrenoHfiFirmwareError);
+    CHECK(err == 0x55u);
+    CHECK(hfi.poisoned == 0u && hfi.pending_header == 0u);
+    CHECK(q1[10] == q1[11]);
+
+    // Subsequent command on the same instance succeeds cleanly.
+    env.auto_ack = true;
+    err = 0;
+    CHECK(AdrenoHfiExchange(&hfi, 30, nullptr, 0, 8, nullptr, out, 16, &count, &err) == AdrenoHfiSuccess);
+    CHECK(err == 0u && hfi.poisoned == 0u);
+  }
+
+  // 7. Oversized unsolicited F2H packet (count=20) is skipped cleanly without poisoning.
+  {
+    MockHfiEnv env;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    uint32_t wire = 0, out[16] = {}, err = 0;
+    size_t count = 0;
+    CHECK(AdrenoHfiSend(&hfi, 30, nullptr, 0, &wire) == AdrenoHfiSuccess);
+    volatile uint32_t *q0 = env.mem.ptr + 6;
+    volatile uint32_t *q1 = env.mem.ptr + 6 + 12;
+    volatile uint32_t *data1 = env.mem.ptr + 2048;
+    q0[10] = q0[11];
+    uint32_t w1 = q1[11];
+    data1[(w1 + 0) & 1023u] = (0x123u << 20) | (20u << 8) | 100u;  // oversized F2H error/log msg
+    data1[(w1 + 1) & 1023u] = 0xdeadbeefu;
+    data1[(w1 + 2) & 1023u] = 0x77u;
+    w1 = (w1 + 20u) & 1023u;
+    const uint32_t seq = (wire >> 20) & 0xfffu;
+    data1[(w1 + 0) & 1023u] = (seq << 20) | (3u << 8) | 101u;
+    data1[(w1 + 1) & 1023u] = wire;
+    data1[(w1 + 2) & 1023u] = 0u;
+    data1[(w1 + 3) & 1023u] = 0xfafafafau;
+    w1 = (w1 + 4u) & 1023u;
+    q1[11] = w1;
+    CHECK(AdrenoHfiPoll(&hfi, out, 16, &count, &err) == AdrenoHfiSuccess);
+    CHECK(hfi.poisoned == 0u && hfi.skipped == 1u && hfi.skipped_code == 0x77u);
+  }
+
+  // 8. Oversized matching reply (count=20) clears pending_header without poisoning.
+  {
+    MockHfiEnv env;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    uint32_t wire = 0, out[16] = {}, err = 0;
+    size_t count = 0;
+    CHECK(AdrenoHfiSend(&hfi, 30, nullptr, 0, &wire) == AdrenoHfiSuccess);
+    volatile uint32_t *q0 = env.mem.ptr + 6;
+    volatile uint32_t *q1 = env.mem.ptr + 6 + 12;
+    volatile uint32_t *data1 = env.mem.ptr + 2048;
+    q0[10] = q0[11];
+    uint32_t w1 = q1[11];
+    const uint32_t seq = (wire >> 20) & 0xfffu;
+    data1[(w1 + 0) & 1023u] = (seq << 20) | (20u << 8) | 101u;
+    data1[(w1 + 1) & 1023u] = wire;
+    data1[(w1 + 2) & 1023u] = 0u;
+    q1[11] = (w1 + 20u) & 1023u;
+    CHECK(AdrenoHfiPoll(&hfi, out, 16, &count, &err) == AdrenoHfiCorrupt);
+    CHECK(hfi.poisoned == 0u && hfi.pending_header == 0u);
+    CHECK(q1[10] == q1[11]);
+
+    env.auto_ack = true;
+    CHECK(AdrenoHfiExchange(&hfi, 30, nullptr, 0, 8, nullptr, out, 16, &count, &err) == AdrenoHfiSuccess);
+    CHECK(hfi.poisoned == 0u);
+  }
+
   if (gFails)
     return 1;
   std::puts("muyu_hfi_startup_host: ALL PASSED");

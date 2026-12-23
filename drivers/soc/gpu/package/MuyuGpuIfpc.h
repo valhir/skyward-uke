@@ -277,4 +277,11 @@ struct FaultIrqLatch {
     }
 };
 
+// Opt-in inter-frame IFPC (`muyu-gpu-ifpc-interframe=1`, default 0): decouples OOB_PERF
+// pinning during normal operation so GX can power-collapse between frames while GxReaderGuard
+// keeps hardirq/fault GX MMIO reads safe.
+inline bool shouldHoldOobPerf(bool ifpcWanted, bool interframeEnabled) {
+    return ifpcWanted && !interframeEnabled;
+}
+
 }  // namespace muyu_gpu_ifpc

@@ -53,7 +53,7 @@ AdrenoHfiStatus AdrenoHfiSend(AdrenoHfi *h,unsigned id,const uint32_t *payload,
     if(h->pending_header)return AdrenoHfiBusy;
     unsigned count=(unsigned)words+1,padded=(count+3)&~3u;
     if(((read-write-1)&(WORDS-1))<padded)return AdrenoHfiNoSpace;
-    uint32_t sequence=(h->sequence+1)%4095;
+    uint32_t sequence=(h->sequence%4095u)+1u;
     uint32_t header=(sequence<<20)|(count<<8)|id;
     data[write]=header;
     for(unsigned i=0;i<words;++i)data[(write+1+i)&(WORDS-1)]=payload[i];
@@ -77,7 +77,21 @@ AdrenoHfiStatus AdrenoHfiPoll(AdrenoHfi *h,uint32_t *payload,size_t capacity,
         if(read==write) {v[8]=1;publish();return AdrenoHfiEmpty;}
         uint32_t packet[19];uint32_t header=data[read];unsigned count=(header>>8)&255;
         unsigned available=(write-read)&(WORDS-1),padded=(count+3)&~3u;
-        if(!count || count>19 || padded>available)return poison(h,AdrenoHfiCorrupt);
+        if(!count || padded>available)return poison(h,AdrenoHfiCorrupt);
+        if(count>19) {
+            const uint32_t word1=(available>=2)?data[(read+1)&(WORDS-1)]:0;
+            const uint32_t word2=(available>=3)?data[(read+2)&(WORDS-1)]:0;
+            const int firmware_error=(header&255)==100;
+            const int match=!firmware_error && count>=3 && (word1>>20)==(h->pending_header>>20);
+            complete();v[10]=(read+padded)&(WORDS-1);publish();
+            read=(read+padded)&(WORDS-1);
+            if(match) {
+                h->pending_header=0;
+                return AdrenoHfiCorrupt;
+            }
+            if(!h->skipped++) {h->skipped_header=header;h->skipped_ret=word1;h->skipped_code=word2;}
+            continue;
+        }
         for(unsigned i=0;i<count;++i)packet[i]=data[(read+i)&(WORDS-1)];
         complete();
         const int firmware_error=(header&255)==100;
@@ -88,7 +102,12 @@ AdrenoHfiStatus AdrenoHfiPoll(AdrenoHfi *h,uint32_t *payload,size_t capacity,
             read=(read+padded)&(WORDS-1);v[10]=read;publish();
             continue;
         }
-        if(packet[2]) {*error=packet[2];return poison(h,AdrenoHfiFirmwareError);}
+        if(packet[2]) {
+            *error=packet[2];
+            complete();v[10]=(read+padded)&(WORDS-1);publish();
+            h->pending_header=0;
+            return AdrenoHfiFirmwareError;
+        }
         /* Copy only the checked matching response, never padding. This is not
          * cryptographic authentication of firmware or its response. */
         for(unsigned i=3;i<count;++i)payload[i-3]=packet[i];
