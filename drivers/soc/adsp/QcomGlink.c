@@ -294,7 +294,9 @@ static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid,
     if (avail < 16) return 0;
     rx_peek(&g->rx, 0, h, 16);
     const uint32_t chunk = le32(h + 8), left = le32(h + 12);
-    if (chunk > g->rx.length || align8(16 + chunk) < chunk) return QcomGlinkCorrupt;
+    if (chunk > g->rx.length || 16u + chunk < chunk || align8(16u + chunk) < 16u + chunk ||
+        align8(16u + chunk) >= g->rx.length)
+        return QcomGlinkCorrupt;
     if (avail < align8(16 + chunk)) return 0;  /* not all there yet */
     QcomGlinkChannel *c = by_rcid(g, rcid);
     const unsigned index = liid - 1;
@@ -416,7 +418,7 @@ static int receive_one(QcomGlink *g)
         break;
     case QCOM_GLINK_OPEN: {
         const uint32_t n = param2 & 0xffff;
-        if (n > g->rx.length || n == 0) return QcomGlinkCorrupt;
+        if (n == 0 || n > g->rx.length || align8(8 + n) >= g->rx.length) return QcomGlinkCorrupt;
         if (avail < align8(8 + n)) return 0;
         char name[QCOM_GLINK_NAME] = {0};
         rx_peek(&g->rx, 8, (uint8_t *)name, n < QCOM_GLINK_NAME ? n : QCOM_GLINK_NAME - 1);
