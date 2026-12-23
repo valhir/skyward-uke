@@ -3828,9 +3828,13 @@ static bool hostPhyColdReinit (const char **why)
   const bool ok = ufs_phy_cold::reinit (hostPhyColdIo (), gPhyColdLayout, gPhyColdSnapshot,
                                         gPhyColdArg == 1, gPhyColdDiag, &localWhy);
   if (why) *why = localWhy;
-  IOLog ("NativeUfs: phy-cold: reinit %s step=%s off=%#x val=%08x writes=%u replayed=%u elapsed=%uus%s%s\n",
+  const uint32_t pcs0580 = gPhyBase ? read32 (gPhyBase, 0x0580U) : 0U;
+  const uint32_t pcs05a8 = gPhyBase ? read32 (gPhyBase, 0x05a8U) : 0U;
+  const uint32_t pcs05cc = gPhyBase ? read32 (gPhyBase, 0x05ccU) : 0U;
+  IOLog ("NativeUfs: phy-cold: reinit %s step=%s off=%#x val=%08x writes=%u replayed=%u elapsed=%uus pcs0580=%08x pcs05a8=%08x pcs05cc=%08x%s%s\n",
          ok ? "OK" : "FAILED", gPhyColdDiag.step, gPhyColdDiag.lastOff, gPhyColdDiag.lastVal,
          gPhyColdDiag.writes, gPhyColdDiag.replayed, gPhyColdDiag.elapsedUs,
+         pcs0580, pcs05a8, pcs05cc,
          ok ? "" : " why=", ok ? "" : localWhy);
   return ok;
 }
@@ -3935,14 +3939,20 @@ static void probeAndCaptureUfsPhyBoot (void)
     if (capOk && gPhyColdArg == 1) {
       gPhyColdReady = true;
       gPhyReinitFn = hostPhyColdReinit;
-      IOLog ("NativeUfs: phy-cold: snapshot valid (count=%u nonZero=%u skipped=%u lhash=%08x csum=%08x ready=%08x)\n",
+      IOLog ("NativeUfs: phy-cold: snapshot valid (count=%u nonZero=%u skipped=%u lhash=%08x csum=%08x ready=%08x pcs0580=%08x pcs05a8=%08x pcs05cc=%08x)\n",
              gPhyColdSnapshot.count, gPhyColdSnapshot.nonZeroCount, gPhyColdSnapshot.skippedExcluded,
-             gPhyColdSnapshot.layoutHash, gPhyColdSnapshot.checksum, gPhyColdSnapshot.pcsReadyBoot);
+             gPhyColdSnapshot.layoutHash, gPhyColdSnapshot.checksum, gPhyColdSnapshot.pcsReadyBoot,
+             read32 (gPhyBase, 0x0580U), read32 (gPhyBase, 0x05a8U), read32 (gPhyBase, 0x05ccU));
     } else {
       gPhyColdReady = false;
       gPhyReinitFn = nullptr;
-      IOLog ("NativeUfs: phy-cold: snapshot refused (fail-closed): %s\n",
-             capOk ? "native-ufs-phy-cold=0 (opt-in disabled)" : capWhy);
+      if (gPhyColdArg == 1) {
+        IOLog ("NativeUfs: phy-cold: snapshot refused (fail-closed): %s (pcs0580=%08x pcs05a8=%08x pcs05cc=%08x)\n",
+               capWhy, read32 (gPhyBase, 0x0580U), read32 (gPhyBase, 0x05a8U), read32 (gPhyBase, 0x05ccU));
+      } else {
+        IOLog ("NativeUfs: phy-cold: snapshot refused (fail-closed): %s\n",
+               capOk ? "native-ufs-phy-cold=0 (opt-in disabled)" : capWhy);
+      }
     }
   }
 }
