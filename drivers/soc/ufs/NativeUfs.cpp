@@ -3842,6 +3842,35 @@ static void probeAndCaptureUfsPhyBoot (void)
     IOLog ("NativeUfs: phy-cold: boot probe skipped (clocks not up)\n");
     return;
   }
+  OSSharedPtr<IOMemoryMap> tmpGccMap, tmpPhyGdscMap, tmpTcsrMap;
+  const uintptr_t gccBase = gPowerGcc ? gPowerGcc : mapPhys (GCC_BASE + GCC_UFS_PAGE_OFFSET, 0x1000, tmpGccMap);
+  const uintptr_t phyGdscBase = gPowerPhyGdsc ? gPowerPhyGdsc : mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, tmpPhyGdscMap);
+  const uintptr_t tcsrBase = gPowerTcsr ? gPowerTcsr :
+      (TCSR_UFS_CLKREF_PAGE != 0 ? mapPhys (TCSR_UFS_CLKREF_PAGE, 0x1000, tmpTcsrMap) : 0);
+  const uint32_t memPhyGdscRaw = phyGdscBase ? read32 (phyGdscBase, 0) : 0U;
+  const uint32_t phyAuxRaw = gccBase ? read32 (gccBase, GCC_UFS_PHY_PHY_AUX_ENABLE - GCC_UFS_PAGE_OFFSET) : 0U;
+  const uint32_t tcsrRaw = tcsrBase ? read32 (tcsrBase, TCSR_UFS_CLKREF_OFF) : 0U;
+  const bool memPhyOk = (phyGdscBase != 0) && ((memPhyGdscRaw & ufs_sleep_clocks::kGdscPwrOn) != 0);
+  const bool phyAuxOk = (gccBase != 0) &&
+                        ((phyAuxRaw & ufs_sleep_clocks::kCbcrEnable) != 0) &&
+                        ((phyAuxRaw & ufs_sleep_clocks::kCbcrClkOff) == 0);
+  const bool tcsrOk = (tcsrBase != 0) && ((tcsrRaw & ufs_sleep_clocks::kCbcrEnable) != 0);
+  if (!memPhyOk || !phyAuxOk || !tcsrOk) {
+    IOLog ("NativeUfs: phy-cold: boot probe fail-closed (hw clock check failed): "
+           "mem_phy_gdsc@%#llx=%08x(map=%u,ok=%u) phy_aux_clk@%#llx=%08x(map=%u,ok=%u) tcsr_clkref@%#llx=%08x(map=%u,ok=%u)\n",
+           static_cast<unsigned long long> (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR),
+           memPhyGdscRaw, phyGdscBase ? 1U : 0U, memPhyOk ? 1U : 0U,
+           static_cast<unsigned long long> (GCC_BASE + GCC_UFS_PHY_PHY_AUX_ENABLE),
+           phyAuxRaw, gccBase ? 1U : 0U, phyAuxOk ? 1U : 0U,
+           static_cast<unsigned long long> (TCSR_UFS_CLKREF_PAGE + TCSR_UFS_CLKREF_OFF),
+           tcsrRaw, tcsrBase ? 1U : 0U, tcsrOk ? 1U : 0U);
+    return;
+  }
+  IOLog ("NativeUfs: phy-cold: hw clock check ok (mem_phy_gdsc=%08x phy_aux_clk=%08x tcsr_clkref=%08x); "
+         "mapping ufsphy_mem @%#llx size=%#llx (phy-probe=%u phy-cold=%u gdsc-sleep=%u)\n",
+         memPhyGdscRaw, phyAuxRaw, tcsrRaw,
+         static_cast<unsigned long long> (UFS_PHY_BASE), static_cast<unsigned long long> (UFS_PHY_SIZE),
+         gPhyProbeArg, gPhyColdArg, gGdscSleepArg);
   if (!gPhyBase) gPhyBase = mapPhys (UFS_PHY_BASE, UFS_PHY_SIZE, gPhyMap);
   if (!gPhyBase) {
     IOLog ("NativeUfs: phy-cold: failed to map ufsphy_mem @%#llx (%#llx)\n",
@@ -3849,7 +3878,10 @@ static void probeAndCaptureUfsPhyBoot (void)
     return;
   }
   const ufs_phy_cold::Io io = hostPhyColdIo ();
-  if (gPhyProbeArg > 0 || (gGdscSleepArg == 1 && !ufs_phy_cold::layoutReadyForLive ())) {
+  if (gPhyProbeArg > 0) {
+    IOLog ("NativeUfs: phy-probe: starting read-only probe @%#llx size=%#llx mode=%u verified=%u\n",
+           static_cast<unsigned long long> (UFS_PHY_BASE), static_cast<unsigned long long> (UFS_PHY_SIZE),
+           gPhyProbeArg, ufs_phy_cold::layoutReadyForLive () ? 1U : 0U);
     if (ufs_phy_cold::probeReadOnly (io, gPhyColdLayout, gPhyProbeReport)) {
       const auto &rep = gPhyProbeReport;
       IOLog ("NativeUfs: phy-probe: @%#llx size=%#llx nonZero=%u/%u first=%#x last=%#x hash=%08x hcCfg1=%08x verified=%u\n",

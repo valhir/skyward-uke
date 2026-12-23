@@ -537,9 +537,9 @@ void testSm8635PmAndDpuReadOnlyAudit()
   assert(p.addDeny(0xff800000ULL, 0x00380000ULL, kFlagReservedMem, "llcc-lpi"));
 
   assert(p.registerReadOnlyLlccRanges() == 2u);
-  assert(p.registerReadOnlyAuditRanges() == 22u);  // 7 PM + 10 DPU + 4 s2idle RO2 + 1 RPMh DRV-2
+  assert(p.registerReadOnlyAuditRanges() == 26u);  // 7 PM + 10 DPU + 4 s2idle RO2 + 4 UFS RO + 1 RPMh DRV-2
   assert(p.registerReadOnlyAuditRanges() == 0u);   // idempotent
-  assert(p.allowCount == 23u);
+  assert(p.allowCount == 27u);
   assert(p.rpmhCount == 1u);
 
   // Every allow entry must carry kFlagReadOnly.
@@ -665,7 +665,7 @@ void testSm8635S2idleRo2Audit()
   assert(p.addDeny(kCmdDbBase, kCmdDbSize, kFlagReservedMem, "aop-cmd-db"));
   assert(p.addDeny(0xff800000ULL, 0x00380000ULL, kFlagReservedMem, "llcc-lpi"));
 
-  assert(p.registerReadOnlyAuditRanges() == 22u);
+  assert(p.registerReadOnlyAuditRanges() == 26u);
   assert(p.registerReadOnlyAuditRanges() == 0u);  // idempotent
 
   // Every allow entry for the 3 new windows must exist and carry kFlagReadOnly.
@@ -742,13 +742,116 @@ void testSm8635S2idleRo2Audit()
   denyWins.gateSources = kGateBootArg;
   assert(denyWins.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
   assert(denyWins.addDeny(kSm8635Pcie0ElbiBase, kSm8635Pcie0ElbiSize, kFlagReservedMem, "test-deny-elbi"));
-  assert(denyWins.registerReadOnlyAuditRanges() == 21u);  // pcie0-elbi skipped because denied
+  assert(denyWins.registerReadOnlyAuditRanges() == 25u);  // pcie0-elbi skipped because denied
   assert(denyWins.validateMmio(0x60000f24ULL, 4u, false) == Status::DramExcluded);
   assert(denyWins.validateMmio(0x60000f24ULL, 4u, true) == Status::DramExcluded);
   // Existing DRAM carveouts remain excluded.
   assert(p.validateMmio(0x80000000ULL, 4u, false) == Status::DramExcluded);
   assert(p.validateMmio(0x81d00000ULL, 4u, false) == Status::DramExcluded);
   assert(p.validateMmio(0xff800000ULL, 4u, false) == Status::DramExcluded);
+}
+
+void testSm8635UfsReadOnlyAudit()
+{
+  // Fail-closed: empty deny table refuses registration and denies every read/write.
+  Policy empty;
+  empty.gateSources = kGateBootArg;
+  assert(empty.registerReadOnlyAuditRanges() == 0u);
+  for (const auto &r : kSm8635UfsReadOnlyRanges) {
+    assert(empty.validateMmio(r.base, 4u, false) == Status::DramExcluded);
+    assert(empty.validateMmio(r.base, 4u, true) == Status::DramExcluded);
+  }
+
+  Policy p;
+  p.gateSources = kGateBootArg;
+  assert(p.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(p.registerReadOnlyAuditRanges() == 26u);
+  assert(p.registerReadOnlyAuditRanges() == 0u);  // idempotent
+
+  // Every allow entry for the 4 UFS RO windows must exist and carry kFlagReadOnly.
+  for (const auto &r : kSm8635UfsReadOnlyRanges) {
+    assert(isReadOnlyAuditName(r.name));
+    const Range *matched = nullptr;
+    assert(p.validateMmio(r.base, 4u, false, &matched) == Status::Ok);
+    assert(matched != nullptr && (matched->flags & kFlagReadOnly) != 0u);
+    assert(matched->base == r.base && matched->size == r.size);
+    assert(p.validateMmio(r.base + r.size / 2u, 4u, false) == Status::Ok);
+    assert(p.validateMmio(r.base + r.size - 4u, 4u, false) == Status::Ok);
+
+    // 4-byte reads immediately outside bounds must be rejected.
+    assert(p.validateMmio(r.base - 4u, 4u, false) == Status::OutOfRange);
+    assert(p.validateMmio(r.base + r.size, 4u, false) == Status::OutOfRange);
+
+    // Writes inside bounds must be rejected as ReadOnly for all valid widths.
+    assert(p.validateMmio(r.base, 4u, true) == Status::ReadOnly);
+    assert(p.validateMmio(r.base + r.size / 2u, 4u, true) == Status::ReadOnly);
+    assert(p.validateMmio(r.base + r.size - 4u, 4u, true) == Status::ReadOnly);
+    assert(p.validateMmio(r.base, 1u, true) == Status::ReadOnly);
+    assert(p.validateMmio(r.base, 2u, true) == Status::ReadOnly);
+    assert(p.validateMmio(r.base, 8u, true) == Status::ReadOnly);
+
+    // Partial overlaps at lower and upper edges must be flagged by overlapsStaticReadOnly().
+    assert(overlapsStaticReadOnly(r.base - 4u, 8u));
+    assert(overlapsStaticReadOnly(r.base + r.size - 4u, 8u));
+    assert(!overlapsStaticReadOnly(r.base - 4u, 4u));
+    assert(!overlapsStaticReadOnly(r.base + r.size, 4u));
+  }
+
+  // Exact target UFS PHY & clock/power audit registers.
+  const uint64_t ufsRoTargets[] = {
+      0x01d80000ULL,  // ufs-phy-ro start
+      0x01d81ffcULL,  // ufs-phy-ro last u32
+      0x00177004ULL,  // gcc_ufs_phy_gdscr
+      0x001770b0ULL,  // gcc_ufs_phy_phy_aux_clk
+      0x00177ffcULL,  // ufs-gcc-ro last u32
+      0x0019e000ULL,  // gcc_ufs_mem_phy_gdsc
+      0x0019effcULL,  // ufs-mem-phy-gdsc-ro last u32
+      0x01ff1110ULL,  // tcsr_ufs_clkref_en
+      0x01ff1ffcULL,  // ufs-tcsr-clkref-ro last u32
+  };
+  for (uint64_t addr : ufsRoTargets) {
+    assert(p.validateMmio(addr, 4u, false) == Status::Ok);
+    assert(p.validateMmio(addr, 4u, true) == Status::ReadOnly);
+  }
+
+  // Negative write rejection BEFORE allow-list lookup on a bare policy (empty allow[]).
+  Policy bare;
+  bare.gateSources = kGateBootArg;
+  assert(bare.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  for (uint64_t addr : ufsRoTargets) {
+    assert(bare.validateMmio(addr, 4u, true) == Status::ReadOnly);
+    assert(bare.validateMmio(addr, 4u, false) == Status::OutOfRange);
+  }
+  // Force-adding overlapping RW allow entries (exact and partial overlap) must still reject writes.
+  assert(bare.addAllow(kSm8635UfsPhyRoBase - 0x100ULL, 0x200ULL, kFlagNone, "evil-ufs-phy-partial-lo"));
+  assert(bare.addAllow(kSm8635UfsPhyRoBase + kSm8635UfsPhyRoSize - 0x100ULL, 0x200ULL, kFlagNone, "evil-ufs-phy-partial-hi"));
+  assert(bare.addAllow(kSm8635UfsGccRoBase, kSm8635UfsGccRoSize, kFlagNone, "evil-ufs-gcc-rw"));
+  assert(bare.addAllow(kSm8635UfsMemPhyGdscRoBase, kSm8635UfsMemPhyGdscRoSize, kFlagNone, "evil-ufs-gdsc-rw"));
+  assert(bare.addAllow(kSm8635UfsTcsrClkrefRoBase, kSm8635UfsTcsrClkrefRoSize, kFlagNone, "evil-ufs-tcsr-rw"));
+  for (uint32_t i = 0u; i < bare.allowCount; ++i) {
+    RangeOut ro{};
+    assert(bare.getRange(kRangeAllowMmio, i, &ro));
+    assert((ro.flags & kFlagReadOnly) != 0u);
+  }
+  for (const auto &r : kSm8635UfsReadOnlyRanges) {
+    assert(bare.validateMmio(r.base, 4u, true) == Status::ReadOnly);
+  }
+  assert(bare.validateMmio(kSm8635UfsPhyRoBase - 0x100ULL, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(kSm8635UfsPhyRoBase + kSm8635UfsPhyRoSize + 0x10ULL, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(kSm8635UfsPhyRoBase + kSm8635UfsPhyRoSize + 0x10ULL, 4u, false) == Status::Ok);
+
+  // Overflow-safe check on partial overlap.
+  assert(rangesOverlap(UINT64_MAX - 3u, 8u, kSm8635UfsPhyRoBase, kSm8635UfsPhyRoSize));
+  assert(overlapsStaticReadOnly(UINT64_MAX - 3u, 8u));
+
+  // Deny table always wins even over the 4 UFS RO windows.
+  Policy denyWins;
+  denyWins.gateSources = kGateBootArg;
+  assert(denyWins.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(denyWins.addDeny(kSm8635UfsPhyRoBase, kSm8635UfsPhyRoSize, kFlagReservedMem, "test-deny-ufs-phy"));
+  assert(denyWins.registerReadOnlyAuditRanges() == 25u);  // ufs-phy-ro skipped because denied
+  assert(denyWins.validateMmio(kSm8635UfsPhyRoBase, 4u, false) == Status::DramExcluded);
+  assert(denyWins.validateMmio(kSm8635UfsPhyRoBase, 4u, true) == Status::DramExcluded);
 }
 
 void testRangeEnumeration()
@@ -785,6 +888,7 @@ int main()
   testSm8635LlccReadOnly();
   testSm8635PmAndDpuReadOnlyAudit();
   testSm8635S2idleRo2Audit();
+  testSm8635UfsReadOnlyAudit();
   testRangeEnumeration();
   printf("MuyuDevProxy host policy tests PASSED\n");
   return 0;

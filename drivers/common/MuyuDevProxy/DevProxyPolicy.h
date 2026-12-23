@@ -83,6 +83,20 @@ constexpr uint64_t kSm8635Pcie0ParfSize = 0x00003000ULL;
 constexpr uint64_t kSm8635DispRscDrv0Base = 0x0af20000ULL;
 constexpr uint64_t kSm8635DispRscDrv0Size = 0x00004000ULL;
 
+// SM8635 (cliffs / muyu) UFS PHY & clock/power strictly read-only audit windows.
+// Kept in lockstep with drivers/soc/ufs/Muyu.h.
+// Note: Reading ufs-phy-ro (0x01d80000..0x01d81fff) is safe ONLY while
+// gcc_ufs_mem_phy_gdsc (0x0019e000 bit 31), gcc_ufs_phy_phy_aux_clk (0x001770b0 bit 0=1, bit 31=0),
+// and tcsr_ufs_clkref_en (0x01ff1110 bit 0=1) are verified active.
+constexpr uint64_t kSm8635UfsPhyRoBase = 0x01d80000ULL;
+constexpr uint64_t kSm8635UfsPhyRoSize = 0x00002000ULL;
+constexpr uint64_t kSm8635UfsGccRoBase = 0x00177000ULL;
+constexpr uint64_t kSm8635UfsGccRoSize = 0x00001000ULL;
+constexpr uint64_t kSm8635UfsMemPhyGdscRoBase = 0x0019e000ULL;
+constexpr uint64_t kSm8635UfsMemPhyGdscRoSize = 0x00001000ULL;
+constexpr uint64_t kSm8635UfsTcsrClkrefRoBase = 0x01ff1000ULL;
+constexpr uint64_t kSm8635UfsTcsrClkrefRoSize = 0x00001000ULL;
+
 // SM8635 DPU 10.x read-only cursor / pipe audit windows.
 // Kept in lockstep with drivers/soc/display/PianoDpu/DpuHw.h (kMdss 0x0ae00000, kMdp 0x0ae01000)
 // and DpuCursor.h (PE_OVERRIDE +0x38, SW_PIX_EXT 0x100/0x110/0x120, QoS 0x60/0x64/0x74/0x78/0x134,
@@ -134,6 +148,13 @@ constexpr StaticReadOnlyRange kSm8635S2idleReadOnlyRanges[] = {
     {kSm8635DispRscDrv0Base, kSm8635DispRscDrv0Size, "disp-rsc-drv0"},
 };
 
+constexpr StaticReadOnlyRange kSm8635UfsReadOnlyRanges[] = {
+    {kSm8635UfsPhyRoBase, kSm8635UfsPhyRoSize, "ufs-phy-ro"},
+    {kSm8635UfsGccRoBase, kSm8635UfsGccRoSize, "ufs-gcc-ro"},
+    {kSm8635UfsMemPhyGdscRoBase, kSm8635UfsMemPhyGdscRoSize, "ufs-mem-phy-gdsc-ro"},
+    {kSm8635UfsTcsrClkrefRoBase, kSm8635UfsTcsrClkrefRoSize, "ufs-tcsr-clkref-ro"},
+};
+
 constexpr StaticReadOnlyRange kSm8635DpuReadOnlyRanges[] = {
     {kSm8635DpuMdssTopBase, kSm8635DpuMdssTopSize, "dpu-mdss-top"},
     {kSm8635DpuVig0Base, kSm8635DpuPipeSize, "dpu-vig0"},
@@ -170,7 +191,11 @@ inline bool isReadOnlyAuditName(const char *name)
          strncmp(name, "rpmh-stats", 10) == 0 ||
          strncmp(name, "pcie0-elbi", 10) == 0 ||
          strncmp(name, "pcie0-parf", 10) == 0 ||
-         strncmp(name, "disp-rsc", 8) == 0;
+         strncmp(name, "disp-rsc", 8) == 0 ||
+         strncmp(name, "ufs-phy-ro", 10) == 0 ||
+         strncmp(name, "ufs-gcc-ro", 10) == 0 ||
+         strncmp(name, "ufs-mem-phy-gdsc-ro", 19) == 0 ||
+         strncmp(name, "ufs-tcsr-clkref-ro", 18) == 0;
 }
 
 // External method selectors for MuyuDevProxyUserClient.
@@ -390,6 +415,9 @@ inline bool overlapsStaticReadOnly(uint64_t addr, uint64_t size)
     if (rangesOverlap(addr, size, r.base, r.size)) return true;
   }
   for (const auto &r : kSm8635S2idleReadOnlyRanges) {
+    if (rangesOverlap(addr, size, r.base, r.size)) return true;
+  }
+  for (const auto &r : kSm8635UfsReadOnlyRanges) {
     if (rangesOverlap(addr, size, r.base, r.size)) return true;
   }
   return false;
@@ -738,6 +766,9 @@ class Policy {
     added += registerStaticAllowReadOnly(
         kSm8635S2idleReadOnlyRanges,
         sizeof(kSm8635S2idleReadOnlyRanges) / sizeof(kSm8635S2idleReadOnlyRanges[0]));
+    added += registerStaticAllowReadOnly(
+        kSm8635UfsReadOnlyRanges,
+        sizeof(kSm8635UfsReadOnlyRanges) / sizeof(kSm8635UfsReadOnlyRanges[0]));
     for (const auto &r : kSm8635RpmhReadOnlyRanges) {
       if (overlapsDeny(r.base, r.size)) continue;
       bool exists = false;
