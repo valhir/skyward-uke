@@ -201,3 +201,4 @@ local/xnu-dev-no-assertions.patch
 local/arm64e-workloop-active-eventsource.patch
 local/sched-amp-keep-critical-tg-off-ecores.patch
 local/muyu-sm8635-cpuidle-park-hardening.patch
+local/muyu-sm8635-s2idle-pon-rtc-hardening.patch
