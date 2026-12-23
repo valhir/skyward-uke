@@ -376,10 +376,16 @@ bool waitIrqUntilDeadline(pianoirq::tlmm::Pin &pin, uint32_t seen, uint64_t dead
     if (pianoirq::generation(gen) != seen) {
         return true;
     }
-    assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(gen)), THREAD_UNINT, deadlineAbs);
+    const wait_result_t wr = assert_wait_deadline(
+        reinterpret_cast<event_t>(const_cast<uint32_t *>(gen)), THREAD_UNINT, deadlineAbs);
     if (pianoirq::generation(gen) != seen) {
-        clear_wait(current_thread(), THREAD_AWAKENED);
+        if (wr == THREAD_WAITING) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        }
         return true;
+    }
+    if (wr != THREAD_WAITING) {
+        return wr == THREAD_AWAKENED || pianoirq::generation(gen) != seen;
     }
     const wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
     return r == THREAD_AWAKENED || pianoirq::generation(gen) != seen;
@@ -2186,33 +2192,31 @@ void MuyuTouchHID::pump()
             // read the THP frame directly in ONE transfer (zero redundant nvt_peek_frame_header()
             // pre-reads and zero redundant page writes when already on event_buf's page).
             if (IrqPumpPolicy::shouldWaitBeforeRead(irqPin.live(), missGuard.dead, lastCounter)) {
-                flushPendingMove(nowNs() / 1000ULL, false);
+                const uint32_t minUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
+                const unsigned waitMs = IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs);
+                const uint64_t preAbs = mach_absolute_time();
+                uint64_t preNs = 0;
+                absolutetime_to_nanoseconds(preAbs, &preNs);
+                const uint64_t preUs = preNs / 1000ULL;
+                flushPendingMove(preUs, false);
+                const uint32_t maxWaitUs = waitMs > (0xffffffffu / 1000u) ? 0xffffffffu : (waitMs * 1000u);
+                uint32_t capUs = maxWaitUs;
+                if (moveLatch.hasPending) {
+                    capUs = moveLatch.waitTimeoutUs(preUs, minUs, waitMs);
+                    if (capUs == 0u) {
+                        // Flush already-due move BEFORE arming/clearing irqPin so unread GPIO 54 edges are never lost.
+                        flushPendingMove(preUs, false);
+                        continue;
+                    }
+                }
                 const uint32_t seen = irqPin.gen();
                 irqPin.arm();
                 bool wokeByIrq = true;
                 if (!irqPin.latched()) {
-                    const unsigned waitMs = IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs);
-                    if (moveLatch.hasPending) {
-                        const uint64_t curAbs = mach_absolute_time();
-                        uint64_t curNs = 0;
-                        absolutetime_to_nanoseconds(curAbs, &curNs);
-                        const uint64_t curUs = curNs / 1000ULL;
-                        const uint32_t minUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
-                        const uint32_t capUs = moveLatch.waitTimeoutUs(curUs, minUs, waitMs);
-                        const uint32_t maxWaitUs = waitMs > (0xffffffffu / 1000u) ? 0xffffffffu : (waitMs * 1000u);
-                        if (capUs == 0u) {
-                            irqPin.mask();
-                            irqPin.clear();
-                            flushPendingMove(curUs, false);
-                            continue;
-                        }
-                        if (capUs < maxWaitUs) {
-                            uint64_t deltaAbs = 0;
-                            nanoseconds_to_absolutetime(static_cast<uint64_t>(capUs) * 1000ULL, &deltaAbs);
-                            wokeByIrq = waitIrqUntilDeadline(irqPin, seen, curAbs + deltaAbs);
-                        } else {
-                            wokeByIrq = irqPin.wait(seen, waitMs);
-                        }
+                    if (capUs < maxWaitUs) {
+                        uint64_t deltaAbs = 0;
+                        nanoseconds_to_absolutetime(static_cast<uint64_t>(capUs) * 1000ULL, &deltaAbs);
+                        wokeByIrq = waitIrqUntilDeadline(irqPin, seen, preAbs + deltaAbs);
                     } else {
                         wokeByIrq = irqPin.wait(seen, waitMs);
                     }

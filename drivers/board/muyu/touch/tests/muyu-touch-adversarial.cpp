@@ -2418,10 +2418,13 @@ static void testCoalescerBeatDriftAndSafety()
         CHECK(mc.waitTimeoutUs(10000u, 8333u, 500u) == 0u);  // nothing pending
         CHECK(mc.submitMove(r0, 100u, 10000u, 8333u, true));
         CHECK(!mc.submitMove(r1, 200u, 17332u, 8333u, false));
-        CHECK(mc.waitTimeoutUs(17332u, 8333u, 500u) == 1001u);  // NOT 2000u!
-        CHECK(mc.waitTimeoutUs(18000u, 8333u, 500u) == 333u);   // NOT 1000u!
-        CHECK(mc.waitTimeoutUs(18333u, 8333u, 500u) == 0u);     // due immediately, NOT 1000u!
-        CHECK(mc.waitTimeoutUs(12000u, 8333u, 2u) == 2000u);    // capped at maxWaitMs * 1000
+        CHECK(mc.waitTimeoutUs(17332u, 8333u, 500u) == 1001u);        // NOT 2000u!
+        CHECK(mc.waitTimeoutUs(18000u, 8333u, 500u) == 333u);         // NOT 1000u!
+        CHECK(mc.waitTimeoutUs(18333u, 8333u, 500u) == 0u);           // due immediately, NOT 1000u!
+        CHECK(mc.waitTimeoutUs(12000u, 8333u, 2u) == 2000u);          // capped at maxWaitMs * 1000
+        CHECK(mc.waitTimeoutUs(17332u, 0u, 500u) == 0u);              // minIntervalUs == 0 -> off / due now
+        CHECK(mc.waitTimeoutUs(17332u, 8333u, 0u) == 0u);             // maxWaitMs == 0 -> capped to 0
+        CHECK(mc.waitTimeoutUs(17332u, 8333u, UINT32_MAX) == 1001u);  // UINT32_MAX -> no overflow
     }
 
     // (d) 1,000-frame cadence simulation: exact sub-ms deadline vs legacy 7800 us + ceil-to-ms + wall anchor.
@@ -2431,6 +2434,9 @@ static void testCoalescerBeatDriftAndSafety()
         uint64_t burstsUnder6ms = 0;
         uint64_t worstEmpty = 0;
         uint64_t worstDouble = 0;
+        uint64_t worstImbalance = 0;  // max |empty - double| across full [0, 8333) period
+        uint64_t interiorEmpty = 0;
+        uint64_t interiorDouble = 0;
         int64_t driftUs = 0;
     };
     auto runSim = [](unsigned touchHz, uint32_t minIntervalUs, bool legacyWallCeil,
@@ -2538,11 +2544,15 @@ static void testCoalescerBeatDriftAndSafety()
             res.driftUs = static_cast<int64_t>(deliveredWallUs.back() - deliveredWallUs.front()) -
                           static_cast<int64_t>(expectedUs);
         }
-        for (uint64_t phaseUs = 1000u; phaseUs <= 7500u; phaseUs += 500u) {
+        // Sweep the full [0, 8333) VSync phase period (step 250 us plus explicit 8332 us edge),
+        // covering [0, 1000) and (7500, 8333) where jittered deliveries can straddle a bucket edge.
+        // At exact boundary phases, symmetric wakeup jitter causes paired (empty, double) flips
+        // with |empty - double| <= 1, whereas beat waves / right drift cause large imbalance.
+        auto evalPhase = [&](uint64_t phaseUs) {
             const uint64_t t0Ns = phaseUs * 1000ULL;
             const uint64_t tEndNs = deliveredWallUs.back() * 1000ULL;
             if (tEndNs <= t0Ns) {
-                continue;
+                return;
             }
             const size_t nBuckets = static_cast<size_t>((tEndNs - t0Ns) / vsyncNs) + 1u;
             std::vector<uint32_t> buckets(nBuckets, 0u);
@@ -2563,13 +2573,29 @@ static void testCoalescerBeatDriftAndSafety()
                     ++doubles;
                 }
             }
+            const uint64_t imbalance = empties > doubles ? (empties - doubles) : (doubles - empties);
             if (empties > res.worstEmpty) {
                 res.worstEmpty = empties;
             }
             if (doubles > res.worstDouble) {
                 res.worstDouble = doubles;
             }
+            if (imbalance > res.worstImbalance) {
+                res.worstImbalance = imbalance;
+            }
+            if (phaseUs >= 1000u && phaseUs <= 7500u) {
+                if (empties > res.interiorEmpty) {
+                    res.interiorEmpty = empties;
+                }
+                if (doubles > res.interiorDouble) {
+                    res.interiorDouble = doubles;
+                }
+            }
+        };
+        for (uint64_t phaseUs = 0u; phaseUs < 8333u; phaseUs += 250u) {
+            evalPhase(phaseUs);
         }
+        evalPhase(8332u);
         return res;
     };
 
@@ -2584,49 +2610,68 @@ static void testCoalescerBeatDriftAndSafety()
     const SimResult r240Beat7800 = runSim(240u, 7800u, false, 0, 0u, 1000u);
     const SimResult r240CeilDrift = runSim(240u, 8333u, true, 200, 500u, 1000u);
 
-    std::printf("  240Hz clean:      n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+    std::printf("  240Hz clean:      n=%zu avg=%.2fus bursts=%llu full(e=%llu d=%llu imb=%llu) int(e=%llu d=%llu)\n",
                 r240Clean.deliveries, r240Clean.avgDtUs,
                 static_cast<unsigned long long>(r240Clean.burstsUnder6ms),
                 static_cast<unsigned long long>(r240Clean.worstEmpty),
-                static_cast<unsigned long long>(r240Clean.worstDouble));
-    std::printf("  240Hz jitter:     n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                static_cast<unsigned long long>(r240Clean.worstDouble),
+                static_cast<unsigned long long>(r240Clean.worstImbalance),
+                static_cast<unsigned long long>(r240Clean.interiorEmpty),
+                static_cast<unsigned long long>(r240Clean.interiorDouble));
+    std::printf("  240Hz jitter:     n=%zu avg=%.2fus bursts=%llu full(e=%llu d=%llu imb=%llu) int(e=%llu d=%llu)\n",
                 r240Jit.deliveries, r240Jit.avgDtUs,
                 static_cast<unsigned long long>(r240Jit.burstsUnder6ms),
                 static_cast<unsigned long long>(r240Jit.worstEmpty),
-                static_cast<unsigned long long>(r240Jit.worstDouble));
-    std::printf("  120Hz clean:      n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                static_cast<unsigned long long>(r240Jit.worstDouble),
+                static_cast<unsigned long long>(r240Jit.worstImbalance),
+                static_cast<unsigned long long>(r240Jit.interiorEmpty),
+                static_cast<unsigned long long>(r240Jit.interiorDouble));
+    std::printf("  120Hz clean:      n=%zu avg=%.2fus bursts=%llu full(e=%llu d=%llu imb=%llu) int(e=%llu d=%llu)\n",
                 r120Clean.deliveries, r120Clean.avgDtUs,
                 static_cast<unsigned long long>(r120Clean.burstsUnder6ms),
                 static_cast<unsigned long long>(r120Clean.worstEmpty),
-                static_cast<unsigned long long>(r120Clean.worstDouble));
-    std::printf("  120Hz jitter:     n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                static_cast<unsigned long long>(r120Clean.worstDouble),
+                static_cast<unsigned long long>(r120Clean.worstImbalance),
+                static_cast<unsigned long long>(r120Clean.interiorEmpty),
+                static_cast<unsigned long long>(r120Clean.interiorDouble));
+    std::printf("  120Hz jitter:     n=%zu avg=%.2fus bursts=%llu full(e=%llu d=%llu imb=%llu) int(e=%llu d=%llu)\n",
                 r120Jit.deliveries, r120Jit.avgDtUs,
                 static_cast<unsigned long long>(r120Jit.burstsUnder6ms),
                 static_cast<unsigned long long>(r120Jit.worstEmpty),
-                static_cast<unsigned long long>(r120Jit.worstDouble));
-    std::printf("  240Hz 7800 beat:  n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                static_cast<unsigned long long>(r120Jit.worstDouble),
+                static_cast<unsigned long long>(r120Jit.worstImbalance),
+                static_cast<unsigned long long>(r120Jit.interiorEmpty),
+                static_cast<unsigned long long>(r120Jit.interiorDouble));
+    std::printf("  240Hz 7800 beat:  n=%zu avg=%.2fus bursts=%llu full(e=%llu d=%llu imb=%llu)\n",
                 r240Beat7800.deliveries, r240Beat7800.avgDtUs,
                 static_cast<unsigned long long>(r240Beat7800.burstsUnder6ms),
                 static_cast<unsigned long long>(r240Beat7800.worstEmpty),
-                static_cast<unsigned long long>(r240Beat7800.worstDouble));
-    std::printf("  240Hz ceil drift: n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                static_cast<unsigned long long>(r240Beat7800.worstDouble),
+                static_cast<unsigned long long>(r240Beat7800.worstImbalance));
+    std::printf("  240Hz ceil drift: n=%zu avg=%.2fus bursts=%llu full(e=%llu d=%llu imb=%llu)\n",
                 r240CeilDrift.deliveries, r240CeilDrift.avgDtUs,
                 static_cast<unsigned long long>(r240CeilDrift.burstsUnder6ms),
                 static_cast<unsigned long long>(r240CeilDrift.worstEmpty),
-                static_cast<unsigned long long>(r240CeilDrift.worstDouble));
+                static_cast<unsigned long long>(r240CeilDrift.worstDouble),
+                static_cast<unsigned long long>(r240CeilDrift.worstImbalance));
 
-    // Zero periodic empty/double buckets, zero bursts < 6ms, and ~8333 us avg spacing.
+    // Full [0, 8333) period: zero bursts < 6 ms and |empty - double| <= 1 (no beat wave or net drop).
+    // Interior [1000, 7500]: zero empty and zero double buckets across all regimes.
     CHECK(r240Clean.deliveries == 501u && r240Clean.avgDtUs >= 8332.0 && r240Clean.avgDtUs <= 8334.0);
-    CHECK(r240Clean.burstsUnder6ms == 0u && r240Clean.worstEmpty == 0u && r240Clean.worstDouble == 0u);
+    CHECK(r240Clean.burstsUnder6ms == 0u && r240Clean.worstEmpty == 0u && r240Clean.worstDouble <= 1u);
+    CHECK(r240Clean.worstImbalance <= 1u && r240Clean.interiorEmpty == 0u && r240Clean.interiorDouble == 0u);
     CHECK(r240Jit.deliveries == 501u && r240Jit.avgDtUs >= 8332.0 && r240Jit.avgDtUs <= 8336.0);
-    CHECK(r240Jit.burstsUnder6ms == 0u && r240Jit.worstEmpty == 0u && r240Jit.worstDouble == 0u);
+    CHECK(r240Jit.burstsUnder6ms == 0u && r240Jit.worstImbalance <= 1u);
+    CHECK(r240Jit.interiorEmpty == 0u && r240Jit.interiorDouble == 0u);
     CHECK(r120Clean.deliveries == 1000u && r120Clean.avgDtUs >= 8332.0 && r120Clean.avgDtUs <= 8334.5);
     CHECK(r120Clean.burstsUnder6ms == 0u && r120Clean.worstEmpty == 0u && r120Clean.worstDouble == 0u);
+    CHECK(r120Clean.worstImbalance == 0u && r120Clean.interiorEmpty == 0u && r120Clean.interiorDouble == 0u);
     CHECK(r120Jit.deliveries == 1000u && r120Jit.avgDtUs >= 8332.0 && r120Jit.avgDtUs <= 8336.0);
-    CHECK(r120Jit.burstsUnder6ms == 0u && r120Jit.worstEmpty == 0u && r120Jit.worstDouble == 0u);
+    CHECK(r120Jit.burstsUnder6ms == 0u && r120Jit.worstImbalance <= 1u);
+    CHECK(r120Jit.interiorEmpty == 0u && r120Jit.interiorDouble == 0u);
     // Regression proofs: 7800 us beats against 8333.3 us VSync; ceil-to-ms + wall anchor drifts right.
-    CHECK(r240Beat7800.worstDouble > 0u);
-    CHECK(r240CeilDrift.avgDtUs > 8600.0 && r240CeilDrift.worstEmpty > 0u);
+    CHECK(r240Beat7800.worstDouble > 0u && r240Beat7800.worstImbalance >= 30u);
+    CHECK(r240CeilDrift.avgDtUs > 8600.0 && r240CeilDrift.worstEmpty > 0u && r240CeilDrift.worstImbalance >= 30u);
 
     // (e) UINT64_MAX wraparound safety.
     {
