@@ -203,3 +203,6 @@ local/sched-amp-keep-critical-tg-off-ecores.patch
 local/muyu-sm8635-cpuidle-park-hardening.patch
 local/muyu-sm8635-s2idle-pon-rtc-hardening.patch
 local/muyu-sm8635-cpuidle-apc1-railpc-guard.patch
+local/muyu-sm8635-rpmh-fastpath-bcm-all.patch
+local/muyu-sm8635-sys-pm-vx-ro.patch
+local/muyu-sm8635-rtc-sdam-collision-guard.patch

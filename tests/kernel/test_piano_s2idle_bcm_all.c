@@ -169,7 +169,7 @@ fake_rsc_set_cmd(struct fake_rsc *r, uint32_t tcs, uint32_t cmd, uint32_t addr, 
 	r->words[doff / 4u] = data;
 }
 
-/* Representative SM8635 subset (deliberately omits QUP2, CE0, CN1, CO0, LP0, MM0, SN2, SN3, UBW0). */
+/* Representative SM8635 subset (20 cand BCMs - 12 present = 8 absent: CE0, CN1, CO0, LP0, MM0, SH5, SN2, SN3). */
 static const struct test_cmddb_item kSm8635Bcms[] = {
 	{ "CN0",  0x50000u, 0u },
 	{ "MC0",  0x50010u, 1u },
@@ -181,7 +181,9 @@ static const struct test_cmddb_item kSm8635Bcms[] = {
 	{ "ACV",  0x50070u, 3u },
 	{ "MM1",  0x50080u, 4u },
 	{ "SN4",  0x50090u, 5u },
-	{ "XYZ0", 0x50100u, 6u }, /* extra SM8635-specific non-keepalive BCM */
+	{ "IP0",  0x500a0u, 6u },
+	{ "MC4",  0x500b0u, 7u },
+	{ "XYZ0", 0x50100u, 8u }, /* extra SM8635-specific non-keepalive BCM */
 };
 
 static const struct test_cmddb_item kSm8635Arcs[] = {
@@ -273,18 +275,23 @@ test_cmddb_filtering_and_absent_logging(void)
 	memset(&lb, 0, sizeof(lb));
 	piano_rpmh_emit_bcm_all_report(&c, log_emit, &lb);
 
-	/* 19 candidates - 10 present (CN0,MC0,QUP0,QUP1,SH0,SN0,SH1,ACV,MM1,SN4) = 9 absent. */
-	assert(c.bcm_all_absent_bcms == 9u);
-	/* 13 ARC candidates - 6 present (cx,ebi,mmcx,lcx,lmx,xo) = 7 absent. */
-	assert(c.bcm_all_absent_arcs == 7u);
+	/* 20 candidates - 12 present (CN0,MC0,QUP0,QUP1,SH0,SN0,SH1,ACV,MM1,SN4,IP0,MC4) = 8 absent. */
+	assert(c.bcm_all_absent_bcms == 8u);
+	/* 11 ARC candidates - 6 present (cx,ebi,mmcx,lcx,lmx,xo) = 5 absent. */
+	assert(c.bcm_all_absent_arcs == 5u);
 
-	assert(log_contains(&lb, "skipped absent BCMs (9)"));
-	assert(log_contains(&lb, "QUP2"));
-	assert(log_contains(&lb, "UBW0"));
+	assert(log_contains(&lb, "skipped absent BCMs (8)"));
+	assert(log_contains(&lb, "SH5"));
 	assert(log_contains(&lb, "CE0"));
-	assert(log_contains(&lb, "skipped absent ARCs (7)"));
-	assert(log_contains(&lb, "gmxc.lvl"));
-	assert(log_contains(&lb, "nsp2.lvl"));
+	assert(!log_contains(&lb, "QUP2"));
+	assert(!log_contains(&lb, "UBW0"));
+	assert(log_contains(&lb, "skipped absent ARCs (5)"));
+	assert(!log_contains(&lb, "gmxc.lvl"));
+	assert(!log_contains(&lb, "nsp2.lvl"));
+	assert(log_contains(&lb, "all SLV_BCM (13)"));
+	assert(log_contains(&lb, "XYZ0(0x50100)"));
+	assert(log_contains(&lb, "all SLV_ARC (6)"));
+	assert(log_contains(&lb, "qphy.lvl absent"));
 	assert(log_contains(&lb, "xo.lvl(0x30050) wake=3 sleep=0"));
 
 	/* Present unused HLOS BCMs are seeded sleep_val=0, wake_val=UINT32_MAX. */
@@ -304,7 +311,7 @@ test_cmddb_filtering_and_absent_logging(void)
 	assert(c.xo_addr == 0u);
 	assert(find_entry(&c, 0x30050u) == NULL);
 	piano_rpmh_emit_bcm_all_report(&c, log_emit, &lb);
-	assert(c.bcm_all_absent_arcs == 9u);
+	assert(c.bcm_all_absent_arcs == 7u);
 	assert(log_contains(&lb, "xo.lvl absent in SM8635 cmd-db, skipped"));
 
 	/* Invalid cmd-db fails cleanly without adding anything. */
@@ -388,8 +395,8 @@ test_active_capture_mmcx_xo_and_handover(void)
 	const struct piano_rpmh_cache_entry *acv = find_entry(&c, 0x50070u);
 	assert(acv != NULL && acv->sleep_val == 0u && acv->wake_val == UINT32_MAX);
 
-	/* Withdrawn non-keepalive BCMs: SH1, ACV, MM1, SN4, XYZ0 = 5. */
-	assert(piano_rpmh_count_bcm_withdrawn(&c) == 5u);
+	/* Withdrawn non-keepalive BCMs: SH1, ACV, MM1, SN4, IP0, MC4, XYZ0 = 7. */
+	assert(piano_rpmh_count_bcm_withdrawn(&c) == 7u);
 	assert(piano_rpmh_count_bcm_boot_words(&c) == 3u);
 
 	/* Verify flush plan BEFORE ADSP handover. */

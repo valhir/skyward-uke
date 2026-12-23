@@ -192,9 +192,12 @@ test_xo_lvl_guard_and_bcm_filter(void)
 	assert(cache.xo_wake_applied);
 	assert(cache.xo_addr == 0x30020u);
 
-	const int nsp2_idx = piano_rpmh_find_cand_arc_idx((const uint8_t[8]){ 'n', 's', 'p', '2', '.', 'l', 'v', 'l' });
-	assert(nsp2_idx >= 0);
-	assert((cache.cand_arc_present_mask & (1u << (uint32_t)nsp2_idx)) == 0u);
+	/* SM8750-only "nsp2.lvl" and "gmxc.lvl" are removed from SM8635 candidate ARCs. */
+	assert(piano_rpmh_find_cand_arc_idx((const uint8_t[8]){ 'n', 's', 'p', '2', '.', 'l', 'v', 'l' }) < 0);
+	assert(piano_rpmh_find_cand_arc_idx((const uint8_t[8]){ 'g', 'm', 'x', 'c', '.', 'l', 'v', 'l' }) < 0);
+	const int nsp_idx = piano_rpmh_find_cand_arc_idx((const uint8_t[8]){ 'n', 's', 'p', '.', 'l', 'v', 'l', 0 });
+	assert(nsp_idx >= 0);
+	assert((cache.cand_arc_present_mask & (1u << (uint32_t)nsp_idx)) == 0u);
 
 	/* Attempt to clobber xo.lvl through both seed_tcs_slot and cache_update. */
 	piano_rpmh_seed_tcs_slot(&cache, PIANO_RPMH_STATE_WAKE, 0x30020u, 0u);
