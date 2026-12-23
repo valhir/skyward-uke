@@ -133,7 +133,18 @@ static void report(const char *event) {
 // ---- IUnknown --------------------------------------------------------------------------------------------------------------------
 static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out);
 static ULONG AddRef(void *self) {(void)self; return atomic_fetch_add(&gRefs, 1) + 1;}
-static ULONG Release(void *self) {(void)self; UInt32 r = atomic_load(&gRefs); if (r) r = atomic_fetch_sub(&gRefs, 1) - 1; return r;}
+static ULONG Release(void *self) {
+    (void)self;
+    unsigned r = atomic_load_explicit(&gRefs, memory_order_relaxed);
+    while (r != 0) {
+        if (atomic_compare_exchange_weak_explicit(&gRefs, &r, r - 1,
+                                                  memory_order_acq_rel,
+                                                  memory_order_relaxed)) {
+            return r - 1;
+        }
+    }
+    return 0;
+}
 
 static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRef host) {
     (void)d;
@@ -280,13 +291,19 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     (void)d;
     const OSStatus r = propertyData(o, a, qs, q, inDataSize, outDataSize, outData);
     if (r == kAudioHardwareUnknownPropertyError) {   // each unanswered property once: what a client that drops the device wanted
+        static pthread_mutex_t seenLock = PTHREAD_MUTEX_INITIALIZER;
         static UInt64 seen[128];
-        static atomic_uint count;
+        static unsigned count;
         const UInt64 key = (UInt64)o << 56 ^ (UInt64)a->mSelector << 24 ^ a->mScope;
-        unsigned n = atomic_load(&count);
-        for (unsigned i = 0; i < n && i < 128; ++i) if (seen[i] == key) return r;
-        n = atomic_fetch_add(&count, 1);
-        if (n < 128) seen[n] = key;
+        pthread_mutex_lock(&seenLock);
+        for (unsigned i = 0; i < count && i < 128; ++i) {
+            if (seen[i] == key) {
+                pthread_mutex_unlock(&seenLock);
+                return r;
+            }
+        }
+        if (count < 128) seen[count++] = key;
+        pthread_mutex_unlock(&seenLock);
         const UInt32 v = a->mSelector, sc = a->mScope;
         os_log_error(gLog, "PianoMicNS: unknown property object %u selector '%c%c%c%c' scope '%c%c%c%c' element %u pid %d", o,
                      (char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v, (char)(sc >> 24), (char)(sc >> 16), (char)(sc >> 8),

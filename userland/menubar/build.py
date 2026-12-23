@@ -71,7 +71,7 @@ def build_host(work: Path) -> Path:
 CODESIGN_PAGESIZES = (4096, 16384)
 
 
-def make_signer_command(signer: str, binary: Path, codesign_pagesize: int = 4096) -> list[str]:
+def make_signer_command(signer: str, binary: Path, codesign_pagesize: int = 16384) -> list[str]:
     if codesign_pagesize not in CODESIGN_PAGESIZES:
         raise ValueError(f"Unsupported codesign pagesize: {codesign_pagesize}")
     name = Path(signer).name
@@ -89,7 +89,7 @@ def make_signer_command(signer: str, binary: Path, codesign_pagesize: int = 4096
     ]
 
 
-def build_cross(work: Path, codesign_pagesize: int = 4096) -> Path:
+def build_cross(work: Path, codesign_pagesize: int = 16384) -> Path:
     src = Path(__file__).resolve().parent
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -144,8 +144,8 @@ def main() -> int:
         "--codesign-pagesize",
         type=int,
         choices=CODESIGN_PAGESIZES,
-        default=4096,
-        help="codesign --pagesize value for cross builds (default: 4096)",
+        default=16384,
+        help="codesign --pagesize value for cross builds (default: 16384)",
     )
     args = parser.parse_args()
 

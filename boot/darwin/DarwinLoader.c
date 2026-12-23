@@ -917,7 +917,7 @@ TryBundle:
         (VOID)muyu_core_apply_device_properties(tree, &tree_bytes, tree_cap, &mMuyuCoreCfg, &mMuyuCoreRes);
         checkpoint_muyucore_diags_from(box, &mMuyuCoreRes, diagStart);
     }
-    if (bootArgsOk && mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.dev_proxy) {
+    if (mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.dev_proxy) {
         static const mm_u8 kDevProxyOn[4] = { 1, 0, 0, 0 };
         (VOID)muyu_adt_set_chosen_property(
             tree, &tree_bytes, tree_cap, "Misc.Debug.DevProxy",

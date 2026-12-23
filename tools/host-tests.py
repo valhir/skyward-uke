@@ -22,6 +22,10 @@ class SkipTest(Exception):
 # Tests under tests/ that are helper libraries or CLI harnesses driven by Python tests.
 _NON_STANDALONE_TESTS = frozenset({
     Path("tests/boot/test_muyu_memory_fdt.c"),
+    Path("userland/audio-mic-ns/tests/tap_host.c"),
+    Path("userland/audio-mic-ns/tests/micns_host.c"),
+    Path("userland/audio-mic-ns/tests/plugin_io_host.c"),
+    Path("userland/audio-mic-ns/tests/plugin_host.c"),
 })
 
 _QUOTED_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
@@ -48,8 +52,11 @@ def discover():
         if any(p.parent.parent in d.parents for p in runners):
             continue
         for p in sorted(d.iterdir()):
-            if p.suffix in (".cpp", ".c", ".py"):
+            if p.suffix in (".cpp", ".c", ".py") and p not in _NON_STANDALONE_TESTS:
                 yield p
+    micns_build = Path("userland/audio-mic-ns/build.sh")
+    if micns_build.is_file():
+        yield micns_build
     menu_test = Path("boot/menu/test_config.py")
     if menu_test.is_file():
         yield menu_test
@@ -85,6 +92,10 @@ def run(path, tmp, sanitize, timeout):
         execute([sys.executable, str(path)])
         return
     if path.suffix == ".sh":
+        if path == Path("userland/audio-mic-ns/build.sh"):
+            env = {**os.environ, "TEST_ONLY": "1", "OUT_DIR": str(tmp / "piano-micns")}
+            execute(["bash", str(path)], env=env)
+            return
         flags = ["--sanitize"] if sanitize and path == Path("drivers/soc/gpu/include/tests/run.sh") else []
         execute(["bash", str(path), *flags])
         return
@@ -133,6 +144,8 @@ def run(path, tmp, sanitize, timeout):
         cmd += ["-DMUYU_KEYSTORE_HOST_TEST"]
         cmd += execute(["pkg-config", "--cflags", "--libs", "libcrypto"],
                        stdout=subprocess.PIPE, text=True).split()
+    if src.name == "menubar" and path.name == "test_muyu_control_core.c":
+        cmd += [str(src / "MuyuControlCore.c"), "-lm"]
     if src.name == "darwin":
         if path.name == "memory_handoff_test.c":
             cmd += ["-I", str(src / "muyu"),

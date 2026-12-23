@@ -481,7 +481,7 @@ type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
 # Qualcomm WCN7850 (kiwi_v2, PCI 17cb:1107) on SM8635 PCIe0 (qcom,pcie@1c00000 / qcom,cnss-kiwi@b0000000).
 # GPIOs verified from stock live-fdt.dts and pinctrl-cliffs.ko (all on TLMM 0x0f100000).
 wlan_en = 35
-# GPIO80 belongs to WLAN. Hall GPIO97 is inherited from piano_pdc.h (TODO/待实机FDT复核).
+# GPIO80 belongs to WLAN. Dual Hall sensors use lid_hall=GPIO 99 and table_hall=GPIO 100 (Sm8750Policy.cpp).
 sw_ctrl = 80
 perst = 33
 clkreq = 118
@@ -535,8 +535,8 @@ regulator = "pmxr2230_s1"
 resource = "smpb1"
 sid = 1
 initial_mode = "ret"
-min_mv = 1856
-max_mv = 1856
+min_mv = 1864
+max_mv = 2040
 
 [[wifi.rails]]
 supply = "vddrfa1p2"
@@ -544,8 +544,8 @@ regulator = "pmxr2230_s2"
 resource = "smpb2"
 sid = 1
 initial_mode = "ret"
-min_mv = 1256
-max_mv = 1256
+min_mv = 1316
+max_mv = 1408
 
 [[wifi.rails]]
 supply = "vddantshare"
@@ -725,8 +725,8 @@ videocc_mvs0_rcg = 0x8000
 videocc_ahb_clk = 0x80f4
 videocc_xo_clk = 0x8124
 videocc_sleep_clk = 0x8140
-videocc_mvs0_shift = 0x8128 # TODO verify against VideoHw.h (0x8144) before hardware use
-videocc_mvs0c_shift = 0x812c # TODO verify against VideoHw.h (0x8148) before hardware use
+videocc_mvs0_shift = 0x8144
+videocc_mvs0c_shift = 0x8148
 pll0_l = 0x1e
 pll0_cal_l = 0x44
 pll0_alpha = 0x0

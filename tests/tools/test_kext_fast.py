@@ -171,6 +171,8 @@ class KextFastBuildTests(unittest.TestCase):
             "software_aes": lambda: calls.append("SoftwareAES"),
             "touch_driver": lambda: calls.append("MuyuTouch"),
             "input_driver": lambda: calls.append("PianoInput"),
+            "keyboard_driver": lambda: calls.append("MuyuKeyboard"),
+            "sensors_driver": lambda: calls.append("MuyuSensors"),
             "backlight_driver": lambda: calls.append("MuyuBacklight"),
             "policy_driver": lambda: calls.append("Sm8750Policy"),
             "devproxy_driver": lambda: calls.append("MuyuDevProxy"),

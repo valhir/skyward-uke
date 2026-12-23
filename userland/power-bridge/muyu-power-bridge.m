@@ -867,6 +867,9 @@ static void on_scprefs_callback(SCPreferencesRef prefs,
             arm_vnode_watcher(ctx, &ctx->watchers[i], "plist-vnode");
         }
     }
+    if (ctx->watch_muyu_config && !ctx->muyu_config_watcher.vnode_source) {
+        arm_vnode_watcher(ctx, &ctx->muyu_config_watcher, "muyu-config-vnode");
+    }
     evaluate_and_apply(ctx, "scprefs");
 }
 
@@ -883,7 +886,7 @@ static void arm_vnode_watcher(bridge_ctx_t *ctx, plist_watcher_t *watcher, const
         DISPATCH_SOURCE_TYPE_VNODE,
         (uintptr_t)fd,
         DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME |
-            DISPATCH_VNODE_EXTEND | DISPATCH_VNODE_ATTRIB,
+            DISPATCH_VNODE_EXTEND,
         dispatch_get_main_queue());
     if (!src) {
         close(fd);
@@ -895,7 +898,7 @@ static void arm_vnode_watcher(bridge_ctx_t *ctx, plist_watcher_t *watcher, const
     __weak dispatch_source_t weak_src = src;
     dispatch_source_set_event_handler(src, ^{
         dispatch_source_t strong_src = weak_src;
-        if (!strong_src) {
+        if (!strong_src || watcher->vnode_source != strong_src) {
             return;
         }
         unsigned long flags = dispatch_source_get_data(strong_src);

@@ -49,7 +49,7 @@ def make_memory_map(path: Path) -> Path:
     data = {
         "banks": [[0x80000000, 0x100000000], [0x100000000, 0x180000000]],
         "granted": [[0x80000000, 0xFF000000], [0x100000000, 0x180000000]],
-        "reserved": [],
+        "reserved": [[0x9919c000, 0x9989c000]],
     }
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
@@ -90,7 +90,9 @@ def make_synthetic_firmware_tree(root: Path) -> Path:
         encoding="utf-8",
     )
     (board / "Library/MemoryMapLib/MemoryMapLib.c").write_text(
-        "  // Other Memory Regions\n", encoding="utf-8"
+        '  {"Stage0_Mailbox", 0x9919C000, 0x00700000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},\n'
+        "  // Other Memory Regions\n",
+        encoding="utf-8",
     )
     laff = root / "Mu_Basecore/MdeModulePkg/Universal/Console/GraphicsConsoleDxe/LaffStd.c"
     laff.parent.mkdir(parents=True)
@@ -283,7 +285,7 @@ class FirmwareStagingSyncTest(unittest.TestCase):
             muyu_inf_sources = re.findall(r"^\s*(muyu/\S+)\s*$", inf_text, re.M)
             self.assertEqual(
                 sorted(muyu_inf_sources),
-                ["muyu/MuyuMemoryFdt.c", "muyu/MuyuMemoryHandoff.c"],
+                ["muyu/MuyuCore.c", "muyu/MuyuMemoryFdt.c", "muyu/MuyuMemoryHandoff.c"],
             )
             for rel in muyu_inf_sources:
                 self.assertTrue((staged_driver / rel).is_file(), f"INF entry missing: {rel}")
