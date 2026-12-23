@@ -338,16 +338,29 @@ struct ActiveMoveDivider {
 //   - DOWN, UP, Cancel, Palm, Full, or any contact-mask transition ALWAYS deliver
 //     immediately (0 latency), discard any stale latched MOVE, and reset the window timer.
 //   - Steady-state MOVE arriving < minIntervalUs since the last delivered report is
-//     LATCHED (latest report bytes & scanAbs preserved, never dropped).
+//     LATCHED (latest report bytes, scanAbs & scanUs preserved, never dropped).
 //   - When the window expires (either on next frame or pump timeout), flushDue() emits
-//     the latched final resting position so it is never stranded.
+//     the latched final resting position so it is never stranded, without anchoring to
+//     wakeup wall clock (eliminating wakeup jitter accumulation).
+//   - Default interval matches the 120 Hz VSync period (8333 us) rather than 7800 us,
+//     avoiding the ~122 ms beat wave against 8333.3 us VSync that causes double/empty buckets.
+//   - On normal deadline expiry (1..2 intervals elapsed), lastDeliverUs advances to the
+//     exact deadline tick (lastDeliverUs + minIntervalUs) so wakeup lag never accumulates
+//     AND mid-window 240 Hz samples do not regress lastDeliverUs into a 240 Hz delay line.
+//     On forced flush or stalled wakeup (>= 2 intervals late), lastDeliverUs anchors to
+//     the flushed frame's scan timestamp (pendingScanUs) rather than wakeup wall clock.
+//   - Uses signed 64-bit modular differences to handle UINT64_MAX wraparound cleanly while
+//     guarding against small out-of-order timestamps (within kMaxOutOfOrderUs).
 struct MoveLatchCoalescer {
-    static constexpr uint32_t kDefaultMinIntervalUs = 7800u;
+    static constexpr uint32_t kDefaultMinIntervalUs = 8333u;  // 120 Hz VSync (1,000,000 / 120)
     static constexpr uint32_t kMaxMinIntervalUs = 20000u;
+    static constexpr uint64_t kMaxOutOfOrderUs = 1000000ULL;
 
     bool hasPending = false;
     uint8_t pendingReport[kScreenReportBytes] = {};
     uint64_t pendingScanAbs = 0;
+    uint64_t pendingScanUs = 0;
+    bool havePendingScanUs = false;
     uint64_t lastDeliverUs = 0;
     bool haveLastDeliver = false;
     volatile uint64_t coalesced = 0;
@@ -356,25 +369,59 @@ struct MoveLatchCoalescer {
     {
         hasPending = false;
         pendingScanAbs = 0;
+        pendingScanUs = 0;
+        havePendingScanUs = false;
         lastDeliverUs = 0;
         haveLastDeliver = false;
+    }
+
+    static bool isSmallOutOfOrder(int64_t elapsed)
+    {
+        return elapsed < 0 && elapsed >= -static_cast<int64_t>(kMaxOutOfOrderUs);
     }
 
     bool submitMove(const uint8_t report[kScreenReportBytes], uint64_t scanAbs,
                     uint64_t nowUs, uint32_t minIntervalUs, bool bypass)
     {
-        if (bypass || minIntervalUs == 0u || !haveLastDeliver ||
-            nowUs < lastDeliverUs || (nowUs - lastDeliverUs) >= minIntervalUs) {
+        if (bypass || minIntervalUs == 0u || !haveLastDeliver) {
             hasPending = false;
             pendingScanAbs = 0;
+            pendingScanUs = 0;
+            havePendingScanUs = false;
+            if (!haveLastDeliver || !isSmallOutOfOrder(static_cast<int64_t>(nowUs - lastDeliverUs))) {
+                lastDeliverUs = nowUs;
+                haveLastDeliver = true;
+            }
+            return true;
+        }
+        const int64_t elapsed = static_cast<int64_t>(nowUs - lastDeliverUs);
+        if (elapsed < -static_cast<int64_t>(kMaxOutOfOrderUs) ||
+            elapsed >= static_cast<int64_t>(minIntervalUs)) {
+            hasPending = false;
+            pendingScanAbs = 0;
+            pendingScanUs = 0;
+            havePendingScanUs = false;
             lastDeliverUs = nowUs;
             haveLastDeliver = true;
             return true;
+        }
+        if (elapsed < 0) {
+            // Out-of-order MOVE older than the last delivered frame: do not regress position or anchor.
+            __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
+            return false;
+        }
+        if (hasPending && havePendingScanUs &&
+            isSmallOutOfOrder(static_cast<int64_t>(nowUs - pendingScanUs))) {
+            // Out-of-order MOVE older than the already-latched frame: keep the newer resting position.
+            __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
+            return false;
         }
         for (size_t i = 0; i < kScreenReportBytes; ++i) {
             pendingReport[i] = report[i];
         }
         pendingScanAbs = scanAbs;
+        pendingScanUs = nowUs;
+        havePendingScanUs = true;
         hasPending = true;
         __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
         return false;
@@ -386,28 +433,65 @@ struct MoveLatchCoalescer {
         if (!hasPending) {
             return false;
         }
-        if (!force && minIntervalUs > 0u && haveLastDeliver &&
-            nowUs >= lastDeliverUs && (nowUs - lastDeliverUs) < minIntervalUs) {
-            return false;
+        int64_t elapsed = 0;
+        if (haveLastDeliver) {
+            elapsed = static_cast<int64_t>(nowUs - lastDeliverUs);
+            if (!force && minIntervalUs > 0u &&
+                elapsed >= -static_cast<int64_t>(kMaxOutOfOrderUs) &&
+                elapsed < static_cast<int64_t>(minIntervalUs)) {
+                return false;
+            }
         }
         for (size_t i = 0; i < kScreenReportBytes; ++i) {
             outReport[i] = pendingReport[i];
         }
         outScanAbs = pendingScanAbs;
+        const uint64_t scanAnchorUs = havePendingScanUs ? pendingScanUs : nowUs;
         hasPending = false;
         pendingScanAbs = 0;
-        lastDeliverUs = nowUs;
+        pendingScanUs = 0;
+        havePendingScanUs = false;
+        if (!force && minIntervalUs > 0u && haveLastDeliver &&
+            elapsed >= static_cast<int64_t>(minIntervalUs) &&
+            elapsed < static_cast<int64_t>(minIntervalUs) * 2) {
+            // Anchor to the scheduled deadline (not wakeup wall clock) so OS wakeup lag never
+            // accumulates and mid-window 240 Hz samples never collapse into a 240 Hz delay line.
+            lastDeliverUs = lastDeliverUs + minIntervalUs;
+        } else {
+            // Forced flush, first delivery, or stalled wakeup (>= 2 intervals late): anchor to
+            // the flushed frame's scan timestamp (converted to us) instead of wakeup wall clock.
+            lastDeliverUs = scanAnchorUs;
+        }
         haveLastDeliver = true;
         return true;
     }
 
     uint32_t remainingUs(uint64_t nowUs, uint32_t minIntervalUs) const
     {
-        if (!hasPending || minIntervalUs == 0u || !haveLastDeliver ||
-            nowUs < lastDeliverUs || (nowUs - lastDeliverUs) >= minIntervalUs) {
+        if (!hasPending || minIntervalUs == 0u || !haveLastDeliver) {
             return 0u;
         }
-        return static_cast<uint32_t>(minIntervalUs - (nowUs - lastDeliverUs));
+        const int64_t elapsed = static_cast<int64_t>(nowUs - lastDeliverUs);
+        if (elapsed < -static_cast<int64_t>(kMaxOutOfOrderUs) ||
+            elapsed >= static_cast<int64_t>(minIntervalUs)) {
+            return 0u;
+        }
+        if (elapsed < 0) {
+            return minIntervalUs;
+        }
+        return static_cast<uint32_t>(minIntervalUs - static_cast<uint64_t>(elapsed));
+    }
+
+    // Exact sub-millisecond wait interval (capped to maxWaitMs * 1000 us) with zero
+    // ceil-to-ms rounding drift. Returns 0 when already due or when no move is pending.
+    uint32_t waitTimeoutUs(uint64_t nowUs, uint32_t minIntervalUs, uint32_t maxWaitMs) const
+    {
+        if (!hasPending) {
+            return 0u;
+        }
+        const uint32_t remUs = remainingUs(nowUs, minIntervalUs);
+        const uint32_t maxWaitUs = maxWaitMs > (0xffffffffu / 1000u) ? 0xffffffffu : (maxWaitMs * 1000u);
+        return remUs < maxWaitUs ? remUs : maxWaitUs;
     }
 };
 
