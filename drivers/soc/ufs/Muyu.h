@@ -8,8 +8,14 @@
 #define NATIVE_UFS_GCC_UFS_H
 
 #define GCC_BASE                       0x00100000ULL
+#define UFS_PHY_BASE                   0x01d80000ULL
+#define UFS_PHY_SIZE                   0x2000ULL
 #define UFS_HC_BASE                    0x01d84000ULL
 #define UFS_HC_SIZE                    0x3000ULL
+// Live/stock FDT: ufsphy_mem@1d80000 resets = <0x1a6 0x00> where 0x1a6 is ufshc@1d84000
+// (NOT GCC); cell 0 is UFSHC REG_UFS_CFG1 (0xdc) bit 1 (UFS_PHY_SOFT_RESET).
+#define UFS_HC_REG_CFG1                0xdcU
+#define UFS_HC_CFG1_PHY_SOFT_RESET     (1U << 1)
 
 #define GCC_UFS_PHY_GDSCR              0x77004U
 #define GCC_UFS_MEM_PHY_GDSCR          0x9e000U

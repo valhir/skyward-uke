@@ -59,6 +59,7 @@ extern "C" {
 #include <LogLine.h>
 #include <Sm8750PowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Muyu.h"
+#include "UfsPhyCold.h"
 #include "UfsSleepClocks.h"
 #include "RootDiagnostics.h"
 #include "RootUnmap.h"
@@ -568,6 +569,8 @@ static bool hostPowerSetIrqEnabled (bool on);
 static bool hostColdRebuild (const char *reason, bool coldPhy, unsigned *attempts);
 static uint32_t gPowerArg = 0;
 static uint32_t gGdscSleepArg = 0;
+static uint32_t gPhyColdArg = 0;
+static uint32_t gPhyProbeArg = 0;
 #include "RootPower.h"
 #else
 static bool hostPowerClocksUp (void) { return true; }
@@ -3740,6 +3743,8 @@ static void nvramLogThread (void *, wait_result_t)
 #if !(defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635)
 static uint32_t gPowerArg = 0;
 static uint32_t gGdscSleepArg = 0;
+static uint32_t gPhyColdArg = 0;
+static uint32_t gPhyProbeArg = 0;
 #endif
 // native-ufs-suspend-cancel=1 (2026-11-12, default 0; docs/power.md §3.7): a suspend NativeUfs had to abort for a state the system
 // must not sleep in (RootPower.h ufsCancelWanted: the Data store not synced, I/O in flight, the cache not synced, a link that cannot
@@ -3753,11 +3758,16 @@ static uint32_t gAbortTest = 0;
 static volatile int gPowerJoin = 0;   // 0 root start still running, 1 joined, -1 not taking part
 static NativeUfs *gPowerOwner = nullptr;
 // UEFI's UFS clocks and power domains, read only, for the log: NativeUfs holds none of them and never writes GCC (GccUfs.h).
-static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap, gPowerTcsrMap;
-static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0, gPowerTcsr = 0;
-static bool gPowerTcsrBootProbed = false, gPowerTcsrBootOk = false;
+static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap, gPowerTcsrMap, gPhyMap;
+static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0, gPowerTcsr = 0, gPhyBase = 0;
+static bool gPowerTcsrBootProbed = false, gPowerTcsrBootOk = false, gPowerGdscAllowed = false;
 static uint32_t gPowerTcsrBootRaw = 0;
 static ufs_sleep_clocks::State gPowerClockState;
+static ufs_phy_cold::PhyLayout gPhyColdLayout = ufs_phy_cold::cliffsLayout ();
+static ufs_phy_cold::Snapshot gPhyColdSnapshot;
+static ufs_phy_cold::Diag gPhyColdDiag;
+static ufs_phy_cold::ProbeReport gPhyProbeReport;
+static bool gPhyBootProbed = false, gPhyColdReady = false;
 
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
 namespace {
@@ -3788,10 +3798,117 @@ static void ufsMmioWrite (uintptr_t base, uint32_t off, uint32_t v)
   write32 (base, off, v);
   __asm__ volatile ("dsb sy" ::: "memory");
 }
+static ufs_phy_cold::Io hostPhyColdIo (void)
+{
+  return {
+    nullptr, gPhyBase != 0, gHost.hc != 0,
+    [] (void *, uint32_t off) { return read32 (gPhyBase, off); },
+    [] (void *, uint32_t off, uint32_t v) { ufsMmioWrite (gPhyBase, off, v); },
+    [] (void *, uint32_t off) { return read32 (gHost.hc, off); },
+    [] (void *, uint32_t off, uint32_t v) { ufsMmioWrite (gHost.hc, off, v); },
+    [] (void *, uint32_t us) { IODelay (us); },
+  };
+}
+static bool hostPhyColdReinit (const char **why)
+{
+  if (!hostPowerClocksUp ()) {
+    if (why) *why = "UFS clocks are not up for PHY cold reinit";
+    IOLog ("NativeUfs: phy-cold: reinit refused: UFS clocks not up\n");
+    return false;
+  }
+  const char *localWhy = "";
+  const bool ok = ufs_phy_cold::reinit (hostPhyColdIo (), gPhyColdLayout, gPhyColdSnapshot,
+                                        gPhyColdArg == 1, gPhyColdDiag, &localWhy);
+  if (why) *why = localWhy;
+  IOLog ("NativeUfs: phy-cold: reinit %s step=%s off=%#x val=%08x writes=%u replayed=%u elapsed=%uus%s%s\n",
+         ok ? "OK" : "FAILED", gPhyColdDiag.step, gPhyColdDiag.lastOff, gPhyColdDiag.lastVal,
+         gPhyColdDiag.writes, gPhyColdDiag.replayed, gPhyColdDiag.elapsedUs,
+         ok ? "" : " why=", ok ? "" : localWhy);
+  return ok;
+}
+static void probeAndCaptureUfsPhyBoot (void)
+{
+  if (gPhyBootProbed) return;
+  gPhyBootProbed = true;
+  if (!hostPowerClocksUp ()) {
+    IOLog ("NativeUfs: phy-cold: boot probe skipped (clocks not up)\n");
+    return;
+  }
+  if (!gPhyBase) gPhyBase = mapPhys (UFS_PHY_BASE, UFS_PHY_SIZE, gPhyMap);
+  if (!gPhyBase) {
+    IOLog ("NativeUfs: phy-cold: failed to map ufsphy_mem @%#llx (%#llx)\n",
+           static_cast<unsigned long long> (UFS_PHY_BASE), static_cast<unsigned long long> (UFS_PHY_SIZE));
+    return;
+  }
+  const ufs_phy_cold::Io io = hostPhyColdIo ();
+  if (gPhyProbeArg > 0 || (gGdscSleepArg == 1 && !ufs_phy_cold::layoutReadyForLive ())) {
+    if (ufs_phy_cold::probeReadOnly (io, gPhyColdLayout, gPhyProbeReport)) {
+      const auto &rep = gPhyProbeReport;
+      IOLog ("NativeUfs: phy-probe: @%#llx size=%#llx nonZero=%u/%u first=%#x last=%#x hash=%08x hcCfg1=%08x verified=%u\n",
+             static_cast<unsigned long long> (UFS_PHY_BASE), static_cast<unsigned long long> (UFS_PHY_SIZE),
+             rep.nonZeroWords, rep.totalWords, rep.firstNonZeroOff, rep.lastNonZeroOff, rep.fullHash,
+             rep.hasHcCfg1 ? rep.hcCfg1 : 0U, ufs_phy_cold::layoutReadyForLive () ? 1U : 0U);
+      if (rep.hasPcs) {
+        IOLog ("NativeUfs: phy-probe: pcs swReset=%08x powerDown=%08x start=%08x ready=%08x\n",
+               rep.swReset, rep.powerDown, rep.start, rep.readyStatus);
+      }
+      char line[192];
+      size_t pos = 0;
+      unsigned inLine = 0;
+      for (uint32_t b = 0; b < ufs_phy_cold::kBucketCount; ++b) {
+        const auto &bk = rep.buckets[b];
+        if (!bk.nonZero) continue;
+        const int n = snprintf (line + pos, sizeof (line) - pos, "%s%04x:%u(%04x..%04x,%08x)",
+                                inLine ? " " : "", bk.baseOff, bk.nonZero, bk.firstNonZero, bk.lastNonZero, bk.hash);
+        if (n > 0 && pos + static_cast<size_t> (n) < sizeof (line)) pos += static_cast<size_t> (n);
+        if (++inLine == 4U) {
+          IOLog ("NativeUfs: phy-probe: b %s\n", line);
+          pos = 0;
+          inLine = 0;
+        }
+      }
+      if (inLine) IOLog ("NativeUfs: phy-probe: b %s\n", line);
+      if (gPhyProbeArg >= 2) {
+        static constexpr unsigned kMaxDump = 512U;
+        unsigned dumped = 0;
+        pos = 0;
+        inLine = 0;
+        for (uint32_t off = 0; off < ufs_phy_cold::kPhyWindowBytes && dumped < kMaxDump; off += 4U) {
+          const uint32_t v = read32 (gPhyBase, off);
+          if (!v) continue;
+          const int n = snprintf (line + pos, sizeof (line) - pos, "%s%04x:%08x", inLine ? " " : "", off, v);
+          if (n > 0 && pos + static_cast<size_t> (n) < sizeof (line)) pos += static_cast<size_t> (n);
+          ++dumped;
+          if (++inLine == 8U) {
+            IOLog ("NativeUfs: phy-probe: r %s\n", line);
+            pos = 0;
+            inLine = 0;
+          }
+        }
+        if (inLine) IOLog ("NativeUfs: phy-probe: r %s\n", line);
+      }
+    }
+  }
+  if (gPhyColdArg == 1 || gGdscSleepArg == 1) {
+    const char *capWhy = "";
+    const bool capOk = ufs_phy_cold::capture (io, gPhyColdLayout, gPhyColdSnapshot, &capWhy);
+    if (gPhyColdArg == 1) gPhyReinitFn = hostPhyColdReinit;
+    if (capOk && gPhyColdArg == 1) {
+      gPhyColdReady = true;
+      IOLog ("NativeUfs: phy-cold: snapshot valid (count=%u nonZero=%u skipped=%u lhash=%08x csum=%08x ready=%08x)\n",
+             gPhyColdSnapshot.count, gPhyColdSnapshot.nonZeroCount, gPhyColdSnapshot.skippedExcluded,
+             gPhyColdSnapshot.layoutHash, gPhyColdSnapshot.checksum, gPhyColdSnapshot.pcsReadyBoot);
+    } else {
+      gPhyColdReady = false;
+      IOLog ("NativeUfs: phy-cold: snapshot refused (fail-closed): %s\n",
+             capOk ? "native-ufs-phy-cold=0 (opt-in disabled)" : capWhy);
+    }
+  }
+}
 static ufs_sleep_clocks::Io hostPowerClockIo (void)
 {
   return {
-    nullptr, gPowerGcc != 0, gPowerPhyGdsc != 0, gPowerTcsr != 0 && gPowerTcsrBootOk,
+    nullptr, gPowerGcc != 0, gPowerPhyGdsc != 0, gPowerTcsr != 0 && gPowerGdscAllowed,
     [] (void *, uint32_t off) { return read32 (gPowerGcc, off); },
     [] (void *, uint32_t off, uint32_t v) { ufsMmioWrite (gPowerGcc, off, v); },
     [] (void *, uint32_t off) { return read32 (gPowerPhyGdsc, off); },
@@ -3803,7 +3920,8 @@ static ufs_sleep_clocks::Io hostPowerClockIo (void)
 }
 static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount)
 {
-  const bool collapseGdsc = ufs_sleep_clocks::shouldCollapseGdsc (gGdscSleepArg == 1, gPowerTcsrBootOk);
+  const bool collapseGdsc = gPowerGdscAllowed && ufs_phy_cold::canCollapseGdsc (
+      gGdscSleepArg == 1, gPowerTcsrBootOk, gPhyColdArg == 1, gPhyColdLayout, gPhyColdSnapshot, nullptr);
   const bool ok = ufs_sleep_clocks::gate (hostPowerClockIo (), gPowerClockState, collapseGdsc, why);
   *gatedCount = ok ? ufs_sleep_clocks::gatedCount (gPowerClockState) : 0;
   if (!ok) IOLog ("NativeUfs: clock gate failed on %s (reg=%08x): %s\n", gPowerClockState.failedName, gPowerClockState.failedReg, why && *why ? *why : "error");
@@ -3853,15 +3971,19 @@ void NativeUfs::joinPower (void)
   gPowerGcc = mapPhys (GCC_BASE + GCC_UFS_PAGE_OFFSET, 0x1000, gPowerGccMap);
   gPowerPhyGdsc = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, gPowerPhyGdscMap);
   probePowerTcsrBoot ();
-  if (ufs_sleep_clocks::shouldCollapseGdsc (gGdscSleepArg == 1, gPowerTcsrBootOk) && TCSR_UFS_CLKREF_PAGE != 0) {
+  if (gPhyProbeArg || gPhyColdArg || gGdscSleepArg) probeAndCaptureUfsPhyBoot ();
+  const char *gdscRefuseWhy = nullptr;
+  gPowerGdscAllowed = ufs_phy_cold::canCollapseGdsc (
+      gGdscSleepArg == 1, gPowerTcsrBootOk, gPhyColdArg == 1, gPhyColdLayout, gPhyColdSnapshot, &gdscRefuseWhy);
+  if (gPowerGdscAllowed && TCSR_UFS_CLKREF_PAGE != 0) {
     gPowerTcsr = mapPhys (TCSR_UFS_CLKREF_PAGE, 0x1000, gPowerTcsrMap);
     if (!gPowerTcsr) {
-      gPowerTcsrBootOk = false;
+      gPowerGdscAllowed = false;
       IOLog ("NativeUfs: power: TCSR re-map failed; failing closed for native-ufs-gdsc-sleep=1\n");
     }
-  } else if (gGdscSleepArg == 1 && !gPowerTcsrBootOk) {
-    IOLog ("NativeUfs: power: native-ufs-gdsc-sleep=1 gated off (fail-closed: tcsr_ufs_clkref_en boot raw=%08x bit0!=1)\n",
-           gPowerTcsrBootRaw);
+  } else if (gGdscSleepArg == 1 && !gPowerGdscAllowed) {
+    IOLog ("NativeUfs: power: native-ufs-gdsc-sleep=1 refused (fail-closed): %s; staying at branch-gate only\n",
+           gdscRefuseWhy ? gdscRefuseWhy : "PHY cold snapshot unavailable");
   }
   const IOReturn r = sm8750power::join (this);
   if (r != kIOReturnSuccess) {
@@ -3962,6 +4084,8 @@ bool NativeUfs::start (IOService *provider)
   const unsigned rootMode = MuyuConfig::get ("native-ufs-root", uint32_t(1), ufsOpts);
   gPowerArg = MuyuConfig::get ("native-ufs-suspend", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gGdscSleepArg = MuyuConfig::get ("native-ufs-gdsc-sleep", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gPhyColdArg = MuyuConfig::get ("native-ufs-phy-cold", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gPhyProbeArg = MuyuConfig::get ("native-ufs-phy-probe", uint32_t(0), ufsOpts);
   gCancelArg = MuyuConfig::get ("native-ufs-suspend-cancel", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gAbortTest = MuyuConfig::get ("native-ufs-suspend-abort-test", uint32_t(0), ufsOpts);
   gRecoverEnabled = MuyuConfig::get ("native-ufs-recover", uint32_t(0), ufsOpts) == 1;
@@ -3973,9 +4097,10 @@ bool NativeUfs::start (IOService *provider)
   gWaitMode = ufsWaitModeNorm (MuyuConfig::get ("native-ufs-wait", kUfsWaitSpin, ufsOpts));
   gSpinUs = ufsClampSpinUs (MuyuConfig::get ("native-ufs-spin-us", kUfsDefaultSpinUs, ufsOpts));
   if (!gPowerArg) gPowerJoin = -1;
-  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u esp=%u gear5=%u wb=%u wait=%u spin-us=%u\n",
+  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u phy-cold=%u phy-probe=%u esp=%u gear5=%u wb=%u wait=%u spin-us=%u\n",
          provider ? provider->getName () : "?", rootMode, kRootName,
-         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gGdscSleepArg, gEspArg, gGear5Arg, gWbArg,
+         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gGdscSleepArg,
+         gPhyColdArg, gPhyProbeArg, gEspArg, gGear5Arg, gWbArg,
          gWaitMode, gSpinUs);
   // Default: active for root mount (native-ufs-root=0 reverts to observation-only). Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
@@ -4194,6 +4319,9 @@ bool NativeUfs::startRoot (IOService *provider)
     return false;
   }
   if (gPowerArg) joinPower ();   // UniXNU-piano: native-ufs-suspend=1, once the windows are prepared
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+  else if (gPhyProbeArg || gPhyColdArg) probeAndCaptureUfsPhyBoot ();
+#endif
 #if NATIVE_UFS_DATA_WRITES
   MuyuConfig::Options logOpts;
   logOpts.adtPath = "/arm-io/ufs";
