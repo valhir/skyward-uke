@@ -101,3 +101,25 @@ Audit conclusions (source + `muyu-live-fdt.dtb` + live dumps):
 2. **PMIC active-only VRM votes (`piano-rpmh cache (30.3)`)**: `ldob5+0x8 (0x41108)=0x7/-` (`pmxr2230_l5`), `smpe3 (0x43c00)=0x3ac/-`, `smpe3+0x4=0x1/-` (`pmr735a_s3`), `ldoe4 (0x41d00)=0x708/-`, `ldoe4+0x4=0x1/-` (`pmr735a_l4`) originate from `PianoWcnRails.h` (shared Wi-Fi/BT rails) as `ACTIVE`-only VRM votes (no sleep TCS entry). `ldob8+0x4 (0x41b04)=0x0/-` (display VDDIO) is already turned off by `DpuColdIo.h` under `panel=2`.
 3. **`ACTIVE TCS` & `DRV-2 SLEEP TCS`**: `muyu-sm8635-s2idle-bcm-all.patch` captures `ACTIVE TCS 0..2` once read-only at init and zeros sleep votes for all non-keepalive BCMs under `piano-sleep-bcm-all=1`. Live Test 3 R2 confirmed all 20 `DRV-2 SLEEP TCS` entries (`cx/mx/ebi/gfx/mss/mmcx/nsp/nsp2/xo` + all BCMs) are `0x0`, `disp-rsc-slots (0): none`, `PianoDwc3` double-GDSC collapsed, `MuyuGpu cxcol` OK, and `PianoWifi` woke in `4,411 ms`.
 4. **Remaining blockers for `rpmh aosd/cxsd/ddr > 0`**: (a) `NativeUfs` dual GDSCs (`0x177004`/`0x19e000`) + `tcsr_ufs_clkref_en` (`0x01ff1110`) held ON until SM8635 `qcom,ufs-phy-qmp-v4-cliffs` cold-init (`gPhyReinitFn`) is implemented; (b) non-HLOS / AOP voters (`adsp_island=0/0.000s`, `cdsp`/`modem`/`wpss`/`slpi` absent from SMEM sleep_stats).
+
+## 7. `winZ37` Closeout: 7/7 Daemons Absent, GPU `m0`, SM8635 QMP v6 PHY Map, Stack Fix & Longsleep Wake Finding (2026-12-23)
+
+Live results across `winZ37`..`winZ37d` (`7dd2f416...`, `main@c983b9e` + `91c78f7`, local tag `v-z37`):
+
+1. **Stage 1 (`state=5 llcc-off`, `max=45`, `gdsc-sleep=0`, no `caffeinate`) — PASS**:
+   - **7/7 daemons `absent`** (`com.apple.mobileactivationd`, `xprotectd`, `prngseedd`, `endpointsecurityd`, `modelcatalogd`, `cryptexd`, `watchdogd`; 0 respawns) via 282 B union-mounted stub plist in `z37-overlay-16k` (no seed rebuild).
+   - **8/8 CPUs healthy** (`cpu0..cpu7`, `1,022–2,455` reset-vector resumes on `state=3`, `denied=0, rejected=0, err=0`).
+   - **3×45s `s2idle` (`state=5`)**: `suspends=3 aborted=0 total=135,006 ms`, `llcc-off=47(err=0,den=0,last=0)`, `rail-pc=42`, `pd_resumes=89`, `smem apss=47/134.888s (99.91%)`, `adsp=5233/269.936s*`, `LLCC=250/249`, `flush=3(s:20 w:14 err:0)`, `rtc=12 foreign=0`, `MuyuGpu cxcol=3/3 ms=81 err=0`, **`MuyuGpu` coherence `C63..C88 m0` (0 `m1`!)**, `PianoDpu cold 2/2 fail=0 mismatch=""`, `WS PID 166`, `aosd/cxsd/ddr=0/0/0`.
+2. **SM8635 QMP v6 UFS PHY Clean-Room Discovery (`winZ37b`, `MuyuDevProxy` 4 RO windows)**:
+   - Clocks/GDSCs all ON: `0x177004=0xf822f800`, `0x19e000=0xf8222800`, `0x1770b0=0x1`, `0x01ff1110=0x1`; 4/4 negative write tests rejected (`status=9`).
+   - `2,048/2,048` words read cleanly (`0` hangs, `751` non-zero). Two full-window empirical diffs isolated `14` volatile regs (`0x01e4`, RX0 `0x1534..0x156c`, RX1 `0x1d34..0x1dc4`).
+   - Verified static blocks: `SerDes 0x0000/0x01d0`, `PCS 0x0400/0x0600` (`start=0x0400`, `power_down=0x0404`, `sw_reset=0x0408`, isolated `ready=0x05a8=0x43`), `TX0 0x1000/0x0400`, `RX0 0x1400/0x0130`, `TX1 0x1800/0x0400`, `RX1 0x1c00/0x0130`.
+3. **16.6 KiB Kernel Stack Overflow Fix (`91c78f7`)**:
+   - `winZ37` (`phy-probe=2`) and `winZ37c` (`phy-cold=1`) hung at `ACPUInterruptController` because `UfsPhyCold.h` `out = Snapshot {}` inlined into `probeAndCaptureUfsPhyBoot()` emitted `sub sp, sp, #0x40e0` (`16,608 B`), blowing XNU's 16 KiB kernel stack.
+   - Replaced with in-place `memset` `reset()`; `objdump` verified `probeAndCaptureUfsPhyBoot` = `0x1c0` (`448 B`, `-37x`) and `hostPhyColdReinit` = `0xe0` (`224 B`).
+4. **Stage 2 (`native-ufs-gdsc-sleep=1 + phy-cold=1`) — HELD**:
+   - Boot capture succeeded cleanly (`count=685 nonZero=685 skipped=15 lhash=1e300d2f csum=aab0f0d1 ready=0x43 pcs0580=0x03 pcs05a8=0x43 pcs05cc=0x01`).
+   - Reset twice on `s2idle` (`15:48->15:50`, `15:54->15:55`), both auto-recovered safely via pre-restored ESP. `1 MB` `nvram-log` was filled prior to sleep by `PianoDwc3 SETUP not armed` spam, preventing final wake/panic capture. Next step: silence `PianoDwc3` log spam, test `skipZeroOnCapture=false` / post-deassert reset delay, and re-test `gdsc-sleep=1` in isolation (`disp_rsc=0`).
+5. **Stage 3 (`piano-sleep-max=3600`, `ac=0`) — HELD (`max=45` safe default)**:
+   - Unplugged `ac=0` at `26%` entered `state=5, max=3600` sleep cleanly at `16:04:05`, but short power-key press at `~16:12` (~8 min) did not wake SoC (Wi-Fi ping/SSH unreachable). Forced reboot recovered macOS at `26%`.
+   - `boards/muyu/profiles/winZ37-16k-daily.plist` and tablet ESP restored to safe **`piano-sleep-max=45`**. Next step: audit `piano_handle_spmi_irq` (`pon_hit` vs repeated `PIANO_RTC_FEED` re-arming) and `PianoDwc3` `1 MB` ring spam before re-enabling `max > 45`.

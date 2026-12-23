@@ -10,11 +10,9 @@
   Differences vs winZ36-16k-daily.plist:
     - piano-sleep-state=5 (llcc-off): promoted after winZ36 ac=0 3x45s PASS
       (smem apss 27/134.930s = 99.94%, llcc-off err=0, den=0).
-    - piano-sleep-max=3600 (1 hour longsleep): safe with 32 s Gunyah WDT via
-      muyu-sm8635-s2idle-rtc-wdt-feed.patch (PMK8550 RTC alarm PPID 0x062,
-      PDC pin 1 -> GIC INTID 513, 10 s periodic WDT feed; power key wake mask 0x1).
-      Note: does NOT use max=0 because piano_s2idle_effective_max_s() caps 0 to 15 s
-      when piano-sleep-pd=1.
+    - piano-sleep-max=45 (safe verified cap; max=3600 failed to wake on short power key
+      after ~8 min unplugged in winZ37d Stage 3 and is HELD until pon_hit / longsleep
+      RTC feed is debugged).
     - piano-sleep-disp-rsc=0: conservative default (DISP_RSC/DISPCC MMIO read-dump opt-in;
       set =1 only when diagnosing display sleep votes or in Stage 2 probe).
     - native-ufs-gdsc-sleep=0: conservative default until SM8635 QMP v4 UFS PHY cold-init
@@ -91,7 +89,7 @@
 			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
 			<dict>
 				<key>boot-args</key>
-				<string>-v piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 pstore-console-size=0x100000 vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices acm_fastsim=1 panic_on_crash_disabled=1 piano-nvram-log=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-cpuidle-period=0 piano-sleep=1 piano-sleep-state=5 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-disp-rsc=0 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-mmcx-release=1 piano-sleep-wdt=1 piano-sleep-max=3600 sheng-gpu-timeline=1 muyu-gpu-suspend=1 sm8750-policy-lid=1 piano-dpu-panel=2 native-ufs-suspend=1 native-ufs-gdsc-sleep=0</string>
+				<string>-v piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 pstore-console-size=0x100000 vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices acm_fastsim=1 panic_on_crash_disabled=1 piano-nvram-log=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-cpuidle-period=0 piano-sleep=1 piano-sleep-state=5 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-disp-rsc=0 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-mmcx-release=1 piano-sleep-wdt=1 piano-sleep-max=45 sheng-gpu-timeline=1 muyu-gpu-suspend=1 sm8750-policy-lid=1 piano-dpu-panel=2 native-ufs-suspend=1 native-ufs-gdsc-sleep=0</string>
 			</dict>
 		</dict>
 		<key>Delete</key>
