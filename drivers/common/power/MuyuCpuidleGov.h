@@ -430,7 +430,8 @@ muyu_cpuidle_gov_select(
 
 	uint32_t max_level = in->max_level;
 	if (max_level >= MUYU_CPUIDLE_GOV_LEVELS) {
-		max_level = MUYU_CPUIDLE_GOV_LEVELS - 1u;
+		/* Fail safe to l3-off (3); cx-ret/llcc-off require explicit 4 or 5. */
+		max_level = MUYU_CPUIDLE_GOV_DEFAULT_MAX_LEVEL;
 	}
 	uint32_t all_mask = (in->all_mask != 0u) ? in->all_mask : MUYU_CPUIDLE_GOV_ALL_MASK;
 

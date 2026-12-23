@@ -314,6 +314,33 @@ test_pick_domain_deep_states(void)
 	assert(piano_pm_pick_domain_island(&p, &param, island_false, NULL) == 2 && param == 0x40000004u);
 }
 
+static void
+test_cpuidle_clamp_level_guardrails(void)
+{
+	assert(PIANO_PM_DEFAULT_MAX_LEVEL == 3);
+
+	/* Daily level 0..3 stays within 0..3; out-of-range values fail safe to l3-off (3), never cx-ret/llcc-off. */
+	assert(piano_cpuidle_clamp_level(0u, true, false) == 0u);
+	assert(piano_cpuidle_clamp_level(1u, false, false) == 1u);
+	assert(piano_cpuidle_clamp_level(2u, false, false) == 2u);
+	assert(piano_cpuidle_clamp_level(3u, true, false) == 3u);
+	assert(piano_cpuidle_clamp_level(6u, true, false) == 3u);
+	assert(piano_cpuidle_clamp_level(99u, true, true) == 3u);
+	assert(piano_cpuidle_clamp_level(UINT32_MAX, true, false) == 3u);
+
+	/* Explicit 4/5 are honored only when explicitly requested and LLCC gate allows (or live check is armed). */
+	assert(piano_cpuidle_clamp_level(4u, true, false) == 4u);
+	assert(piano_cpuidle_clamp_level(5u, true, false) == 5u);
+	assert(piano_cpuidle_clamp_level(4u, false, true) == 4u);
+	assert(piano_cpuidle_clamp_level(5u, false, true) == 5u);
+
+	/* Without live LLCC check and without boot reservation, domain states >= 3 clamp down to rail-pc (2). */
+	assert(piano_cpuidle_clamp_level(3u, false, false) == 2u);
+	assert(piano_cpuidle_clamp_level(4u, false, false) == 2u);
+	assert(piano_cpuidle_clamp_level(5u, false, false) == 2u);
+	assert(piano_cpuidle_clamp_level(99u, false, false) == 2u);
+}
+
 int
 main(void)
 {
@@ -325,6 +352,7 @@ main(void)
 	test_stack_clean_bounds_clamping();
 	test_pd_probe_guards_and_verdicts();
 	test_pick_domain_deep_states();
+	test_cpuidle_clamp_level_guardrails();
 	printf("test_piano_s2idle_pd: ALL PASSED\n");
 	return 0;
 }
