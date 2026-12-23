@@ -1127,10 +1127,8 @@ void stopTransport()
   dropVotes();
   qcom_glink_deinit(&gGlink);
   gAudioChannel = gPmicChannel = nullptr;
-  if (gStateLock) IOLockUnlock(gStateLock);
-  IOLockLock(gStateLock);
   gStatus.irqAttached = 0;
-  IOLockUnlock(gStateLock);
+  if (gStateLock) IOLockUnlock(gStateLock);
   unmapAll();
 }
 

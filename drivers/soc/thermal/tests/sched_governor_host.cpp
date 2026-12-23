@@ -427,7 +427,7 @@ void Dispatch::startStop()
 // dom0 (E-A520, 15 OPPs): idx 8 = 1344 MHz (70), idx 9 = 1478.4 MHz (77), idx 10 = 1593.6 MHz (83), idx 14 = 2016 MHz (105)
 constexpr uint32_t kDom0Lval[15] = {16, 22, 30, 38, 46, 54, 60, 65, 70, 77, 83, 89, 95, 100, 105};
 // dom1 (P-A720, 20 OPPs): idx 7 = 1401.6 MHz (73), idx 9 = 1593.6 MHz (83), idx 13 = 2073.6 MHz (108), idx 19 = 2803.2 MHz (146)
-constexpr uint32_t kDom1Lval[20] = {20, 28, 36, 44, 52, 60, 66, 73, 78, 83, 89, 95, 101, 108, 115, 121, 128, 134, 140, 146};
+constexpr uint32_t kDom1Lval[20] = {20, 28, 36, 44, 52, 60, 66, 73, 78, 83, 89, 95, 101, 108, 115, 121, 128, 134, 141, 146};
 // dom2 (Prime-X4, 18 OPPs): idx 5 = 1209.6 MHz (63), idx 6 = 1324.8 MHz (69), idx 8 = 1651.2 MHz (86), idx 9 = 1766.4 MHz (92), idx 12 = 2304 MHz (120), idx 17 = 3014.4 MHz (157)
 constexpr uint32_t kDom2Lval[18] = {32, 38, 44, 50, 56, 63, 69, 77, 86, 92, 101, 110, 120, 128, 136, 144, 151, 157};
 
@@ -560,10 +560,10 @@ void testSm8635InputBoostAndThermalCeiling()
     boostInputNow();
 
     // High-performance SM8635 input-boost OPPs:
-    // dom0=1593.6 MHz (idx 10, L_VAL 83), dom1=2688.0 MHz (idx 18, L_VAL 140), dom2=2899.2 MHz (idx 16, L_VAL 151).
+    // dom0=1593.6 MHz (idx 10, L_VAL 83), dom1=2707.2 MHz (idx 18, L_VAL 141), dom2=2899.2 MHz (idx 16, L_VAL 151).
     CHECK(governor::kSm8635InputBoostDurationMs >= 250u && governor::kSm8635InputBoostDurationMs <= 300u);
     CHECK(hw.perfSlot(0, 0) == 10u && hw.perfSlot(0, 2) == 10u && dom0.levels[10].khz == 1593600u);
-    CHECK(hw.perfSlot(1, 0) == 18u && hw.perfSlot(1, 3) == 18u && dom1.levels[18].khz == 2688000u);
+    CHECK(hw.perfSlot(1, 0) == 18u && hw.perfSlot(1, 3) == 18u && dom1.levels[18].khz == 2707200u);
     CHECK(hw.perfSlot(2, 0) == 16u && dom2.levels[16].khz == 2899200u);
     CHECK(schedState.inputBoosts == 1u);
 

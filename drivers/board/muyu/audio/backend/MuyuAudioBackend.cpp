@@ -21,6 +21,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
+#include "../../../../common/privilege/CallerPrivilege.h"
 #include <LogLine.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -518,6 +519,7 @@ IOReturn MuyuAudioBackend::setProperties(OSObject *properties)
 {
   OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
   if (!dict) return kIOReturnBadArgument;
+  if (callerPrivilege(current_task()) != CallerPrivilege::Root) return kIOReturnNotPrivileged;
   OSObject *attenObj = dict->getObject("muyu-audio-atten");
   OSObject *swapObj = dict->getObject("muyu-audio-swap-lr");
   OSObject *micAdcObj = dict->getObject("muyu-mic-adc-gain");

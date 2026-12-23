@@ -388,12 +388,13 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                                                        IOExternalMethodDispatch *, OSObject *, void *) {
+    if (!a) return kIOReturnBadArgument;
     if (selector < 8) droidvm_vtpv_selectors[selector] = droidvm_vtpv_selectors[selector] + 1;
     IOReturn result = kIOReturnUnsupported;
     IOLockLock(lock);
     switch (selector) {
     case 0:
-        if (a->scalarInputCount != 1 || a->scalarOutputCount < 3) { result = kIOReturnBadArgument; break; }
+        if (!a->scalarInput || !a->scalarOutput || a->scalarInputCount != 1 || a->scalarOutputCount < 3) { result = kIOReturnBadArgument; break; }
         result = buffers(a->scalarInput[0], a->scalarOutput);
         if (!result) a->scalarOutputCount = 3;
         break;
@@ -415,7 +416,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
         }
         break;
     case 3:
-        if (a->scalarInputCount < 1 || a->scalarInputCount > 1 + MaxSurfaces || a->scalarOutputCount < 1) {
+        if (!a->scalarInput || !a->scalarOutput || a->scalarInputCount < 1 || a->scalarInputCount > 1 + MaxSurfaces || a->scalarOutputCount < 1) {
             IOLog("PianoVideoVT V5c: send-event decision scalar-shape-rejected inputs %u outputs %u status %08x\n",a->scalarInputCount,a->scalarOutputCount,kIOReturnBadArgument);
             result = kIOReturnBadArgument;
             break;

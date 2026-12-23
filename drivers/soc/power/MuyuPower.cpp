@@ -16,6 +16,7 @@
 #include <LogLine.h>
 #include <MuyuConfig.h>
 #include <Sm8750Spmi.h>
+#include "../../common/privilege/CallerPrivilege.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -510,6 +511,15 @@ void muyu_adsp_set_input_suspend(bool suspend)
   muyu_adsp_wake_pmic();
 }
 
+void muyu_adsp_set_bypass_charging(bool bypass)
+{
+  if (!gStateLock) return;
+  IOLockLock(gStateLock);
+  gPmic.battmgr.setBypassCharging(bypass, nowMs());
+  IOLockUnlock(gStateLock);
+  muyu_adsp_wake_pmic();
+}
+
 void muyu_adsp_force_battery_refresh(void)
 {
   if (!gStateLock) return;
@@ -680,13 +690,15 @@ void muyu_power_set_usb_role_monitor(bool enabled)
 IOReturn muyu_power_properties(OSDictionary *dict)
 {
   if (!dict) return kIOReturnBadArgument;
+  if (callerPrivilege(current_task()) != CallerPrivilege::Root) return kIOReturnNotPrivileged;
   if (!gStartup.registered()) return kIOReturnNotReady;
   OSObject *limitObj = dict->getObject("muyu-charge-limit");
   OSObject *capObj = dict->getObject("muyu-charge-ma");
   OSObject *suspendObj = dict->getObject("muyu-input-suspend");
+  OSObject *bypassObj = dict->getObject("muyu-bypass-charging");
   OSObject *refreshObj = dict->getObject("muyu-power-refresh");
-  if (!limitObj && !capObj && !suspendObj && !refreshObj) return kIOReturnBadArgument;
-  if ((limitObj || capObj || suspendObj) && gArgs.power < 2) return kIOReturnNotPermitted;
+  if (!limitObj && !capObj && !suspendObj && !bypassObj && !refreshObj) return kIOReturnBadArgument;
+  if ((limitObj || capObj || suspendObj || bypassObj) && gArgs.power < 2) return kIOReturnNotPermitted;
   if (refreshObj && gArgs.power == 0) return kIOReturnNotPermitted;
   uint32_t newLimit = 0;
   bool setLimit = false;
@@ -727,6 +739,21 @@ IOReturn muyu_power_properties(OSDictionary *dict)
     }
   }
 
+  bool newBypass = false;
+  bool setBypass = false;
+  if (bypassObj) {
+    if (OSBoolean *b = OSDynamicCast(OSBoolean, bypassObj)) {
+      newBypass = b->getValue();
+      setBypass = true;
+    } else if (OSNumber *n = OSDynamicCast(OSNumber, bypassObj)) {
+      if (n->unsigned64BitValue() > 1) return kIOReturnBadArgument;
+      newBypass = n->unsigned32BitValue() != 0;
+      setBypass = true;
+    } else {
+      return kIOReturnBadArgument;
+    }
+  }
+
   bool doRefresh = false;
   if (refreshObj) {
     if (OSBoolean *b = OSDynamicCast(OSBoolean, refreshObj)) {
@@ -746,6 +773,9 @@ IOReturn muyu_power_properties(OSDictionary *dict)
   }
   if (setSuspend) {
     muyu_adsp_set_input_suspend(newSuspend);
+  }
+  if (setBypass) {
+    muyu_adsp_set_bypass_charging(newBypass);
   }
   if (doRefresh) {
     muyu_adsp_force_battery_refresh();
@@ -777,7 +807,10 @@ bool MuyuPower::start(IOService *provider)
   readArgs();
   gService = this;
   gStateLock = IOLockAlloc();
-  if (!gStateLock) return false;
+  if (!gStateLock) {
+    gService = nullptr;
+    return false;
+  }
   if (gArgs.power > 0) {
     muyupower::BattmgrConfig pcfg;
     pcfg.enabled = true;
@@ -795,6 +828,7 @@ bool MuyuPower::start(IOService *provider)
   if (muyu_adsp_register_pmic(&kPmicClient)) {
     IOLockFree(gStateLock);
     gStateLock = nullptr;
+    gService = nullptr;
     return false;
   }
   setProperty("muyu-power", gArgs.power, 32);

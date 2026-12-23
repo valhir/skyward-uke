@@ -144,10 +144,11 @@ const PianoPcmTransport *gTransport;
 IOLock *gTransportLock;
 bool gOutRunning, gInRunning;
 void transportSet(bool output, bool running) {
+    if (!gTransportLock) return;
     IOLockLock(gTransportLock);
     if (output) gOutRunning = running; else gInRunning = running;
     piano_audio_dev_out_running = gOutRunning; piano_audio_dev_in_running = gInRunning;
-    gTransport->running(gTransport->context, gOutRunning, gInRunning);
+    if (gTransport && gTransport->running) gTransport->running(gTransport->context, gOutRunning, gInRunning);
     IOLockUnlock(gTransportLock);
 }
 }  // namespace
@@ -259,6 +260,7 @@ class PianoAudioUserClient : public IOUserClient {
     typedef IOUserClient super;
     PianoAudioDevice *device;
     bool startedIO;
+    IOLock *notifyLock = nullptr;
     mach_port_t notificationPort = MACH_PORT_NULL;
     io_user_reference_t notificationRefCon = 0;
 public:
@@ -440,7 +442,7 @@ void PianoAudioDevice::publish(IORegistryEntry *e) {
         e->setProperty("controls", a);
         a->release();
     }
-    e->setProperty("piano-audio-transport", gTransport->name);
+    if (gTransport && gTransport->name) e->setProperty("piano-audio-transport", gTransport->name);
     e->setProperty("piano-audio-control-contract", "levl/vlme");
     e->setProperty("piano-audio-level-map-contract",
                    isInput ? "range-array:raw0-100:db-fixed32.32:-36-0"
@@ -830,7 +832,7 @@ void PianoAudioDevice::run() {
         if (late > maxLate) maxLate = late;
         if (late > absolute(tp.periodFrames)) ++latePeriods;
         if (isInput) {
-            uint32_t captured = gTransport->capture ? gTransport->capture(gTransport->context, period, tp.periodFrames) : 0u;
+            uint32_t captured = (gTransport && gTransport->capture) ? gTransport->capture(gTransport->context, period, tp.periodFrames) : 0u;
             if (captured > tp.periodFrames) captured = tp.periodFrames;
             if (captured < tp.periodFrames) bzero(period + captured * ch, (tp.periodFrames - captured) * 2 * ch);
             piano_audio_copy_to_ring(buffer, tp.ringFrames, uint32_t(done % tp.ringFrames), period, tp.periodFrames, ch);
@@ -842,7 +844,7 @@ void PianoAudioDevice::run() {
             int any = 0;
             for (uint32_t i = 0; i < tp.periodFrames * ch; ++i) any |= period[i];
             if (any) ++soundPeriods;
-            const uint32_t played = gTransport->play(gTransport->context, period, tp.periodFrames);
+            const uint32_t played = (gTransport && gTransport->play) ? gTransport->play(gTransport->context, period, tp.periodFrames) : 0u;
             piano_audio_zero_ring(buffer, tp.ringFrames, uint32_t(done % tp.ringFrames), tp.periodFrames, ch);
             piano_audio_dev_played = piano_audio_dev_played + played;
         }
@@ -889,6 +891,8 @@ void PianoAudioDevice::run() {
 bool PianoAudioUserClient::start(IOService *provider) {
     device = OSDynamicCast(PianoAudioDevice, provider);
     if (!device || !super::start(provider)) return false;
+    notifyLock = IOLockAlloc();
+    if (!notifyLock) return false;
     device->publish(this);
     piano_audio_dev_clients = piano_audio_dev_clients + 1;
     return true;
@@ -907,30 +911,41 @@ void PianoAudioUserClient::stop(IOService *provider) {
 }
 
 void PianoAudioUserClient::free() {
-    if (notificationPort != MACH_PORT_NULL) {
+    if (notifyLock) {
+        IOLockLock(notifyLock);
+        mach_port_t old = notificationPort;
+        notificationPort = MACH_PORT_NULL;
+        notificationRefCon = 0;
+        IOLockUnlock(notifyLock);
+        if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
+        IOLockFree(notifyLock);
+        notifyLock = nullptr;
+    } else if (notificationPort != MACH_PORT_NULL) {
         IOUserClient::releaseNotificationPort(notificationPort);
         notificationPort = MACH_PORT_NULL;
+        notificationRefCon = 0;
     }
-    notificationRefCon = 0;
     super::free();
 }
 
 IOReturn PianoAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
                                               OSObject *, void *) {
+    if (!a) return kIOReturnBadArgument;
     piano_audio_dev_last_selector = selector;
     piano_audio_dev_selectors = piano_audio_dev_selectors + 1;
     switch (selector) {
     case 0: case 10: {                                     // StartIO, StartIOWithFlags
+        if (!device) return kIOReturnNotReady;
         IOReturn r = device->startIO();
         if (!r) startedIO = true;
-        if (selector == 10 && a->scalarOutputCount >= 1) { a->scalarOutput[0] = 0; a->scalarOutputCount = 1; }
+        if (selector == 10 && a->scalarOutput && a->scalarOutputCount >= 1) { a->scalarOutput[0] = 0; a->scalarOutputCount = 1; }
         return r;
     }
     case 1: case 11:                                       // StopIO, StopIOWithFlags
         startedIO = false;
-        return device->stopIO();
+        return device ? device->stopIO() : kIOReturnNotReady;
     case 2: {                                              // SetControlValue: control UCID, integer raw value
-        if (!device || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
+        if (!device || !a->scalarInput || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
         const uint32_t id = uint32_t(a->scalarInput[0]);
         const uint64_t raw = a->scalarInput[1];
         OSDictionary *d = OSDictionary::withCapacity(1);
@@ -975,7 +990,7 @@ IOReturn PianoAudioUserClient::externalMethod(uint32_t selector, IOExternalMetho
             if (__sync_fetch_and_add(&controlLogCount, 1) < 32)
                 IOLog("PianoAudio: counted-cval64:raw-integer UCID %u input %llu applied %u count 1 bytes 64 send 0x%x\n",
                       id, (unsigned long long)raw, applied, unsigned(sent));
-            if (a->scalarOutputCount >= 1) {
+            if (a->scalarOutput && a->scalarOutputCount >= 1) {
                 a->scalarOutput[0] = applied;
                 a->scalarOutputCount = 1;
             }
@@ -986,12 +1001,12 @@ IOReturn PianoAudioUserClient::externalMethod(uint32_t selector, IOExternalMetho
         return kIOReturnSuccess;
     case 4: {                                              // SetNominalSampleRate: the one rate there is
         int64_t rate = 0;
-        if (a->structureInputSize == sizeof rate) memcpy(&rate, a->structureInput, sizeof rate);
+        if (a->structureInput && a->structureInputSize == sizeof rate) memcpy(&rate, a->structureInput, sizeof rate);
         return rate == fixed64(Rate) ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     case 5: {                                              // SetStreamCurrentFormat: only the published format
         struct { int64_t rate; uint32_t id, flags, bytesPerPacket, framesPerPacket, bytesPerFrame, channels, bits, reserved; } f;
-        if (a->scalarInputCount < 1 || a->structureInputSize != sizeof f) return kIOReturnBadArgument;
+        if (!device || !a->structureInput || a->scalarInputCount < 1 || a->structureInputSize != sizeof f) return kIOReturnBadArgument;
         memcpy(&f, a->structureInput, sizeof f);
         return f.rate == fixed64(Rate) && f.id == FormatLinearPCM && f.channels == device->channels() && f.bits == 16
             ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -1019,27 +1034,34 @@ IOReturn PianoAudioUserClient::setProperties(OSObject *properties) {
 }
 
 mach_msg_return_t PianoAudioUserClient::sendControlNotification(uint32_t controlID, uint32_t applied) {
+    if (!notifyLock) return MACH_SEND_INVALID_DEST;
+    IOLockLock(notifyLock);
     mach_port_t port = notificationPort;
-    if (port == MACH_PORT_NULL) return MACH_SEND_INVALID_DEST;
+    if (port == MACH_PORT_NULL) {
+        IOLockUnlock(notifyLock);
+        return MACH_SEND_INVALID_DEST;
+    }
     PianoAudio2NotificationMessage message;
     piano_audio_control_notification(&message, port, controlID, applied);
-    return mach_msg_send_from_kernel(&message.header, message.header.msgh_size);
+    const mach_msg_return_t sent = mach_msg_send_from_kernel(&message.header, message.header.msgh_size);
+    IOLockUnlock(notifyLock);
+    return sent;
 }
 
 IOReturn PianoAudioUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) {
     if (type != 0) return kIOReturnBadArgument;
+    if (!notifyLock) return kIOReturnNotReady;
+    IOLockLock(notifyLock);
+    mach_port_t old = notificationPort;
     if (port != MACH_PORT_NULL) {
-        if (notificationPort != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(notificationPort);
         notificationRefCon = refCon;
-        __sync_synchronize();
         notificationPort = port;
     } else {
-        mach_port_t old = notificationPort;
         notificationRefCon = 0;
-        __sync_synchronize();
         notificationPort = MACH_PORT_NULL;
-        if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
     }
+    IOLockUnlock(notifyLock);
+    if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
     return kIOReturnSuccess;
 }
 

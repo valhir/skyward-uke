@@ -240,8 +240,13 @@ static void progress(QcomGlink *g)
     if (g->reply_due) {
         if (g->reply_offer) {
             QcomGlinkChannel *c = by_lcid(g, g->reply_cid);
-            if (advertise(g, c, g->reply_offer - 1)) return;
-            g->reply_offer = 0;
+            if (!c || g->reply_offer - 1 >= c->intent_count) {
+                g->reply_offer = 0;
+                if (g->reply_cmd == QCOM_GLINK_RX_INTENT_REQ_ACK) g->reply_value = 0;
+            } else {
+                if (advertise(g, c, g->reply_offer - 1)) return;
+                g->reply_offer = 0;
+            }
         }
         if (command(g, g->reply_cmd, g->reply_cid, g->reply_value)) return;
         g->reply_due = 0;
@@ -290,7 +295,7 @@ static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid,
     rx_peek(&g->rx, 0, h, 16);
     const uint32_t chunk = le32(h + 8), left = le32(h + 12);
     if (chunk > g->rx.length || align8(16 + chunk) < chunk) return QcomGlinkCorrupt;
-    if (avail < 16 + chunk) return 0;  /* not all there yet */
+    if (avail < align8(16 + chunk)) return 0;  /* not all there yet */
     QcomGlinkChannel *c = by_rcid(g, rcid);
     const unsigned index = liid - 1;
     if (!c || !liid || index >= c->intent_count || !c->local[index].advertised) {
@@ -412,7 +417,7 @@ static int receive_one(QcomGlink *g)
     case QCOM_GLINK_OPEN: {
         const uint32_t n = param2 & 0xffff;
         if (n > g->rx.length || n == 0) return QcomGlinkCorrupt;
-        if (avail < 8 + n) return 0;
+        if (avail < align8(8 + n)) return 0;
         char name[QCOM_GLINK_NAME] = {0};
         rx_peek(&g->rx, 8, (uint8_t *)name, n < QCOM_GLINK_NAME ? n : QCOM_GLINK_NAME - 1);
         name[QCOM_GLINK_NAME - 1] = 0;
