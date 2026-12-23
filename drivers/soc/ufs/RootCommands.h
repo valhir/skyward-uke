@@ -672,7 +672,7 @@ static void hostSlotsInit (unsigned count, IOLock *lock)
 {
   gSlotPool.init (count);
   gSlotLock = lock;
-  gQuarantinedMask = 0;
+  __atomic_store_n (&gQuarantinedMask, 0U, __ATOMIC_RELEASE);
 }
 
 // Returns the slot to use; *pooled says whether it must be given back.
@@ -735,7 +735,7 @@ static void hostSlotQuarantine (const UfsSlot &slot, bool pooled)
     return;
   }
   IOLockLock (gSlotLock);
-  gQuarantinedMask |= (1U << slot.index);
+  __atomic_fetch_or (&gQuarantinedMask, 1U << slot.index, __ATOMIC_RELEASE);
   IOLockUnlock (gSlotLock);
 }
 
@@ -1655,11 +1655,12 @@ static IOReturn hostUnmapMulti4k (const UfsUnmapDesc *descs, unsigned count, uin
   uint8_t cdb[10];
   const uint32_t listBytes = ufsUnmapCommandMulti (cdb, slot.data, descs, count);
   IOReturn status;
+  bool cmdLive = false;
   for (unsigned attempt = 0;; ++attempt) {
-    status = hostScsiDir (slot, 0, cdb, 10, 1, listBytes, kUnmapTimeoutUs, scsi, nullptr, 0, nullptr, false, nullptr, nullptr, outSense);
-    if (!hostRetryable (status, *scsi, attempt)) break;
+    status = hostScsiDir (slot, 0, cdb, 10, 1, listBytes, kUnmapTimeoutUs, scsi, nullptr, 0, nullptr, false, &cmdLive, nullptr, outSense);
+    if (cmdLive || !hostRetryable (status, *scsi, attempt)) break;
   }
-  hostSlotGive (slot, pooled);
+  hostSlotGive (slot, pooled, cmdLive);
   return status;
 #endif
 }
@@ -1687,13 +1688,14 @@ static IOReturn hostScsiReadShort (uint8_t lun, const uint8_t *cdb, unsigned cdb
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
   IOReturn status;
+  bool cmdLive = false;
   for (unsigned attempt = 0;; ++attempt) {
-    status = hostScsiDir (slot, lun, cdb, cdbLength, 2, bytes, 1000000, scsi, nullptr, 0, nullptr, false, nullptr, got);
-    if (!hostRetryable (status, *scsi, attempt)) break;
+    status = hostScsiDir (slot, lun, cdb, cdbLength, 2, bytes, 1000000, scsi, nullptr, 0, nullptr, false, &cmdLive, got);
+    if (cmdLive || !hostRetryable (status, *scsi, attempt)) break;
   }
   if (status == kIOReturnSuccess) memcpy (dst, slot.data, *got);
   else *got = 0;
-  hostSlotGive (slot, pooled);
+  hostSlotGive (slot, pooled, cmdLive);
   return status;
 }
 #endif
@@ -1753,9 +1755,10 @@ static bool hostProbeSnoop (uint8_t *probe, uint64_t phys, const uint8_t *ref, F
     const UfsSlot slot = hostSlotTake (&pooled);
     const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
     uint32_t scsi = 0;
-    const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, kUfsDmaGranule, 1000000U, &scsi, &prd, 1U, probe);
-    hostSlotGive (slot, pooled);
-    if (st != kIOReturnSuccess || scsi != 0 || faulted () || memcmp (probe, ref, kUfsDmaGranule) != 0) ok = false;
+    bool cmdLive = false;
+    const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, kUfsDmaGranule, 1000000U, &scsi, &prd, 1U, probe, false, &cmdLive);
+    hostSlotGive (slot, pooled, cmdLive);
+    if (cmdLive || st != kIOReturnSuccess || scsi != 0 || faulted () || memcmp (probe, ref, kUfsDmaGranule) != 0) ok = false;
   }
   gUfsProbing = false;
   if (!ok) cacheCivac (probe, kUfsDmaGranule);

@@ -675,6 +675,8 @@ void worker(void *ctx, wait_result_t)
           gPhyFallbackTried = false;
           if (network) pianonet::link(false, 0);
           delay = 10;
+        } else if (action == GlitchAction::unsafe) {
+          if (network) pianonet::link(false, 0);
         } else if (action == GlitchAction::debounce) {
           delay = 10;
         }

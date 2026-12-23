@@ -515,8 +515,9 @@ void testGdscCollapseMaskBisect ()
   }
 }
 
-// 12. QMP PHY POWER_DOWN_CONTROL (0x0404)=0 + SW_RESET (0x0408)=1 + 10 us delay strictly after CX
-//     collapse and before MX (gcc_ufs_mem_phy_gdsc 0x19e000) collapse; skipped when !hasPhy or !kGdscMaskMemPhy.
+// 12. QMP PHY POWER_DOWN_CONTROL (0x0404)=0 + SW_RESET (0x0408)=1 + 10 us delay MUST run while
+//     PHY clocks and CX GDSC are still powered (before gating branches / collapsing CX/MX).
+//     On wake, PHY is restored (0x0404=1, 0x0408=0) after MX, CX, TCSR, and branches are back up.
 void testPhyPowerDownBeforeMemPhyCollapse ()
 {
   MockHw hw;
@@ -525,30 +526,61 @@ void testPhyPowerDownBeforeMemPhyCollapse ()
   const Io io = hw.makeIo (true, true, true, true);
 
   assert (gate (io, st, kGdscMaskAll, &why));
-  assert (hw.ops.size () == kBranchCount + 5);
-  assert (hw.ops[kBranchCount + 0].kind == OpKind::TcsrOff);
-  assert (hw.ops[kBranchCount + 1].kind == OpKind::PhyGdscDown);
-  assert (hw.ops[kBranchCount + 2].kind == OpKind::PhyWrite &&
-          hw.ops[kBranchCount + 2].off == kPhyPowerDownOff && hw.ops[kBranchCount + 2].val == 0U);
-  assert (hw.ops[kBranchCount + 3].kind == OpKind::PhyWrite &&
-          hw.ops[kBranchCount + 3].off == kPhySwResetOff && hw.ops[kBranchCount + 3].val == 1U);
-  assert (hw.ops[kBranchCount + 4].kind == OpKind::MemGdscDown);
-  // 8 non-HW_CTL branches (80 us) + TCSR (10 us) + PHY power-down settle (10 us).
-  assert (hw.totalDelayUs == 8 * kBranchDelayUs + kBranchDelayUs + kPhyPowerDownDelayUs);
+  assert (st.phyTornDown && !st.phyResetPending);
+  assert (hw.ops.size () == 2 + kBranchCount + 3);
+  assert (hw.ops[0].kind == OpKind::PhyWrite && hw.ops[0].off == kPhyPowerDownOff && hw.ops[0].val == 0U);
+  assert (hw.ops[1].kind == OpKind::PhyWrite && hw.ops[1].off == kPhySwResetOff && hw.ops[1].val == 1U);
+  assert (hw.ops[2].kind == OpKind::GccOff);
+  assert (hw.ops[2 + kBranchCount + 0].kind == OpKind::TcsrOff);
+  assert (hw.ops[2 + kBranchCount + 1].kind == OpKind::PhyGdscDown);
+  assert (hw.ops[2 + kBranchCount + 2].kind == OpKind::MemGdscDown);
+  // PHY power-down settle (10 us) + 8 non-HW_CTL branches (80 us) + TCSR (10 us).
+  assert (hw.totalDelayUs == kPhyPowerDownDelayUs + 8 * kBranchDelayUs + kBranchDelayUs);
 
-  // Wake order: MX first, then CX, then TCSR, then branches.
+  // Wake order: MX first, then CX, then TCSR, then branches, then PHY restore (0x0404=1, 0x0408=0).
   hw.ops.clear ();
   assert (ungate (io, st, &why));
+  assert (!st.phyTornDown);
+  assert (hw.ops.size () == 3 + kBranchCount + 2);
   assert (hw.ops[0].kind == OpKind::MemGdscUp);
   assert (hw.ops[1].kind == OpKind::PhyGdscUp);
   assert (hw.ops[2].kind == OpKind::TcsrOn);
+  assert (hw.ops[3 + kBranchCount + 0].kind == OpKind::PhyWrite &&
+          hw.ops[3 + kBranchCount + 0].off == kPhyPowerDownOff && hw.ops[3 + kBranchCount + 0].val == 1U);
+  assert (hw.ops[3 + kBranchCount + 1].kind == OpKind::PhyWrite &&
+          hw.ops[3 + kBranchCount + 1].off == kPhySwResetOff && hw.ops[3 + kBranchCount + 1].val == 0U);
 
   // When kGdscMaskMemPhy is not requested, PHY power-down writes must NOT occur.
   MockHw hw2;
   State st2;
   const Io io2 = hw2.makeIo (true, true, true, true);
   assert (gate (io2, st2, kGdscMaskTcsr | kGdscMaskPhy, &why));
+  assert (!st2.phyTornDown && !st2.phyResetPending);
   for (const Op &op : hw2.ops) assert (op.kind != OpKind::PhyWrite);
+}
+
+// 13. Rollback on mem_phy_gdsc collapse timeout after PHY tear-down: ungate() restores MX, CX,
+//     TCSR, GCC branches, and clears PHY reset/power-down (0x0404=1, 0x0408=0), while leaving
+//     st.phyResetPending=true so RootPower.h forces a cold PHY rebuild instead of assuming live state.
+void testRollbackRestoresPhyOnMemGdscTimeout ()
+{
+  MockHw hw;
+  hw.stuckMemGdscDown = true;
+  State st;
+  const char *why = nullptr;
+  const Io io = hw.makeIo (true, true, true, true);
+
+  assert (!gate (io, st, kGdscMaskAll, &why));
+  assert (!st.active && !st.tcsrGated && !st.memPhyCollapsed && !st.phyGdscCollapsed);
+  assert (!st.phyTornDown);
+  assert (st.phyResetPending);
+  assert (std::strcmp (st.failedName, "gcc_ufs_mem_phy_gdsc") == 0);
+  // Last two ops in rollback must restore POWER_DOWN_CONTROL=1 and SW_RESET=0 after clocks are back up.
+  assert (hw.ops.size () >= 2);
+  const Op &last1 = hw.ops[hw.ops.size () - 2];
+  const Op &last0 = hw.ops[hw.ops.size () - 1];
+  assert (last1.kind == OpKind::PhyWrite && last1.off == kPhyPowerDownOff && last1.val == 1U);
+  assert (last0.kind == OpKind::PhyWrite && last0.off == kPhySwResetOff && last0.val == 0U);
 }
 
 }  // namespace
@@ -567,6 +599,7 @@ int main ()
   testSm8635TcsrAddressAndFailClosedGate ();
   testGdscCollapseMaskBisect ();
   testPhyPowerDownBeforeMemPhyCollapse ();
-  std::printf ("ufs-sleep-clocks: all 12 host tests passed\n");
+  testRollbackRestoresPhyOnMemGdscTimeout ();
+  std::printf ("ufs-sleep-clocks: all 13 host tests passed\n");
   return 0;
 }

@@ -1054,8 +1054,8 @@ static bool hostRecoverRun (const char *reason, bool coldPhy, bool startedEngine
     gHost.ready = false;
   }
   if (outAttempts) *outAttempts = attempts;
-  const unsigned rung = startedEngine ? gAsyncEngine.finishRecovery (ok, stopped) : 0U;
   if (ok || stopped) (void) hostSlotsReleaseQuarantined ();
+  const unsigned rung = startedEngine ? gAsyncEngine.finishRecovery (ok, stopped) : 0U;
   __atomic_fetch_add (ok ? &native_ufs_recoveries : &native_ufs_recover_failures, 1, __ATOMIC_RELAXED);
   if (ok)
     hostPowerLog ("recover: %s (coldPhy=%u IS %08x HCS %08x DB %08x UIC errors %08x/%08x/%08x/%08x/%08x): host reset in %u attempt(s), %llu us; "
@@ -4000,11 +4000,13 @@ static bool hostPowerClocksUp (void)
          !__atomic_load_n (&gPowerClockState.gatedMask, __ATOMIC_ACQUIRE) &&
          !__atomic_load_n (&gPowerClockState.tcsrGated, __ATOMIC_ACQUIRE) &&
          !__atomic_load_n (&gPowerClockState.memPhyCollapsed, __ATOMIC_ACQUIRE) &&
-         !__atomic_load_n (&gPowerClockState.phyGdscCollapsed, __ATOMIC_ACQUIRE);
+         !__atomic_load_n (&gPowerClockState.phyGdscCollapsed, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n (&gPowerClockState.phyTornDown, __ATOMIC_ACQUIRE);
 }
 static bool hostPowerGdscCollapsed (void)
 {
-  return gPowerClockState.memPhyCollapsed || gPowerClockState.phyGdscCollapsed || gPowerClockState.tcsrGated;
+  return gPowerClockState.memPhyCollapsed || gPowerClockState.phyGdscCollapsed ||
+         gPowerClockState.tcsrGated || gPowerClockState.phyResetPending;
 }
 }
 #endif

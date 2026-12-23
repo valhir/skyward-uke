@@ -406,7 +406,7 @@ relink:
   gPower.lastWhy = why;
   hostPowerLog ("suspend %u: %s FAILED: %s (IS %08x HCS %08x TX %x): bringing the link back", number, step, why,
                 read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), tx);
-  if (!hostLinkRestore (number, "suspend undo", true, false)) {
+  if (!hostLinkRestore (number, "suspend undo", !hostPowerGdscCollapsed (), hostPowerGdscCollapsed ())) {
     hostLinkLost (number, "suspend undo");
     return false;
   }

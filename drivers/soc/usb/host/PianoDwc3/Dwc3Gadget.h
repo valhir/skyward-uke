@@ -530,7 +530,7 @@ private:
     h->barrier();
     const uint64_t at = h->dmaPhys() + Layout::kTrbs + 32 * phys;
     uint32_t v = 0;
-    ep[phys].busy = true;   // even a refused START may have read the TRB: owned until END or reset
+    ep[phys].busy = true;   // optimistically mark in-flight; cleared below if CMD_STARTTRANSFER fails
     ep[phys].posted = len;
     ep[phys].zlp = zlp;
     if (!cmd(phys, CMD_STARTTRANSFER, uint32_t(at >> 32), uint32_t(at), 0, &v)) {

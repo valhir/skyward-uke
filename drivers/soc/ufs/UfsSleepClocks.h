@@ -66,6 +66,9 @@ struct Io {
 
 struct State {
   bool active = false, tcsrGated = false, memPhyCollapsed = false, phyGdscCollapsed = false, phyGdscVotableBusy = false;
+  // phyTornDown: QMP PHY POWER_DOWN_CONTROL=0 + SW_RESET=1 written and not yet restored by ungate().
+  // phyResetPending: sticky across gate() rollback so caller forces cold PHY rebuild instead of assuming live state.
+  bool phyTornDown = false, phyResetPending = false;
   uint32_t gatedMask = 0, failedReg = 0;
   const char *failedName = "";
 };
@@ -121,7 +124,7 @@ inline bool gdscSet (const Io &io, bool isMemPhy, uint32_t off, bool collapse, u
 
 inline bool ungate (const Io &io, State &st, const char **why)
 {
-  if (!st.active && !st.gatedMask && !st.tcsrGated && !st.memPhyCollapsed && !st.phyGdscCollapsed) return true;
+  if (!st.active && !st.gatedMask && !st.tcsrGated && !st.memPhyCollapsed && !st.phyGdscCollapsed && !st.phyTornDown) return true;
   if (!io.hasGcc) { st = State{}; return true; }
   uint32_t lastVal = 0;
   auto fail = [&] (const char *name, const char *reason) {
@@ -129,7 +132,8 @@ inline bool ungate (const Io &io, State &st, const char **why)
     if (why) *why = reason;
     return false;
   };
-  // Wake order matches PianoDwc3: MX (gcc_ufs_mem_phy_gdsc 0x19e000) FIRST, then CX (gcc_ufs_phy_gdsc 0x177004).
+  // Wake order is PHY-first / controller-second: MX (gcc_ufs_mem_phy_gdsc 0x19e000) FIRST,
+  // then CX (gcc_ufs_phy_gdsc 0x177004).
   if (st.memPhyCollapsed) {
     if (!io.hasPhyGdsc || !gdscSet (io, true, 0U, false, &lastVal)) return fail ("gcc_ufs_mem_phy_gdsc", "gcc_ufs_mem_phy_gdsc did not power up");
     st.memPhyCollapsed = false;
@@ -152,6 +156,15 @@ inline bool ungate (const Io &io, State &st, const char **why)
     if (!branchSet (io, kBranches[i], true, &lastVal)) return fail (kBranches[i].name, "UFS GCC clock did not ungate");
     st.gatedMask &= ~(1U << i);
   }
+  // Restore QMP PHY out of power-down/reset only after MX/CX GDSCs and GCC clocks are back up.
+  if (st.phyTornDown) {
+    if (io.hasPhy && io.phyWrite) {
+      io.phyWrite (io.ctx, kPhyPowerDownOff, 1U);
+      io.phyWrite (io.ctx, kPhySwResetOff, 0U);
+      if (io.delayUs) io.delayUs (io.ctx, kPhyPowerDownDelayUs);
+    }
+    st.phyTornDown = false;
+  }
   st.active = false; st.failedName = ""; st.failedReg = 0;
   return true;
 }
@@ -162,12 +175,26 @@ inline bool gate (const Io &io, State &st, uint32_t collapseMask, const char **w
   st = State{};
   uint32_t lastVal = 0;
   auto rollback = [&] (const char *name, uint32_t reg, const char *reason) {
+    const bool tornDown = st.phyTornDown;
     const char *undoWhy = nullptr;
     (void) ungate (io, st, &undoWhy);
+    if (tornDown) st.phyResetPending = true;
     st.failedName = name; st.failedReg = reg;
     if (why) *why = reason;
     return false;
   };
+  // Power down QMP PHY BEFORE gating PHY AHB/aux clocks or collapsing CX GDSC (0x177004),
+  // only when MX (gcc_ufs_mem_phy_gdsc 0x19e000) collapse is requested and currently powered on.
+  if ((collapseMask & kGdscMaskMemPhy) && io.hasPhyGdsc && io.phyGdscRead && io.phyGdscWrite &&
+      io.hasPhy && io.phyWrite) {
+    const uint32_t cur = io.phyGdscRead (io.ctx, 0U);
+    if (!(cur & kGdscSwCollapse) && (cur & kGdscPwrOn)) {
+      io.phyWrite (io.ctx, kPhyPowerDownOff, 0U);
+      io.phyWrite (io.ctx, kPhySwResetOff, 1U);
+      if (io.delayUs) io.delayUs (io.ctx, kPhyPowerDownDelayUs);
+      st.phyTornDown = true;
+    }
+  }
   for (unsigned i = 0; i < kBranchCount; ++i) {
     if (!(io.gccRead (io.ctx, kBranches[i].pageOff) & kCbcrEnable)) continue;
     st.gatedMask |= (1U << i);
@@ -179,7 +206,8 @@ inline bool gate (const Io &io, State &st, uint32_t collapseMask, const char **w
     io.delayUs (io.ctx, kBranchDelayUs);
     st.tcsrGated = true;
   }
-  // Collapse order matches PianoDwc3: CX (gcc_ufs_phy_gdsc 0x177004) FIRST, then MX (gcc_ufs_mem_phy_gdsc 0x19e000).
+  // Collapse order is controller-first / PHY-second: CX (gcc_ufs_phy_gdsc 0x177004) FIRST,
+  // then MX (gcc_ufs_mem_phy_gdsc 0x19e000).
   if (collapseMask & kGdscMaskPhy) {
     const uint32_t phyCur = io.gccRead (io.ctx, kPhyGdscPageOff);
     if (!(phyCur & kGdscSwCollapse) && (phyCur & kGdscPwrOn)) {
@@ -191,11 +219,6 @@ inline bool gate (const Io &io, State &st, uint32_t collapseMask, const char **w
   if ((collapseMask & kGdscMaskMemPhy) && io.hasPhyGdsc && io.phyGdscRead && io.phyGdscWrite) {
     const uint32_t cur = io.phyGdscRead (io.ctx, 0U);
     if (!(cur & kGdscSwCollapse) && (cur & kGdscPwrOn)) {
-      if (io.hasPhy && io.phyWrite) {
-        io.phyWrite (io.ctx, kPhyPowerDownOff, 0U);
-        io.phyWrite (io.ctx, kPhySwResetOff, 1U);
-        if (io.delayUs) io.delayUs (io.ctx, kPhyPowerDownDelayUs);
-      }
       st.memPhyCollapsed = true;
       if (!gdscSet (io, true, 0U, true, &lastVal)) return rollback ("gcc_ufs_mem_phy_gdsc", lastVal, "gcc_ufs_mem_phy_gdsc did not collapse");
     }
