@@ -48,7 +48,7 @@ enum BringupStep : int {
 enum BringupError : int {
   kBtOk = 0, kBtStopped = -1, kBtArgument = -2, kBtRails = -3, kBtNoBtEn = -4, kBtBtEnOwner = -5, kBtBtEnKind = -6,
   kBtBtEnWrite = -7, kBtBranch = -8, kBtProtocol = -9, kBtFifo = -10, kBtRcg = -11, kBtClock = -12, kBtLoopback = -13,
-  kBtCancelled = -14, kBtTx = -15, kBtSetup = -16, kBtPmuLock = -17,
+  kBtCancelled = -14, kBtTx = -15, kBtSetup = -16, kBtPmuLock = -17, kBtVoteLock = -18,
 };
 inline const char *bringupErrorName(int e)
 {
@@ -71,6 +71,7 @@ inline const char *bringupErrorName(int e)
   case kBtTx: return "the UART did not send (CTS never asserted?)";
   case kBtSetup: return "the controller set-up failed";
   case kBtPmuLock: return "the PMU lock stayed held by the other radio";
+  case kBtVoteLock: return "the GCC vote lock stayed held by another driver";
   default: return "?";
   }
 }
@@ -555,10 +556,12 @@ inline void safeOff(Bringup &b, const Hw &hw, const Options &o)
   }
   if (u.added) {
     const int locked = hw.voteLock ? hw.voteLock(hw.ctx, 1) : 0;
-    const uint32_t v = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
-    hw.write(hw.ctx, kWinGcc, kGccQup2Vote, v & ~u.added, "GCC QUP1 votes: withdraw this driver's");
-    if (hw.voteLock && !locked) hw.voteLock(hw.ctx, 0);
-    u.added = 0;
+    if (!locked) {
+      const uint32_t v = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
+      hw.write(hw.ctx, kWinGcc, kGccQup2Vote, v & ~u.added, "GCC QUP1 votes: withdraw this driver's");
+      if (hw.voteLock) hw.voteLock(hw.ctx, 0);
+      u.added = 0;
+    }
     u.clocked = false;
   }
   if (s.railsHeld && hw.railsPut) {
@@ -676,10 +679,11 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   u.voteBefore = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
   if ((u.voteBefore & kVoteBits) != kVoteBits) {
     const int locked = hw.voteLock ? hw.voteLock(hw.ctx, 1) : 0;
+    if (locked) return failed(kStepClocks, kBtVoteLock);
     const uint32_t v = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
     u.added = kVoteBits & ~v;
     hw.write(hw.ctx, kWinGcc, kGccQup2Vote, v | kVoteBits, "GCC QUP1 votes: core, s-ahb, m-ahb, core2x, s2");
-    if (hw.voteLock && !locked) hw.voteLock(hw.ctx, 0);
+    if (hw.voteLock) hw.voteLock(hw.ctx, 0);
   }
   u.voteAfter = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
   bool on = false;
@@ -876,6 +880,7 @@ inline bool isTransientWakeError(int btRc)
   case kBtTx:
   case kBtSetup:
   case kBtPmuLock:
+  case kBtVoteLock:
     return true;
   default:
     return false;
@@ -889,14 +894,19 @@ inline uint32_t wakeRetryBackoffMs(unsigned attempt)
 }
 
 namespace detail {
-inline void withdrawClockVotes(UartState &u, const Hw &hw)
+inline bool withdrawClockVotes(UartState &u, const Hw &hw)
 {
-  if (!u.added) { u.clocked = false; return; }
+  if (!u.added) { u.clocked = false; return true; }
   const int locked = hw.voteLock ? hw.voteLock(hw.ctx, 1) : 0;
+  if (locked) {
+    u.clocked = false;
+    return false;
+  }
   hw.write(hw.ctx, kWinGcc, kGccQup2Vote, hw.read(hw.ctx, kWinGcc, kGccQup2Vote) & ~u.added,
            "GCC QUP1 votes: withdraw this driver's");
-  if (hw.voteLock && !locked) hw.voteLock(hw.ctx, 0);
+  if (hw.voteLock) hw.voteLock(hw.ctx, 0);
   u.added = 0; u.clocked = false;
+  return true;
 }
 }  // namespace detail
 
@@ -938,10 +948,11 @@ inline int uartResume(Bringup &b, const Hw &hw, const Options &o)
   u.voteBefore = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
   if ((u.voteBefore & kVoteBits) != kVoteBits) {
     const int locked = hw.voteLock ? hw.voteLock(hw.ctx, 1) : 0;
+    if (locked) return u.error = kBtVoteLock;
     const uint32_t v = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
     u.added = kVoteBits & ~v;
     hw.write(hw.ctx, kWinGcc, kGccQup2Vote, v | kVoteBits, "GCC QUP1 votes: core, s-ahb, m-ahb, core2x, s2");
-    if (hw.voteLock && !locked) hw.voteLock(hw.ctx, 0);
+    if (hw.voteLock) hw.voteLock(hw.ctx, 0);
   }
   u.voteAfter = hw.read(hw.ctx, kWinGcc, kGccQup2Vote);
   bool on = false;

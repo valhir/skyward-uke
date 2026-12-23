@@ -47,6 +47,32 @@ inline bool scanHeldStale(uint32_t ageMs)
   return ageMs > kScanHeldMaxAgeMs;
 }
 
+// Map driver association flags to ScanLinkState.
+inline ScanLinkState scanLinkStateOf(bool associated, bool authorized, bool joining = false)
+{
+  if (associated && authorized) return ScanLinkState::Up;
+  if (associated || joining) return ScanLinkState::Joining;
+  return ScanLinkState::None;
+}
+
+// Elapsed time since link became up (0 while not Up or on backwards clock).
+inline uint64_t scanLinkElapsedMs(ScanLinkState link, uint64_t linkUpAtMs, uint64_t nowMs)
+{
+  if (link != ScanLinkState::Up || linkUpAtMs == 0 || nowMs < linkUpAtMs) return 0ull;
+  return nowMs - linkUpAtMs;
+}
+
+// True when a non-empty held scan list is still fresh (age <= kScanHeldMaxAgeMs),
+// or when the currently joined BSS is present (joined BSS uses age 0 while up).
+// Clamps elapsed ms to UINT32_MAX before scanHeldStale() to avoid 49-day wraparound.
+inline bool scanHeldFresh(uint64_t refreshedMs, uint64_t nowMs, uint32_t entryCount, bool joinedBss = false)
+{
+  if (joinedBss) return true;
+  if (!entryCount || refreshedMs == 0 || nowMs < refreshedMs) return false;
+  const uint64_t age = nowMs - refreshedMs;
+  return !scanHeldStale(age > UINT32_MAX ? UINT32_MAX : uint32_t(age));
+}
+
 // Convert a held BSS age (ms) into the continuous-clock timestamp expected by CoreWiFi.
 // Clamps at 0 if nowNs < ageMs * 1e6.
 inline uint64_t scanResultTimestampNs(uint64_t nowNs, uint32_t ageMs)

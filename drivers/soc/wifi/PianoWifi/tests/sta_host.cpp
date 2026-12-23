@@ -2003,6 +2003,32 @@ static void testDailyDefaultsAndWeakLink()
   station.disconnect = 0;
   station.step = kStaTeardown;
   CHECK(!stationMayScan(station, true, 0, now));
+
+  // countryTurn() guard: never tear down an active authorized mid-session association.
+  Sta cs;
+  cs.vdevUp = true;
+  cs.choice.freq = 5180;
+  cs.step = kStaAssociated;
+  cs.authorized = true;
+  CHECK(!staShouldLeaveForCountry(cs, true, false));
+  CHECK(!staShouldLeaveForCountry(cs, true, true));
+  // Pre-authorization association on a disallowed channel still leaves to rejoin cleanly.
+  cs.authorized = false;
+  CHECK(staShouldLeaveForCountry(cs, true, false));
+  CHECK(!staShouldLeaveForCountry(cs, true, true));
+  CHECK(!staShouldLeaveForCountry(cs, false, false));
+  cs.step = kStaVdevUp;
+  cs.authorized = true;
+  CHECK(staShouldLeaveForCountry(cs, true, false));
+  cs.authorized = false;
+  cs.disconnect = kStaDiscDeauth;
+  CHECK(!staShouldLeaveForCountry(cs, true, false));
+  cs.disconnect = 0;
+  cs.choice.freq = 0;
+  CHECK(!staShouldLeaveForCountry(cs, true, false));
+  cs.choice.freq = 5180;
+  cs.vdevUp = false;
+  CHECK(!staShouldLeaveForCountry(cs, true, false));
 }
 
 int main()

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for ErhaiBtGeniIrqOps and ErhaiBtWakeGate (ASan + UBSan).
 #include "ErhaiBtUartIrq.h"
+#include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <thread>
+#include <vector>
 
 namespace {
 
 using sm8750bt::ErhaiBtGeniIrqOps;
+using sm8750bt::ErhaiBtIrqGate;
 using sm8750bt::ErhaiBtWakeGate;
 
 static void testGeniSIrqNarrowAndFlush()
@@ -242,6 +246,89 @@ static void testGeniMIrqTxArmAndRestore()
   assert((se.mIrqStatus & ErhaiBtGeniIrqOps::kBitTxCmdDone) != 0u);
 }
 
+static void testIrqGateDestroyOrderAndRaceFree()
+{
+  // 1. Exact ordering: disable SPI line -> mask hardware source -> free lock.
+  {
+    ErhaiBtIrqGate gate;
+    gate.activate();
+    std::vector<int> order;
+    const bool ok = gate.teardown(
+        true,
+        [&] { order.push_back(1); },
+        [&] { order.push_back(2); },
+        [] {},
+        10u,
+        [&] { order.push_back(3); });
+    assert(ok);
+    assert(order.size() == 3u && order[0] == 1 && order[1] == 2 && order[2] == 3);
+    // Late/spurious ISR after teardown must refuse entry without touching state.
+    assert(!gate.enterIsr());
+  }
+
+  // 2. Unattached path skips disableLine, still masks before freeing lock.
+  {
+    ErhaiBtIrqGate gate;
+    gate.activate();
+    std::vector<int> order;
+    const bool ok = gate.teardown(
+        false,
+        [&] { order.push_back(1); },
+        [&] { order.push_back(2); },
+        [] {},
+        10u,
+        [&] { order.push_back(3); });
+    assert(ok);
+    assert(order.size() == 2u && order[0] == 2 && order[1] == 3);
+  }
+
+  // 3. Timeout fail-safe: if an ISR stays in flight past maxSpins, lock is NOT freed.
+  {
+    ErhaiBtIrqGate gate;
+    gate.activate();
+    assert(gate.enterIsr());
+    bool freed = false;
+    unsigned pauses = 0;
+    const bool ok = gate.teardown(
+        true, [] {}, [] {}, [&] { ++pauses; }, 5u, [&] { freed = true; });
+    assert(!ok && !freed && pauses == 5u);
+    gate.leaveIsr();
+  }
+
+  // 4. Multi-threaded ASan stress: concurrent ISR hammering lock while destroy tears down and frees it.
+  for (int iter = 0; iter < 50; ++iter) {
+    struct MockLock {
+      std::atomic<uint64_t> touches{0};
+    };
+    ErhaiBtIrqGate gate;
+    gate.activate();
+    MockLock *lock = new MockLock();
+    std::atomic<bool> stop{false};
+    std::thread isr([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        if (!gate.enterIsr()) continue;
+        // Must NEVER fault or trigger ASan UAF on `lock`.
+        lock->touches.fetch_add(1u, std::memory_order_relaxed);
+        gate.leaveIsr();
+      }
+    });
+    std::this_thread::yield();
+    const bool ok = gate.teardown(
+        true,
+        [] {},
+        [] {},
+        [] { std::this_thread::yield(); },
+        100000u,
+        [&] {
+          delete lock;
+          lock = nullptr;
+        });
+    assert(ok && lock == nullptr);
+    stop.store(true, std::memory_order_relaxed);
+    isr.join();
+  }
+}
+
 }  // namespace
 
 int main()
@@ -249,6 +336,7 @@ int main()
   testGeniSIrqNarrowAndFlush();
   testGeniMIrqTxArmAndRestore();
   testWakeGateRaceFree();
-  std::puts("uart_irq: GENI S_IRQ/M_IRQ narrowing and race-free wake gate PASS");
+  testIrqGateDestroyOrderAndRaceFree();
+  std::puts("uart_irq: GENI S_IRQ/M_IRQ narrowing, wake gate, and ISR destroy gate PASS");
   return 0;
 }

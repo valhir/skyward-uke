@@ -122,6 +122,10 @@ class PianoWifi80211 : public IO80211Controller {
   uint32_t fOnDemandScanSeq = 0; // non-zero while waiting for piano_wifi_request_scan() completion
   uint64_t fOnDemandDeadlineMs = 0;
   bool fOnDemandScanActive = false;
+  pianowifi::ScanAirHistory fScanAir = {}; // WifiScanPolicy per-channel/full-band air-scan timestamps
+  uint64_t fScanRefreshedMs = 0;           // continuous-clock ms when piano-wifi-scan was last published/refreshed
+  uint64_t fScanGenSeen = 0;               // last piano-wifi-scan-gen observed from PianoWifi
+  uint64_t fLinkUpAtMs = 0;                // continuous-clock ms when association became authorized (0 when down)
   bool fScanListPending = false; // background publication waiting for cursor == 0 (erhai 8e42b0e)
   bool fLqmEventEnabled = true;  // piano-wifi-lqm-event=0 disables BSD event 39 (default 1)
   bool fDebugLog = false;        // piano-wifi-debug=1 enables verbose UC selector and scan-cache logs
@@ -826,11 +830,38 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   }
   uint32_t onDemandSeq = 0;
   if (a.effects & kDoScanStarted) {
-    // Trigger real on-demand firmware scanning instead of returning the 120 s stale cache + fixed 2 s delay,
-    // except for explicit cached-result scans (kScanTypeCached). Falls back gracefully if radio is busy/down.
+    // Wire WifiScanPolicy.h (15 s stable-link settle + 20 s cooldown + 60 s held staleness)
+    // so airportd/CoreWLAN scans during DHCP or captive-portal probes stay on held results
+    // instead of pulling the radio off-channel. Explicit kScanTypeCached always stays cached.
     if (scanType != kScanTypeCached) {
-      uint32_t seq = 0;
-      if (piano_wifi_request_scan(directed, scanType, &seq) == 0 && seq != 0) onDemandSeq = seq;
+      const uint64_t scanNowMs = (nowNs / 1000000ull) ? (nowNs / 1000000ull) : 1ull;
+      bool goOnAir = false;
+      IOLockLock(fLock);
+      const pianowifi::ScanLinkState linkState =
+          pianowifi::scanLinkStateOf(fState->association.associated, fState->association.authorized);
+      const uint64_t linkMs = pianowifi::scanLinkElapsedMs(linkState, fLinkUpAtMs, scanNowMs);
+      bool joinedPresent = false;
+      if (fState->association.authorized && fState->scan.count) {
+        for (uint32_t i = 0; i < fState->scan.count; ++i) {
+          if (!memcmp(fState->scan.bss[i].bssid, fState->association.bssid, 6)) {
+            joinedPresent = true;
+            break;
+          }
+        }
+      }
+      const bool heldFresh =
+          pianowifi::scanHeldFresh(fScanRefreshedMs, scanNowMs, fState->scan.count, joinedPresent);
+      goOnAir = pianowifi::scanShouldGoOnAir(fScanAir, linkState, linkMs, heldFresh, nullptr, 0, scanNowMs);
+      IOLockUnlock(fLock);
+      if (goOnAir) {
+        uint32_t seq = 0;
+        if (piano_wifi_request_scan(directed, scanType, &seq) == 0 && seq != 0) {
+          onDemandSeq = seq;
+          IOLockLock(fLock);
+          pianowifi::scanAirMark(fScanAir, nullptr, 0, scanNowMs);
+          IOLockUnlock(fLock);
+        }
+      }
     }
     scanStarted(onDemandSeq);
   }
@@ -903,6 +934,21 @@ void PianoWifi80211::refreshScanLocked()
     ++snap.count;
   }
   OSSafeReleaseNULL(property);
+  OSObject *genObj = fWifi ? fWifi->copyProperty("piano-wifi-scan-gen") : nullptr;
+  OSNumber *genNum = OSDynamicCast(OSNumber, genObj);
+  const uint64_t pubGen = genNum ? genNum->unsigned64BitValue() : 0;
+  OSSafeReleaseNULL(genObj);
+  uint64_t nowMs = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &nowMs);
+  nowMs /= 1000000ull;
+  if (!nowMs) nowMs = 1;
+  if (!snap.count) {
+    fScanRefreshedMs = 0;
+    fScanGenSeen = pubGen;
+  } else if (pubGen != fScanGenSeen || !fScanRefreshedMs) {
+    fScanGenSeen = pubGen;
+    fScanRefreshedMs = nowMs;
+  }
   fScanListPending = false;
   ++fListRefreshes;
 }
@@ -1283,8 +1329,18 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
             stateChanged || bssidChanged || ssidChanged ||
             old.channel != next.channel || old.rssi != next.rssi ||
             old.phyKind != next.phyKind || old.bandwidthMhz != next.bandwidthMhz || old.rate != next.rate;
+  uint64_t linkNowNs = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &linkNowNs);
+  const uint64_t linkNowMs = (linkNowNs / 1000000ull) ? (linkNowNs / 1000000ull) : 1ull;
   if (old.generation != next.generation) ++fTraceAssocChanges;
-  if (!old.authorized && next.authorized) ++fTraceAuthorizedEdges;
+  if (!old.authorized && next.authorized) {
+    ++fTraceAuthorizedEdges;
+    fLinkUpAtMs = linkNowMs;
+  } else if (next.authorized && !fLinkUpAtMs) {
+    fLinkUpAtMs = linkNowMs;
+  } else if (!next.authorized) {
+    fLinkUpAtMs = 0;
+  }
   IOLockUnlock(fLock);
   if (!emit) { IOLockUnlock(fSyncLock); return; }
   // The initial idle state has no authorization edge. Reconcile after BSD

@@ -521,8 +521,8 @@ void lockRelease(volatile uint32_t *word)
   __atomic_compare_exchange_n(word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
-// The QUP2 vote word is read-modify-written under A830's lock word (PianoTouch's protocol: 10 us steps, at most 50 ms; a holder that
-// keeps it longer is reported and the update goes ahead, as bits are only ever set by it, and withdrawn only when they were ours).
+// The QUP2 vote word is read-modify-written under A830's lock word (PianoTouch's protocol: 10 us steps, at most 50 ms).
+// On timeout, return -EBUSY so callers skip/fail cleanly instead of mutating shared GCC 0x52010 locklessly.
 bool gVoteLocked;
 int hwVoteLock(void *, int take)
 {
@@ -533,9 +533,12 @@ int hwVoteLock(void *, int take)
   }
   uint32_t waits = 0;
   gVoteLocked = lockAcquire(&sm8750_gcc_vote_owner, &waits, 5000);
-  if (!gVoteLocked)
-    note("GCC vote lock held by %#x for 50 ms: the vote word is updated anyway", __atomic_load_n(&sm8750_gcc_vote_owner, __ATOMIC_ACQUIRE));
-  else if (waits)
+  if (!gVoteLocked) {
+    note("GCC vote lock held by %#x for 50 ms: refusing lockless update of 0x52010",
+         __atomic_load_n(&sm8750_gcc_vote_owner, __ATOMIC_ACQUIRE));
+    return -EBUSY;
+  }
+  if (waits)
     note("GCC vote lock taken after %u waits of %u us", waits, kLockStepUs);
   return 0;
 }
@@ -1932,8 +1935,15 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
         return sm8750power::kAckNow;
       }
       tearDownRadio(EIO);
+      fWant = true;
+      fBootError = EAGAIN;
+      const unsigned retriesLeft = kWakeRetryMax;
+      fWakeRetriesLeft = retriesLeft;
+      if (fTransport) qbt_transport_boot_pending();
+      fUartIrq.kick();
       IOLockUnlock(fLock);
-      note("system wake: UART resume FAILED (%d: %s); radio off", rc, bringupErrorName(rc));
+      note("system wake: UART resume FAILED (%d: %s); radio off, retrying bring-up (retries=%u)",
+           rc, bringupErrorName(rc), retriesLeft);
       return sm8750power::kAckNow;
     }
     fSuspended = false;

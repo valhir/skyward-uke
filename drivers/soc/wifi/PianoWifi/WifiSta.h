@@ -351,6 +351,15 @@ inline bool stationMayScan(const Sta &sta, bool linkUp, uint64_t authorizedAt, u
          now >= authorizedAt && now - authorizedAt >= kBgScanAfterOpenMs;
 }
 
+// Guard countryTurn(): never tear down an active, authorized mid-session association
+// because of a regulatory domain update; the new channel list applies on future scans/joins.
+inline bool staShouldLeaveForCountry(const Sta &sta, bool joining, bool channelAllowed)
+{
+  if (!joining || channelAllowed || !sta.vdevUp || sta.disconnect) return false;
+  if (sta.step == kStaAssociated && sta.authorized) return false;
+  return sta.choice.freq != 0;
+}
+
 namespace stadetail {
 
 inline bool sameMac(const uint8_t *a, const uint8_t *b)
