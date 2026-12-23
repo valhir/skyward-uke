@@ -1555,7 +1555,8 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     NativeAdrenoVm *guilty_vm=nullptr;
     if(guilty) {
         NativeAdrenoVm *vm=guilty->vm?guilty->vm:vm_;
-        vm->noteHang(vm!=vm_);out->guilty=vm;
+        const uint64_t now=(clock && clock->now_us)?clock->now_us(clock->cookie):0;
+        vm->noteHang(vm!=vm_,now);out->guilty=vm;
         if(vm!=vm_)guilty_vm=vm;
     }
     /* A hang inside a second-ring job is blamed on the second ring: it is given up (reason 4), the replay and everything after run on the first. */

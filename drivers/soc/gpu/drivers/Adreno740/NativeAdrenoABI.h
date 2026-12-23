@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NATIVE_ADRENO_ABI_H
 #define NATIVE_ADRENO_ABI_H
+#include <stddef.h>
 #include <stdint.h>
 
 /* Versioned kernel/user-client wire ABI for the native Adreno driver. This is
@@ -41,6 +42,31 @@ enum {
     NativeAdrenoAbiMaxManifestFlexWireBytes = 4080,
     NativeAdrenoAbiMetadataBytes = 64
 };
+enum : uint32_t {
+    NativeAdrenoTunnelProbeMethod = 0xffffffffu,
+    NativeAdrenoTunnelTableCount = 21u,
+    NativeAdrenoTunnelHandoffBase = 0x7000u,
+    NativeAdrenoTunnelHandoffLast = 0x7003u,
+    NativeAdrenoTunnelExportMethod = 0x7100u,
+    NativeAdrenoTunnelTraceMethod = 0x7102u
+};
+/* Tunnel gate shared with AGXDeviceUserClient::externalMethod so tunnel calls
+ * cannot bypass handoffOnly_ restrictions or table[] bounds. */
+static inline bool nativeAdrenoTunnelAllowed(bool handoffOnly,bool isCompositor,uint32_t method,size_t tableCount)
+{
+    if(method==NativeAdrenoTunnelProbeMethod)return true;
+    if(handoffOnly) {
+        if(method==NativeAdrenoMethodSetPriority)return true;
+        if(method==NativeAdrenoMethodSetMetadata && isCompositor)return true;
+        if(method>=NativeAdrenoTunnelHandoffBase && method<=NativeAdrenoTunnelHandoffLast)return true;
+        if(method==NativeAdrenoTunnelExportMethod || method==NativeAdrenoTunnelTraceMethod)return true;
+        return false;
+    }
+    if(method>=1u && method<=tableCount)return true;
+    if(method>=NativeAdrenoTunnelHandoffBase && method<=NativeAdrenoTunnelHandoffLast)return true;
+    if(method==NativeAdrenoTunnelExportMethod || method==NativeAdrenoTunnelTraceMethod)return true;
+    return false;
+}
 struct NativeAdrenoAbiParams {
     uint32_t abi_version;
     uint32_t input_bits;          /* GPU VA bits below 2^input_bits */

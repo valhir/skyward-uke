@@ -40,6 +40,10 @@ struct NativeAdrenoRingClock {
     uint64_t (*now_us)(void *);
     /* Optional; may sleep. Never used before a successful submit. */
     int (*idle)(void *);
+    /* Optional IRQ-sequence sampling/wait pair: sampled BEFORE reading fence_[1]
+     * so an interrupt arriving between the fence read and sleep cannot force a full pause. */
+    const volatile uint32_t *irq_seq=nullptr;
+    int (*wait_irq)(uint32_t seen_seq)=nullptr;
 };
 enum NativeAdrenoRingFence {
     NativeAdrenoRingFenceComplete = 0,

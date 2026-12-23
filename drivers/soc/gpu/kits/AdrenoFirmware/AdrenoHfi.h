@@ -39,11 +39,12 @@ AdrenoHfiStatus AdrenoHfiSend(AdrenoHfi *,unsigned id,const uint32_t *payload,
     size_t payload_words,uint32_t *wire_header);
 /* Poll the response queue. As a6xx_hfi_wait_for_ack: the reply whose return
  * header carries the pending command's sequence number completes it (error=0
- * succeeds, otherwise FirmwareError); F2H error messages and replies to other
- * sequence numbers are consumed, counted and skipped. payload_words reports
+ * succeeds, otherwise FirmwareError without poisoning the session); F2H error
+ * messages, replies to other sequence numbers, and skippable oversized packets
+ * are consumed, counted and skipped without poisoning. payload_words reports
  * actual returned words; output remains untouched on failure. Capacity must be
  * >=16, the protocol's maximum ACK payload. Empty keeps the pending command.
- * Malformed queues or packets poison the session; no success or queue reset is
+ * Malformed queue framing poisons the session; no success or queue reset is
  * synthesized. Debug queue not drained. */
 AdrenoHfiStatus AdrenoHfiPoll(AdrenoHfi *,uint32_t *payload,size_t capacity,
     size_t *payload_words,uint32_t *firmware_error);

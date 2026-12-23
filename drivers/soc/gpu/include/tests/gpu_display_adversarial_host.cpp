@@ -935,12 +935,18 @@ static void testGen7110HwInitAndWalkFsrMask()
     CHECK((0x40000402u & kFsrFaultMask) == 0x40000002u); // SS + TF -> must fail & clear
     CHECK((0x80000404u & kFsrFaultMask) == 0x80000004u); // MULTI + AFF -> must fail & clear
 
-    // gen7_pwrup_reglist parity: 17 registers including GRAS_NC_MODE_CNTL (0x8602).
-    CHECK(NATIVE_ADRENO_A740_PWRUP_COUNT == 17u);
+    // gen7_pwrup_reglist parity: 19 registers including GRAS_NC_MODE_CNTL (0x8602),
+    // UCHE_CMDQ_CONFIG (0x0e3c), and RBBM_NC_MODE_CNTL (0x0534).
+    CHECK(NATIVE_ADRENO_A740_PWRUP_COUNT == 19u);
     bool hasGrasNc = false;
-    for (size_t i = 0; i < NATIVE_ADRENO_A740_PWRUP_COUNT; ++i)
+    bool hasUcheCmdq = false;
+    bool hasRbbmNc = false;
+    for (size_t i = 0; i < NATIVE_ADRENO_A740_PWRUP_COUNT; ++i) {
         if (NativeAdrenoA740PwrupRegs[i] == A740_GRAS_NC_MODE_CNTL) hasGrasNc = true;
-    CHECK(hasGrasNc);
+        if (NativeAdrenoA740PwrupRegs[i] == 0x0e3cu) hasUcheCmdq = true;
+        if (NativeAdrenoA740PwrupRegs[i] == 0x0534u) hasRbbmNc = true;
+    }
+    CHECK(hasGrasNc && hasUcheCmdq && hasRbbmNc);
 }
 
 // ============================================================================

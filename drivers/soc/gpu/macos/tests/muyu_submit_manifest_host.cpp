@@ -7,6 +7,7 @@
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoUserClient.h"
+#include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoVm.h"
 #include "MuyuGpuUbwc.h"
 #include <sys/resource_private.h>
@@ -587,6 +588,7 @@ struct EnvFixture {
     }
 
     ~EnvFixture() {
+        native_adreno_vm_now_us = nullptr;
         if (attached) {
             hw.fence0[1] = ring0.lastSubmitted();
             hw.fence1[1] = ring1.lastSubmitted();
@@ -1105,8 +1107,10 @@ void testUbwcScanoutMetadata() {
     CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_comp, sizeof(free_comp), nullptr, 0, &env.rclock) == kIOReturnSuccess);
     CHECK(!native_adreno_ubwc_lookup(anchorPa, &q));
 
-    // 5. UBWI (20 B) via 4096-byte link_scanout_address probe: freeing the 4096 B probe BO keeps PA entry;
-    //    freeing a full-size BO forgets the PA entry.
+    // 5. UBWI (20 B) via 4096-byte anchor BO:
+    //    - unregistered duplicate import at same PA does NOT evict the registered slot (no ABA),
+    //    - freeing the registered 4096 B anchor DOES release the slot (no 4 KiB leak),
+    //    - undersized non-4KiB anchor (8192 B < totalBytes) is rejected.
     NativeAdrenoAbiBoImport probe_req{0x64000000ull, 4096u};
     NativeAdrenoAbiBoAllocReply probe_rep{};
     CHECK(uc.importBo(&probe_req, reinterpret_cast<void *>(0x1), &probe_rep) == kIOReturnSuccess);
@@ -1120,10 +1124,27 @@ void testUbwcScanoutMetadata() {
     writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 16, ubwcTotal);
     CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnSuccess);
     const uint64_t probePa = uc.memoryOf(probe_rep.handle)->spans()[0].physical;
-    NativeAdrenoAbiBoFree free_probe{probe_rep.handle};
-    CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_probe, sizeof(free_probe), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+
+    NativeAdrenoAbiBoImport alias_req{0x64000000ull, 4096u};
+    NativeAdrenoAbiBoAllocReply alias_rep{};
+    CHECK(uc.importBo(&alias_req, reinterpret_cast<void *>(0x1), &alias_rep) == kIOReturnSuccess);
+    NativeAdrenoAbiBoFree free_alias{alias_rep.handle};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_alias, sizeof(free_alias), nullptr, 0, &env.rclock) == kIOReturnSuccess);
     CHECK(native_adreno_ubwc_lookup(probePa, &q));
     CHECK(q.found && q.companion == nullptr && q.pixelOffset == ubwcOffset && q.totalBytes == ubwcTotal);
+
+    NativeAdrenoAbiBoFree free_probe{probe_rep.handle};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_probe, sizeof(free_probe), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+    CHECK(!native_adreno_ubwc_lookup(probePa, &q));
+
+    // Undersized non-4KiB anchor (8192 B < totalBytes) rejected.
+    NativeAdrenoAbiBoImport bad_sz_req{0x64800000ull, 8192u};
+    NativeAdrenoAbiBoAllocReply bad_sz_rep{};
+    CHECK(uc.importBo(&bad_sz_req, reinterpret_cast<void *>(0x1), &bad_sz_rep) == kIOReturnSuccess);
+    meta.handle = bad_sz_rep.handle;
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnBadArgument);
+    NativeAdrenoAbiBoFree free_bad_sz{bad_sz_rep.handle};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_bad_sz, sizeof(free_bad_sz), nullptr, 0, &env.rclock) == kIOReturnSuccess);
 
     NativeAdrenoAbiBoImport inplace_req{0x65000000ull, ubwcTotal};
     NativeAdrenoAbiBoAllocReply inplace_rep{};
@@ -1134,6 +1155,12 @@ void testUbwcScanoutMetadata() {
     CHECK(native_adreno_ubwc_lookup(inplacePa, &q));
     CHECK(q.found && q.companion == nullptr && q.pixelOffset == ubwcOffset && q.totalBytes == ubwcTotal);
 
+    // Overwriting metadata text does NOT drop has_ubwc_reg: freeing still releases the slot.
+    NativeAdrenoAbiMetadata overwrite{};
+    overwrite.handle = inplace_rep.handle;
+    overwrite.bytes = 4;
+    std::memcpy(overwrite.text, "MISC", 4);
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &overwrite, sizeof(overwrite), nullptr, 0, &env.rclock) == kIOReturnSuccess);
     NativeAdrenoAbiBoFree free_inplace{inplace_rep.handle};
     CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_inplace, sizeof(free_inplace), nullptr, 0, &env.rclock) == kIOReturnSuccess);
     CHECK(!native_adreno_ubwc_lookup(inplacePa, &q));
@@ -1657,6 +1684,128 @@ void testZ37CoherenceSampleDiagnostics() {
     gFakeQueryCacheAttr = saved_attr;
 }
 
+static uint32_t gTestIrqSeq = 0;
+static uint32_t gTestSeenIrqSeq = 0;
+static uint64_t gTestRingNow = 0;
+static volatile uint32_t *gTestFenceBuf = nullptr;
+static int testRaceAcquire(void *, volatile uint32_t *, size_t) {
+    // Simulate GPU finishing + IRQ incrementing gTestIrqSeq right AFTER irq_seq was sampled
+    // and BEFORE fence_[1] is read on the first poll.
+    if (gTestIrqSeq == 10u) {
+        gTestIrqSeq = 11u;
+    }
+    return 0;
+}
+static int testWaitIrq(uint32_t seenSeq) {
+    gTestSeenIrqSeq = seenSeq;
+    // Complete fence so wait() returns cleanly after checking seenSeq.
+    if (gTestFenceBuf) gTestFenceBuf[1] = 1u;
+    return 0;
+}
+static uint64_t testRingNow(void *) {
+    gTestRingNow += 10u;
+    return gTestRingNow;
+}
+static int testRingWr(void *, uint32_t, uint32_t) { return 0; }
+static int testRingRd(void *, uint32_t, uint32_t *v) { *v = 0; return 0; }
+static int testRingBar(void *) { return 0; }
+static int testRingPub(void *, const volatile uint32_t *, size_t) { return 0; }
+
+static void testZ39GpuCoreFixes() {
+    // 1. NativeAdrenoRing::wait() & observeFence() sample irq_seq BEFORE cache_.acquire / fence_[1].
+    {
+        alignas(4096) uint32_t ringBuf[2048] = {};
+        alignas(4096) uint32_t fenceBuf[1024] = {};
+        NativeAdrenoRingIo io{nullptr, testRingWr, testRingRd, testRingBar, nullptr, nullptr};
+        NativeAdrenoRingCache cache{nullptr, testRingPub, testRaceAcquire};
+        NativeAdrenoRing ring;
+        CHECK(ring.attach(&io, &cache, ringBuf, sizeof(ringBuf), 0x200000ull, fenceBuf, sizeof(fenceBuf), 0x300000ull) == kIOReturnSuccess);
+        uint32_t nop = 0x70100000u;
+        uint32_t fence = 0;
+        CHECK(ring.submit(&nop, 1, &fence) == kIOReturnSuccess);
+        gTestFenceBuf = fenceBuf;
+        gTestIrqSeq = 10u;
+        gTestSeenIrqSeq = 0u;
+        gTestRingNow = 0u;
+        fenceBuf[1] = 0u;
+        NativeAdrenoRingClock clk{nullptr, testRingNow, nullptr, &gTestIrqSeq, testWaitIrq};
+        CHECK(ring.wait(fence, &clk, 10000u, nullptr) == NativeAdrenoRingFenceComplete);
+        CHECK(gTestSeenIrqSeq == 10u);  // pre-race seq, NOT 11!
+
+        gTestIrqSeq = 10u;
+        gTestSeenIrqSeq = 0u;
+        fenceBuf[1] = 0u;
+        CHECK(ring.observeFence(fence, &clk, 10000u, nullptr) == NativeAdrenoRingFenceComplete);
+        CHECK(gTestSeenIrqSeq == 10u);
+        gTestFenceBuf = nullptr;
+        CHECK(ring.detach() == kIOReturnSuccess);
+    }
+
+    // 2. Repeated-hang sliding-window quarantine: non-render_server_ client VMs quarantined after 3 hangs
+    //    within 60 s; hangs spaced >= 60 s apart reset window; render_server_ and kernel VMs exempt.
+    {
+        NativeAdrenoVm appVm;
+        appVm.noteHang(true, 1000000ull);
+        CHECK(!appVm.unusable() && appVm.hangs() == 1u && appVm.faults() == 0u);
+        appVm.noteHang(true, 2000000ull);
+        CHECK(!appVm.unusable() && appVm.hangs() == 2u && appVm.faults() == 0u);
+        // Jump > 60 s: resets sliding window.
+        appVm.noteHang(true, 62000000ull);
+        CHECK(!appVm.unusable() && appVm.hangs() == 3u && appVm.faults() == 0u);
+        appVm.noteHang(true, 63000000ull);
+        CHECK(!appVm.unusable() && appVm.hangs() == 4u && appVm.faults() == 0u);
+        appVm.noteHang(true, 64000000ull);
+        CHECK(appVm.unusable() && appVm.hangs() == 5u && appVm.faults() == 1u);
+        // Further hangs keep faults() latched at 1 (no double-count).
+        appVm.noteHang(true, 65000000ull);
+        CHECK(appVm.unusable() && appVm.hangs() == 6u && appVm.faults() == 1u);
+
+        NativeAdrenoVm wsVm;
+        wsVm.setRenderServer(true);
+        CHECK(wsVm.isRenderServer());
+        for (unsigned i = 0; i < 5u; ++i)
+            wsVm.noteHang(true, 1000000ull + i * 1000ull);
+        CHECK(!wsVm.unusable() && wsVm.hangs() == 5u && wsVm.faults() == 0u);
+
+        NativeAdrenoVm kernelVm;
+        for (unsigned i = 0; i < 5u; ++i)
+            kernelVm.noteHang(false, 1000000ull + i * 1000ull);
+        CHECK(!kernelVm.unusable() && kernelVm.hangs() == 5u && kernelVm.faults() == 0u);
+    }
+
+    // 3. Tunnel magic bounds & handoffOnly_ gate.
+    {
+        constexpr size_t kTableCount = NativeAdrenoTunnelTableCount;
+        CHECK(nativeAdrenoTunnelAllowed(false, false, NativeAdrenoTunnelProbeMethod, kTableCount));
+        CHECK(nativeAdrenoTunnelAllowed(true, false, NativeAdrenoTunnelProbeMethod, kTableCount));
+        CHECK(!nativeAdrenoTunnelAllowed(false, false, 0u, kTableCount));
+        CHECK(!nativeAdrenoTunnelAllowed(false, false, kTableCount + 1u, kTableCount));
+        CHECK(!nativeAdrenoTunnelAllowed(false, false, 0xfffffffeu, kTableCount));
+        for (uint32_t m = 1u; m <= kTableCount; ++m)
+            CHECK(nativeAdrenoTunnelAllowed(false, false, m, kTableCount));
+        CHECK(nativeAdrenoTunnelAllowed(true, false, 17u, kTableCount));
+        CHECK(!nativeAdrenoTunnelAllowed(true, false, 1u, kTableCount));
+        CHECK(!nativeAdrenoTunnelAllowed(true, false, 5u, kTableCount));
+        CHECK(!nativeAdrenoTunnelAllowed(true, false, 9u, kTableCount));
+        CHECK(nativeAdrenoTunnelAllowed(true, true, 9u, kTableCount));
+        CHECK(nativeAdrenoTunnelAllowed(true, false, NativeAdrenoTunnelHandoffBase, kTableCount));
+        CHECK(nativeAdrenoTunnelAllowed(true, false, NativeAdrenoTunnelHandoffLast, kTableCount));
+        CHECK(!nativeAdrenoTunnelAllowed(true, false, NativeAdrenoTunnelHandoffLast + 1u, kTableCount));
+        CHECK(nativeAdrenoTunnelAllowed(true, false, NativeAdrenoTunnelExportMethod, kTableCount));
+        CHECK(nativeAdrenoTunnelAllowed(true, false, NativeAdrenoTunnelTraceMethod, kTableCount));
+    }
+
+    // 4. Opt-in muyu-gpu-priv-kbuf permissions helper (default 0 -> unprivileged).
+    {
+        CHECK(nativeAdrenoKbufPermissions(0u, false) == 5u);
+        CHECK(nativeAdrenoKbufPermissions(1u, false) == 3u);
+        CHECK(nativeAdrenoKbufPermissions(10u, false) == 3u);
+        CHECK(nativeAdrenoKbufPermissions(0u, true) == (5u | uint32_t(ArmSmmu4KPrivileged)));
+        CHECK(nativeAdrenoKbufPermissions(1u, true) == (3u | uint32_t(ArmSmmu4KPrivileged)));
+        CHECK(uint32_t(ArmSmmu4KPrivileged) == 8u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1674,6 +1823,7 @@ int main() {
     testZ33WcRecoveryAndRingRouting();
     testZ35PoisonRecoveryAndDiagnostics();
     testZ37CoherenceSampleDiagnostics();
+    testZ39GpuCoreFixes();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;

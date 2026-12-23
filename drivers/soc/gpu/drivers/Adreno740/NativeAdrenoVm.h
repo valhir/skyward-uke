@@ -105,8 +105,12 @@ class NativeAdrenoVm final {
     bool growMappings();
     unsigned budget_=0;
     uint64_t next_handle_=1;
-    bool attached_=false,poisoned_=false,distrust_write_combined_=false,unusable_=false;
+    static constexpr uint32_t kQuarantineHangLimit=3u;
+    static constexpr uint64_t kQuarantineWindowUs=60000000ull; /* 60 s tumbling window */
+    bool attached_=false,poisoned_=false,distrust_write_combined_=false,unusable_=false,render_server_=false;
     uint32_t audit_submissions_=0;
+    uint32_t hang_window_count_=0;
+    uint64_t hang_window_start_us_=0;
     uint64_t faults_=0,hangs_=0;
     bool fault_streams_=true;   /* a failure faults the bank's streams; off for a process table, whose streams are the kernel table's too */
     NativeAdrenoVmResult result_{};
@@ -245,7 +249,27 @@ public:
      * its device, its queued submissions run again and new ones are taken (msm instead makes the VM unusable, and the client then
      * reports its device lost; when that client was the render server, backboardd ended and SpringBoard's restart stalled, untagged-1f4ba0a24).
      * hangs() counts them; faults(), which a client turns into a lost device, stays for a VM whose table failed. */
-    void noteHang(bool) {++hangs_;}
+    void setRenderServer(bool on) {render_server_=on;}
+    bool isRenderServer() const {return render_server_;}
+    void noteHang(bool client_vm,uint64_t now_us=0) {
+        ++hangs_;
+        if(!client_vm || render_server_)return;
+        if(now_us) {
+            if(!hang_window_start_us_ || now_us<hang_window_start_us_ ||
+               (now_us-hang_window_start_us_)>=kQuarantineWindowUs) {
+                hang_window_start_us_=now_us;
+                hang_window_count_=1u;
+            } else {
+                ++hang_window_count_;
+            }
+        } else {
+            ++hang_window_count_;
+        }
+        if(hang_window_count_>=kQuarantineHangLimit && !unusable_) {
+            unusable_=true;
+            ++faults_;
+        }
+    }
     uint64_t hangs() const {return hangs_;}
     uint64_t faults() const {return faults_;}
     bool unusable() const {return unusable_;}

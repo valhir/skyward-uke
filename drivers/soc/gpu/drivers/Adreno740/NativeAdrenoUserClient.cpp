@@ -84,7 +84,7 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     index_.erase(entry.handle);
     const size_t index=entry.index;if(index<free_hint_)free_hint_=index;
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
-    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.metadata_bytes=0;
+    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.has_ubwc_reg=false;entry.metadata_bytes=0;
     entry.token=0;entry.mapping_leases=0;
 }
 /* A free entry, with room in the handle index for it to be published; null without memory. */
@@ -430,7 +430,7 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
     const size_t bytes=entry->memory.bytes();
-    const uint64_t forgetPa=(entry->imported && bytes>4096u && entry->memory.spanCount()>0)
+    const uint64_t forgetPa=(entry->imported && entry->has_ubwc_reg && entry->memory.spanCount()>0)
         ?entry->memory.spans()[0].physical:0;
     const IOReturn release=
         (entry->imported && freed_imported_)?entry->memory.releaseImportedInto(freed_imported_):
@@ -987,6 +987,8 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
                 comp->memory.spans()[0].physical,
                 pixelOffset,pixelPitch,flagPitch,totalBytes);
             if(st)return st;
+            entry->has_ubwc_reg=true;
+            comp->has_ubwc_reg=true;
             memcpy(entry->metadata,request->text,request->bytes);
             entry->metadata_bytes=request->bytes;
             return kIOReturnSuccess;
@@ -999,12 +1001,13 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
             const uint32_t flagPitch=readU32Le(p+12);
             const uint32_t totalBytes=readU32Le(p+16);
             if(!validUbwcScanoutLayout(pixelOffset,pixelPitch,flagPitch,totalBytes) ||
-               (entry->memory.bytes()>4096u && entry->memory.bytes()<totalBytes))
+               (entry->memory.bytes()!=4096u && entry->memory.bytes()<totalBytes))
                 return kIOReturnBadArgument;
             const IOReturn st=native_adreno_ubwc_register_inplace(
                 entry->memory.spans()[0].physical,
                 pixelOffset,pixelPitch,flagPitch,totalBytes);
             if(st)return st;
+            entry->has_ubwc_reg=true;
             memcpy(entry->metadata,request->text,request->bytes);
             entry->metadata_bytes=request->bytes;
             return kIOReturnSuccess;

@@ -345,6 +345,18 @@ uint32_t native_gpu_perf_vote[2];   // OPP and bandwidth index of the initial HF
 uint32_t native_gpu_gx[8];   // vote status, fw error, oob ack polls, gx before, gx after, gx gdscr, RBBM_STATUS, GBIF_HALT
 }
 int hfiWait(void *) {IODelay(100); return 0;}
+// Strict leaf lock serializing ALL AdrenoHfiExchange calls on gColdDevice.hfi.
+// Lock order: gPmLock -> gIfpcOobLock / gDcvsLock / g.lock -> gHfiLock.
+IOLock *gHfiLock = nullptr;
+AdrenoHfiStatus lockedHfiExchange(unsigned id, const uint32_t *input, size_t words,
+                                  unsigned budget, uint32_t *output, size_t capacity,
+                                  size_t *count, uint32_t *error) {
+    if (gHfiLock) IOLockLock(gHfiLock);
+    const AdrenoHfiStatus st = AdrenoHfiExchange(&gColdDevice.hfi, id, input, words,
+                                                 budget, hfiWait, output, capacity, count, error);
+    if (gHfiLock) IOLockUnlock(gHfiLock);
+    return st;
+}
 // Mode 9. GPU register access through the cold-start GPU window (dword offsets), and the GMU core window.
 uint32_t gpuRd(uint32_t reg) {
     uint32_t v = 0xdeadbeef;
@@ -362,6 +374,7 @@ bool gxOn() {
     return !(v & 3);
 }
 bool gIfpcWanted = false;
+bool gIfpcInterframe = false;   // opt-in muyu-gpu-ifpc-interframe=1 (default 0)
 volatile uint32_t gIfpcActive = 0;
 IOLock *gIfpcOobLock = nullptr;
 bool gIfpcPerfHeld = false;
@@ -405,7 +418,14 @@ bool gmuSetOob(uint32_t setBit, uint32_t ackBit) {
     }
     io.write32(io.cookie, ShengGmuCore, kG2hClr, 1u << ackBit);
     io.barrier(io.cookie);
-    return ack && gxOn();
+    if (!ack) {
+        if (setBit < 31u) {
+            io.write32(io.cookie, ShengGmuCore, kH2gSet, 1u << (setBit + 1u));
+            io.barrier(io.cookie);
+        }
+        return false;
+    }
+    return gxOn();
 }
 bool gmuSetOobGpuSet() { return gmuSetOob(30u, 31u); }
 void gmuClearOobGpuSet() {
@@ -420,8 +440,9 @@ void gmuClearOobPerf() {
     io.barrier(io.cookie);
 }
 static void applySm8635GbifScacheIfReady();
-void ifpcHoldGx() {
+void ifpcHoldGx(bool force = false) {
     if (!gIfpcWanted) return;
+    if (!force && !muyu_gpu_ifpc::shouldHoldOobPerf(gIfpcWanted, gIfpcInterframe)) return;
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
     if (gIfpcRecovering) {
         if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
@@ -834,7 +855,7 @@ void zapAndSecure() {
     uint32_t words[2] = {};
     uint32_t fence = 0, seen = 0;
     if (AdrenoPM4Type7(0x66, 1, &words[0]) != AdrenoPM4Success || gRing.submit(words, 2, &fence)) {z[0] = -11; zapRow(); return;}
-    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle, &gIrqCount, waitIrqChange};
     z[7] = int32_t(gRing.wait(fence, &clock, 200000, &seen));
     z[0] = z[7] ? 8 : 9;   // 9: TZ authenticated the zap shader and the CP left secure mode
     zapEnd();
@@ -943,7 +964,7 @@ void gpuIrq(void *) {
 bool cpFence(const uint32_t *words, size_t count) {
     uint32_t fence = 0, seen = 0;
     if (gRing.submit(words, count, &fence)) return false;
-    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle, &gIrqCount, waitIrqChange};
     return !gRing.wait(fence, &clock, 200000, &seen);
 }
 void irqAndTimer() {
@@ -1015,7 +1036,7 @@ IOReturn ucCall(uint32_t method, const void *in, void *out) {
     gUcCalls = gUcCalls + 1;
     snprintf(mark, sizeof mark, "U run m%u n%u", method, gUcCalls);
     setRow(6, mark);
-    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle, &gIrqCount, waitIrqChange};
     const size_t os = NativeAdrenoUserClient::outputSize(method);
     return gClient.dispatch(method, in, NativeAdrenoUserClient::inputSize(method), os ? out : nullptr, os, &clock);
 }
@@ -1193,7 +1214,7 @@ void ucStress() {
         }
     }
     // Drain and free what the stress made (the caller closes the client afterwards).
-    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle, &gIrqCount, waitIrqChange};
     gSubmit.waitAll(&clock, 200000);
     const uint64_t leftovers[3] = {big.handle, ib.handle, tgt.handle};
     for (const uint64_t h : leftovers) {
@@ -1539,7 +1560,7 @@ void publishAndWrapperTest(bool rounds) {
     char row[64];
     if (!native_adreno_publish || !native_adreno_published_service || !native_adreno_publish_stats) {setRow(5, "P nolink"); return;}
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm ? NativeAdrenoGpuContextVm() : nullptr;
-    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle, &gIrqCount, waitIrqChange};
     // userClientTest attaches the submit object; with the self-tests skipped it still has to be attached before a client opens.
     if (vm) gSubmit.attach(vm, &gRing);
     // The CP's switch between the two rings, when the board asked for it: the trigger registers through the GPU's window and the GMU's
@@ -2121,7 +2142,8 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
                 if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
                 const bool callerHoldsOob = __atomic_load_n(&gPmKeepOobHeld, __ATOMIC_ACQUIRE) != 0u;
                 if (!callerHoldsOob) {
-                    if (!gIfpcPerfHeld && __atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE)) {
+                    if (!gIfpcPerfHeld && __atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE) &&
+                        muyu_gpu_ifpc::shouldHoldOobPerf(gIfpcWanted, gIfpcInterframe)) {
                         if (gmuSetOobPerf()) gIfpcPerfHeld = true;
                     }
                     if (!gIfpcPerfHeld) {
@@ -2177,6 +2199,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     __atomic_store_n(&gGpuPerfConfigured, 0u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gGpuRestartEpoch, 1u, __ATOMIC_RELEASE);
     gIrqEmpty = 0;
+    gFaultLatch = {};
     r[3] = gpuRd(A740_RBBM_STATUS);
     gpuHwInit();
     status = ring->restart(completed);
@@ -2288,7 +2311,7 @@ void gpuStart() {
     if (c[2]) {cpRow("ref"); return;}
     c[0] = 6;
     cpRow("sent");
-    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle, &gIrqCount, waitIrqChange};
     c[3] = gRing.wait(fence, &clock, 200000, &c[4]);
     if (c[3]) {cpRow(c[3] == NativeAdrenoRingFenceTimeout ? "to" : "flt"); return;}
     // 6. First real command: CP_MEM_WRITE (opcode 0x3d: address lo/hi, data) into the scratch page, then its fence.
@@ -2330,8 +2353,8 @@ void gpuStart() {
             if (dcvsWanted) ifpcHoldGx();
             if (!gIfpcPerfHeld) __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
             gmuClearOobGpuSet();
-            IOLog("MuyuGpu: IFPC enabled (hyst=0x1680 pwrup=%zuB perf_oob=%u)\n",
-                  written, gIfpcPerfHeld ? 1u : 0u);
+            IOLog("MuyuGpu: IFPC enabled (hyst=0x1680 pwrup=%zuB perf_oob=%u interframe=%u)\n",
+                  written, gIfpcPerfHeld ? 1u : 0u, gIfpcInterframe ? 1u : 0u);
         }
         if (dcvsWanted) startGpuDcvs();
         else __atomic_store_n(&gFixedPerformance, native_gpu_perf_vote[0], __ATOMIC_RELEASE);
@@ -2409,7 +2432,7 @@ bool gpuVote(unsigned level) {
     const uint32_t vote[3] = {1, level, bw};
     uint32_t out[16], error = 0;
     size_t count = 0;
-    if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error) return false;
+    if (lockedHfiExchange(30, vote, 3, 1000, out, 16, &count, &error) || error) return false;
     native_gpu_perf_vote[0] = level; native_gpu_perf_vote[1] = bw;
     return true;
 }
@@ -2972,7 +2995,7 @@ void gpuOn() {
     const uint32_t vote[3] = {1, perf, bw};
     uint32_t out[16], error = 0;
     size_t count = 0;
-    g[0] = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error);
+    g[0] = lockedHfiExchange(30, vote, 3, 1000, out, 16, &count, &error);
     g[1] = error;
     native_gpu_power_stage = 0x82;
     if (!g[0]) {
@@ -3149,6 +3172,7 @@ void gmuPrerequisites(const gpb_result &r) {
             gVoteInputs.chip_id = 0x43030b00;   // SM8635 Adreno 735 (gen7_11_0)
             gVoteInputs.enable_acd = bootArg("sheng-gpu-acd", 1) ? 1u : 0u;
             gIfpcWanted = bootArg("sheng-gpu-ifpc", 1) != 0;
+            gIfpcInterframe = gIfpcWanted && (bootArg("muyu-gpu-ifpc-interframe", 0) == 1u);
             gVoteInputs.enable_ifpc = gIfpcWanted ? 1u : 0u;
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
             if (parse == ShengGmuDbSuccess) build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
@@ -3207,6 +3231,7 @@ void gmuPrerequisites(const gpb_result &r) {
     }
 }
 void probeThread(void *, wait_result_t) {
+    if (!gHfiLock) gHfiLock = IOLockAlloc();
     unsigned trace = 0;
     if (PE_parse_boot_argn("sheng-gpu-trace", &trace, sizeof trace) && trace) boot_latency_start();
     registerExecObserver();
@@ -3451,7 +3476,7 @@ bool pmPauseTimersForDrain(void *, uint32_t timeoutUs) {
         return false;
     // Wake GX out of IFPC collapse for drain (only if not already poisoned) so pending submits retire.
     if (gIfpcWanted && !gIfpcPerfHeld && !pmIsPoisoned(nullptr)) {
-        ifpcHoldGx();
+        ifpcHoldGx(true);
     }
     return true;
 }
@@ -3541,7 +3566,8 @@ void pmRestoreOobVotes(void *) {
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
     if (!gIfpcWanted) {
         (void)gmuSetOobGpuSet();
-    } else if (__atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE) && !gIfpcPerfHeld) {
+    } else if (__atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE) && !gIfpcPerfHeld &&
+               muyu_gpu_ifpc::shouldHoldOobPerf(gIfpcWanted, gIfpcInterframe)) {
         if (gmuSetOobPerf()) {
             gIfpcPerfHeld = true;
             __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
@@ -3626,7 +3652,11 @@ int pmHfiPrepareSlumber(void *) {
     }
     muyu_gpu_suspend::HfiDiag pre{};
     pmSampleHfiDiag(&pre);
-    if (gColdDevice.hfi.poisoned) {
+    bool prePoisoned = false;
+    if (gHfiLock) IOLockLock(gHfiLock);
+    prePoisoned = gColdDevice.hfi.poisoned != 0u;
+    if (gHfiLock) IOLockUnlock(gHfiLock);
+    if (prePoisoned) {
         gPmLastHfiDiag.hfi_st = static_cast<int32_t>(AdrenoHfiPoisoned);
         IOLog("MuyuGpu: pm HFI PREPARE_SLUMBER(33) pre-poisoned q0=%#x q1=%#x hctrl=%#x g2h=%#x gxs=%#x oobi=%#x\n",
               pre.hfi_q0_rw, pre.hfi_q1_rw, pre.hfi_ctrl, pre.g2h_info, pre.gx_status, pre.oob_ifpc);
@@ -3639,9 +3669,9 @@ int pmHfiPrepareSlumber(void *) {
                                  voteMode ? freqIdx : 0u};
     uint32_t out[16] = {}, error = 0u;
     size_t count = 0;
-    const AdrenoHfiStatus st = AdrenoHfiExchange(
-        &gColdDevice.hfi, muyu_gpu_suspend::kHfiMsgPrepareSlumber,
-        payload, 2, 1000, hfiWait, out, 16, &count, &error);
+    const AdrenoHfiStatus st = lockedHfiExchange(
+        muyu_gpu_suspend::kHfiMsgPrepareSlumber,
+        payload, 2, 1000, out, 16, &count, &error);
     gPmLastHfiDiag.hfi_st = static_cast<int32_t>(st);
     gPmLastHfiDiag.hfi_err = error;
     muyu_gpu_suspend::HfiDiag post{};
@@ -3936,7 +3966,8 @@ int pmColdRestart(void *) {
     }
     if (gIfpcWanted) {
         if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
-        if (!gIfpcPerfHeld && __atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE)) {
+        if (!gIfpcPerfHeld && __atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE) &&
+            muyu_gpu_ifpc::shouldHoldOobPerf(gIfpcWanted, gIfpcInterframe)) {
             if (gmuSetOobPerf()) gIfpcPerfHeld = true;
         }
         __atomic_store_n(&gIfpcActive, gIfpcPerfHeld ? 0u : 1u, __ATOMIC_RELEASE);

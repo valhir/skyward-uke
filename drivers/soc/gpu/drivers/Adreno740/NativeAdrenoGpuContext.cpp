@@ -7,6 +7,17 @@
 #include "AdrenoPM4.h"
 #include "NativeAdrenoProfile.h"
 
+extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+static bool privKbufEnabled()
+{
+    static int cached=-1;
+    if(cached<0) {
+        unsigned v=0;
+        PE_parse_boot_argn("muyu-gpu-priv-kbuf",&v,sizeof v);
+        cached=(v==1u)?1:0;
+    }
+    return cached!=0;
+}
 static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuRingIova,GpuMemptrsIova,GpuPwrupIova,GpuScratchIova,
     GpuPreemptRecordIova,GpuPreemptRecord1Iova,GpuPreemptSmmuIova,GpuPreemptSmmu1Iova,GpuRing1Iova,GpuMemptrs1Iova};
 static size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,
@@ -81,8 +92,9 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
     if(!status) {
         step(Map);
         /* adreno_fw_create_bo maps the SQE MSM_BO_GPU_READONLY without NOEXEC; every other kernel BO read/write. */
+        const bool priv=privKbufEnabled();
         for(unsigned i=0;!status && i<GpuBufferCount;++i)
-            status=vm_.map(&buffers_[i],0,kIovas[i],i?3u:5u,0,2,&handles_[i]);
+            status=vm_.map(&buffers_[i],0,kIovas[i],nativeAdrenoKbufPermissions(i,priv),0,2,&handles_[i]);
         report->spans=uint32_t(vm_.spanCount());
     }
     if(!status) {
@@ -138,9 +150,10 @@ IOReturn NativeAdrenoGpuContext::createVm(NativeAdrenoProcessVm **out)
         if(status)native_adreno_table_switches[7]=0x30|uint32_t(p->vm_.lastResult().operation)<<8;
         if(!status)p->attached_=true;
     }
+    const bool priv=privKbufEnabled();
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
         native_adreno_table_switches[7]=4+i;
-        status=p->vm_.mapShared(&buffers_[i],0,kIovas[i],i?3u:5u,0,2,&p->handles_[i]);
+        status=p->vm_.mapShared(&buffers_[i],0,kIovas[i],nativeAdrenoKbufPermissions(i,priv),0,2,&p->handles_[i]);
     }
     if(status) {
         native_adreno_table_switches[6]=uint32_t(status);
