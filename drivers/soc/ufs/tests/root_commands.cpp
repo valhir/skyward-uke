@@ -403,12 +403,56 @@ static void testDirectPrdtStreamingAndRetry ()
   assert (gPhysCivacCalls == 1);
 }
 
+static void testLiveSlotQuarantine ()
+{
+  resetModel ();
+  hostSlotsInit (4, &gLockStorage);  // normal pool: slots 0, 1, 2; panic slot: 3
+  assert (gSlotPool.freeCount () == 3);
+  assert (gQuarantinedMask == 0);
+
+  bool pooled0 = false, pooled1 = false;
+  const UfsSlot s0 = hostSlotTake (&pooled0);
+  const UfsSlot s1 = hostSlotTake (&pooled1);
+  assert (pooled0 && pooled1 && s0.index == 0 && s1.index == 1);
+  assert (gSlotPool.freeCount () == 1);
+
+  // Returning a live=true slot quarantines it instead of returning it to gSlotPool.
+  hostSlotGive (s0, pooled0, true);
+  assert (gQuarantinedMask == (1U << 0));
+  assert (gSlotPool.freeCount () == 1);
+
+  // Returning a normal slot frees it immediately.
+  hostSlotGive (s1, pooled1, false);
+  assert (gQuarantinedMask == (1U << 0));
+  assert (gSlotPool.freeCount () == 2);
+
+  // hostStoreAsyncFinish with live=true also quarantines the slot (s1 was freed so ctz picks slot 1).
+  bool pooled2 = false;
+  const UfsSlot s2 = hostSlotTake (&pooled2);
+  assert (pooled2 && s2.index == 1);
+  UfsAsyncStoreReq req {};
+  req.slot = s2;
+  req.pooled = pooled2;
+  req.write = true;
+  hostStoreAsyncFinish (&req, kIOReturnTimeout, true);
+  assert (gQuarantinedMask == ((1U << 0) | (1U << 1)));
+  assert (gSlotPool.freeCount () == 1);
+
+  // Only a confirmed controller reset/halt releases quarantined slots back to gSlotPool.
+  const unsigned released = hostSlotsReleaseQuarantined ();
+  assert (released == 2);
+  assert (gQuarantinedMask == 0);
+  assert (gSlotPool.freeCount () == 3);
+  assert (gSlotPool.isIdle ());
+}
+
 }  // namespace
 
 int main ()
 {
   testSnoopProbeAndRestartQueue ();
   testDirectPrdtStreamingAndRetry ();
+  testLiveSlotQuarantine ();
   std::puts ("root-commands: all host tests passed");
   return 0;
 }

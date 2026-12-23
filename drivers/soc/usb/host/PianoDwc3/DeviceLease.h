@@ -11,16 +11,26 @@ enum class WakeRecovery : uint8_t {
   exhausted, // eligible fault state, but bounded wake recovery cap reached
 };
 
+enum class GlitchAction : uint8_t {
+  debounce,  // transient clock/role glitch: disarm IRQ and retry briefly without latching kHoUnsafe
+  reinit,    // sustained past debounce threshold: transition to kHoStarting for bounded takeover()
+  unsafe,    // reinit budget exhausted: latch kHoUnsafe and drop link
+};
+
 // All transitions and polling are serialized by the device service lock.
 // The loan includes the entire controller, QSCRATCH, PHY and the pinned S1.
 struct DeviceLease {
   static constexpr unsigned kMaxWakeRecoveries = 3;
+  static constexpr unsigned kMaxGlitchDebounce = 3;
+  static constexpr unsigned kMaxGlitchReinits = 3;
 
   uint32_t state = kHoStarting;
   void *borrower = nullptr;
   bool awake = true;
   bool sleepFailed = false;
   uint32_t wakeRecoveries = 0;
+  uint32_t glitchStreak = 0;
+  uint32_t glitchReinits = 0;
 
   bool canInspect(void *token) const { return awake && token && token == borrower && state == kHoReleased; }
   bool canPoll() const { return awake && state == kHoDevice; }
@@ -51,6 +61,28 @@ struct DeviceLease {
     state = kHoDevice;
     sleepFailed = false;
     wakeRecoveries = 0;
+    glitchStreak = 0;
+  }
+
+  void notePollOk()
+  {
+    glitchStreak = 0;
+  }
+
+  // Handle a clock/role glitch while polling kHoDevice with bounded debounce and reinit
+  // retries instead of permanently latching kHoUnsafe on a single transient glitch.
+  GlitchAction notePollGlitch()
+  {
+    ++glitchStreak;
+    if (glitchStreak < kMaxGlitchDebounce) return GlitchAction::debounce;
+    glitchStreak = 0;
+    if (glitchReinits < kMaxGlitchReinits) {
+      ++glitchReinits;
+      state = kHoStarting;
+      return GlitchAction::reinit;
+    }
+    state = kHoUnsafe;
+    return GlitchAction::unsafe;
   }
 
   // Wake transition: allow bounded re-initialization back into kHoStarting -> takeover()
@@ -58,6 +90,8 @@ struct DeviceLease {
   // Never interferes with a borrower's loan or loops past kMaxWakeRecoveries.
   WakeRecovery onWake()
   {
+    glitchStreak = 0;
+    glitchReinits = 0;
     if (borrower || state == kHoReleased || state == kHoOff) return WakeRecovery::none;
     const bool recoverable = state == kHoUnsafe || (state == kHoFailed && sleepFailed);
     if (!recoverable) return WakeRecovery::none;

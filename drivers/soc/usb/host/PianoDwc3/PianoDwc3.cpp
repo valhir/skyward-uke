@@ -668,8 +668,18 @@ void worker(void *ctx, wait_result_t)
     if (lease.canPoll()) {
       if (!device.clocked() || !gadget.deviceRole()) {
         irqDisarm();
-        lease.state = kHoUnsafe;
+        const GlitchAction action = lease.notePollGlitch();
+        if (action == GlitchAction::reinit) {
+          ++gTakeoverEpoch;
+          gWakeForceSoftReset = true;
+          gPhyFallbackTried = false;
+          if (network) pianonet::link(false, 0);
+          delay = 10;
+        } else if (action == GlitchAction::debounce) {
+          delay = 10;
+        }
       } else {
+        lease.notePollOk();
         const uint64_t hits = __atomic_load_n(&gIrqHits, __ATOMIC_RELAXED);
         if (hits != lastIrqHits) {
           lastIrqHits = hits;
@@ -857,7 +867,12 @@ class PianoDwc3 : public IOService {
     if (!on && lease.state == kHoReleased) {
       suspending = true;
       IOLockUnlock(deviceGate);
-      (void)sm8750power::cancelSystemSleep("PianoDwc3", "controller on loan");
+      const IOReturn cancelRet = sm8750power::cancelSystemSleep("PianoDwc3", "controller on loan");
+      if (sleepCancelResetsFlag(cancelRet == kIOReturnSuccess, cancelRet == kIOReturnNotReady)) {
+        IOLockLock(deviceGate);
+        suspending = false;
+        IOLockUnlock(deviceGate);
+      }
       return sm8750power::kAckNow;
     }
     WakeRecovery recovery = WakeRecovery::none;

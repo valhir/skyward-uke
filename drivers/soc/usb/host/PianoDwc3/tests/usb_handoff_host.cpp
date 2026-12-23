@@ -125,6 +125,39 @@ int main()
     loaned.borrower = &token;
     CHECK(loaned.onWake() == WakeRecovery::none && loaned.state == kHoReleased && loaned.borrower == &token);
   }
+  // Bounded clock/role glitch debounce and reinit retry (never permanently latch kHoUnsafe on one glitch).
+  {
+    DeviceLease l;
+    l.state = kHoDevice;
+    // Transient single/double glitches debounce without leaving kHoDevice; a healthy poll resets the streak.
+    CHECK(l.notePollGlitch() == GlitchAction::debounce && l.state == kHoDevice && l.glitchStreak == 1);
+    CHECK(l.notePollGlitch() == GlitchAction::debounce && l.state == kHoDevice && l.glitchStreak == 2);
+    l.notePollOk();
+    CHECK(l.glitchStreak == 0 && l.glitchReinits == 0 && l.state == kHoDevice);
+
+    // Sustained glitch past kMaxGlitchDebounce triggers bounded reinit attempts back to kHoStarting.
+    for (unsigned r = 1; r <= DeviceLease::kMaxGlitchReinits; ++r) {
+      CHECK(l.notePollGlitch() == GlitchAction::debounce && l.state == kHoDevice);
+      CHECK(l.notePollGlitch() == GlitchAction::debounce && l.state == kHoDevice);
+      CHECK(l.notePollGlitch() == GlitchAction::reinit && l.state == kHoStarting &&
+            l.glitchStreak == 0 && l.glitchReinits == r);
+      l.noteTakeoverOk();
+      CHECK(l.state == kHoDevice && l.glitchStreak == 0);
+    }
+    // Exhausting kMaxGlitchReinits latches kHoUnsafe.
+    CHECK(l.notePollGlitch() == GlitchAction::debounce && l.state == kHoDevice);
+    CHECK(l.notePollGlitch() == GlitchAction::debounce && l.state == kHoDevice);
+    CHECK(l.notePollGlitch() == GlitchAction::unsafe && l.state == kHoUnsafe);
+    // Wake resets glitch budgets cleanly.
+    CHECK(l.onWake() == WakeRecovery::recovered && l.state == kHoStarting &&
+          l.glitchStreak == 0 && l.glitchReinits == 0);
+  }
+  // cancelSystemSleep flag reset policy.
+  {
+    CHECK(sleepCancelResetsFlag(true, false));   // kIOReturnSuccess: cancelled
+    CHECK(sleepCancelResetsFlag(false, true));   // kIOReturnNotReady: no sleep in progress
+    CHECK(!sleepCancelResetsFlag(false, false)); // kIOReturnUnsupported / kIOReturnBusy: sleep proceeds
+  }
   if (failures) {
     std::printf("usb_handoff_host: %d failure(s)\n", failures);
     return 1;

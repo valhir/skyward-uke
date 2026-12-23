@@ -535,7 +535,11 @@ private:
     ep[phys].zlp = zlp;
     if (!cmd(phys, CMD_STARTTRANSFER, uint32_t(at >> 32), uint32_t(at), 0, &v)) {
       ++stats.startErrors;
-      endXfer(phys);
+      // Do not call endXfer() here: a failed STARTTRANSFER returned no valid resource index,
+      // and ep[phys].resource still holds the stale index from a previous transfer.
+      ep[phys].busy = false;
+      ep[phys].posted = 0;
+      ep[phys].zlp = false;
       return false;
     }
     ep[phys].resource = uint8_t(depcmdResource(v));

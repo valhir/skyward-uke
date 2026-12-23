@@ -20,6 +20,10 @@ constexpr uint32_t kBranchDelayUs = 10U, kBranchPollUs = 200U;
 // Linux drivers/clk/qcom/gdsc.c STATUS_POLL_TIMEOUT_US (2000 us) for POLL_CFG_GDSCR.
 constexpr uint32_t kGdscPollUs = 2000U;
 constexpr uint32_t kPhyGdscPageOff = GCC_UFS_PHY_GDSCR - GCC_UFS_PAGE_OFFSET;
+// QMP v6 UFS PHY PCS power-down offsets (UfsPhyCold.h layout) applied before collapsing gcc_ufs_mem_phy_gdsc (0x19e000).
+constexpr uint32_t kPhyPowerDownOff = 0x0404U;
+constexpr uint32_t kPhySwResetOff = 0x0408U;
+constexpr uint32_t kPhyPowerDownDelayUs = 10U;
 
 // Bisect bitmask for optional Stage 2B collapse targets (native-ufs-gdsc-mask, default 7).
 constexpr uint32_t kGdscMaskTcsr = 1U << 0;
@@ -55,6 +59,9 @@ struct Io {
   uint32_t (*phyGdscRead) (void *, uint32_t) = nullptr; void (*phyGdscWrite) (void *, uint32_t, uint32_t) = nullptr;
   uint32_t (*tcsrRead) (void *) = nullptr;              void (*tcsrWrite) (void *, uint32_t) = nullptr;
   void (*delayUs) (void *, uint32_t) = nullptr;
+  // Optional QMP PHY MMIO write hook (default off for backward compatibility with existing Io callers).
+  bool hasPhy = false;
+  void (*phyWrite) (void *, uint32_t, uint32_t) = nullptr;
 };
 
 struct State {
@@ -122,13 +129,14 @@ inline bool ungate (const Io &io, State &st, const char **why)
     if (why) *why = reason;
     return false;
   };
-  if (st.phyGdscCollapsed) {
-    if (!gdscSet (io, false, kPhyGdscPageOff, false, &lastVal)) return fail ("gcc_ufs_phy_gdsc", "gcc_ufs_phy_gdsc did not power up");
-    st.phyGdscCollapsed = st.phyGdscVotableBusy = false;
-  }
+  // Wake order matches PianoDwc3: MX (gcc_ufs_mem_phy_gdsc 0x19e000) FIRST, then CX (gcc_ufs_phy_gdsc 0x177004).
   if (st.memPhyCollapsed) {
     if (!io.hasPhyGdsc || !gdscSet (io, true, 0U, false, &lastVal)) return fail ("gcc_ufs_mem_phy_gdsc", "gcc_ufs_mem_phy_gdsc did not power up");
     st.memPhyCollapsed = false;
+  }
+  if (st.phyGdscCollapsed) {
+    if (!gdscSet (io, false, kPhyGdscPageOff, false, &lastVal)) return fail ("gcc_ufs_phy_gdsc", "gcc_ufs_phy_gdsc did not power up");
+    st.phyGdscCollapsed = st.phyGdscVotableBusy = false;
   }
   if (st.tcsrGated) {
     if (io.hasTcsr && io.tcsrRead && io.tcsrWrite) {
@@ -171,19 +179,25 @@ inline bool gate (const Io &io, State &st, uint32_t collapseMask, const char **w
     io.delayUs (io.ctx, kBranchDelayUs);
     st.tcsrGated = true;
   }
-  if ((collapseMask & kGdscMaskMemPhy) && io.hasPhyGdsc && io.phyGdscRead && io.phyGdscWrite) {
-    const uint32_t cur = io.phyGdscRead (io.ctx, 0U);
-    if (!(cur & kGdscSwCollapse) && (cur & kGdscPwrOn)) {
-      st.memPhyCollapsed = true;
-      if (!gdscSet (io, true, 0U, true, &lastVal)) return rollback ("gcc_ufs_mem_phy_gdsc", lastVal, "gcc_ufs_mem_phy_gdsc did not collapse");
-    }
-  }
+  // Collapse order matches PianoDwc3: CX (gcc_ufs_phy_gdsc 0x177004) FIRST, then MX (gcc_ufs_mem_phy_gdsc 0x19e000).
   if (collapseMask & kGdscMaskPhy) {
     const uint32_t phyCur = io.gccRead (io.ctx, kPhyGdscPageOff);
     if (!(phyCur & kGdscSwCollapse) && (phyCur & kGdscPwrOn)) {
       st.phyGdscCollapsed = true;
       // gcc_ufs_phy_gdsc is VOTABLE (gcc-sm8750.c): another voter may hold it on (gdsc.c).
       if (!gdscSet (io, false, kPhyGdscPageOff, true, &lastVal)) st.phyGdscVotableBusy = true;
+    }
+  }
+  if ((collapseMask & kGdscMaskMemPhy) && io.hasPhyGdsc && io.phyGdscRead && io.phyGdscWrite) {
+    const uint32_t cur = io.phyGdscRead (io.ctx, 0U);
+    if (!(cur & kGdscSwCollapse) && (cur & kGdscPwrOn)) {
+      if (io.hasPhy && io.phyWrite) {
+        io.phyWrite (io.ctx, kPhyPowerDownOff, 0U);
+        io.phyWrite (io.ctx, kPhySwResetOff, 1U);
+        if (io.delayUs) io.delayUs (io.ctx, kPhyPowerDownDelayUs);
+      }
+      st.memPhyCollapsed = true;
+      if (!gdscSet (io, true, 0U, true, &lastVal)) return rollback ("gcc_ufs_mem_phy_gdsc", lastVal, "gcc_ufs_mem_phy_gdsc did not collapse");
     }
   }
   st.active = true;

@@ -11,7 +11,7 @@ namespace {
 
 using namespace ufs_sleep_clocks;
 
-enum class OpKind : uint8_t { GccOff, GccOn, PhyGdscDown, PhyGdscUp, MemGdscDown, MemGdscUp, TcsrOff, TcsrOn };
+enum class OpKind : uint8_t { GccOff, GccOn, PhyGdscDown, PhyGdscUp, MemGdscDown, MemGdscUp, TcsrOff, TcsrOn, PhyWrite };
 
 struct Op {
   OpKind kind;
@@ -129,8 +129,12 @@ struct MockHw {
     ops.push_back ({ (v & kCbcrEnable) ? OpKind::TcsrOn : OpKind::TcsrOff, TCSR_UFS_CLKREF_OFF, v });
     tcsrReg = v;
   }
+  void writePhy (uint32_t off, uint32_t v)
+  {
+    ops.push_back ({ OpKind::PhyWrite, off, v });
+  }
 
-  Io makeIo (bool hasGcc = true, bool hasPhyGdsc = true, bool hasTcsr = true)
+  Io makeIo (bool hasGcc = true, bool hasPhyGdsc = true, bool hasTcsr = true, bool hasPhy = false)
   {
     Io io;
     io.ctx = this;
@@ -144,6 +148,8 @@ struct MockHw {
     io.tcsrRead = [] (void *c) { return static_cast<MockHw *> (c)->readTcsr (); };
     io.tcsrWrite = [] (void *c, uint32_t v) { static_cast<MockHw *> (c)->writeTcsr (v); };
     io.delayUs = [] (void *c, uint32_t us) { static_cast<MockHw *> (c)->totalDelayUs += us; };
+    io.hasPhy = hasPhy;
+    io.phyWrite = hasPhy ? [] (void *c, uint32_t off, uint32_t v) { static_cast<MockHw *> (c)->writePhy (off, v); } : nullptr;
     return io;
   }
 };
@@ -232,7 +238,7 @@ void testSkipAlreadyDisabledClocks ()
 }
 
 // 4. Stage 2B: full clock gate + TCSR clkref off + both GDSCs collapsed (RETAIN_FF_ENABLE preserved),
-//    and exact reverse wake order: phy_gdsc -> mem_phy_gdsc -> TCSR -> phy_aux -> AHB -> aggre AXI -> ...
+//    CX (0x177004) FIRST then MX (0x19e000); wake order MX FIRST then CX -> TCSR -> phy_aux -> AHB -> aggre AXI -> ...
 void testStage2bGdscAndTcsr ()
 {
   MockHw hw;
@@ -244,8 +250,8 @@ void testStage2bGdscAndTcsr ()
   assert (st.active && st.tcsrGated && st.memPhyCollapsed && st.phyGdscCollapsed && !st.phyGdscVotableBusy);
   assert (hw.ops.size () == kBranchCount + 3);
   assert (hw.ops[kBranchCount + 0].kind == OpKind::TcsrOff);
-  assert (hw.ops[kBranchCount + 1].kind == OpKind::MemGdscDown);
-  assert (hw.ops[kBranchCount + 2].kind == OpKind::PhyGdscDown);
+  assert (hw.ops[kBranchCount + 1].kind == OpKind::PhyGdscDown);
+  assert (hw.ops[kBranchCount + 2].kind == OpKind::MemGdscDown);
   assert ((hw.readMemGdsc (0) & (kGdscRetainFf | kGdscSwCollapse | kGdscPwrOn)) == (kGdscRetainFf | kGdscSwCollapse));
   assert ((hw.readGcc (kPhyGdscPageOff) & (kGdscRetainFf | kGdscSwCollapse | kGdscPwrOn)) == (kGdscRetainFf | kGdscSwCollapse));
   assert ((hw.readTcsr () & kCbcrEnable) == 0);
@@ -254,8 +260,8 @@ void testStage2bGdscAndTcsr ()
   assert (ungate (io, st, &why));
   assert (!st.active && !st.tcsrGated && !st.memPhyCollapsed && !st.phyGdscCollapsed && st.gatedMask == 0);
   assert (hw.ops.size () == kBranchCount + 3);
-  assert (hw.ops[0].kind == OpKind::PhyGdscUp);
-  assert (hw.ops[1].kind == OpKind::MemGdscUp);
+  assert (hw.ops[0].kind == OpKind::MemGdscUp);
+  assert (hw.ops[1].kind == OpKind::PhyGdscUp);
   assert (hw.ops[2].kind == OpKind::TcsrOn);
   assert (hw.ops[3].kind == OpKind::GccOn && hw.ops[3].off == GCC_UFS_PHY_PHY_AUX_ENABLE - GCC_UFS_PAGE_OFFSET);
   assert (hw.ops[4].kind == OpKind::GccOn && hw.ops[4].off == GCC_UFS_PHY_AHB_ENABLE - GCC_UFS_PAGE_OFFSET);
@@ -479,17 +485,17 @@ void testGdscCollapseMaskBisect ()
     } else {
       assert ((hw.readTcsr () & kCbcrEnable) == 1U);
     }
-    if (c.expectMemPhy) {
-      assert (hw.ops[idx++].kind == OpKind::MemGdscDown);
-      assert ((hw.readMemGdsc (0) & kGdscSwCollapse) != 0U);
-    } else {
-      assert ((hw.readMemGdsc (0) & kGdscSwCollapse) == 0U);
-    }
     if (c.expectPhy) {
       assert (hw.ops[idx++].kind == OpKind::PhyGdscDown);
       assert ((hw.readGcc (kPhyGdscPageOff) & kGdscSwCollapse) != 0U);
     } else {
       assert ((hw.readGcc (kPhyGdscPageOff) & kGdscSwCollapse) == 0U);
+    }
+    if (c.expectMemPhy) {
+      assert (hw.ops[idx++].kind == OpKind::MemGdscDown);
+      assert ((hw.readMemGdsc (0) & kGdscSwCollapse) != 0U);
+    } else {
+      assert ((hw.readMemGdsc (0) & kGdscSwCollapse) == 0U);
     }
     assert (idx == hw.ops.size ());
 
@@ -499,14 +505,50 @@ void testGdscCollapseMaskBisect ()
     assert (hw.ops.size () == extraOps + kBranchCount);
 
     unsigned uidx = 0;
-    if (c.expectPhy) assert (hw.ops[uidx++].kind == OpKind::PhyGdscUp);
     if (c.expectMemPhy) assert (hw.ops[uidx++].kind == OpKind::MemGdscUp);
+    if (c.expectPhy) assert (hw.ops[uidx++].kind == OpKind::PhyGdscUp);
     if (c.expectTcsr) assert (hw.ops[uidx++].kind == OpKind::TcsrOn);
     assert (uidx == extraOps);
     assert ((hw.readTcsr () & kCbcrEnable) == 1U);
     assert ((hw.readMemGdsc (0) & (kGdscSwCollapse | kGdscPwrOn)) == kGdscPwrOn);
     assert ((hw.readGcc (kPhyGdscPageOff) & (kGdscSwCollapse | kGdscPwrOn)) == kGdscPwrOn);
   }
+}
+
+// 12. QMP PHY POWER_DOWN_CONTROL (0x0404)=0 + SW_RESET (0x0408)=1 + 10 us delay strictly after CX
+//     collapse and before MX (gcc_ufs_mem_phy_gdsc 0x19e000) collapse; skipped when !hasPhy or !kGdscMaskMemPhy.
+void testPhyPowerDownBeforeMemPhyCollapse ()
+{
+  MockHw hw;
+  State st;
+  const char *why = nullptr;
+  const Io io = hw.makeIo (true, true, true, true);
+
+  assert (gate (io, st, kGdscMaskAll, &why));
+  assert (hw.ops.size () == kBranchCount + 5);
+  assert (hw.ops[kBranchCount + 0].kind == OpKind::TcsrOff);
+  assert (hw.ops[kBranchCount + 1].kind == OpKind::PhyGdscDown);
+  assert (hw.ops[kBranchCount + 2].kind == OpKind::PhyWrite &&
+          hw.ops[kBranchCount + 2].off == kPhyPowerDownOff && hw.ops[kBranchCount + 2].val == 0U);
+  assert (hw.ops[kBranchCount + 3].kind == OpKind::PhyWrite &&
+          hw.ops[kBranchCount + 3].off == kPhySwResetOff && hw.ops[kBranchCount + 3].val == 1U);
+  assert (hw.ops[kBranchCount + 4].kind == OpKind::MemGdscDown);
+  // 8 non-HW_CTL branches (80 us) + TCSR (10 us) + PHY power-down settle (10 us).
+  assert (hw.totalDelayUs == 8 * kBranchDelayUs + kBranchDelayUs + kPhyPowerDownDelayUs);
+
+  // Wake order: MX first, then CX, then TCSR, then branches.
+  hw.ops.clear ();
+  assert (ungate (io, st, &why));
+  assert (hw.ops[0].kind == OpKind::MemGdscUp);
+  assert (hw.ops[1].kind == OpKind::PhyGdscUp);
+  assert (hw.ops[2].kind == OpKind::TcsrOn);
+
+  // When kGdscMaskMemPhy is not requested, PHY power-down writes must NOT occur.
+  MockHw hw2;
+  State st2;
+  const Io io2 = hw2.makeIo (true, true, true, true);
+  assert (gate (io2, st2, kGdscMaskTcsr | kGdscMaskPhy, &why));
+  for (const Op &op : hw2.ops) assert (op.kind != OpKind::PhyWrite);
 }
 
 }  // namespace
@@ -524,6 +566,7 @@ int main ()
   testPollCfgGdscrIgnoresRawPwrOn ();
   testSm8635TcsrAddressAndFailClosedGate ();
   testGdscCollapseMaskBisect ();
-  std::printf ("ufs-sleep-clocks: all 11 host tests passed\n");
+  testPhyPowerDownBeforeMemPhyCollapse ();
+  std::printf ("ufs-sleep-clocks: all 12 host tests passed\n");
   return 0;
 }
