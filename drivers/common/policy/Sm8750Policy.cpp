@@ -802,7 +802,7 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
   if (functionName &&
       (functionName->isEqualTo("sm8750-policy-power-key") || functionName->isEqualTo("piano-policy-power-key"))) {
     if (__atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
-    processPendingWake(true);
+    processPendingWake(false);
     (void)syncSleepFromKernel(false);
     const Inputs in = gather();
     Actions out;

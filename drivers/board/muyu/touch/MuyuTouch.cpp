@@ -2193,7 +2193,7 @@ void MuyuTouchHID::pump()
             // pre-reads and zero redundant page writes when already on event_buf's page).
             if (IrqPumpPolicy::shouldWaitBeforeRead(irqPin.live(), missGuard.dead, lastCounter)) {
                 const uint32_t minUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
-                const unsigned waitMs = IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs);
+                const unsigned waitMs = IrqPumpPolicy::clampWaitMs(IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs));
                 const uint64_t preAbs = mach_absolute_time();
                 uint64_t preNs = 0;
                 absolutetime_to_nanoseconds(preAbs, &preNs);
@@ -2201,19 +2201,26 @@ void MuyuTouchHID::pump()
                 flushPendingMove(preUs, false);
                 const uint32_t maxWaitUs = waitMs > (0xffffffffu / 1000u) ? 0xffffffffu : (waitMs * 1000u);
                 uint32_t capUs = maxWaitUs;
+                bool waitForLatchDeadline = false;
                 if (moveLatch.hasPending) {
                     capUs = moveLatch.waitTimeoutUs(preUs, minUs, waitMs);
                     if (capUs == 0u) {
                         // Flush already-due move BEFORE arming/clearing irqPin so unread GPIO 54 edges are never lost.
                         flushPendingMove(preUs, false);
+                        if (moveLatch.hasPending) {
+                            IOSleep(1u);
+                        }
                         continue;
                     }
+                    waitForLatchDeadline = (capUs < maxWaitUs);
                 }
                 const uint32_t seen = irqPin.gen();
                 irqPin.arm();
                 bool wokeByIrq = true;
+                bool waitedForLatch = false;
                 if (!irqPin.latched()) {
-                    if (capUs < maxWaitUs) {
+                    if (waitForLatchDeadline) {
+                        waitedForLatch = true;
                         uint64_t deltaAbs = 0;
                         nanoseconds_to_absolutetime(static_cast<uint64_t>(capUs) * 1000ULL, &deltaAbs);
                         wokeByIrq = waitIrqUntilDeadline(irqPin, seen, preAbs + deltaAbs);
@@ -2235,6 +2242,9 @@ void MuyuTouchHID::pump()
                     missGuard.delivered();
                     checkedAfterTimeout = false;
                     wakeStats.count(pianoirq::Woke::irq);
+                } else if (IrqPumpPolicy::shouldSkipReadOnLatchWake(wokeByIrq, waitedForLatch)) {
+                    // Woke strictly on moveLatch deadline expiry (no GPIO 54 IRQ): skip redundant 5 KiB SPI DMA.
+                    continue;
                 } else {
                     checkedAfterTimeout = !preActive;
                     wakeStats.count(pianoirq::Woke::timeout);
@@ -2309,13 +2319,16 @@ void MuyuTouchHID::pump()
                 absolutetime_to_nanoseconds(curAbs, &curNs);
                 const uint64_t pollUs = curNs / 1000ULL;
                 flushPendingMove(pollUs, false);
-                const unsigned sleepMs = preActive ? kActivePollMs : kIdlePollMs;
+                const unsigned sleepMs = IrqPumpPolicy::clampWaitMs(preActive ? kActivePollMs : kIdlePollMs);
 #ifdef KERNEL
                 if (moveLatch.hasPending) {
                     const uint32_t minUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
                     const uint32_t capUs = moveLatch.waitTimeoutUs(pollUs, minUs, sleepMs);
                     const uint32_t maxSleepUs = sleepMs > (0xffffffffu / 1000u) ? 0xffffffffu : (sleepMs * 1000u);
                     if (capUs == 0u) {
+                        if (moveLatch.hasPending) {
+                            IOSleep(1u);
+                        }
                         continue;
                     }
                     if (capUs < maxSleepUs) {

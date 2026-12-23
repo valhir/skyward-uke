@@ -285,13 +285,16 @@ bool MuyuKeyboard::start(IOService *provider) {
 }
 
 void MuyuKeyboard::stop(IOService *provider) {
-  __atomic_store_n(&fQuit, 1u, __ATOMIC_RELEASE);
   if (fLock) {
     IOLockLock(fLock);
+    __atomic_store_n(&fQuit, 1u, __ATOMIC_RELEASE);
+    IOLockWakeup(fLock, &fSleeping, false);
     while (fWorkerStarted && !fWorkerDone) {
       IOLockSleep(fLock, &fWorkerDone, THREAD_UNINT);
     }
     IOLockUnlock(fLock);
+  } else {
+    __atomic_store_n(&fQuit, 1u, __ATOMIC_RELEASE);
   }
   if (fWorker) {
     thread_deallocate(fWorker);
@@ -312,14 +315,17 @@ void MuyuKeyboard::stop(IOService *provider) {
 
 IOReturn MuyuKeyboard::setPowerState(unsigned long powerStateOrdinal, IOService *) {
   const bool sleeping = (powerStateOrdinal == 0);
-  __atomic_store_n(&fSleeping, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
   int32_t st = 0;
   if (fLock) {
     IOLockLock(fLock);
+    __atomic_store_n(&fSleeping, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
     fPoll.noteSleep(sleeping);
     st = static_cast<int32_t>(fPoll.state);
+    if (!sleeping) IOLockWakeup(fLock, &fSleeping, false);
     IOLockUnlock(fLock);
     __atomic_store_n(&gDiagState, st, __ATOMIC_RELEASE);
+  } else {
+    __atomic_store_n(&fSleeping, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
   }
   return kIOPMAckImplied;
 }
@@ -411,8 +417,16 @@ void MuyuKeyboard::worker() {
     uint32_t attempt = 0;
     while (attempt < PollPlan::kMaxProbeErrors && !__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE)) {
       if (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE)) {
-        // Do not burn probe attempts while suspended.
-        IOSleep(50);
+        // Restore GPIO12/13 and park until resume/stop instead of waking every 50 ms.
+        busCtx.restore();
+        IOLockLock(fLock);
+        while (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE)) {
+          IOLockSleep(fLock, &fSleeping, THREAD_UNINT);
+        }
+        IOLockUnlock(fLock);
+        if (!__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE)) {
+          busCtx.saveAndEnterGpioMode();
+        }
         continue;
       }
       ++attempt;

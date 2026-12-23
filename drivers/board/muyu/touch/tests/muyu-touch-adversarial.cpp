@@ -1856,6 +1856,13 @@ static void testSingleDmaIrqPathAndFastCmd()
     CHECK(IrqPumpPolicy::irqWaitTimeoutMs(true, 500u) == 50u);
     CHECK(IrqPumpPolicy::irqWaitTimeoutMs(true, 20u) == 20u);
     CHECK(IrqPumpPolicy::irqWaitTimeoutMs(false, 500u) == 500u);
+    CHECK(IrqPumpPolicy::clampWaitMs(0u) == 1u);
+    CHECK(IrqPumpPolicy::clampWaitMs(6u) == 6u);
+    CHECK(IrqPumpPolicy::clampWaitMs(500u) == 500u);
+    CHECK(IrqPumpPolicy::shouldSkipReadOnLatchWake(false, true));
+    CHECK(!IrqPumpPolicy::shouldSkipReadOnLatchWake(true, true));
+    CHECK(!IrqPumpPolicy::shouldSkipReadOnLatchWake(false, false));
+    CHECK(!IrqPumpPolicy::shouldSkipReadOnLatchWake(true, false));
 
     // 2. Verify steady-state nvt_read_frame() executes EXACTLY 1 SPI DMA transfer per frame (0 redundant page writes),
     //    re-selects the page after another address access / invalidation / bus error, and never breaks THP framing.

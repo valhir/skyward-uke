@@ -536,6 +536,10 @@ static void testWakeRaceBoundedRetry()
   assert(retry.onResult(stale, 5000u) && retry.pending && retry.retries == 1u);
   assert(!retry.due(5000u) && !retry.due(5029u) && retry.due(5030u));
 
+  // Non-forced check (e.g. power-key wake path with forceRetry=false) before +30 ms does not consume retry.
+  const bool forceRetry = false;
+  assert(!forceRetry && !retry.due(5015u) && retry.pending && retry.retries == 1u);
+
   // Retry 1 still reads stale suspends=1: retry 2 scheduled at +30 ms.
   assert(!e.systemWake(in, WakeReason::powerKey, 5030u, 1u, true, out, &why, &stale));
   assert(stale && out.n == 0u);
