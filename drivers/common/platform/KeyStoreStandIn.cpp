@@ -1044,7 +1044,11 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     }
 
 public:
-    ~AppleKeyStoreUserClient() override { releaseStoreClient(); }
+    void free() override
+    {
+        releaseStoreClient();
+        IOUserClient::free();
+    }
 
     void configure(UserBagStore *store, uint32_t caps, uint32_t uid)
     {

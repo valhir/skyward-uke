@@ -67,7 +67,7 @@ class EffectiveConfigReportTest(unittest.TestCase):
         )
         self.assertEqual(
             rep["boot_args_diff"]["removed"],
-            {"ca-metal-stats": "1", "piano-dpu-cadence": "5", "vm_compression_limit": "1572864"},
+            {"-v": "", "ca-metal-stats": "1", "piano-dpu-cadence": "5", "vm_compression_limit": "1572864"},
         )
         self.assertEqual(
             rep["boot_args_diff"]["changed"],

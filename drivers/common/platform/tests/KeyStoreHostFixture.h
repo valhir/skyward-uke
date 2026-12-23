@@ -52,8 +52,9 @@ class OSObject {
 public:
     int refs = 1;
     virtual ~OSObject() = default;
+    virtual void free() {}
     void retain() { ++refs; }
-    virtual void release() { if (--refs == 0) delete this; }
+    virtual void release() { if (--refs == 0) { free(); delete this; } }
 };
 
 class OSBoolean final : public OSObject {

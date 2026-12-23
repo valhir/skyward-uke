@@ -752,12 +752,21 @@ static void testOrderedBeginStopNoTicketGap() {
   // Ticket 3: queued behind ticket 2 before stop() is called.
   assert(q.submit(&dev, &buf, 8, 1, comp, 0) == kIOReturnSuccess);
 
-  // stop() sets closed=true and wakes &head while ticket 2 is waiting and ticket 3 is queued.
+  // stop() sets closed=true and wakes &head and &barrier while ticket 2 is waiting and ticket 3 is queued.
+  const uint64_t wakeAllBefore = gWakeAll.load(std::memory_order_seq_cst);
   std::atomic<bool> stopDone{false};
   std::thread stopper([&] {
     q.stop();
     stopDone.store(true, std::memory_order_release);
   });
+  // Ensure stop() has set closed=true and broadcast both &head and &barrier before releasing ticket 1.
+  // (No other thread calls IOLockWakeup(..., false) while ticket 1 is held in flight.)
+  const auto stopUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (gWakeAll.load(std::memory_order_seq_cst) < wakeAllBefore + 2 &&
+         std::chrono::steady_clock::now() < stopUntil) {
+    std::this_thread::yield();
+  }
+  assert(gWakeAll.load(std::memory_order_seq_cst) >= wakeAllBefore + 2);
 
   // Release ticket 1, then release ticket 3 once it enters (proving no gap at ticket 2!).
   releaseTransfers(dev, 1);

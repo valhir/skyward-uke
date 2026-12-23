@@ -288,7 +288,7 @@ void MuyuKeyboard::stop(IOService *provider) {
   if (fLock) {
     IOLockLock(fLock);
     __atomic_store_n(&fQuit, 1u, __ATOMIC_RELEASE);
-    IOLockWakeup(fLock, &fSleeping, false);
+    IOLockWakeup(fLock, const_cast<uint32_t *>(&fSleeping), false);
     while (fWorkerStarted && !fWorkerDone) {
       IOLockSleep(fLock, &fWorkerDone, THREAD_UNINT);
     }
@@ -321,7 +321,7 @@ IOReturn MuyuKeyboard::setPowerState(unsigned long powerStateOrdinal, IOService 
     __atomic_store_n(&fSleeping, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
     fPoll.noteSleep(sleeping);
     st = static_cast<int32_t>(fPoll.state);
-    if (!sleeping) IOLockWakeup(fLock, &fSleeping, false);
+    if (!sleeping) IOLockWakeup(fLock, const_cast<uint32_t *>(&fSleeping), false);
     IOLockUnlock(fLock);
     __atomic_store_n(&gDiagState, st, __ATOMIC_RELEASE);
   } else {
@@ -421,7 +421,7 @@ void MuyuKeyboard::worker() {
         busCtx.restore();
         IOLockLock(fLock);
         while (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE)) {
-          IOLockSleep(fLock, &fSleeping, THREAD_UNINT);
+          IOLockSleep(fLock, const_cast<uint32_t *>(&fSleeping), THREAD_UNINT);
         }
         IOLockUnlock(fLock);
         if (!__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE)) {
