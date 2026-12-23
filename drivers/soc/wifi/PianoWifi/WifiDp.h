@@ -1076,8 +1076,7 @@ inline bool isRfc1042Da(const uint8_t *frame)
 // ring entry (or, for a released buffer, the descriptor) gives it. On WCN7850 each single-buffer A-MSDU subframe (!first ||
 // !last, !continuation) is hardware-decapsulated into its own 802.3 buffer (erhai Sm8750Wifi/WifiDp.h). `allowAmsdu` is true
 // on REO2SW1..4 and false on WBM2SW3. Returns true when the frame was delivered.
-template <class Deliver>
-inline bool deliverBufferEx(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, bool allowAmsdu, Deliver &deliver)
+inline void syncRxForCpu(Dp &dp, const uint8_t *va)
 {
   if (shouldCleanForDma(dp.coherentActive)) {
     if (dp.syncForCpu) {
@@ -1087,6 +1086,13 @@ inline bool deliverBufferEx(Dp &dp, const uint8_t *va, bool first, bool last, bo
   } else {
     ++dp.st.rxCacheSkips;
   }
+}
+
+template <class Deliver>
+inline bool deliverBufferEx(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, bool allowAmsdu,
+                            Deliver &deliver, bool alreadySynced = false)
+{
+  if (!alreadySynced) syncRxForCpu(dp, va);
   const uint32_t info14 = get32(va + kRxDescInfo14), info13 = get32(va + kRxDescInfo13);
   const uint32_t info5 = get16(va + kRxDescInfo5), info11 = get32(va + kRxDescInfo11);
   const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
@@ -1379,6 +1385,7 @@ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
       }
       if (ours && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
+        syncRxForCpu(dp, va);
         rec.descRead = true;
         rec.info13 = get32(va + kRxDescInfo13);
         rec.length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
@@ -1398,7 +1405,8 @@ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
       if (ours && rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
         const uint32_t info5 = get16(va + kRxDescInfo5);
-        if (deliverBufferEx(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, false, deliver))
+        if (deliverBufferEx(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, false, deliver,
+                            /*alreadySynced=*/true))
           ++dp.st.relDelivered;
       }
       if (ours)

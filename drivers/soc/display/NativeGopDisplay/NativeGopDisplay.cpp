@@ -1269,7 +1269,7 @@ bool NativeGopDisplay::start(IOService *provider)
     PE_parse_boot_argn("native-gop-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     if (fRefreshHz < 30 || fRefreshHz > 240)
         fRefreshHz = 60;
-    fVrrMinHz = fExternal ? 0 : 24;
+    fVrrMinHz = fExternal ? 0 : 30;  // CSOT O81 panel minimum (matches DpuIdleRefresh.h)
     if (!fExternal)
         PE_parse_boot_argn("native-gop-display-vrr-min-hz", &fVrrMinHz, sizeof(fVrrMinHz));
     uint32_t explicitFalse = 0;

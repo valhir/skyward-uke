@@ -437,7 +437,6 @@ struct Playback {
       sink = outputSink;
       reqAtten = targetAtten;
       reqAttenDirty = attenDirty;
-      attenDirty = false;
       isSleeping = sleeping;
       reqSleepSeq = sleepReqSeq;
       IOLockUnlock(gAudioLock);
@@ -493,12 +492,25 @@ struct Playback {
     const uint64_t now = nowMs();
     const bool activeReq = req && openedEpoch == curEpoch && !isSleeping && !audioStopping();
     due = bytes ? now + 1 : now + 20;
-    if (reqAttenDirty && amps.configured && reqAtten != appliedAtten && amps.setAtten(reqAtten)) {
-      appliedAtten = reqAtten;
-      if (auto *owner = audioOwner()) {
-        owner->setProperty("PlaybackAudioAtten", uint64_t(appliedAtten), 32);
+    if (reqAttenDirty && amps.configured) {
+      const bool attenApplied = (reqAtten == appliedAtten) || amps.setAtten(reqAtten);
+      if (attenApplied) {
+        const bool wroteHw = (reqAtten != appliedAtten);
+        appliedAtten = reqAtten;
+        if (gAudioLock) {
+          IOLockLock(gAudioLock);
+          if (targetAtten == reqAtten) attenDirty = false;
+          IOLockUnlock(gAudioLock);
+        } else {
+          attenDirty = false;
+        }
+        if (wroteHw) {
+          if (auto *owner = audioOwner()) {
+            owner->setProperty("PlaybackAudioAtten", uint64_t(appliedAtten), 32);
+          }
+          say("play CoreAudio atten updated %#x", unsigned(appliedAtten));
+        }
       }
-      say("play CoreAudio atten updated %#x", unsigned(appliedAtten));
     }
     if (!gAudio.ready || linkBroken() || (slaveBits() & MUYU_ADSP_SMP2P_FATAL)) {
       abortGraph(ArSeqErrDspDown, 1);
@@ -636,6 +648,7 @@ struct Playback {
           failedEpoch = openedEpoch;
           say("play CoreAudio mid-stream recovery exhausted restarts=%u failed=%u",
               midStreamRestarts, unsigned(speakerFailed));
+          if (sink.stopped) sink.stopped(sink.context, 1);
         }
       }
       return;

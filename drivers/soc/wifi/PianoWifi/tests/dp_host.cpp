@@ -1065,6 +1065,57 @@ int main()
     CHECK(dp.st.relDelivered == 1 && dp.st.rxFrames == frames + 1 && dp.st.relRecycled == 3);
     CHECK(chip.regs[kDpWbm2Sw0R2 + 3 * 8 + 4] == 4 * 8);
   }
+  // ---- rel3 non-coherent fallback calls dp.syncForCpu before reading kRxDescInfo*, and skips when coherent
+  {
+    struct RelSyncLog {
+      unsigned calls = 0;
+      const void *lastAddr = nullptr;
+      uint32_t lastLen = 0;
+      static void onCpu(void *ctx, const void *addr, uint32_t len) {
+        auto *s = static_cast<RelSyncLog *>(ctx);
+        ++s->calls;
+        s->lastAddr = addr;
+        s->lastLen = len;
+      }
+    } slog;
+    void *const savedCtx = dp.syncCtx;
+    auto *const savedFn = dp.syncForCpu;
+    const bool savedCoherent = dp.coherentActive;
+    dp.syncCtx = &slog;
+    dp.syncForCpu = RelSyncLog::onCpu;
+
+    // Non-coherent: REO release with no queue (delivered) syncs ONCE before descriptor read (no double-sync in deliverBufferEx).
+    dp.coherentActive = false;
+    std::vector<uint8_t> arpNc = ethFrame(0x0806, 46, 0x44);
+    arpNc[0] = 0xff;
+    fillRx(rx, 22, arpNc, 0, kRxDescMcbc);
+    uint8_t *e = dp.rel3.va + 4 * 32;
+    put32(e, uint32_t(rx.refillBus[22]));
+    put32(e + 4, (uint32_t(rx.refillBus[22] >> 32) & 0xffu) | kDpRbmSw1 << 8 | 22u << 12);
+    put32(e + 8, kDpRelSrcReo);
+    *dp.rel3.theirs = 5 * dp.rel3.words;
+    const uint32_t cleansBefore = dp.st.rxCacheCleans;
+    const uint32_t skipsBefore = dp.st.rxCacheSkips;
+    CHECK(dpPoll(dp, io, deliver) == 1);
+    CHECK(slog.calls == 1 && slog.lastAddr == rx.refillVa[22] && slog.lastLen == kRxBufferBytes);
+    CHECK(dp.st.rxCacheCleans == cleansBefore + 1 && dp.st.rxCacheSkips == skipsBefore);
+
+    // Coherent: skips syncForCpu and counts rxCacheSkips.
+    dp.coherentActive = true;
+    fillRx(rx, 23, arpNc, 0, kRxDescMcbc);
+    e = dp.rel3.va + 5 * 32;
+    put32(e, uint32_t(rx.refillBus[23]));
+    put32(e + 4, (uint32_t(rx.refillBus[23] >> 32) & 0xffu) | kDpRbmSw1 << 8 | 23u << 12);
+    put32(e + 8, kDpRelSrcReo);
+    *dp.rel3.theirs = 6 * dp.rel3.words;
+    CHECK(dpPoll(dp, io, deliver) == 1);
+    CHECK(slog.calls == 1);
+    CHECK(dp.st.rxCacheCleans == cleansBefore + 1 && dp.st.rxCacheSkips == skipsBefore + 1);
+
+    dp.syncCtx = savedCtx;
+    dp.syncForCpu = savedFn;
+    dp.coherentActive = savedCoherent;
+  }
   // ---- the exception ring: counted, its push reason and error kept, passed over
   {
     uint8_t *e = dp.reoExc.va;

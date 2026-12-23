@@ -878,6 +878,21 @@ class Sm8750Bluetooth : public IOService {
   unsigned fWakeRetriesLeft = 0;
   IOService *fRadio = nullptr;
   uint64_t fNextStats = 0;
+  struct H4StatsSnapshot {
+    uint64_t rxBytes = 0, txBytes = 0, rxPackets = 0, txPackets = 0;
+    uint64_t completions = 0, leReports = 0;
+    size_t rawHave = 0;
+    uint64_t backpressurePolls = 0;
+    uint32_t txTimeouts = 0;
+    uint64_t resyncs = 0, oversized = 0, ibs = 0;
+    uint64_t sleepInds = 0, wakeInds = 0, wakeAcksRx = 0, wakeIndsSent = 0, wakeAcksSent = 0;
+    uint64_t scoTxPackets = 0, scoRxPackets = 0, scoTxDropped = 0;
+    uint32_t coexClamps = 0, coexRestores = 0;
+    uint64_t coexSwallowed = 0, leScanDedupForced = 0;
+    bool operator==(const H4StatsSnapshot &o) const = default;
+  };
+  H4StatsSnapshot fLastStatsSnap{};
+  bool fStatsLogged = false;
   uint64_t fTxPackets = 0, fRxPackets = 0, fCompletions = 0, fLeReports = 0;
   uint64_t fScoTxPackets = 0, fScoRxPackets = 0, fScoLogs = 0, fErrEventsLogged = 0;
   // The LE link's events (bt-lemask1): connections (LE [Enhanced] Connection Complete), Data Length Change, PHY Update Complete,
@@ -1329,15 +1344,31 @@ void Sm8750Bluetooth::publishStatsIfDue(const Port &p)
   setProperty("sm8750-bt-h4-resyncs", framing.resyncs, 64);
   setProperty("sm8750-bt-h4-oversized", framing.oversized, 64);
   setProperty("sm8750-bt-h4-ibs", framing.ibs, 64);
-  note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu "
-       "retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu "
-       "IBS=%llu(s=%llu/w=%llu/a=%llu/txW=%llu/txA=%llu) SCO=%llu/%llu(drop=%llu) "
-       "COEX=%u/%u/%llu DEDUP=%llu",
-       p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports,
-       (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts, framing.resyncs, framing.oversized,
-       framing.ibs, fIbs.sleepInds, fIbs.wakeInds, fIbs.wakeAcksRx, fIbs.wakeIndsSent, fIbs.wakeAcksSent,
-       fScoTxPackets, fScoRxPackets, fShim->scoTxDropped,
-       fShim->coex.clamps, fShim->coex.restores, fShim->coexSwallowed, fShim->leScanDedupForced);
+  const H4StatsSnapshot snap{
+      p.rxBytes, p.txBytes, fRxPackets, fTxPackets,
+      fCompletions, fLeReports,
+      p.rawHave,
+      p.backpressurePolls,
+      p.txTimeouts,
+      framing.resyncs, framing.oversized, framing.ibs,
+      fIbs.sleepInds, fIbs.wakeInds, fIbs.wakeAcksRx, fIbs.wakeIndsSent, fIbs.wakeAcksSent,
+      fScoTxPackets, fScoRxPackets, fShim->scoTxDropped,
+      fShim->coex.clamps, fShim->coex.restores,
+      fShim->coexSwallowed, fShim->leScanDedupForced,
+  };
+  if (!fStatsLogged || !(snap == fLastStatsSnap)) {
+    fStatsLogged = true;
+    fLastStatsSnap = snap;
+    note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu "
+         "retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu "
+         "IBS=%llu(s=%llu/w=%llu/a=%llu/txW=%llu/txA=%llu) SCO=%llu/%llu(drop=%llu) "
+         "COEX=%u/%u/%llu DEDUP=%llu",
+         p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports,
+         (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts, framing.resyncs, framing.oversized,
+         framing.ibs, fIbs.sleepInds, fIbs.wakeInds, fIbs.wakeAcksRx, fIbs.wakeIndsSent, fIbs.wakeAcksSent,
+         fScoTxPackets, fScoRxPackets, fShim->scoTxDropped,
+         fShim->coex.clamps, fShim->coex.restores, fShim->coexSwallowed, fShim->leScanDedupForced);
+  }
 }
 
 void Sm8750Bluetooth::pump()

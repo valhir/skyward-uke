@@ -264,6 +264,7 @@ LivePath gPath;
 bool gAsleep = false, gEnginesStopped = false, gRefreshBroken = false, gPanelBroken = false, gPccBroken = false;
 bool gScanoutActive = true;
 unsigned gHz = 120;
+int gLastCabcMode = -1;  // last CABC mode successfully committed via PianoDpuCabc (-1 = never set)
 uint32_t gSwitches = 0, gSwitchFailures = 0, gSleeps = 0, gPccApplies = 0, gPccFailures = 0;
 pcc::Matrix gPccBase = pcc::identity(), gPccLast = pcc::identity();
 bool gPccLastValid = false;
@@ -1000,6 +1001,14 @@ bool panelWake()
              (unsigned long long)on.us, gColdDsiProbeBuf, gColdDiagBuf);
         reread("cold-wake");
         if (gA.pcc || gA.nightShift) pccUpdate(true, "re-applied at cold wake", true);
+        if (gLastCabcMode >= 0 && gPath.ok) {
+          ScopedFlipLock guard;
+          const bool sendCtrl = gLastCabcMode != 0;
+          const panel::CabcResult cr =
+              panel::sendCabc(gIo, gPath, uint8_t(gLastCabcMode), gPanelOptions, gAsleep, gEnginesStopped, sendCtrl);
+          note("panel: cold-wake cabc replay mode=%d ctrl=%u -> %s (%s)",
+               gLastCabcMode, unsigned(sendCtrl), cr.ok ? "ok" : "refused", cr.why ? cr.why : "?");
+        }
         publish();
         return true;
       }
@@ -1168,6 +1177,7 @@ void serve()
         ScopedFlipLock guard;
         cr = panel::sendCabc(gIo, gPath, uint8_t(cabcWant), gPanelOptions, gAsleep, gEnginesStopped, cabcCtrl);
         cabcRes = cr.ok ? kIOReturnSuccess : kIOReturnIOError;
+        if (cr.ok) gLastCabcMode = cabcWant;
       } else {
         cr.why = "panel not active/awake";
       }

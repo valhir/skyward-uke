@@ -1047,7 +1047,8 @@ static void testDpuCursorModuleAndFaultGrading() {
   CHECK(!cursor::kBlendModeVerified);
   CHECK(cursor::kBlendOpOpaque == 0x00000400u);
   CHECK(cursor::kBlendOpStraightAlpha == 0x00000602u);
-  CHECK(cursor::kBlendOpPlaceholder == cursor::kBlendOpStraightAlpha);
+  CHECK(cursor::kBlendOpPremulAlpha == 0x00000600u);
+  CHECK(cursor::kBlendOpPlaceholder == cursor::kBlendOpPremulAlpha);
   CHECK(cursor::kConstAlpha8BitFgFull == 0x00ff0000u);
   CHECK(cursor::kConstAlphaPlaceholder == 0x00ff0000u);
   CHECK(cursor::kQosLutVerified);
@@ -2545,6 +2546,8 @@ static void testCursorWarmupAndReuseSafety() {
     }
     // 1st and 2nd transient UBWC_ERR clear & reject with kPianoDpuFlipUbwcTransient while keeping
     // the previous safe frame and State::ready; 3rd consecutive UBWC_ERR trips B1B cleanly.
+    // Pre-existing UBWC_ERR present before cursorOnlyReuse is sampled & cleared before flushTo()
+    // so it is tagged prev-frame-ubwc=1 and not misattributed to the cursor-only flip.
     m.ubwcErrClears = 0;
     m.mmio[vig0 + kUbwcError] = 0x00000004u;
     m.mmio[vig1 + kUbwcError] = 0x00ff0001u;
@@ -2555,6 +2558,8 @@ static void testCursorWarmupAndReuseSafety() {
       CHECK(f.st.ubwcTransientRefusals == 1 && f.cursorFaults.stats.consecutiveUbwcErrors == 1);
       CHECK(m.mmio[vig0 + kUbwcError] == 0u && m.mmio[vig1 + kUbwcError] == 0u && m.ubwcErrClears >= 2);
       CHECK(f.currentCursor.dstX == 220 && f.currentCursor.dstY == 120);
+      CHECK(strstr(m.faultHeader, "prev-frame-ubwc=1") != nullptr);
+      CHECK(strstr(m.faultHeader, "cursor-only-fFlippedSurface=1") != nullptr);
     }
     m.mmio[vig0 + kUbwcError] = 0x00000004u;
     m.mmio[vig1 + kUbwcError] = 0x00ff0001u;
@@ -2575,6 +2580,19 @@ static void testCursorWarmupAndReuseSafety() {
       CHECK(!f.smmuOn && f.slots.used() == 0 && f.cursorSlots.used() == 0);
       CHECK(f.st.revertReadbackMismatches == 0);
       CHECK(strstr(m.faultHeader, "cursor-only-fFlippedSurface=1") != nullptr);
+      CHECK(strstr(m.faultHeader, "prev-frame-ubwc=1") != nullptr);
+    }
+    // Verify flushTo(..., forceRestore=true) clears currentCursor even when a non-empty cursor is passed
+    // (prevents HW/SW desync on transient rollback to a linear target).
+    {
+      flip::CursorTarget activeCt{};
+      activeCt.active = true;
+      activeCt.dstX = 220;
+      activeCt.dstY = 120;
+      f.currentCursor = activeCt;
+      const auto rl = f.flushTo(flip::Target{}, activeCt, /*forceRestore=*/true);
+      CHECK(rl.ok);
+      CHECK(!f.currentCursor.active && !f.programmedCursor.active);
     }
   }
 
