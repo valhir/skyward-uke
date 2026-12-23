@@ -2887,8 +2887,27 @@ static void testRefresh30HzAndPccUbwcCoexistence() {
     uint64_t nowUs() { return m.nowUsVal; }
   } pccIo{m};
 
+  // Pre-populate non-zero PCC constant offsets and confirm apply() explicitly clears +0x04/+0x08/+0x0c,
+  // while storeAllowed() rejects non-zero writes to constant offsets.
+  for (unsigned d = 0; d < kDsppCount; ++d) {
+    CHECK(slices::storeAllowed(slices::pccReg(d, 0x04), 0u));
+    CHECK(!slices::storeAllowed(slices::pccReg(d, 0x04), 1u));
+    CHECK(slices::storeAllowed(slices::pccReg(d, 0x08), 0u));
+    CHECK(!slices::storeAllowed(slices::pccReg(d, 0x08), 1u));
+    CHECK(slices::storeAllowed(slices::pccReg(d, 0x0c), 0u));
+    CHECK(!slices::storeAllowed(slices::pccReg(d, 0x0c), 1u));
+    m.mmio[slices::pccReg(d, 0x04)] = 0x123u;
+    m.mmio[slices::pccReg(d, 0x08)] = 0x456u;
+    m.mmio[slices::pccReg(d, 0x0c)] = 0x789u;
+  }
+
   const pcc::Apply ap = pcc::apply(pccIo, lpPcc, combined, true);
   CHECK(ap.ok && ap.refused == 0u && !pccIo.touchedUbwc);
+  for (unsigned d = 0; d < 2u; ++d) {
+    CHECK(m.mmio[slices::pccReg(d, 0x04)] == 0u);
+    CHECK(m.mmio[slices::pccReg(d, 0x08)] == 0u);
+    CHECK(m.mmio[slices::pccReg(d, 0x0c)] == 0u);
+  }
   CHECK(pccIo.lastCtlFlush == slices::kFlushDspp);
   CHECK((pccIo.lastCtlFlush & flipFlushMask(1u << 0)) == 0u);
   CHECK(m.mmio[vig0 + kUbwcStatic] == flip::kUbwcStaticRgb4);

@@ -294,6 +294,9 @@ class Sm8750Policy : public IOService {
   uint32_t fSuppressedKeys = 0u;
   uint32_t fSystemWakes = 0u;
   uint32_t fPendingSystemWake = 0u;
+  uint32_t fWakeSignalSeq = 0u;
+  uint32_t fSeenWakeSignalSeq = 0u;
+  WakeRetryState fWakeRetry{};
   WakeReason fLastWakeReason = WakeReason::none;
   uint32_t fDisplayChanges = 0u;
   uint32_t fLidChanges = 0u;
@@ -510,6 +513,7 @@ IOReturn Sm8750Policy::rootInterest(void *target, void *, UInt32 type, IOService
   if (__atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
   if (type == kIOMessageSystemHasPoweredOn) {
     __atomic_store_n(&self->fBlanked, 0u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&self->fWakeSignalSeq, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&self->fPendingSystemWake, 1u, __ATOMIC_RELEASE);
     if (self->fRefreshCall) thread_call_enter(self->fRefreshCall);
     return kIOReturnSuccess;
@@ -587,7 +591,19 @@ void Sm8750Policy::processPendingWake()
 {
   if (!fWakeLock) return;
   IOLockLock(fWakeLock);
-  if (__atomic_exchange_n(&fPendingSystemWake, 0u, __ATOMIC_ACQ_REL) == 0u) {
+  const uint32_t sig = __atomic_load_n(&fWakeSignalSeq, __ATOMIC_ACQUIRE);
+  const bool newSignal = (sig != fSeenWakeSignalSeq);
+  if (newSignal) {
+    fSeenWakeSignalSeq = sig;
+    fWakeRetry.armNewWake();
+  }
+  const uint32_t pendingFlag = __atomic_exchange_n(&fPendingSystemWake, 0u, __ATOMIC_ACQ_REL);
+  if (!newSignal && pendingFlag == 0u && !fWakeRetry.pending) {
+    IOLockUnlock(fWakeLock);
+    return;
+  }
+  const uint64_t tMs = nowMs();
+  if (!newSignal && pendingFlag == 0u && !fWakeRetry.due(tMs)) {
     IOLockUnlock(fWakeLock);
     return;
   }
@@ -606,12 +622,27 @@ void Sm8750Policy::processPendingWake()
   const Inputs in = gather();
   Actions wakeOut;
   const char *why = "";
-  const uint64_t tMs = nowMs();
+  bool staleSuspend = false;
   IOLockLock(gStatusLock);
   fLastWakeReason = reason;
-  const bool wake = fEngine.systemWake(in, reason, tMs, suspends, hasSuspends, wakeOut, &why);
+  const bool wake = fEngine.systemWake(in, reason, tMs, suspends, hasSuspends, wakeOut, &why, &staleSuspend);
   IOLockUnlock(gStatusLock);
+
+  const bool scheduleRetry = fWakeRetry.onResult(staleSuspend, tMs);
+  const uint32_t retryAttempt = fWakeRetry.retries;
+  if (scheduleRetry && fRefreshCall && __atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) == 0u &&
+      __atomic_load_n(&fWakeSignalSeq, __ATOMIC_ACQUIRE) == sig) {
+    uint64_t deadline = 0u;
+    clock_interval_to_deadline(kWakeRetryDelayMs, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(fRefreshCall, deadline);
+  }
   IOLockUnlock(fWakeLock);
+
+  if (scheduleRetry) {
+    note("s2idle wake stale suspends=%u: retry %u/%u in %u ms",
+         suspends, retryAttempt, kWakeRetryMax, kWakeRetryDelayMs);
+    return;
+  }
 
   if (wake && wakeOut.n > 0u) {
     __atomic_add_fetch(&fSystemWakes, 1u, __ATOMIC_ACQ_REL);

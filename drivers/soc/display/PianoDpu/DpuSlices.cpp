@@ -965,7 +965,7 @@ bool panelSleep()
     ++gSleeps;
   } else {
     gPanelBroken = true;
-    flipPanelEnd(false);
+    flipPanelEnd(true);
     note("panel: sleep failed (%s); off for this boot", r.why ? r.why : "?");
   }
   publish();
@@ -1060,7 +1060,7 @@ bool panelWake()
       gScanoutActive = false;
       gColdLastBusy = true;
       piano_s2idle_set_display_quiesced(true);
-      flipPanelEnd(false);
+      flipPanelEnd(true);
       coldFailFallback(failReason, false);
       publish();
       return false;

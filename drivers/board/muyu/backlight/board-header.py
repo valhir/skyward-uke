@@ -79,6 +79,8 @@ def generate(board_path: Path) -> str:
     high_nits = 0
     high_code = min_code
     ratio = max_nits / min_nits
+    # Span [min_code, max_code] smoothly across log-spaced nits so i=0 -> 1 never jumps by a cliff.
+    effective_codes_per_octave = (max_code - min_code) / math.log2(ratio)
     for i in range(count):
         nits = min_nits * (ratio ** (i / float(count - 1)))
         nits_fp = max(high_nits + 1, int(round(nits * 65536.0)))
@@ -88,7 +90,7 @@ def generate(board_path: Path) -> str:
         elif i == count - 1:
             code = max_code
         else:
-            raw_code = int(round(max_code + codes_per_octave * math.log2(nits / max_nits)))
+            raw_code = int(round(min_code + effective_codes_per_octave * math.log2(nits / min_nits)))
             code = max(min_code, min(max_code, raw_code))
             code = max(high_code, code)
         high_code = code

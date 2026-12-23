@@ -70,13 +70,15 @@ static void testBoardConstantsAndCurve()
   assert(kPanel[0].code == kMinCode);
   assert(kPanel[255].code == kMaxCode);
 
+  assert(kPanel[1].code - kPanel[0].code <= 10u);
   for (unsigned i = 1u; i <= kLastLevel; ++i) {
     assert(kPanel[i].nits > kPanel[i - 1u].nits);
-    assert(kPanel[i].code >= kPanel[i - 1u].code);
+    assert(kPanel[i].code > kPanel[i - 1u].code);
+    assert(kPanel[i].code - kPanel[i - 1u].code <= 10u);
   }
-  // Check exponential mapping against o81 2..800 nits peak calibration (codes_per_octave = 228):
-  //   - ~40 nits (midpoint of log-spaced 2..800 curve) -> ~4.32 octaves below 800 nits -> ~2047 - 985 = ~1062.
-  //   - 600 nits (Android o81 HBM transition point) -> ~0.415 octaves below 800 nits -> ~2047 - 95 = ~1952.
+  // Check smooth exponential mapping across 2..800 nits (17..2047, no min-step cliff):
+  //   - ~40 nits (midpoint of log-spaced 2..800 curve) -> ~1028.
+  //   - 600 nits (Android o81 HBM transition point) -> ~1951.
   //   - 800 nits (Android o81 HBM max) -> 2047.
   assert(kPanel[0].nits == uint32_t(std::lround(2.0 * 65536.0)));
   assert(kPanel[kLastLevel].nits == uint32_t(std::lround(800.0 * 65536.0)));

@@ -508,6 +508,73 @@ static void testSystemWakeAndDedup()
   }
 }
 
+static void testWakeRaceBoundedRetry()
+{
+  Config c{};
+  c.act = true;
+  c.lid = false;
+  Engine e(c);
+  Actions out;
+  const char *why = "";
+  Inputs in{};
+  in.sleepOn = true;
+  in.screen = Screen::off;
+  bool stale = false;
+  WakeRetryState retry;
+
+  // Cycle 1 completes cleanly with suspends=1.
+  retry.armNewWake();
+  assert(retry.due(1000u));
+  assert(e.systemWake(in, WakeReason::powerKey, 1000u, 1u, true, out, &why, &stale));
+  assert(!stale && str(out) == "userActive");
+  assert(!retry.onResult(stale, 1000u) && !retry.pending);
+
+  // Cycle 2 wakes before kernel bumps suspends (still reads 1): retry 1 scheduled at +30 ms.
+  retry.armNewWake();
+  assert(!e.systemWake(in, WakeReason::powerKey, 5000u, 1u, true, out, &why, &stale));
+  assert(stale && out.n == 0u);
+  assert(retry.onResult(stale, 5000u) && retry.pending && retry.retries == 1u);
+  assert(!retry.due(5000u) && !retry.due(5029u) && retry.due(5030u));
+
+  // Retry 1 still reads stale suspends=1: retry 2 scheduled at +30 ms.
+  assert(!e.systemWake(in, WakeReason::powerKey, 5030u, 1u, true, out, &why, &stale));
+  assert(stale && out.n == 0u);
+  assert(retry.onResult(stale, 5030u) && retry.pending && retry.retries == 2u);
+  assert(!retry.due(5059u) && retry.due(5060u));
+
+  // Retry 2 observes bumped suspends=2: emits requestUserActive and clears retry state.
+  assert(e.systemWake(in, WakeReason::powerKey, 5060u, 2u, true, out, &why, &stale));
+  assert(!stale && str(out) == "userActive");
+  assert(!retry.onResult(stale, 5060u) && !retry.pending && retry.retries == 0u);
+
+  // Genuine duplicate notification for same suspend=2 exhausts after kWakeRetryMax (2) retries.
+  retry.armNewWake();
+  for (uint32_t i = 0u; i < kWakeRetryMax; ++i) {
+    const uint64_t t = 9000u + uint64_t(i) * kWakeRetryDelayMs;
+    assert(!e.systemWake(in, WakeReason::powerKey, t, 2u, true, out, &why, &stale) && stale);
+    assert(retry.onResult(stale, t) && retry.retries == i + 1u);
+  }
+  const uint64_t finalT = 9000u + uint64_t(kWakeRetryMax) * kWakeRetryDelayMs;
+  assert(!e.systemWake(in, WakeReason::powerKey, finalT, 2u, true, out, &why, &stale) && stale);
+  assert(!retry.onResult(stale, finalT) && !retry.pending && retry.retries == 0u);
+
+  // New wake notification while retry is armed resets retry count and runs immediately.
+  retry.armNewWake();
+  assert(!e.systemWake(in, WakeReason::powerKey, 12000u, 2u, true, out, &why, &stale) && stale);
+  assert(retry.onResult(stale, 12000u) && retry.retries == 1u);
+  retry.armNewWake();
+  assert(retry.pending && retry.retries == 0u && retry.due(12001u));
+  assert(e.systemWake(in, WakeReason::powerKey, 12001u, 3u, true, out, &why, &stale) && !stale);
+  assert(!retry.onResult(stale, 12001u) && !retry.pending);
+
+  // Non-acting level (sm8750-policy=1) never sets staleSuspend / never schedules retries.
+  Config dry{};
+  dry.act = false;
+  Engine dryEngine(dry);
+  stale = true;
+  assert(!dryEngine.systemWake(in, WakeReason::powerKey, 1000u, 1u, true, out, &why, &stale) && !stale);
+}
+
 int main()
 {
   testResolveSleep();
@@ -515,6 +582,7 @@ int main()
   testPowerKeyBlankToggleAndSleep();
   testDualHallLidOptIn();
   testSystemWakeAndDedup();
+  testWakeRaceBoundedRetry();
   std::printf("policy_host: all passed\n");
   return 0;
 }

@@ -436,7 +436,7 @@ bool ErhaiBacklight::publish(unsigned code, bool calibration)
     return false;
   }
   if (!calibration) return true;
-  const uint32_t table[] = {lo, kPanel[(kMinLevel + kLastLevel) / 2u].nits, hi};
+  const uint32_t table[] = {lo, lo + (hi - lo) / 2u, hi};
   NativeProperties props(*this);
   return props.number("lMinProduct", table[0]) && props.number("lMidProduct", table[1]) &&
          props.number("lMaxProduct", table[2]) && props.number("lMinPanel", table[0]) &&
