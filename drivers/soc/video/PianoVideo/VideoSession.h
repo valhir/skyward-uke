@@ -1281,7 +1281,11 @@ template <class Owner> inline int SelfTest<Owner>::pump()
     deadline = o.hw.nowUs() + 5000000;
   if (streaming) {
     ledger.ack = r.drainAck; ledger.last = r.last;
-    if (!ledger.pending && !ledger.draining && ledger.inputsEmpty()) deadline = UINT64_MAX;
+    // In streaming Output stage, only enforce the 5s VPU watchdog while input
+    // buffers are in flight or draining; suspend it while paused/buffering
+    // with an empty input queue (e.g. reordered H.264 B-frames held in DPB).
+    if (r.stage == Output && !ledger.draining && ledger.inputsEmpty())
+      deadline = UINT64_MAX;
   }
   if (o.hw.nowUs() >= deadline && !cleanup)
     rc = fail(kErrHfiTimeout);

@@ -46,12 +46,8 @@ constexpr uint32_t p010Bytes(uint32_t w, uint32_t h)
 {
   return alignUp(p010UvOffset(w, h) + p010Stride(w) * p010UvScanlines(h), 4096u);
 }
-constexpr uint32_t irisTp10Width(uint32_t w) { return (w + 191u) & ~191u; }
-constexpr uint32_t irisTp10WidestWidth(uint32_t w)
-{
-  const uint32_t b = w + 191u;
-  return (b & ~255u) + ((b & 255u) >= 64u ? 64u : 0u);
-}
+constexpr uint32_t irisTp10Width(uint32_t w) { return ((w + 191u) / 192u) * 192u; }
+constexpr uint32_t irisTp10WidestWidth(uint32_t w) { return irisTp10Width(w); }
 constexpr uint32_t dpbTp10UbwcBytes(uint32_t w, uint32_t h, bool forCapacity = false)
 {
   const uint32_t tp10W = forCapacity ? irisTp10WidestWidth(w) : irisTp10Width(w);

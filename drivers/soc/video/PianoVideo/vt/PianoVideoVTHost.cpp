@@ -662,32 +662,48 @@ void worker(void *arg,wait_result_t){
     // Submit the oldest accepted AU. EBD releases DMA input, never frame credit.
     IOLockLock(s->lock);
     int chosen=-1;uint64_t oldest=UINT64_MAX;
+    int oldestInFlight=-1;uint64_t oldestInFlightSerial=UINT64_MAX;
     bool hasInFlight=false;
+    const bool finishNow=s->finishWanted;
     for(unsigned i=0;i<pianovideo::stream::Credits;++i){
       auto &f=s->frames.frames[i];
       if(f.phase==pianovideo::stream::Phase::Queued&&f.serial<oldest){chosen=int(i);oldest=f.serial;}
-      if(f.phase==pianovideo::stream::Phase::Submitted||f.phase==pianovideo::stream::Phase::Delivering)hasInFlight=true;
+      if(f.phase==pianovideo::stream::Phase::Submitted||f.phase==pianovideo::stream::Phase::Delivering){
+        hasInFlight=true;
+        const bool better=(oldestInFlight<0)
+            || (!(f.flags&2u) && (s->frames.frames[oldestInFlight].flags&2u))
+            || (((f.flags&2u) == (s->frames.frames[oldestInFlight].flags&2u)) && f.serial<oldestInFlightSerial);
+        if(better){oldestInFlight=int(i);oldestInFlightSerial=f.serial;}
+      }
     }
+    const bool chosenNoOutput=(chosen>=0)&&((s->frames.frames[chosen].flags&2u)!=0u);
+    const bool hasOutputInFlight=(oldestInFlight>=0)&&((s->frames.frames[oldestInFlight].flags&2u)==0u);
+    const uint64_t prefetchTok=(chosen>=0&&!chosenNoOutput)?s->frames.frames[chosen].token
+                              :hasOutputInFlight?s->frames.frames[oldestInFlight].token:0u;
     IOLockUnlock(s->lock);
-    if(chosen>=0){
+    if((chosen>=0||hasOutputInFlight)&&s->zcState!=Session::ZcDisabled){
       if(!s->native){failure(s,70,kBadState);break;}
-      auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
-      if(s->zcState!=Session::ZcDisabled&&!s->nativePrepared){
+      if(!s->nativePrepared){
         const int prc=piano_video_native_prepare(s->native,&s->config);
         if(prc<0){failure(s,70,prc);break;}
         s->nativePrepared=true;
       }
       const bool is4K = (uint64_t(s->config.width) * uint64_t(s->config.height) > 1920ull * 1088ull);
-      const unsigned wantPrefetch = s->clock.targetPrefetchDepth(s->zcState != Session::ZcDisabled, is4K);
+      const unsigned wantPrefetch = s->clock.targetPrefetchDepth(true, is4K);
       droidvm_vthost_prefetch_depth = wantPrefetch;
-      if(s->zcState!=Session::ZcDisabled&&s->zcQueued<wantPrefetch&&!s->finishWanted&&!s->current&&!s->guest.type&&!s->pendingPrefetch&&!(record.flags&2u)){
+      if(pianovideo::stream::shouldPrefetchZc(true,s->zcQueued,wantPrefetch,
+            chosen>=0&&!chosenNoOutput,hasOutputInFlight,finishNow,s->current,s->guest.type!=0,s->pendingPrefetch)){
         didWork=true;
         s->pendingPrefetch=true;
-        s->prefetchToken=record.token;
+        s->prefetchToken=prefetchTok;
         uint8_t b[128];const uint64_t id=s->nextRequest++;Writer w(b,sizeof b);
-        w.header(cc("Dbuf"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(record.token));
+        w.header(cc("Dbuf"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(prefetchTok));
         request(s,w,b,id,cc("Dbuf"));
       }
+    }
+    if(chosen>=0){
+      if(!s->native){failure(s,70,kBadState);break;}
+      auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
       // On frame 0 in ZcAuto, wait briefly (~20 ms) for first Dbuf reply so frame 0 starts Zero-Copy.
       if(!nativeStarted&&s->zcState==Session::ZcAuto&&s->pendingPrefetch){
         IOLockLock(s->lock);
@@ -784,7 +800,7 @@ void worker(void *arg,wait_result_t){
   const bool finish=s->finishWanted;const uint64_t finishID=s->finishRequest;s->finishWanted=false;
   // Error dispositions are sent exactly once. Invalidation instead aborts the
   // old epoch and joins; it never sends a successful late frame.
-  const int termErr=s->firstError?s->firstError:kDecodeError;
+  const int termErr=pianovideo::stream::externalDecodeError(s->firstError);
   if(!invalidated && s->current && !s->currentAccepted && !s->currentEmitted){
     uint8_t b[160];Writer w(b,sizeof b);w.header(cc("Demt"),FlagHostRequest,s->uuid,s->nextRequest++);
     w.s64(cc(",frm"),int64_t(s->currentToken));w.s32(cc(",err"),termErr);w.u32(cc(",inf"),contract::completionInfo(s->currentFlags,false,termErr));
@@ -1104,6 +1120,10 @@ CachedSurface *encLookupSurface(EncSession *s, uint32_t id) {
     CachedSurface &slot = s->mapCache[i];
     if (slot.id == id && slot.surf == surf && slot.mem == mem && slot.dst && slot.mapLen == memLen) {
       reinterpret_cast<OSObject *>(surf)->release();
+      if (pianovideo::direct::needsCacheMaint(piano_video_native_dma_coherent(), slot.cacheable) &&
+          slot.meta.size <= slot.mapLen) {
+        cleanAndInvalidateSurfaceRange(slot.dst, slot.meta.size);
+      }
       slot.lastUsed = ++s->cacheClock;
       return &slot;
     }
@@ -1170,6 +1190,9 @@ CachedSurface *encLookupSurface(EncSession *s, uint32_t id) {
   c.prepDir = prepDir; c.prepared = true;
   c.cacheable = (cacheMode != kIOMapInhibitCache && cacheMode != kIOMapWriteCombineCache);
   c.meta = v; c.lastUsed = ++s->cacheClock;
+  if (pianovideo::direct::needsCacheMaint(dmaCoherent, c.cacheable)) {
+    cleanAndInvalidateSurfaceRange(c.dst, v.size);
+  }
   return &c;
 }
 void encFailure(EncSession *s, uint32_t stage, int error) {
@@ -1236,19 +1259,20 @@ void encWorker(void *arg, wait_result_t) {
           codec, s->pkt.bytes, s->pkt.size, s->avccBuf.data, s->avccBuf.cap, avccLen,
           s->cfgBuf, s->cfgCap, cfgLen, isKey, convTenBit);
       if (!convOk) {
+        IOLockLock(s->lock);
+        (void)pianovideo::encode::reclaimSubmittedJob(s->jobs, EncSession::kMaxJobs, s->pkt.token);
+        IOLockUnlock(s->lock);
         (void)piano_video_native_enc_release(s->native, s->pkt.index);
         s->pkt = {};
         continue;
       }
       int64_t ptsVal = s->pendingPtsVal, durVal = s->pendingDurVal;
       int32_t ptsScale = s->pendingPtsScale, durScale = s->pendingDurScale;
+      EncJob matchedJob{};
       IOLockLock(s->lock);
-      for (auto &jb : s->jobs) {
-        if (jb.active && jb.submitted && jb.token == s->pkt.token) {
-          ptsVal = jb.ptsVal; durVal = jb.durVal; ptsScale = jb.ptsScale; durScale = jb.durScale;
-          jb = EncJob{};
-          break;
-        }
+      if (pianovideo::encode::reclaimSubmittedJob(s->jobs, EncSession::kMaxJobs, s->pkt.token, &matchedJob)) {
+        ptsVal = matchedJob.ptsVal; durVal = matchedJob.durVal;
+        ptsScale = matchedJob.ptsScale; durScale = matchedJob.durScale;
       }
       IOLockUnlock(s->lock);
       s->pendingPtsVal = ptsVal; s->pendingDurVal = durVal;
@@ -1890,6 +1914,7 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
         piano_video_native_irq_kick();
       }else{
         if(!dropNoOutput){auto *f=s->frames.find(uint64_t(r.token));if(f)f->phase=pianovideo::stream::Phase::Emitted;}
+        if(!s->firstError)s->firstError=kDecodeError;
         s->stopping=true; // error-stop: settle all other tokens; fallback owns only this token
         s->workEvent=true;IOLockWakeup(s->lock,&s->workEvent,false);
         piano_video_native_irq_kick();

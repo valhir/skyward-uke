@@ -151,7 +151,7 @@ inline Plan compute(const Spec &spec)
 
   p.inputCap = inputBytesFor(spec.codec, p.codedW, p.codedH, p.tenBit);
   p.persistCap = session::persistBytes(spec.codec, p.codedW, p.codedH);
-  p.dpbCap = p.tenBit ? session::dpbTp10UbwcBytes(p.codedW, p.codedH, spec.codec == session::Codec::Av1) : session::dpbUbwcBytes(p.codedW, p.codedH);
+  p.dpbCap = p.tenBit ? session::dpbTp10UbwcBytes(p.codedW, p.codedH, true) : session::dpbUbwcBytes(p.codedW, p.codedH);
   p.rawCap = p.tenBit ? session::p010Bytes(p.codedW, p.codedH) : session::nv12Bytes(p.codedW, p.codedH);
 
   const uint64_t fixed64 = uint64_t(alignedBytes16K(p.inputCap)) * 2ull + uint64_t(alignedBytes16K(p.persistCap));

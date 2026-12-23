@@ -1047,6 +1047,37 @@ static void testEncHfiGen2Contract()
   testEncHfiGen2ErrorAndDiag();
 }
 
+static void testReclaimJobOnConvertAnnexBFailure()
+{
+  struct MockJob {
+    uint64_t token = 0;
+    int64_t ptsVal = 0;
+    bool active = false, submitted = false;
+  };
+  MockJob jobs[4] = {};
+  jobs[0] = {101ull, 1000, true, true};
+  jobs[1] = {102ull, 2000, true, false}; // queued, not yet submitted
+  jobs[2] = {103ull, 3000, true, true};
+
+  const uint8_t garbage[] = {0xde, 0xad, 0xbe, 0xef};
+  uint8_t avcc[64] = {}, cfg[64] = {};
+  uint32_t avccLen = 0, cfgLen = 0;
+  bool isKey = false;
+  const bool convOk = pianovideo::encode::convertAnnexB(
+      pianovideo::encode::Codec::Avc, garbage, sizeof garbage, avcc, sizeof avcc, avccLen,
+      cfg, sizeof cfg, cfgLen, isKey, false);
+  CHECK(!convOk);
+  if (!convOk) {
+    CHECK(pianovideo::encode::reclaimSubmittedJob(jobs, 4u, 101ull));
+  }
+  CHECK(!jobs[0].active && !jobs[0].submitted && jobs[0].token == 0ull);
+  CHECK(jobs[1].active && !jobs[1].submitted && jobs[1].token == 102ull);
+  CHECK(jobs[2].active && jobs[2].submitted && jobs[2].token == 103ull);
+  // Repeating or trying to reclaim an unsubmitted job must return false.
+  CHECK(!pianovideo::encode::reclaimSubmittedJob(jobs, 4u, 101ull));
+  CHECK(!pianovideo::encode::reclaimSubmittedJob(jobs, 4u, 102ull));
+}
+
 int main()
 {
   testLayout();
@@ -1056,6 +1087,7 @@ int main()
   testEncoderCacheMaintenanceGating();
   testVtInventoryAndEncWire();
   testEncHfiGen2Contract();
+  testReclaimJobOnConvertAnnexBFailure();
   if (failures) {
     std::printf("PianoVideo encode host tests: %d failed\n", failures);
     return 1;
