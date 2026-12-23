@@ -924,7 +924,8 @@ TryBundle:
             kDevProxyOn, sizeof(kDevProxyOn));
     }
 
-    // Publish /chosen/piano-extra-ram (verified 12 GB muyu 2 MiB outside-window pools).
+    // Publish /chosen/piano-extra-ram (verified 12 GB muyu 2 MiB outside-window pools),
+    // excluding kMuyuBoardReserved and probed FDT reservations; skip non-12 GB SKUs.
     {
         mm_u32 xramCount = 0;
         const BOOLEAN is12G = !use_dynamic || mMemorySelection.layout.dram_size == MM_MUYU_12G_DRAM_SIZE;

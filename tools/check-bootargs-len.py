@@ -19,7 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 APPLE_COMMON_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 MAX_BOOTARGS_BYTES = 1023  # XNU BOOT_LINE_LENGTH (1024) minus trailing NUL
 
-DEFAULT_TARGETS = tuple(sorted((ROOT / "boards/muyu/profiles").glob("winZ3*.plist")))
+DEFAULT_TARGETS = (
+    ROOT / "boards/muyu/profiles/winZ29-16k-daily.plist",
+    ROOT / "boards/muyu/profiles/winZ29-16k-safe.plist",
+    ROOT / "boards/muyu/profiles/winZ39-16k-daily-quiet.plist",
+)
 
 
 def _boot_arg_key(tok: str) -> str:

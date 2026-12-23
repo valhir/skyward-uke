@@ -1288,7 +1288,7 @@ static int mc_parse_misc(struct mc_xml *x, struct muyu_core_config *cfg)
                     prof = &cfg->profiles[cfg->profile_count++];
                     mc_zero(prof, sizeof(*prof));
                 }
-                if (prof) mc_strcopy(prof->name, sizeof(prof->name), pname);
+                mc_strcopy(prof->name, sizeof(prof->name), pname);
                 if (pempty) continue;
                 for (;;) {
                     char pk[32];
@@ -1297,9 +1297,9 @@ static int mc_parse_misc(struct mc_xml *x, struct muyu_core_config *cfg)
                     if (pkdone) break;
                     struct mc_tag vt;
                     if (!mc_xml_read_tag(x, &vt) || vt.is_close) { mc_xml_fail(x, MC_ERR_XML_SYNTAX); return 0; }
-                    if (prof && mc_streq(pk, "BootArgs")) {
+                    if (mc_streq(pk, "BootArgs")) {
                         if (!mc_xml_read_string_val(x, &vt, prof->boot_args, sizeof(prof->boot_args))) return 0;
-                    } else if (prof && mc_streq(pk, "Description")) {
+                    } else if (mc_streq(pk, "Description")) {
                         if (!mc_xml_read_string_val(x, &vt, prof->description, sizeof(prof->description))) return 0;
                     } else {
                         if (!mc_xml_skip_value(x, &vt, 5)) return 0;

@@ -261,7 +261,7 @@ else
                         if python3 "$DELTA_PY" generate "$MATCHED_BASE" "$BOOT_BIN" "$DELTA_PATCH" >"${WORK_DIR}/delta.json" 2>"${WORK_DIR}/delta.err"; then
                             DELTA_BYTES="$(wc -c < "$DELTA_PATCH" | tr -d ' \t\r\n')"
                             if scp_put "$DELTA_PATCH" "/tmp/BOOT.BIN.delta.gz" >/dev/null 2>"${WORK_DIR}/deploy.err" \
-                                && ssh_run "sudo ${REMOTE_LAB} deploy --delta /tmp/BOOT.BIN.delta.gz --expect-sha256 ${HOST_BOOT_SHA}" >"${WORK_DIR}/deploy.json" 2>>"${WORK_DIR}/deploy.err"; then
+                                && ssh_run "sudo ${REMOTE_LAB} deploy --legacy-swap --delta /tmp/BOOT.BIN.delta.gz --expect-sha256 ${HOST_BOOT_SHA}" >"${WORK_DIR}/deploy.json" 2>>"${WORK_DIR}/deploy.err"; then
                                 deploy_done=1
                                 deploy_detail="delta ESP deploy verified (patch=${DELTA_BYTES}B sha256=${HOST_BOOT_SHA:0:12})"
                             else

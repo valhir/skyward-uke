@@ -939,7 +939,7 @@ cmd_deploy() {
     local dest_rel="" prev_rel="" base_rel="EFI/DARWIN/BOOT.BIN"
     local cfg_dest_rel="EFI/DARWIN/config.plist" cfg_prev_rel="EFI/DARWIN/config.prev.plist"
     local dry_run=0 no_unmount=0 skip_plist_lint=0
-    local legacy_swap=0 trial_explicit=0 require_arm=0 trial_arm_cmd="${MUYU_LAB_TRIAL_ARM_CMD:-}"
+    local legacy_swap=0 require_arm=0 trial_arm_cmd="${MUYU_LAB_TRIAL_ARM_CMD:-}"
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -956,7 +956,7 @@ cmd_deploy() {
             --prev-rel) prev_rel="$2"; shift 2 ;;
             --base-rel) base_rel="$2"; shift 2 ;;
             --config-dest-rel) cfg_dest_rel="$2"; shift 2 ;;
-            --trial-boot) legacy_swap=0; trial_explicit=1; shift ;;
+            --trial-boot) legacy_swap=0; shift ;;
             --legacy-swap) legacy_swap=1; shift ;;
             --trial-arm-cmd) trial_arm_cmd="$2"; shift 2 ;;
             --require-arm) require_arm=1; shift ;;
