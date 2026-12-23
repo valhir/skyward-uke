@@ -38,6 +38,48 @@ constexpr uint32_t kSetValue = 1u << 16;
 constexpr uint32_t kSetAcAdaptorConnected = 1u << 18;
 constexpr uint32_t kLongPressMs = 600u;
 constexpr uint32_t kPostWakePowerKeyDedupMs = 1500u;
+constexpr uint32_t kWakeRetryMax = 2u;
+constexpr uint32_t kWakeRetryDelayMs = 30u;
+
+struct WakeRetryState {
+  bool pending = false;
+  uint32_t retries = 0u;
+  uint64_t nextRetryMs = 0u;
+
+  void armNewWake()
+  {
+    pending = true;
+    retries = 0u;
+    nextRetryMs = 0u;
+  }
+
+  void clear()
+  {
+    pending = false;
+    retries = 0u;
+    nextRetryMs = 0u;
+  }
+
+  bool due(uint64_t nowMs) const { return pending && nowMs >= nextRetryMs; }
+
+  // Called after systemWake() returns. Returns true when caller should schedule a
+  // delayed retry after kWakeRetryDelayMs ms because suspends had not bumped yet.
+  bool onResult(bool staleSuspend, uint64_t nowMs)
+  {
+    if (!staleSuspend) {
+      clear();
+      return false;
+    }
+    if (retries < kWakeRetryMax) {
+      ++retries;
+      pending = true;
+      nextRetryMs = nowMs + kWakeRetryDelayMs;
+      return true;
+    }
+    clear();
+    return false;
+  }
+};
 
 // Verified SM8635 (muyu-live-fdt.dtb xiaomi_hall + tlmm: pinctrl@f000000, tile +0x100000):
 //   lid_hall   = GPIO 99  (0x63), GPIO_ACTIVE_LOW (0x01), SMP2P mi_hall_lid
@@ -161,14 +203,16 @@ class Engine {
   // without waiting for PianoInput to observe a fresh button edge, and arms a brief
   // dedup window so a trailing/duplicate power-key edge cannot immediately re-sleep.
   bool systemWake(const Inputs &in, WakeReason reason, uint64_t nowMs, uint32_t suspends, bool hasSuspends,
-                  Actions &out, const char **why)
+                  Actions &out, const char **why, bool *outStaleSuspend = nullptr)
   {
     out.n = 0u;
+    if (outStaleSuspend) *outStaleSuspend = false;
     if (!c_.act) {
       *why = "sm8750-policy=1: decisions only";
       return false;
     }
     if (hasSuspends && suspends != 0u && suspends == lastWakeSuspends_) {
+      if (outStaleSuspend) *outStaleSuspend = true;
       *why = "duplicate notification for same suspend";
       return false;
     }

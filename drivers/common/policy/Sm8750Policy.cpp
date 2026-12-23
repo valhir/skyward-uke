@@ -253,7 +253,8 @@ class Sm8750Policy : public IOService {
   bool syncSleepFromKernel(bool force, size_t *outLen = nullptr, WakeReason *outWakeReason = nullptr,
                            uint32_t *outSuspends = nullptr, bool *outHasSuspends = nullptr,
                            int *outErr = nullptr, bool *outHasLastBy = nullptr);
-  void processPendingWake();
+  void processPendingWake(bool forceRetry = false);
+  void clearWakeRetry();
   void formatStatusLocked(Screen screen, Power power, bool sleepOn, uint32_t wakeMask, bool blanked,
                           Lid lid, bool tableClosed) const;
   IOReturn callDriver(const char *serviceClass, const char *fn, uint32_t value, bool sync);
@@ -294,6 +295,9 @@ class Sm8750Policy : public IOService {
   uint32_t fSuppressedKeys = 0u;
   uint32_t fSystemWakes = 0u;
   uint32_t fPendingSystemWake = 0u;
+  uint32_t fWakeSignalSeq = 0u;
+  uint32_t fSeenWakeSignalSeq = 0u;
+  WakeRetryState fWakeRetry{};
   WakeReason fLastWakeReason = WakeReason::none;
   uint32_t fDisplayChanges = 0u;
   uint32_t fLidChanges = 0u;
@@ -510,6 +514,7 @@ IOReturn Sm8750Policy::rootInterest(void *target, void *, UInt32 type, IOService
   if (__atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
   if (type == kIOMessageSystemHasPoweredOn) {
     __atomic_store_n(&self->fBlanked, 0u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&self->fWakeSignalSeq, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&self->fPendingSystemWake, 1u, __ATOMIC_RELEASE);
     if (self->fRefreshCall) thread_call_enter(self->fRefreshCall);
     return kIOReturnSuccess;
@@ -583,11 +588,40 @@ void Sm8750Policy::executeActions(const Actions &out)
   }
 }
 
-void Sm8750Policy::processPendingWake()
+void Sm8750Policy::clearWakeRetry()
 {
   if (!fWakeLock) return;
   IOLockLock(fWakeLock);
-  if (__atomic_exchange_n(&fPendingSystemWake, 0u, __ATOMIC_ACQ_REL) == 0u) {
+  fWakeRetry.clear();
+  IOLockUnlock(fWakeLock);
+}
+
+void Sm8750Policy::processPendingWake(bool forceRetry)
+{
+  if (!fWakeLock) return;
+  IOLockLock(fWakeLock);
+  const uint32_t sig = __atomic_load_n(&fWakeSignalSeq, __ATOMIC_ACQUIRE);
+  const bool newSignal = (sig != fSeenWakeSignalSeq);
+  if (newSignal) {
+    fSeenWakeSignalSeq = sig;
+    fWakeRetry.armNewWake();
+  }
+  const uint32_t pendingFlag = __atomic_exchange_n(&fPendingSystemWake, 0u, __ATOMIC_ACQ_REL);
+  if (!newSignal && pendingFlag == 0u && !fWakeRetry.pending) {
+    IOLockUnlock(fWakeLock);
+    return;
+  }
+  const uint64_t tMs = nowMs();
+  if (!newSignal && pendingFlag == 0u && !forceRetry && !fWakeRetry.due(tMs)) {
+    // Re-arm the delayed retry if another event preempted fRefreshCall before the deadline.
+    if (fRefreshCall && __atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&fWakeSignalSeq, __ATOMIC_ACQUIRE) == sig) {
+      const uint64_t rawRem = fWakeRetry.nextRetryMs - tMs;
+      const uint32_t remMs = rawRem > kWakeRetryDelayMs ? kWakeRetryDelayMs : uint32_t(rawRem);
+      uint64_t deadline = 0u;
+      clock_interval_to_deadline(remMs, kMillisecondScale, &deadline);
+      thread_call_enter_delayed(fRefreshCall, deadline);
+    }
     IOLockUnlock(fWakeLock);
     return;
   }
@@ -606,12 +640,27 @@ void Sm8750Policy::processPendingWake()
   const Inputs in = gather();
   Actions wakeOut;
   const char *why = "";
-  const uint64_t tMs = nowMs();
+  bool staleSuspend = false;
   IOLockLock(gStatusLock);
   fLastWakeReason = reason;
-  const bool wake = fEngine.systemWake(in, reason, tMs, suspends, hasSuspends, wakeOut, &why);
+  const bool wake = fEngine.systemWake(in, reason, tMs, suspends, hasSuspends, wakeOut, &why, &staleSuspend);
   IOLockUnlock(gStatusLock);
+
+  const bool scheduleRetry = fWakeRetry.onResult(staleSuspend, tMs);
+  const uint32_t retryAttempt = fWakeRetry.retries;
+  if (scheduleRetry && fRefreshCall && __atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) == 0u &&
+      __atomic_load_n(&fWakeSignalSeq, __ATOMIC_ACQUIRE) == sig) {
+    uint64_t deadline = 0u;
+    clock_interval_to_deadline(kWakeRetryDelayMs, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(fRefreshCall, deadline);
+  }
   IOLockUnlock(fWakeLock);
+
+  if (scheduleRetry) {
+    note("s2idle wake stale suspends=%u: retry %u/%u in %u ms",
+         suspends, retryAttempt, kWakeRetryMax, kWakeRetryDelayMs);
+    return;
+  }
 
   if (wake && wakeOut.n > 0u) {
     __atomic_add_fetch(&fSystemWakes, 1u, __ATOMIC_ACQ_REL);
@@ -753,7 +802,7 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
   if (functionName &&
       (functionName->isEqualTo("sm8750-policy-power-key") || functionName->isEqualTo("piano-policy-power-key"))) {
     if (__atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
-    processPendingWake();
+    processPendingWake(true);
     (void)syncSleepFromKernel(false);
     const Inputs in = gather();
     Actions out;
@@ -787,6 +836,7 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
         refreshState();
         return kIOReturnUnsupported;
       }
+      clearWakeRetry();
       __atomic_store_n(&fBlanked, 1u, __ATOMIC_RELEASE);
       __atomic_add_fetch(&fBlanks, 1u, __ATOMIC_ACQ_REL);
       const IOReturn tch = callDriver("MuyuTouchHID", "MuyuTouchBlank", 1u, false);
@@ -799,6 +849,7 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
     }
 
     if (k == Key::unblankDisplay || k == Key::wakeDisplay) {
+      clearWakeRetry();
       __atomic_store_n(&fBlanked, 0u, __ATOMIC_RELEASE);
       __atomic_add_fetch(&fWakes, 1u, __ATOMIC_ACQ_REL);
       executeActions(out);
@@ -810,6 +861,7 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
     }
 
     if (k == Key::sleep) {
+      clearWakeRetry();
       __atomic_add_fetch(&fSleeps, 1u, __ATOMIC_ACQ_REL);
       if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMSleepNow);
       if (logged(n)) {
@@ -825,6 +877,13 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
 void Sm8750Policy::stop(IOService *provider)
 {
   __atomic_store_n(&fStopped, 1u, __ATOMIC_RELEASE);
+  // Synchronize with processPendingWake() so no thread_call_enter_delayed can
+  // observe fStopped == 0 and re-arm fRefreshCall after thread_call_cancel_wait().
+  if (fWakeLock) {
+    IOLockLock(fWakeLock);
+    fWakeRetry.clear();
+    IOLockUnlock(fWakeLock);
+  }
   if (gStatusLock) {
     IOLockLock(gStatusLock);
     gInstance = nullptr;

@@ -430,8 +430,9 @@ void testTwoLevelPanelSleepArgsAndGates()
   auto readNoneStr = [](const char *, char *, uint32_t) { return false; };
   const slices::SliceArgs def = slices::readStartupArgs(readNoneNum, readNoneStr);
   CHECK(def.level == 2u);
-  CHECK(def.vrrMinHz == 24u);
+  CHECK(def.vrrMinHz == 30u);
   CHECK(def.pcc == 2u);
+  CHECK(def.pccNegative == 1u);
   CHECK(def.panel == 1u);
   CHECK(def.panelTrace);
   CHECK(def.idleRefresh == 0u);
@@ -466,8 +467,20 @@ void testTwoLevelPanelSleepArgsAndGates()
     return false;
   };
   const slices::SliceArgs zeroed = slices::readStartupArgs(readAllZero, readNoneStr);
-  CHECK(zeroed.level == 0u && zeroed.vrrMinHz == 0u && zeroed.pcc == 0u && zeroed.panel == 0u);
+  CHECK(zeroed.level == 0u && zeroed.vrrMinHz == 0u && zeroed.pcc == 0u && zeroed.pccNegative == 0u && zeroed.panel == 0u);
   CHECK(zeroed.ahbVote == 0u && !zeroed.wanted());
+
+  // Explicit piano-dpu-pcc-negative=0 still overrides the default 1 when pcc >= 1.
+  auto readNegZero = [](const char *name, void *buf, uint32_t bytes) {
+    if (bytes == sizeof(uint32_t) && !strcmp(name, "piano-dpu-pcc-negative")) {
+      uint32_t zero = 0u;
+      memcpy(buf, &zero, sizeof(zero));
+      return true;
+    }
+    return false;
+  };
+  const slices::SliceArgs negZero = slices::readStartupArgs(readNegZero, readNoneStr);
+  CHECK(negZero.pcc == 2u && negZero.pccNegative == 0u);
 
   // Default ColdConfig MUST now pass all 4 SM8635 hardware-verification gates (winZ23-16k decoded).
   const ColdConfig liveCfg{};

@@ -1138,14 +1138,53 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
     IOLockUnlock(lock);
     return true;
   }
+  struct LastIdleCursor {
+    bool valid = false;
+    const void *surface = nullptr;
+    uint64_t offset = 0;
+    int32_t srcX = 0, srcY = 0, srcW = 0, srcH = 0;
+    int32_t dstX = 0, dstY = 0;
+    bool matches(const PianoDpuFlipRequest &r) const
+    {
+      return valid && surface == r.cursorSurface && offset == r.cursorOffset &&
+             srcX == r.cursorSrcX && srcY == r.cursorSrcY && srcW == r.cursorSrcW && srcH == r.cursorSrcH &&
+             dstX == r.cursorDstX && dstY == r.cursorDstY;
+    }
+    void record(const PianoDpuFlipRequest &r)
+    {
+      valid = true;
+      surface = r.cursorSurface;
+      offset = r.cursorOffset;
+      srcX = r.cursorSrcX;
+      srcY = r.cursorSrcY;
+      srcW = r.cursorSrcW;
+      srcH = r.cursorSrcH;
+      dstX = r.cursorDstX;
+      dstY = r.cursorDstY;
+    }
+    void clear() { *this = LastIdleCursor{}; }
+  };
+  static LastIdleCursor gLastIdleCursor;
   const bool before = gFlipper.watching();
   gFlipper.request(*r, reinterpret_cast<uintptr_t>(handoff) == kPianoDpuFlipProducerComplete);
   const bool after = gFlipper.watching();
   if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+  bool cursorChanged = false;
+  if (r->result == kPianoDpuFlipShown) {
+    if (r->flags & kPianoDpuFlipFlagCursorPresent) {
+      if (!gLastIdleCursor.matches(*r)) {
+        gLastIdleCursor.record(*r);
+        cursorChanged = true;
+      }
+    } else {
+      gLastIdleCursor.clear();
+    }
+  }
   IOLockUnlock(lock);
   if (r->result == kPianoDpuFlipShown) {
-    if (r->flags & kPianoDpuFlipFlagCursorPresent) dpuSlicesIdleEvent(kDpuIdleCursor);
-    else if (r->surface) dpuSlicesIdleEvent(kDpuIdleDirtyFrame);
+    if (cursorChanged) dpuSlicesIdleEvent(kDpuIdleCursor);
+    else if (r->surface && r->latched && !(r->flags & kPianoDpuFlipFlagCursorOnlyReuse))
+      dpuSlicesIdleEvent(kDpuIdleDirtyFrame);
   }
   if (after && !before) gWatch.kick();
   return true;

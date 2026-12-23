@@ -100,7 +100,9 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int p
     if (pa == intfReg(i, kIntfCountEn)) return v == kCountersOn;
   }
   for (unsigned d = 0; d < kDsppCount; ++d)
-    if (pa == pccReg(d, 0) || (pa >= pccReg(d, 0x10) && pa <= pccReg(d, 0x30))) return true;
+    if (pa == pccReg(d, 0) || (pa >= pccReg(d, 0x10) && pa <= pccReg(d, 0x30)) ||
+        ((pa == pccReg(d, 0x04) || pa == pccReg(d, 0x08) || pa == pccReg(d, 0x0c)) && v == 0u))
+      return true;
   for (unsigned l = 0; l < 2; ++l) {
     if (panelCtl >= 0 && unsigned(panelCtl) < kCtlCount) {
       if (pa == dsiReg(l, kDsiSwReset)) return v <= 1;

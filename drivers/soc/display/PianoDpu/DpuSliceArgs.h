@@ -47,7 +47,7 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   }
   args.refreshDb = argNumber("piano-dpu-refresh-db", 1, 0, 2);
   args.idleRefresh = argNumber("piano-dpu-idle-refresh", 0, 0, 2);
-  args.vrrMinHz = argNumber("native-gop-display-vrr-min-hz", 24, 0, 240);
+  args.vrrMinHz = argNumber("native-gop-display-vrr-min-hz", 30, 0, 240);
   args.modeHz = modes::bootModeHz(argNumber("piano-dpu-modes", 0, 0, UINT32_MAX));
   args.refreshTest = argNumber("piano-dpu-refresh-test", 0, 0, 1000);
   args.policy.idleMs = argNumber("piano-dpu-refresh-idle", 1000, 100, 60000);
@@ -65,7 +65,7 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   args.panelVideoOnly = argNumber("piano-dpu-panel-video-only", 0, 0, UINT32_MAX) == 1;
   args.ahbVote = argNumber("piano-dpu-ahb-vote", (args.nightShift || args.modesEnabled() || args.panel) && args.level >= 2 ? 1 : 0, 0, 2);
   args.pccEncode = argNumber("piano-dpu-pcc-encode", 1, 0, 1);
-  args.pccNegative = argNumber("piano-dpu-pcc-negative", args.nightShift ? 1 : 0, 0, 1);
+  args.pccNegative = argNumber("piano-dpu-pcc-negative", args.pcc >= 1 ? 1 : 0, 0, 1);
   memset(s, 0, sizeof s);
   if (readString("piano-dpu-pcc-test", s, sizeof s)) {
     unsigned k = 0, v = 0;

@@ -19,8 +19,8 @@
 //     ramps that are scaled copies of each other are a PCC diagonal exactly (scale of the brightest channel = 1.0).
 // The matrix is linear light (a display pipeline applies it between de-gamma and re-gamma); the PCC works on the encoded values. A
 // diagonal is exact there: d in linear light is d^(1/2.2) encoded, which encodeDiagonal applies (piano-dpu-pcc-encode=0: as sent).
-// Any other matrix is applied as sent (an approximation, logged). B1d clamps negative coefficients to 0 unless
-// piano-dpu-pcc-negative=1. M4 uses 18-bit two's complement by default.
+// Any other matrix is applied as sent (an approximation, logged). piano-dpu-pcc-negative defaults to 1 when piano-dpu-pcc >= 1
+// so negative terms keep 18-bit two's complement representation unless explicitly clamped with piano-dpu-pcc-negative=0.
 #pragma once
 #include "DpuSlices.h"
 
@@ -283,6 +283,10 @@ Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCo
   };
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((a.dspps >> d) & 1u)) continue;
+    // Clear constant R/G/B offset registers before enabling so stale boot/firmware offsets never tint output.
+    wr(pccReg(d, 0x04), 0u);
+    wr(pccReg(d, 0x08), 0u);
+    wr(pccReg(d, 0x0c), 0u);
     for (unsigned o = 0; o < 3; ++o)
       for (unsigned i = 0; i < 3; ++i) wr(pccReg(d, kPccCoef[o][i]), programs[d].words.w[o][i]);
     wr(pccReg(d, 0), programs[d].enabled);
@@ -300,6 +304,7 @@ Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCo
     if (!((a.dspps >> d) & 1u)) continue;
     a.enable[d] = io.rd(pccReg(d, 0));
     same &= (a.enable[d] & 1u) == unsigned(programs[d].enabled);
+    same &= !io.rd(pccReg(d, 0x04)) && !io.rd(pccReg(d, 0x08)) && !io.rd(pccReg(d, 0x0c));
     for (unsigned o = 0; o < 3; ++o)
       for (unsigned i = 0; i < 3; ++i) {
         a.readback[d][o][i] = io.rd(pccReg(d, kPccCoef[o][i])) & kPccWordMask;
