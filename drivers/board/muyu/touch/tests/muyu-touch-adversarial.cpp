@@ -2244,7 +2244,7 @@ static void testActiveMoveDivider()
 
 static void testDedupLatchAndTiming()
 {
-    std::printf("[9] NativeRouter dedup/deadband, 7800us MoveLatchCoalescer, timing & use_hw_ts\n");
+    std::printf("[9] NativeRouter dedup/deadband, 8333us MoveLatchCoalescer, timing & use_hw_ts\n");
 
     // (a) Byte-level dedup suppresses stationary / NVT_HOLD_FRAMES duplicate MOVE reports,
     //     while DOWN, UP, Cancel, and Palm ALWAYS pass immediately with 0 latency.
@@ -2304,8 +2304,8 @@ static void testDedupLatchAndTiming()
     nativeUpdate(r, &dSmall, 1, 32000, 21360, o, 0u);
     CHECK(o.count == 1 && r.dupSkipped == 2u);
 
-    // (c) MoveLatchCoalescer: default 7800 us, latch latest + flush final resting coordinate.
-    CHECK(MoveLatchCoalescer::kDefaultMinIntervalUs == 7800u);
+    // (c) MoveLatchCoalescer: default 8333 us (120 Hz VSync), latch latest + flush final resting coordinate.
+    CHECK(MoveLatchCoalescer::kDefaultMinIntervalUs == 8333u);
     CHECK(MoveLatchCoalescer::kMaxMinIntervalUs == 20000u);
     MoveLatchCoalescer mc;
     auto makeRep = [](uint8_t marker, uint8_t out[kScreenReportBytes]) {
@@ -2319,32 +2319,32 @@ static void testDedupLatchAndTiming()
     makeRep(0x30, r2);
     uint64_t fAbs = 0;
 
-    // t=0: DOWN bypasses immediately and starts 7800 us window.
-    CHECK(mc.submitMove(r0, 100u, 10000u, 7800u, true));
+    // t=0: DOWN bypasses immediately and starts 8333 us window.
+    CHECK(mc.submitMove(r0, 100u, 10000u, 8333u, true));
     CHECK(!mc.hasPending && mc.lastDeliverUs == 10000u);
     // t=+2000us: MOVE 1 latched.
-    CHECK(!mc.submitMove(r1, 200u, 12000u, 7800u, false));
+    CHECK(!mc.submitMove(r1, 200u, 12000u, 8333u, false));
     CHECK(mc.hasPending && mc.coalesced == 1u);
-    CHECK(mc.remainingUs(12000u, 7800u) == 5800u);
+    CHECK(mc.remainingUs(12000u, 8333u) == 6333u);
     // t=+5000us: MOVE 2 replaces latch (latest coords & scanAbs preserved, never dropped!).
-    CHECK(!mc.submitMove(r2, 300u, 15000u, 7800u, false));
+    CHECK(!mc.submitMove(r2, 300u, 15000u, 8333u, false));
     CHECK(mc.hasPending && mc.coalesced == 2u);
-    CHECK(mc.remainingUs(15000u, 7800u) == 2800u);
+    CHECK(mc.remainingUs(15000u, 8333u) == 3333u);
     // Before window expires: flushDue does NOT emit.
-    CHECK(!mc.flushDue(17799u, 7800u, false, flushed, fAbs));
+    CHECK(!mc.flushDue(18332u, 8333u, false, flushed, fAbs));
     CHECK(mc.hasPending);
-    // At t=+7800us (pump timeout or stationary frame): flushDue emits final resting r2 & scanAbs=300!
-    CHECK(mc.flushDue(17800u, 7800u, false, flushed, fAbs));
+    // At t=+8333us (exact deadline): flushDue emits final resting r2 & scanAbs=300!
+    CHECK(mc.flushDue(18333u, 8333u, false, flushed, fAbs));
     CHECK(flushed[1] == 0x30 && fAbs == 300u);
-    CHECK(!mc.hasPending && mc.lastDeliverUs == 17800u);
-    CHECK(!mc.flushDue(25000u, 7800u, false, flushed, fAbs));
+    CHECK(!mc.hasPending && mc.lastDeliverUs == 18333u);
+    CHECK(!mc.flushDue(25000u, 8333u, false, flushed, fAbs));
 
     // Edge bypass (UP / DOWN / Palm / mask change) passes at 0 latency, discards stale latch, resets timer.
-    CHECK(!mc.submitMove(r1, 400u, 19000u, 7800u, false));
+    CHECK(!mc.submitMove(r1, 400u, 19000u, 8333u, false));
     CHECK(mc.hasPending);
-    CHECK(mc.submitMove(r2, 500u, 19500u, 7800u, true));  // 0-latency edge bypass
+    CHECK(mc.submitMove(r2, 500u, 19500u, 8333u, true));  // 0-latency edge bypass
     CHECK(!mc.hasPending && mc.lastDeliverUs == 19500u);
-    CHECK(!mc.submitMove(r1, 600u, 22000u, 7800u, false));  // timer was reset to 19500
+    CHECK(!mc.submitMove(r1, 600u, 22000u, 8333u, false));  // timer was reset to 19500
 
     // minIntervalUs=0 disables coalescing completely for live A/B.
     CHECK(mc.submitMove(r0, 700u, 22001u, 0u, false));
@@ -2368,6 +2368,314 @@ static void testDedupLatchAndTiming()
     CHECK(!shouldUseHwTimestamp(0u));
 }
 
+static void testCoalescerBeatDriftAndSafety()
+{
+    std::printf("[10] MoveLatchCoalescer sub-ms precision, 120Hz VSync beat stability & safety\n");
+    auto makeRep = [](uint8_t marker, uint8_t out[kScreenReportBytes]) {
+        std::memset(out, 0, kScreenReportBytes);
+        out[0] = kScreenReportId;
+        out[1] = marker;
+    };
+    uint8_t r0[kScreenReportBytes], r1[kScreenReportBytes], r2[kScreenReportBytes], flushed[kScreenReportBytes];
+    makeRep(0x11, r0);
+    makeRep(0x22, r1);
+    makeRep(0x33, r2);
+    uint64_t fAbs = 0;
+
+    // (a) No wakeup jitter accumulation on late flush (1..2 intervals elapsed):
+    //     anchors to exact scheduled deadline (10000 + 8333 = 18333), never wakeup wall clock 19833.
+    {
+        MoveLatchCoalescer mc;
+        CHECK(mc.submitMove(r0, 100u, 10000u, 8333u, true));
+        CHECK(!mc.submitMove(r1, 200u, 14166u, 8333u, false));
+        CHECK(mc.flushDue(19833u, 8333u, false, flushed, fAbs));  // +1500 us late OS wakeup
+        CHECK(flushed[1] == 0x22 && fAbs == 200u);
+        CHECK(mc.lastDeliverUs == 18333u);  // exact deadline, NOT wakeup 19833!
+        // Next frame arriving at 26666 (18333 + 8333) delivers immediately despite earlier +1500 us wakeup lag.
+        CHECK(mc.submitMove(r2, 300u, 26666u, 8333u, false));
+        CHECK(mc.lastDeliverUs == 26666u);
+    }
+
+    // (b) Stalled wakeup (>= 2 intervals late) and forced flush anchor to pendingScanUs (NOT wakeup wall clock).
+    {
+        MoveLatchCoalescer mc;
+        CHECK(mc.submitMove(r0, 100u, 10000u, 8333u, true));
+        CHECK(!mc.submitMove(r1, 200u, 14000u, 8333u, false));
+        CHECK(mc.flushDue(40000u, 8333u, false, flushed, fAbs));  // stalled +21.6 ms
+        CHECK(flushed[1] == 0x22 && fAbs == 200u);
+        CHECK(mc.lastDeliverUs == 14000u);  // anchored to pendingScanUs, NOT 40000!
+        CHECK(mc.submitMove(r2, 300u, 41000u, 8333u, false));     // delivers immediately (0 extra delay)
+
+        CHECK(!mc.submitMove(r1, 400u, 45000u, 8333u, false));
+        CHECK(mc.flushDue(46000u, 8333u, true, flushed, fAbs));   // forced flush
+        CHECK(flushed[1] == 0x22 && fAbs == 400u);
+        CHECK(mc.lastDeliverUs == 45000u);  // anchored to pendingScanUs, NOT 46000!
+    }
+
+    // (c) Sub-millisecond waitTimeoutUs(): exact us with zero (remUs + 999) / 1000 ceil-to-ms rounding.
+    {
+        MoveLatchCoalescer mc;
+        CHECK(mc.waitTimeoutUs(10000u, 8333u, 500u) == 0u);  // nothing pending
+        CHECK(mc.submitMove(r0, 100u, 10000u, 8333u, true));
+        CHECK(!mc.submitMove(r1, 200u, 17332u, 8333u, false));
+        CHECK(mc.waitTimeoutUs(17332u, 8333u, 500u) == 1001u);  // NOT 2000u!
+        CHECK(mc.waitTimeoutUs(18000u, 8333u, 500u) == 333u);   // NOT 1000u!
+        CHECK(mc.waitTimeoutUs(18333u, 8333u, 500u) == 0u);     // due immediately, NOT 1000u!
+        CHECK(mc.waitTimeoutUs(12000u, 8333u, 2u) == 2000u);    // capped at maxWaitMs * 1000
+    }
+
+    // (d) 1,000-frame cadence simulation: exact sub-ms deadline vs legacy 7800 us + ceil-to-ms + wall anchor.
+    struct SimResult {
+        size_t deliveries = 0;
+        double avgDtUs = 0.0;
+        uint64_t burstsUnder6ms = 0;
+        uint64_t worstEmpty = 0;
+        uint64_t worstDouble = 0;
+        int64_t driftUs = 0;
+    };
+    auto runSim = [](unsigned touchHz, uint32_t minIntervalUs, bool legacyWallCeil,
+                     int jitterUs, uint32_t maxWakeLagUs, unsigned nFrames) -> SimResult {
+        MoveLatchCoalescer mc;
+        const uint64_t periodNs = 1000000000ULL / touchHz;
+        const uint64_t vsyncNs = 1000000000ULL / 120ULL;
+        uint32_t rng = 0x12345678u;
+        auto nextRand = [&]() -> uint32_t {
+            rng = rng * 1664525u + 1013904223u;
+            return rng;
+        };
+        auto randRange = [&](int lo, int hi) -> int {
+            if (hi <= lo) {
+                return lo;
+            }
+            const uint32_t span = static_cast<uint32_t>(hi - lo + 1);
+            return lo + static_cast<int>(nextRand() % span);
+        };
+        std::vector<uint64_t> deliveredWallUs;
+        deliveredWallUs.reserve(nFrames + 1u);
+        uint64_t nextTimerUs = 0;
+        bool timerArmed = false;
+        uint64_t legacyLastDeliverUs = 0;
+        bool legacyHaveLast = false;
+        uint8_t rep[kScreenReportBytes] = {};
+        uint8_t out[kScreenReportBytes] = {};
+        uint64_t outAbs = 0;
+
+        auto armTimer = [&](uint64_t nowUs) {
+            if (!mc.hasPending) {
+                timerArmed = false;
+                return;
+            }
+            uint32_t remUs = mc.remainingUs(nowUs, minIntervalUs);
+            if (legacyWallCeil) {
+                remUs = remUs == 0u ? 1000u : ((remUs + 999u) / 1000u) * 1000u;
+            }
+            const uint32_t lagUs = maxWakeLagUs ? static_cast<uint32_t>(randRange(0, static_cast<int>(maxWakeLagUs))) : 0u;
+            nextTimerUs = nowUs + remUs + lagUs;
+            timerArmed = true;
+        };
+
+        for (unsigned i = 0; i < nFrames; ++i) {
+            int64_t tNs = static_cast<int64_t>(i) * static_cast<int64_t>(periodNs);
+            if (jitterUs > 0) {
+                tNs += static_cast<int64_t>(randRange(-jitterUs * 1000, jitterUs * 1000));
+                if (tNs < 0) {
+                    tNs = 0;
+                }
+            }
+            const uint64_t tUs = static_cast<uint64_t>(tNs) / 1000ULL;
+            while (timerArmed && nextTimerUs <= tUs) {
+                const uint64_t wt = nextTimerUs;
+                timerArmed = false;
+                if (legacyWallCeil) {
+                    if (mc.hasPending && (!legacyHaveLast || (wt - legacyLastDeliverUs) >= minIntervalUs)) {
+                        mc.flushDue(wt, minIntervalUs, true, out, outAbs);
+                        mc.lastDeliverUs = wt;
+                        legacyLastDeliverUs = wt;
+                        legacyHaveLast = true;
+                        deliveredWallUs.push_back(wt);
+                    } else if (mc.hasPending) {
+                        armTimer(wt);
+                    }
+                } else {
+                    if (mc.flushDue(wt, minIntervalUs, false, out, outAbs)) {
+                        deliveredWallUs.push_back(wt);
+                    } else if (mc.hasPending) {
+                        armTimer(wt);
+                    }
+                }
+            }
+            rep[0] = kScreenReportId;
+            rep[1] = static_cast<uint8_t>(i & 0xffu);
+            if (mc.submitMove(rep, static_cast<uint64_t>(i) + 1u, tUs, minIntervalUs, i == 0u)) {
+                deliveredWallUs.push_back(tUs);
+                legacyLastDeliverUs = tUs;
+                legacyHaveLast = true;
+                timerArmed = false;
+            } else {
+                armTimer(tUs);
+            }
+        }
+        if (mc.hasPending) {
+            const uint64_t wt = timerArmed ? nextTimerUs : (mc.lastDeliverUs + minIntervalUs);
+            if (mc.flushDue(wt, minIntervalUs, true, out, outAbs)) {
+                deliveredWallUs.push_back(wt);
+            }
+        }
+
+        SimResult res;
+        res.deliveries = deliveredWallUs.size();
+        if (deliveredWallUs.size() > 1u) {
+            uint64_t sumDt = 0;
+            for (size_t i = 1; i < deliveredWallUs.size(); ++i) {
+                const uint64_t dt = deliveredWallUs[i] - deliveredWallUs[i - 1u];
+                sumDt += dt;
+                if (dt < 6000u) {
+                    ++res.burstsUnder6ms;
+                }
+            }
+            res.avgDtUs = static_cast<double>(sumDt) / static_cast<double>(deliveredWallUs.size() - 1u);
+            const uint64_t expectedUs = (deliveredWallUs.size() - 1u) * (1000000ULL / 120ULL);
+            res.driftUs = static_cast<int64_t>(deliveredWallUs.back() - deliveredWallUs.front()) -
+                          static_cast<int64_t>(expectedUs);
+        }
+        for (uint64_t phaseUs = 1000u; phaseUs <= 7500u; phaseUs += 500u) {
+            const uint64_t t0Ns = phaseUs * 1000ULL;
+            const uint64_t tEndNs = deliveredWallUs.back() * 1000ULL;
+            if (tEndNs <= t0Ns) {
+                continue;
+            }
+            const size_t nBuckets = static_cast<size_t>((tEndNs - t0Ns) / vsyncNs) + 1u;
+            std::vector<uint32_t> buckets(nBuckets, 0u);
+            for (uint64_t wt : deliveredWallUs) {
+                const uint64_t xNs = wt * 1000ULL;
+                if (xNs >= t0Ns) {
+                    const size_t idx = static_cast<size_t>((xNs - t0Ns) / vsyncNs);
+                    if (idx < nBuckets) {
+                        ++buckets[idx];
+                    }
+                }
+            }
+            uint64_t empties = 0, doubles = 0;
+            for (size_t b = 2; b + 2 < nBuckets; ++b) {
+                if (buckets[b] == 0u) {
+                    ++empties;
+                } else if (buckets[b] >= 2u) {
+                    ++doubles;
+                }
+            }
+            if (empties > res.worstEmpty) {
+                res.worstEmpty = empties;
+            }
+            if (doubles > res.worstDouble) {
+                res.worstDouble = doubles;
+            }
+        }
+        return res;
+    };
+
+    // New default (8333 us, exact deadline + exact sub-ms wait): 1000 frames of 240 Hz & 120 Hz.
+    const SimResult r240Clean = runSim(240u, MoveLatchCoalescer::kDefaultMinIntervalUs, false, 0, 0u, 1000u);
+    const SimResult r240Jit = runSim(240u, MoveLatchCoalescer::kDefaultMinIntervalUs, false, 200, 500u, 1000u);
+    const SimResult r120Clean = runSim(120u, MoveLatchCoalescer::kDefaultMinIntervalUs, false, 0, 0u, 1000u);
+    const SimResult r120Jit = runSim(120u, MoveLatchCoalescer::kDefaultMinIntervalUs, false, 200, 500u, 1000u);
+    // Legacy comparisons:
+    //   1) 7800 us exact (wall anchor) beats against 8333.3 us VSync (~122 ms beat -> double buckets).
+    //   2) 8333 us ceil-to-ms (wall anchor) suffers 0.5-1.5 ms/event right drift (drops frames -> empty buckets).
+    const SimResult r240Beat7800 = runSim(240u, 7800u, false, 0, 0u, 1000u);
+    const SimResult r240CeilDrift = runSim(240u, 8333u, true, 200, 500u, 1000u);
+
+    std::printf("  240Hz clean:      n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                r240Clean.deliveries, r240Clean.avgDtUs,
+                static_cast<unsigned long long>(r240Clean.burstsUnder6ms),
+                static_cast<unsigned long long>(r240Clean.worstEmpty),
+                static_cast<unsigned long long>(r240Clean.worstDouble));
+    std::printf("  240Hz jitter:     n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                r240Jit.deliveries, r240Jit.avgDtUs,
+                static_cast<unsigned long long>(r240Jit.burstsUnder6ms),
+                static_cast<unsigned long long>(r240Jit.worstEmpty),
+                static_cast<unsigned long long>(r240Jit.worstDouble));
+    std::printf("  120Hz clean:      n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                r120Clean.deliveries, r120Clean.avgDtUs,
+                static_cast<unsigned long long>(r120Clean.burstsUnder6ms),
+                static_cast<unsigned long long>(r120Clean.worstEmpty),
+                static_cast<unsigned long long>(r120Clean.worstDouble));
+    std::printf("  120Hz jitter:     n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                r120Jit.deliveries, r120Jit.avgDtUs,
+                static_cast<unsigned long long>(r120Jit.burstsUnder6ms),
+                static_cast<unsigned long long>(r120Jit.worstEmpty),
+                static_cast<unsigned long long>(r120Jit.worstDouble));
+    std::printf("  240Hz 7800 beat:  n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                r240Beat7800.deliveries, r240Beat7800.avgDtUs,
+                static_cast<unsigned long long>(r240Beat7800.burstsUnder6ms),
+                static_cast<unsigned long long>(r240Beat7800.worstEmpty),
+                static_cast<unsigned long long>(r240Beat7800.worstDouble));
+    std::printf("  240Hz ceil drift: n=%zu avg=%.2fus bursts=%llu empty=%llu double=%llu\n",
+                r240CeilDrift.deliveries, r240CeilDrift.avgDtUs,
+                static_cast<unsigned long long>(r240CeilDrift.burstsUnder6ms),
+                static_cast<unsigned long long>(r240CeilDrift.worstEmpty),
+                static_cast<unsigned long long>(r240CeilDrift.worstDouble));
+
+    // Zero periodic empty/double buckets, zero bursts < 6ms, and ~8333 us avg spacing.
+    CHECK(r240Clean.deliveries == 501u && r240Clean.avgDtUs >= 8332.0 && r240Clean.avgDtUs <= 8334.0);
+    CHECK(r240Clean.burstsUnder6ms == 0u && r240Clean.worstEmpty == 0u && r240Clean.worstDouble == 0u);
+    CHECK(r240Jit.deliveries == 501u && r240Jit.avgDtUs >= 8332.0 && r240Jit.avgDtUs <= 8336.0);
+    CHECK(r240Jit.burstsUnder6ms == 0u && r240Jit.worstEmpty == 0u && r240Jit.worstDouble == 0u);
+    CHECK(r120Clean.deliveries == 1000u && r120Clean.avgDtUs >= 8332.0 && r120Clean.avgDtUs <= 8334.5);
+    CHECK(r120Clean.burstsUnder6ms == 0u && r120Clean.worstEmpty == 0u && r120Clean.worstDouble == 0u);
+    CHECK(r120Jit.deliveries == 1000u && r120Jit.avgDtUs >= 8332.0 && r120Jit.avgDtUs <= 8336.0);
+    CHECK(r120Jit.burstsUnder6ms == 0u && r120Jit.worstEmpty == 0u && r120Jit.worstDouble == 0u);
+    // Regression proofs: 7800 us beats against 8333.3 us VSync; ceil-to-ms + wall anchor drifts right.
+    CHECK(r240Beat7800.worstDouble > 0u);
+    CHECK(r240CeilDrift.avgDtUs > 8600.0 && r240CeilDrift.worstEmpty > 0u);
+
+    // (e) UINT64_MAX wraparound safety.
+    {
+        MoveLatchCoalescer mc;
+        const uint64_t t0 = UINT64_MAX - 1000ULL;
+        const uint64_t t1 = t0 + 3000ULL;  // wrapped past 0 -> 1999
+        const uint64_t t2 = t0 + 8332ULL;  // 1 us before expiry
+        const uint64_t t3 = t0 + 8333ULL;  // exact expiry
+        CHECK(mc.submitMove(r0, 10u, t0, 8333u, true));
+        CHECK(!mc.submitMove(r1, 20u, t1, 8333u, false));
+        CHECK(mc.remainingUs(t1, 8333u) == 5333u);
+        CHECK(mc.waitTimeoutUs(t1, 8333u, 500u) == 5333u);
+        CHECK(!mc.flushDue(t2, 8333u, false, flushed, fAbs));
+        CHECK(mc.flushDue(t3, 8333u, false, flushed, fAbs));
+        CHECK(flushed[1] == 0x22 && fAbs == 20u);
+        CHECK(mc.lastDeliverUs == t3);
+    }
+
+    // (f) Out-of-order safety: older MOVE never regresses anchor or overwrites newer latched frame;
+    //     older bypass still emits at 0 latency without regressing anchor; large backwards jump recovers.
+    {
+        MoveLatchCoalescer mc;
+        CHECK(mc.submitMove(r0, 100u, 50000u, 8333u, true));
+        CHECK(mc.lastDeliverUs == 50000u);
+        // Out-of-order MOVE older than lastDeliverUs -> coalesced, anchor stays 50000.
+        CHECK(!mc.submitMove(r1, 90u, 49500u, 8333u, false));
+        CHECK(!mc.hasPending && mc.lastDeliverUs == 50000u);
+        // Latch newer MOVE at 54000, then submit out-of-order MOVE at 52000 -> keeps newer r2 (54000).
+        CHECK(!mc.submitMove(r2, 200u, 54000u, 8333u, false));
+        CHECK(!mc.submitMove(r1, 150u, 52000u, 8333u, false));
+        CHECK(mc.hasPending && mc.pendingReport[1] == 0x33 && mc.pendingScanAbs == 200u);
+        // Out-of-order flushDue at 49500 does not fire early; remainingUs stays bounded.
+        CHECK(!mc.flushDue(49500u, 8333u, false, flushed, fAbs));
+        CHECK(mc.remainingUs(49500u, 8333u) == 8333u);
+        // Out-of-order bypass (e.g. UP) still delivers at 0 latency without regressing lastDeliverUs.
+        CHECK(mc.submitMove(r1, 195u, 49800u, 8333u, true));
+        CHECK(!mc.hasPending && mc.lastDeliverUs == 50000u);
+        // Large backwards clock jump (> kMaxOutOfOrderUs = 1 s) resets cleanly and delivers.
+        CHECK(mc.submitMove(r0, 290u, 5000000u, 8333u, true));
+        CHECK(mc.submitMove(r0, 300u, 1000u, 8333u, false));
+        CHECK(!mc.hasPending && mc.lastDeliverUs == 1000u);
+        // Large backwards jump on flushDue also recovers without stalling.
+        CHECK(mc.submitMove(r0, 400u, 5000000u, 8333u, true));
+        CHECK(!mc.submitMove(r1, 410u, 5002000u, 8333u, false));
+        CHECK(mc.flushDue(1000u, 8333u, false, flushed, fAbs));
+        CHECK(flushed[1] == 0x22 && fAbs == 410u && mc.lastDeliverUs == 5002000u);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const std::string fwPath = resolveFirmwarePath(argc, argv);
@@ -2380,6 +2688,7 @@ int main(int argc, char **argv)
     testFilterDeadzoneAndTuning();
     testActiveMoveDivider();
     testDedupLatchAndTiming();
+    testCoalescerBeatDriftAndSafety();
     testEndToEndWithRealFirmware(fwPath.c_str());
     if (gFailures) {
         std::printf("MUYU TOUCH ADVERSARIAL SUITE: %d FAILURE(S)\n", gFailures);

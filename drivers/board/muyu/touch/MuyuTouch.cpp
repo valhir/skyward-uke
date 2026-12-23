@@ -361,9 +361,42 @@ volatile uint32_t gDozeRearmEnabled = 0u;  // default 0 (opt-in for live A/B)
 volatile uint32_t gIdleDiv = 1u;           // default 1 (valid 1..8)
 volatile uint32_t gActiveDiv = 1u;         // default 1 (valid 1..4; coalesces steady-state MOVE only)
 volatile uint32_t gDeadband = 0u;          // default 0 (valid 0..512 HID units)
-volatile uint32_t gMinIntervalUs = MoveLatchCoalescer::kDefaultMinIntervalUs; // default 7800 us (valid 0..20000)
+volatile uint32_t gMinIntervalUs = MoveLatchCoalescer::kDefaultMinIntervalUs; // default 8333 us (120 Hz VSync; valid 0..20000)
 volatile uint32_t gUseHwTs = 1u;           // default 1 (handleReportWithTime; 0=handleReport)
 constexpr uint32_t kMaxDeadband = 512u;
+
+// Exact sub-millisecond wait on a TLMM GPIO IRQ generation counter using assert_wait_deadline().
+// Eliminates the (remUs + 999u) / 1000u ceil-to-ms right drift when flushing MoveLatchCoalescer.
+bool waitIrqUntilDeadline(pianoirq::tlmm::Pin &pin, uint32_t seen, uint64_t deadlineAbs)
+{
+    if (!pin.ok || !pin.s) {
+        return false;
+    }
+    volatile uint32_t *gen = &pin.s->gen[pin.slot];
+    if (pianoirq::generation(gen) != seen) {
+        return true;
+    }
+    assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(gen)), THREAD_UNINT, deadlineAbs);
+    if (pianoirq::generation(gen) != seen) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return true;
+    }
+    const wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
+    return r == THREAD_AWAKENED || pianoirq::generation(gen) != seen;
+}
+
+// Exact sub-millisecond sleep using assert_wait_deadline() (no IOSleep ms rounding drift).
+void sleepUntilDeadline(uint64_t deadlineAbs)
+{
+    if (mach_absolute_time() >= deadlineAbs) {
+        return;
+    }
+    uint32_t waitEvt = 0u;
+    const wait_result_t r = assert_wait_deadline(reinterpret_cast<event_t>(&waitEvt), THREAD_UNINT, deadlineAbs);
+    if (r == THREAD_WAITING) {
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+}
 #endif
 
 }  // namespace
@@ -961,7 +994,7 @@ void MuyuTouchHID::registerSysctls()
     oidMinIntervalUs.oid_name = "muyu_touch_min_interval_us";
     oidMinIntervalUs.oid_handler = minIntervalUsSysctl;
     oidMinIntervalUs.oid_fmt = "I";
-    oidMinIntervalUs.oid_descr = "MuyuTouch latching MOVE min interval in us (0..20000; default 7800; 0=off)";
+    oidMinIntervalUs.oid_descr = "MuyuTouch latching MOVE min interval in us (0..20000; default 8333; 0=off)";
     oidMinIntervalUs.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oidMinIntervalUs);
 
@@ -2158,16 +2191,31 @@ void MuyuTouchHID::pump()
                 irqPin.arm();
                 bool wokeByIrq = true;
                 if (!irqPin.latched()) {
-                    unsigned waitMs = IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs);
+                    const unsigned waitMs = IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs);
                     if (moveLatch.hasPending) {
-                        const uint32_t remUs = moveLatch.remainingUs(
-                            nowNs() / 1000ULL, __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE));
-                        const unsigned capMs = remUs == 0u ? 1u : (remUs + 999u) / 1000u;
-                        if (capMs < waitMs) {
-                            waitMs = capMs;
+                        const uint64_t curAbs = mach_absolute_time();
+                        uint64_t curNs = 0;
+                        absolutetime_to_nanoseconds(curAbs, &curNs);
+                        const uint64_t curUs = curNs / 1000ULL;
+                        const uint32_t minUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
+                        const uint32_t capUs = moveLatch.waitTimeoutUs(curUs, minUs, waitMs);
+                        const uint32_t maxWaitUs = waitMs > (0xffffffffu / 1000u) ? 0xffffffffu : (waitMs * 1000u);
+                        if (capUs == 0u) {
+                            irqPin.mask();
+                            irqPin.clear();
+                            flushPendingMove(curUs, false);
+                            continue;
                         }
+                        if (capUs < maxWaitUs) {
+                            uint64_t deltaAbs = 0;
+                            nanoseconds_to_absolutetime(static_cast<uint64_t>(capUs) * 1000ULL, &deltaAbs);
+                            wokeByIrq = waitIrqUntilDeadline(irqPin, seen, curAbs + deltaAbs);
+                        } else {
+                            wokeByIrq = irqPin.wait(seen, waitMs);
+                        }
+                    } else {
+                        wokeByIrq = irqPin.wait(seen, waitMs);
                     }
-                    wokeByIrq = irqPin.wait(seen, waitMs);
                 }
                 scanAbs = mach_absolute_time();
                 irqPin.mask();
@@ -2252,16 +2300,25 @@ void MuyuTouchHID::pump()
             }
             const unsigned counter = nvt_peek_counter(header);
             if (counter == lastCounter) {
-                const uint64_t pollUs = nowNs() / 1000ULL;
+                const uint64_t curAbs = mach_absolute_time();
+                uint64_t curNs = 0;
+                absolutetime_to_nanoseconds(curAbs, &curNs);
+                const uint64_t pollUs = curNs / 1000ULL;
                 flushPendingMove(pollUs, false);
-                unsigned sleepMs = preActive ? kActivePollMs : kIdlePollMs;
+                const unsigned sleepMs = preActive ? kActivePollMs : kIdlePollMs;
 #ifdef KERNEL
                 if (moveLatch.hasPending) {
-                    const uint32_t remUs = moveLatch.remainingUs(
-                        pollUs, __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE));
-                    const unsigned capMs = remUs == 0u ? 1u : (remUs + 999u) / 1000u;
-                    if (capMs < sleepMs) {
-                        sleepMs = capMs;
+                    const uint32_t minUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
+                    const uint32_t capUs = moveLatch.waitTimeoutUs(pollUs, minUs, sleepMs);
+                    const uint32_t maxSleepUs = sleepMs > (0xffffffffu / 1000u) ? 0xffffffffu : (sleepMs * 1000u);
+                    if (capUs == 0u) {
+                        continue;
+                    }
+                    if (capUs < maxSleepUs) {
+                        uint64_t deltaAbs = 0;
+                        nanoseconds_to_absolutetime(static_cast<uint64_t>(capUs) * 1000ULL, &deltaAbs);
+                        sleepUntilDeadline(curAbs + deltaAbs);
+                        continue;
                     }
                 }
 #endif
