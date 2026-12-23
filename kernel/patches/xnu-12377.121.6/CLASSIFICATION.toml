@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 126
+local = 127
 platform = 3
 
 [categories]
@@ -1175,3 +1175,9 @@ classification = "sm8635_cliffs"
 summary = "[PATCH] sched_amp: keep THREAD_GROUP_FLAGS_CRITICAL threads off the E cluster"
 risk = "洁净室修复（APSL-2.0）；因 CONFIG_SCHED_EDGE_OPT_OUT=1，当前实际启用 sched_amp（非 Edge/Clutch），#157 中的 sched_clutch_ui_critical_interactivity_floor() 未编入；补齐 recommended_pset_type()、should_spill_to_ecores() 与 sched_amp_steal_thread() 对 THREAD_GROUP_FLAGS_CRITICAL 的无锁检查，避免 WindowServer 合成线程被溢出/窃取至 CPU0-2 E 核；CPU3-6 P 与 CPU7 X4 仍共享 pcore_set（需 3-pset Edge 才能拆分）"
 duplicate_check = "与 #157 互补（#157 仅覆盖 thread_group/work_interval 标记与未启用的 sched_clutch 路径）"
+
+[patches."local/muyu-sm8635-cpuidle-park-hardening.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: harden cpuidle PoC clean, level clamp, park handshake, and stuck dump"
+risk = "洁净室加固（APSL-2.0）；针对 winZ36 B1 Boot 2 的 cpu3..cpu7（0xf8）睡前卡死：将越界 piano-cpuidle (>=6) 安全钳位到 3（l3-off）而非 5（llcc-off），在无 live/boot LLCC ISLAND1 时将 >=3 钳位到 2（rail-pc）；在常规 cpuidle 掉电 SMC 前按 release 序写 crumb 并同时对 piano_idle[cpu] 与 cpu_data_t 执行 PoC clean；为 piano_park_* 状态机补齐 acquire/release 同步、200 ms 补发 IPI 与退出清理；增强 piano_stuck_dump() 输出 pd/s2idle_pd/pd_lvl/flags/idle_age/reset_resumes/last_err/dis；未改动 s2idle-pd=0 默认钳位与 cx-ret/llcc-off 显式启用语义；待 XNU 编译与实机复测"
+duplicate_check = "与 #137/#158/#182/#183/#196 互补（修复跨补丁交互中的 PoC 清理、原子序与越界钳位）"

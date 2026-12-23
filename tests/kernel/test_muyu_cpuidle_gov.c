@@ -348,6 +348,14 @@ test_prime_table_and_deep_sleep_states(void)
 	in.blocker_flags = MUYU_CPUIDLE_BLK_NONE;
 	in.max_level = MUYU_CPUIDLE_GOV_DEFAULT_MAX_LEVEL;
 	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_L3_OFF);
+
+	/* Out-of-range max_level fails safe to l3-off (3), never escalating to cx-ret/llcc-off. */
+	in.max_level = MUYU_CPUIDLE_GOV_LEVELS;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_L3_OFF);
+	in.max_level = 99u;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_L3_OFF);
+	in.max_level = UINT32_MAX;
+	assert(muyu_cpuidle_gov_select(&gov, &in).level == MUYU_CPUIDLE_STATE_L3_OFF);
 }
 
 int
