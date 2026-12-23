@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 203 项；另有 3 个独立平台补丁，共 206 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 128 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 204 项；另有 3 个独立平台补丁，共 207 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 129 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 128 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 129 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -117,3 +117,7 @@
 ## 长休眠 PON/RTC 与 SDAM2 启动回读加固注记（`series` #203）
 
 - `local/muyu-sm8635-s2idle-pon-rtc-hardening.patch`（`APSL-2.0`）：对照 `muyu-stock-dtb.dtb` 与 `muyu-live-fdt.dtb` 核实 `pon_hlos@1300/pwrkey`（`<0x00 0x13 0x07 0x03>`，`EDGE_BOTH`）与 `rtc@6100`（`<0x00 0x62 0x01 0x01>`，`EDGE_RISING`）；修复 `piano_handle_spmi_irq()` 中 `pon_hit` 优先于 `rtc_hit`（并发时清零 RTC 闹钟并重查 `PON_PIC_IRQ_STATUS`，并发外部 APID 时退出休眠）；校验 `piano_qpnpint_unmask()` 写入与 `EN_SET` 回读（失败时 `mask_clear` 防硬件残留武装）且仅成功后置 `piano_pdc_pon_armed`；加固 `piano_rtc_read_raw()`（3 次进位校验）与 `piano_rtc_alarm_next()`（RW/CTRL/EN 回读与 `now_after < target_s` 校验，失败回退 `PIANO_WAKE_TIMER`）；新增 `piano_s2idle_rtc_final()` 钳位 `<= INT32_MAX - 1`（`0x7ffffffeu`）；启动期快照并打印 `SDAM2` 8 字节取证并在 `machdep.piano_sleep` 追加 `rtc_feeds`/`rtc_fail` 与 `prev` 字段。
+
+## 常规 `cpuidle` APC1 `rail-pc` 隔离注记（`series` #204）
+
+- `local/muyu-sm8635-cpuidle-apc1-railpc-guard.patch`（`APSL-2.0`）：针对 `winZ36` B1 Boot 2 与 `winZ38b-16k` 上 `APC1`（`cpu3..cpu7`，掩码 `0xf8`）在常规 `cpuidle`（`s2idle_pd=0`）进入 `rail-pc`（`0x40000004`）后 5 核集体卡死（`pd=1`、`left=-1us`、`psci=0`、`affinity=0`）导致 `WindowServer` 不可运行的问题，在 `piano_pm_policy.h` 新增 `piano_cpuidle_cpu_max_level()` 并在 `piano_cpuidle_enter()` 按 `piano-cpuidle-apc1-railpc` 启动参数（默认 `0`，opt-in `=1` 用于 A/B 复测）将 `APC1`（`cpu >= 3`）钳位至 `pc`（`level 1`，`0x40000003`）；`APC0`（`cpu0..2`）与 `s2idle`（`piano_park_here()`/`piano_s2idle_loop()` 含 `piano-sleep-state=5` `llcc-off`/`rail-pc`）完全不受影响；在 `machdep.piano_cpuidle` 头部追加 `apc1_railpc=%u`（兼容 `powertop` 现有正则）。
