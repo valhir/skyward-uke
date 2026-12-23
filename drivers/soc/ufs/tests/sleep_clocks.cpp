@@ -435,6 +435,80 @@ void testSm8635TcsrAddressAndFailClosedGate ()
   assert (!st.active && st.gatedMask == 0);
 }
 
+// 11. Bisect bitmask (native-ufs-gdsc-mask): gate/ungate only the requested subset of TCSR, mem_phy, and phy GDSCs.
+void testGdscCollapseMaskBisect ()
+{
+  static_assert (kGdscMaskTcsr == (1U << 0), "TCSR mask bit");
+  static_assert (kGdscMaskMemPhy == (1U << 1), "mem_phy GDSC mask bit");
+  static_assert (kGdscMaskPhy == (1U << 2), "phy GDSC mask bit");
+  static_assert (kGdscMaskAll == (kGdscMaskTcsr | kGdscMaskMemPhy | kGdscMaskPhy), "all mask bits");
+  static_assert (kGdscMaskAll == 7U, "default mask is 7");
+
+  const struct Case {
+    uint32_t mask;
+    bool expectTcsr;
+    bool expectMemPhy;
+    bool expectPhy;
+  } cases[] = {
+    { 0U, false, false, false },
+    { kGdscMaskTcsr, true, false, false },
+    { kGdscMaskMemPhy, false, true, false },
+    { kGdscMaskPhy, false, false, true },
+    { kGdscMaskTcsr | kGdscMaskMemPhy, true, true, false },
+    { kGdscMaskAll, true, true, true },
+  };
+
+  for (const Case &c : cases) {
+    MockHw hw;
+    State st;
+    const char *why = nullptr;
+    const Io io = hw.makeIo ();
+    const unsigned extraOps = (c.expectTcsr ? 1U : 0U) + (c.expectMemPhy ? 1U : 0U) + (c.expectPhy ? 1U : 0U);
+
+    assert (gate (io, st, c.mask, &why));
+    assert (st.active && gatedCount (st) == kBranchCount);
+    assert (st.tcsrGated == c.expectTcsr);
+    assert (st.memPhyCollapsed == c.expectMemPhy);
+    assert (st.phyGdscCollapsed == c.expectPhy);
+    assert (hw.ops.size () == kBranchCount + extraOps);
+
+    unsigned idx = kBranchCount;
+    if (c.expectTcsr) {
+      assert (hw.ops[idx++].kind == OpKind::TcsrOff);
+      assert ((hw.readTcsr () & kCbcrEnable) == 0U);
+    } else {
+      assert ((hw.readTcsr () & kCbcrEnable) == 1U);
+    }
+    if (c.expectMemPhy) {
+      assert (hw.ops[idx++].kind == OpKind::MemGdscDown);
+      assert ((hw.readMemGdsc (0) & kGdscSwCollapse) != 0U);
+    } else {
+      assert ((hw.readMemGdsc (0) & kGdscSwCollapse) == 0U);
+    }
+    if (c.expectPhy) {
+      assert (hw.ops[idx++].kind == OpKind::PhyGdscDown);
+      assert ((hw.readGcc (kPhyGdscPageOff) & kGdscSwCollapse) != 0U);
+    } else {
+      assert ((hw.readGcc (kPhyGdscPageOff) & kGdscSwCollapse) == 0U);
+    }
+    assert (idx == hw.ops.size ());
+
+    hw.ops.clear ();
+    assert (ungate (io, st, &why));
+    assert (!st.active && !st.tcsrGated && !st.memPhyCollapsed && !st.phyGdscCollapsed && st.gatedMask == 0);
+    assert (hw.ops.size () == extraOps + kBranchCount);
+
+    unsigned uidx = 0;
+    if (c.expectPhy) assert (hw.ops[uidx++].kind == OpKind::PhyGdscUp);
+    if (c.expectMemPhy) assert (hw.ops[uidx++].kind == OpKind::MemGdscUp);
+    if (c.expectTcsr) assert (hw.ops[uidx++].kind == OpKind::TcsrOn);
+    assert (uidx == extraOps);
+    assert ((hw.readTcsr () & kCbcrEnable) == 1U);
+    assert ((hw.readMemGdsc (0) & (kGdscSwCollapse | kGdscPwrOn)) == kGdscPwrOn);
+    assert ((hw.readGcc (kPhyGdscPageOff) & (kGdscSwCollapse | kGdscPwrOn)) == kGdscPwrOn);
+  }
+}
+
 }  // namespace
 
 int main ()
@@ -449,6 +523,7 @@ int main ()
   testWakeRetryResumable ();
   testPollCfgGdscrIgnoresRawPwrOn ();
   testSm8635TcsrAddressAndFailClosedGate ();
-  std::printf ("ufs-sleep-clocks: all 10 host tests passed\n");
+  testGdscCollapseMaskBisect ();
+  std::printf ("ufs-sleep-clocks: all 11 host tests passed\n");
   return 0;
 }
