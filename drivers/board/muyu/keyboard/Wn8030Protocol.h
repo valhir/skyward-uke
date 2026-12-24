@@ -521,6 +521,530 @@ struct PollPlan {
   }
 };
 
+// ---- TLMM / GENI I2C IRQ constants (qupv3_se3_i2c @ 0x00a8c000, gpio116 irq_pin) ----
+constexpr uint32_t kGeniIrqStatusOffset = 0x610u;
+constexpr uint32_t kGeniIrqEnableSetOffset = 0x614u;
+constexpr uint32_t kGeniIrqClearOffset = 0x618u;
+constexpr uint32_t kTlmmIntrEnableBit = (1u << 0);
+constexpr uint32_t kTlmmIntrRawStatusEnableBit = (1u << 4);
+
+constexpr uint8_t kLedCapsOn = 0xfdu;
+constexpr uint8_t kLedCapsOff = 0xfcu;
+constexpr uint8_t kLedMicOn = 0xf7u;
+constexpr uint8_t kLedMicOff = 0xf3u;
+
+// ---- Cover HID report packers (Report ID 0x05 keyboard, 0x06 consumer) ----
+inline void packCoverKeyboardReport(const KeyboardReport &kb, uint8_t out[9]) {
+  out[0] = kReportKeyboard;
+  out[1] = kb.modifiers;
+  out[2] = 0u;
+  for (unsigned i = 0; i < 6u; ++i) out[3u + i] = kb.keys[i];
+}
+
+inline void packCoverConsumerReport(const ConsumerReport &c, uint8_t out[3]) {
+  out[0] = kReportConsumer;
+  out[1] = static_cast<uint8_t>(c.usage & 0xffu);
+  out[2] = static_cast<uint8_t>((c.usage >> 8) & 0xffu);
+}
+
+// Tracks currently pressed keyboard keys, consumer usage, and mouse buttons so
+// s2idle sleep and cover detach cleanly emit release reports with zero stuck keys.
+struct KeyStateTracker {
+  KeyboardReport keyboard{};
+  ConsumerReport consumer{};
+  uint8_t mouseButtons = 0;
+  bool dirty = false;
+
+  bool hasHeldInput() const {
+    if (keyboard.modifiers != 0 || consumer.usage != 0 || mouseButtons != 0) return true;
+    for (unsigned i = 0; i < 6u; ++i) {
+      if (keyboard.keys[i] != 0) return true;
+    }
+    return false;
+  }
+
+  void onKeyboard(const KeyboardReport &r) {
+    keyboard = r;
+    dirty = true;
+  }
+
+  void onConsumer(const ConsumerReport &r) {
+    consumer = r;
+    dirty = true;
+  }
+
+  void onMouse(const MouseReport &r) {
+    mouseButtons = r.buttons;
+    dirty = true;
+  }
+
+  // Returns true if any non-zero input was held and released.
+  bool buildReleaseReports(uint8_t kbOut[9], uint8_t consumerOut[3]) {
+    const bool wasHeld = hasHeldInput();
+    keyboard = KeyboardReport{};
+    consumer = ConsumerReport{};
+    mouseButtons = 0;
+    dirty = false;
+    packCoverKeyboardReport(keyboard, kbOut);
+    packCoverConsumerReport(consumer, consumerOut);
+    return wasHeld;
+  }
+};
+
+// ---- Clean-room MTCompactV7 (report 0x31) contact frame assembler ----
+// Maps muyu touchpad geometry (X: 0..3199, Y: 0..2135) into AppleTopCaseDriverV2
+// Family ID 110 MTCompactV7 signed 13-bit coordinates with Y inversion, palm
+// lifting, 1..8 finger PTP hybrid staging, stable slot IDs 1..15, jump retirement
+// after > 60 ms pauses, and 4-byte empty convergence frame on last contact lift.
+constexpr uint8_t kMtReportId = 0x31u;
+constexpr unsigned kMtSlots = 15u;
+constexpr unsigned kMtMaxFingers = 8u;
+constexpr unsigned kMtMaxReportBytes = 144u;
+constexpr unsigned kMtMaxOutFrames = 3u;
+constexpr int32_t kMtJumpCounts = 300;
+constexpr uint32_t kMtStageTimeoutMs = 8u;
+constexpr uint32_t kMtPointerGapMs = 60u;
+
+struct MtFinger {
+  uint8_t contactId = 0;
+  uint16_t x = 0;
+  uint16_t y = 0;
+};
+
+struct MtSlot {
+  bool active = false;
+  bool touching = false;
+  uint8_t contactId = 0;
+  uint16_t x = 0;
+  uint16_t y = 0;
+};
+
+struct MtBatch {
+  unsigned count = 0;
+  uint32_t length[kMtMaxOutFrames] = {};
+  uint8_t data[kMtMaxOutFrames][kMtMaxReportBytes] = {};
+};
+
+class MtTracker {
+ public:
+  bool keepLoneContact = true;
+  uint32_t reports = 0;
+  uint32_t sent = 0;
+  uint32_t restarts = 0;
+  uint32_t palmsLifted = 0;
+
+  void reset() { *this = MtTracker{}; }
+
+  // Scales a raw muyu touchpad report into MTCompactV7 contact frame(s).
+  unsigned processTouchpad(const TouchpadReport &raw, uint32_t nowMs, MtBatch &out) {
+    out.count = 0;
+    ++reports;
+
+    // Count touching contacts for lone-contact unconfident finger preservation.
+    unsigned touching = 0;
+    for (unsigned i = 0; i < 3u; ++i) {
+      if (raw.fingers[i].tip) ++touching;
+    }
+
+    MtFinger pkt[3] = {};
+    uint8_t pktCount = 0;
+    for (unsigned i = 0; i < 3u; ++i) {
+      const TouchpadFinger &f = raw.fingers[i];
+      if (!f.tip) continue;
+      bool confident = f.valid;
+      if (!confident) {
+        if (keepLoneContact && touching == 1u) {
+          confident = true;
+        } else {
+          ++palmsLifted;
+          continue;
+        }
+      }
+      uint16_t cx = f.x > kTouchpadMaxX ? kTouchpadMaxX : f.x;
+      uint16_t cy = f.y > kTouchpadMaxY ? kTouchpadMaxY : f.y;
+      // Invert Y so origin matches Apple trackpad convention (bottom-left -> top-left hinge).
+      cy = static_cast<uint16_t>(kTouchpadMaxY - cy);
+      stageAdd(pkt, pktCount, f.id, cx, cy);
+    }
+
+    const uint8_t rawButtons = raw.buttons;
+    const uint8_t count = raw.count;
+
+    // Handle continuation packets for 4..8 finger hybrid PTP reports.
+    if (stagedPacketsLeft_ > 0) {
+      if (count == 0 && pktCount > 0 && (nowMs - stagedAtMs_) <= kMtStageTimeoutMs) {
+        stagedButtons_ |= rawButtons;
+        for (uint8_t i = 0; i < pktCount; ++i) {
+          stageAdd(staged_, stagedCount_, pkt[i].contactId, pkt[i].x, pkt[i].y);
+        }
+        --stagedPacketsLeft_;
+        if (stagedPacketsLeft_ == 0) {
+          commitFrame(staged_, stagedCount_, stagedButtons_, nowMs, out);
+          stagedCount_ = 0;
+          stagedButtons_ = 0;
+        }
+        return out.count;
+      }
+      stagedPacketsLeft_ = 0;
+      commitFrame(staged_, stagedCount_, stagedButtons_, stagedAtMs_, out);
+      stagedCount_ = 0;
+      stagedButtons_ = 0;
+    }
+
+    if (count == 0 && pktCount > 0) return out.count;
+
+    if (count > 3u && pktCount > 0) {
+      const uint8_t capped = count > kMtMaxFingers ? static_cast<uint8_t>(kMtMaxFingers) : count;
+      stagedCount_ = 0;
+      for (uint8_t i = 0; i < pktCount; ++i) {
+        stageAdd(staged_, stagedCount_, pkt[i].contactId, pkt[i].x, pkt[i].y);
+      }
+      stagedButtons_ = rawButtons;
+      stagedAtMs_ = nowMs;
+      stagedPacketsLeft_ = static_cast<uint8_t>((capped - 1u) / 3u);
+      return out.count;
+    }
+
+    commitFrame(pkt, pktCount, rawButtons, nowMs, out);
+    return out.count;
+  }
+
+  // Emits lift frames (state 7) for any active contacts + 4-byte empty convergence frame,
+  // clearing all slots and staged packets so no ghost fingers survive sleep or detach.
+  unsigned releaseAll(uint32_t nowMs, MtBatch &out) {
+    out.count = 0;
+    stagedCount_ = 0;
+    stagedPacketsLeft_ = 0;
+    stagedButtons_ = 0;
+    MtFinger empty[1] = {};
+    const bool hadActive = (fingersDown_ != 0) || (buttons_ != 0);
+    commitFrame(empty, 0, 0, nowMs, out);
+    if (!hadActive) out.count = 0;
+    return out.count;
+  }
+
+  uint8_t activeContacts() const { return fingersDown_; }
+
+ private:
+  MtSlot slots_[kMtSlots] = {};
+  MtFinger staged_[kMtMaxFingers] = {};
+  uint8_t stagedCount_ = 0;
+  uint8_t stagedPacketsLeft_ = 0;
+  uint8_t stagedButtons_ = 0;
+  uint32_t stagedAtMs_ = 0;
+  uint8_t buttons_ = 0;
+  uint8_t fingersDown_ = 0;
+  bool tsStarted_ = false;
+  uint16_t retiredLast_ = 0;
+  uint32_t atMs_ = 0;
+  uint32_t lastTs21_ = 0;
+
+  static void stageAdd(MtFinger *list, uint8_t &count, uint8_t id, uint16_t x, uint16_t y) {
+    for (uint8_t i = 0; i < count; ++i) {
+      if (list[i].contactId == id) {
+        list[i].x = x;
+        list[i].y = y;
+        return;
+      }
+    }
+    if (count < kMtMaxFingers) {
+      list[count].contactId = id;
+      list[count].x = x;
+      list[count].y = y;
+      ++count;
+    }
+  }
+
+  uint32_t nextTs21(uint32_t targetMs) {
+    if (!tsStarted_) {
+      tsStarted_ = true;
+      lastTs21_ = targetMs;
+    } else if (static_cast<int32_t>(targetMs - lastTs21_) <= 0) {
+      lastTs21_ += 1u;
+    } else {
+      lastTs21_ = targetMs;
+    }
+    return lastTs21_ & 0x1fffffu;
+  }
+
+  static void packHeader(uint8_t out[4], uint8_t button, uint32_t ts21) {
+    const uint32_t hdr = (uint32_t(button & 1u)) | ((ts21 & 0x1fffffu) << 3);
+    out[0] = kMtReportId;
+    out[1] = static_cast<uint8_t>(hdr & 0xffu);
+    out[2] = static_cast<uint8_t>((hdr >> 8) & 0xffu);
+    out[3] = static_cast<uint8_t>((hdr >> 16) & 0xffu);
+  }
+
+  static void packContact(uint8_t c[9], uint16_t x, uint16_t y, uint8_t cstate,
+                          uint8_t pressure, uint8_t slotId) {
+    const uint32_t cx = x > kTouchpadMaxX ? kTouchpadMaxX : x;
+    const uint32_t cy = y > kTouchpadMaxY ? kTouchpadMaxY : y;
+    // Scale muyu coordinates (0..3199, 0..2135) into MTCompactV7 signed 13-bit surface range.
+    const int32_t rawX = static_cast<int32_t>((cx * 4674u + (kTouchpadMaxX / 2u)) / kTouchpadMaxX) - 2337;
+    const int32_t rawY = static_cast<int32_t>((cy * 2775u + (kTouchpadMaxY / 2u)) / kTouchpadMaxY) - 2500;
+    const uint32_t ux = static_cast<uint32_t>(rawX) & 0x1fffu;
+    const uint32_t uy = static_cast<uint32_t>(rawY) & 0x1fffu;
+    c[0] = static_cast<uint8_t>(ux & 0xffu);
+    c[1] = static_cast<uint8_t>(((ux >> 8) & 0x1fu) | ((uy & 0x07u) << 5));
+    c[2] = static_cast<uint8_t>((uy >> 3) & 0xffu);
+    c[3] = static_cast<uint8_t>(((uy >> 11) & 0x03u) | (2u << 2) | ((uint32_t(cstate) & 0x07u) << 5));
+    if (cstate == 7u) {
+      c[4] = 0; c[5] = 0; c[6] = 0; c[7] = 0;
+    } else {
+      c[4] = 100u; c[5] = 100u; c[6] = 30u; c[7] = pressure;
+    }
+    // Angle = 4 (none) in bits [7:5], slot ID 1..15 in bits [3:0].
+    c[8] = static_cast<uint8_t>((slotId & 0x0fu) | (4u << 5));
+  }
+
+  void commitFrame(const MtFinger *fingers, uint8_t nfingers, uint8_t rawButtons,
+                   uint32_t frameMs, MtBatch &out) {
+    const uint8_t button = (rawButtons & 3u) ? 1u : 0u;
+    const bool hadFingers = (fingersDown_ != 0);
+    const bool paused = hadFingers && ((frameMs - atMs_) > kMtPointerGapMs);
+    atMs_ = frameMs;
+
+    uint8_t matchedSlot[kMtSlots] = {};
+    uint8_t retiredSlot[kMtSlots] = {};
+    int fingerSlot[kMtMaxFingers];
+    for (uint8_t i = 0; i < nfingers && i < kMtMaxFingers; ++i) fingerSlot[i] = -1;
+
+    for (uint8_t i = 0; i < nfingers && i < kMtMaxFingers; ++i) {
+      for (unsigned s = 0; s < kMtSlots; ++s) {
+        if (!slots_[s].active || matchedSlot[s] || retiredSlot[s]) continue;
+        if (slots_[s].contactId != fingers[i].contactId) continue;
+        const int32_t dx = int32_t(fingers[i].x) - int32_t(slots_[s].x);
+        const int32_t dy = int32_t(fingers[i].y) - int32_t(slots_[s].y);
+        const int32_t dist = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+        if (paused && dist > kMtJumpCounts) {
+          retiredSlot[s] = 1u;
+          ++restarts;
+        } else {
+          matchedSlot[s] = 1u;
+          fingerSlot[i] = static_cast<int>(s);
+        }
+        break;
+      }
+    }
+    for (unsigned s = 0; s < kMtSlots; ++s) {
+      if (slots_[s].active && !matchedSlot[s]) retiredSlot[s] = 1u;
+    }
+
+    uint16_t usedMask = 0;
+    for (unsigned s = 0; s < kMtSlots; ++s) {
+      if (matchedSlot[s] || retiredSlot[s]) usedMask |= static_cast<uint16_t>(1u << s);
+    }
+
+    if (out.count >= kMtMaxOutFrames) return;
+    uint8_t *frame = out.data[out.count];
+    unsigned nrecords = 0;
+    bool hadRetired = false;
+
+    for (unsigned s = 0; s < kMtSlots; ++s) {
+      if (!retiredSlot[s]) continue;
+      packContact(frame + 4u + 9u * nrecords, slots_[s].x, slots_[s].y, 7u, 0u, static_cast<uint8_t>(s + 1u));
+      ++nrecords;
+      hadRetired = true;
+      slots_[s].active = false;
+      slots_[s].touching = false;
+    }
+
+    bool primaryAssigned = false;
+    for (uint8_t i = 0; i < nfingers && i < kMtMaxFingers; ++i) {
+      int slot = fingerSlot[i];
+      uint8_t cstate = 4u;
+      if (slot < 0) {
+        // Avoid reusing a slot lifted on the previous frame unless no other slot is free.
+        for (unsigned pass = 0; pass < 2u && slot < 0; ++pass) {
+          const uint16_t avoid = static_cast<uint16_t>(usedMask | (pass ? 0u : retiredLast_));
+          for (unsigned s = 0; s < kMtSlots; ++s) {
+            if ((avoid & static_cast<uint16_t>(1u << s)) == 0) {
+              slot = static_cast<int>(s);
+              usedMask |= static_cast<uint16_t>(1u << s);
+              break;
+            }
+          }
+        }
+        if (slot < 0) continue;
+        cstate = 3u;
+        slots_[slot].active = true;
+        slots_[slot].contactId = fingers[i].contactId;
+      }
+      slots_[slot].touching = true;
+      slots_[slot].x = fingers[i].x;
+      slots_[slot].y = fingers[i].y;
+      const uint8_t pressure = (button && !primaryAssigned) ? 100u : 10u;
+      primaryAssigned = true;
+      packContact(frame + 4u + 9u * nrecords, fingers[i].x, fingers[i].y, cstate,
+                  pressure, static_cast<uint8_t>(slot + 1));
+      ++nrecords;
+    }
+
+    unsigned activeNow = 0;
+    for (unsigned s = 0; s < kMtSlots; ++s) {
+      if (slots_[s].active) ++activeNow;
+    }
+    fingersDown_ = static_cast<uint8_t>(activeNow);
+
+    if (nrecords == 0 && button == buttons_) return;
+    buttons_ = button;
+    uint16_t retiredMask = 0;
+    for (unsigned s = 0; s < kMtSlots; ++s) {
+      if (retiredSlot[s]) retiredMask |= static_cast<uint16_t>(1u << s);
+    }
+    retiredLast_ = retiredMask;
+
+    packHeader(frame, button, nextTs21(frameMs));
+    out.length[out.count] = 4u + 9u * nrecords;
+    ++out.count;
+    ++sent;
+
+    if (hadRetired && activeNow == 0 && button == 0 && out.count < kMtMaxOutFrames) {
+      uint8_t *empty = out.data[out.count];
+      packHeader(empty, 0u, nextTs21(lastTs21_ + 1u));
+      out.length[out.count] = 4u;
+      ++out.count;
+      ++sent;
+      retiredLast_ = 0;
+    }
+  }
+};
+
+// ---- WN8030 RAM firmware upload helper (callback-driven, host-testable) ----
+enum class FwUploadStatus : uint8_t {
+  ok = 0,
+  invalidImage,
+  badRomId,
+  ioError,
+  headerRejected,
+  verifyRejected,
+  aborted,
+};
+
+struct FirmwareUploadOps {
+  void *ctx = nullptr;
+  bool (*writeBytes)(void *ctx, const uint8_t *data, size_t len) = nullptr;
+  bool (*readBootByte)(void *ctx, uint8_t *out) = nullptr;
+  bool (*shouldAbort)(void *ctx) = nullptr;
+};
+
+inline FwUploadStatus uploadWn8030Firmware(const uint8_t *image, size_t imageLen,
+                                           const FirmwareUploadOps &ops) {
+  if (!ops.writeBytes || !ops.readBootByte) return FwUploadStatus::ioError;
+  const FirmwareHeader hdr = parseFirmwareImage(image, imageLen);
+  if (!hdr.valid) return FwUploadStatus::invalidImage;
+
+  auto aborted = [&]() { return ops.shouldAbort && ops.shouldAbort(ops.ctx); };
+  auto queryState = [&](uint8_t &stateOut) -> bool {
+    uint8_t cmd[2] = {};
+    buildRomCmd(kRomCmdState, cmd);
+    return ops.writeBytes(ops.ctx, cmd, sizeof(cmd)) && ops.readBootByte(ops.ctx, &stateOut);
+  };
+
+  if (aborted()) return FwUploadStatus::aborted;
+
+  uint8_t idCmd[2] = {};
+  uint8_t bootId = 0;
+  buildRomCmd(kRomCmdId, idCmd);
+  if (!ops.writeBytes(ops.ctx, idCmd, sizeof(idCmd)) || !ops.readBootByte(ops.ctx, &bootId)) {
+    return FwUploadStatus::ioError;
+  }
+  if (bootId != kBootIdExpected) return FwUploadStatus::badRomId;
+
+  uint8_t hdrPkt[kRomHeaderWireBytes] = {};
+  if (!buildRomHeaderPacket(image, imageLen, hdrPkt)) return FwUploadStatus::invalidImage;
+  if (!ops.writeBytes(ops.ctx, hdrPkt, sizeof(hdrPkt))) return FwUploadStatus::ioError;
+
+  uint8_t state = 0;
+  if (!queryState(state)) return FwUploadStatus::ioError;
+  if (state != kRomStateHeader) return FwUploadStatus::headerRejected;
+
+  uint32_t offset = 0;
+  uint8_t dataPkt[kRomDataWireBytes] = {};
+  while (offset < hdr.codeSize) {
+    if (aborted()) return FwUploadStatus::aborted;
+    const uint32_t rem = hdr.codeSize - offset;
+    const size_t chunkLen = rem < kRomDataChunkBytes ? rem : kRomDataChunkBytes;
+    const size_t pktLen = buildRomDataPacket(image + kImageCodeOffset + offset, chunkLen, offset, dataPkt);
+    if (pktLen == 0) return FwUploadStatus::invalidImage;
+    if (!ops.writeBytes(ops.ctx, dataPkt, pktLen)) return FwUploadStatus::ioError;
+    offset += static_cast<uint32_t>(chunkLen);
+  }
+
+  if (aborted()) return FwUploadStatus::aborted;
+  uint8_t verifyCmd[2] = {};
+  buildRomCmd(kRomCmdVerify, verifyCmd);
+  if (!ops.writeBytes(ops.ctx, verifyCmd, sizeof(verifyCmd))) return FwUploadStatus::ioError;
+  if (!queryState(state)) return FwUploadStatus::ioError;
+  if (state != kRomStateVerified) return FwUploadStatus::verifyRejected;
+
+  uint8_t bootCmd[2] = {};
+  buildRomCmd(kRomCmdBoot, bootCmd);
+  if (!ops.writeBytes(ops.ctx, bootCmd, sizeof(bootCmd))) return FwUploadStatus::ioError;
+  return FwUploadStatus::ok;
+}
+
+// ---- s2idle suspend/resume recovery coordinator ----
+// Parks IRQ (GPIO116) & sleep_pin (GPIO98) on sleep, releases held keys/MT contacts,
+// and cleanly re-syncs WN8030 + Hall state on wake without stranding either.
+struct SleepResumeState {
+  bool sleepPinAsserted = false;
+  bool irqArmed = false;
+  bool needsResync = false;
+  bool wasMcuAlive = false;
+  uint32_t sleepCycles = 0;
+  uint32_t resyncCount = 0;
+  uint32_t stuckKeyReleases = 0;
+  uint32_t resetPulses = 0;
+
+  // Returns true if any held keyboard/consumer/touchpad state had to be released.
+  bool enterSleep(bool mcuAlive, KeyStateTracker &keys, MtTracker &mt, uint32_t nowMs,
+                  uint8_t kbRel[9], uint8_t consRel[3], MtBatch &mtRel, PollPlan &poll) {
+    wasMcuAlive = mcuAlive;
+    irqArmed = false;
+    sleepPinAsserted = true;
+    needsResync = mcuAlive;
+    ++sleepCycles;
+    poll.noteSleep(true);
+
+    const bool hadKeys = keys.buildReleaseReports(kbRel, consRel);
+    const unsigned mtFrames = mt.releaseAll(nowMs, mtRel);
+    if (hadKeys || mtFrames > 0) {
+      ++stuckKeyReleases;
+      return true;
+    }
+    return false;
+  }
+
+  // Returns true if the caller must pulse reset_pin (GPIO127) and re-sync WN8030.
+  bool exitSleep(bool rawLidHigh, bool rawTableHigh, HallDebounce &lid, HallDebounce &table,
+                 PollPlan &poll) {
+    sleepPinAsserted = false;
+    // Re-anchor Hall debouncers directly to fresh post-wake pin levels so lid/tablet
+    // state can never stay stranded across s2idle.
+    lid.initialized = false;
+    table.initialized = false;
+    lid.update(rawLidHigh);
+    table.update(rawTableHigh);
+    poll.noteSleep(false);
+    return needsResync && wasMcuAlive;
+  }
+
+  void beginResetPulse() { ++resetPulses; }
+
+  void completeResync(bool ok, PollPlan &poll) {
+    needsResync = false;
+    if (ok) {
+      irqArmed = true;
+      ++resyncCount;
+      poll.noteMcuAlive(false, false);
+    } else {
+      irqArmed = false;
+      poll.noteProbeFailure();
+    }
+  }
+};
+
 }  // namespace muyukb
 
 #endif  // MUYU_KEYBOARD_WN8030_PROTOCOL_H

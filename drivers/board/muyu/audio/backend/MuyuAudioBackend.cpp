@@ -9,6 +9,8 @@
 #include "reach/AudioSequence.h"
 #include "AmpBus.h"
 #include "AudioGpr.h"
+#include "MuyuAudioAcf.h"
+#include "MuyuSpeakerEq.h"
 #include "SpeakerMix.h"
 #include "output/AudioCapture.h"
 #include "output/AudioPcm.h"
@@ -38,8 +40,9 @@ namespace muyuadsp {
 namespace {
 struct AudioConfig {
   bool play = false, tone = false, slotTest = false, coreAudio = false, audioSwapLR = false;
-  bool coreAudioMic = false, micTest = false;
+  bool coreAudioMic = false, micTest = false, eqEnabled = false;
   uint16_t audioAtten = 0x60;
+  unsigned acfSlot = 0u;
   int32_t micAdcGain = -1, micDecGain = -1;
 };
 
@@ -55,6 +58,8 @@ AudioConfig buildAudioConfig()
   cfg.tone = !cfg.coreAudio && !cfg.micTest && (mode == 30 || cfg.slotTest);
   cfg.audioAtten = muyuaudio::muyu_clamp_atten(adspBootArg("muyu-audio-atten", muyuaudio::kDefaultCoreAudioAtten));
   cfg.audioSwapLR = adspBootArg("muyu-audio-swap-lr", 0) != 0;
+  cfg.eqEnabled = adspBootArg("muyu-audio-eq", 0) != 0;
+  cfg.acfSlot = muyuaudio::clampAcfSlot(adspBootArg("muyu-audio-acf-slot", 0));
   const uint32_t adcGain = adspBootArg("muyu-mic-adc-gain", 0xffffffffu);
   const uint32_t decGain = adspBootArg("muyu-mic-dec-gain", 0xffffffffu);
   if (adcGain != 0xffffffffu) cfg.micAdcGain = int32_t(adcGain > 31u ? 31u : adcGain);
@@ -436,6 +441,20 @@ void muyu_adsp_set_audio_swap_lr(bool swapLR)
   }
 }
 
+void muyu_adsp_set_audio_eq(bool enabled)
+{
+  if (!gAudioLock) return;
+  IOLockLock(gAudioLock);
+  if (playback.eqEnabled != enabled) {
+    playback.eqEnabled = enabled;
+    playback.eqDirty = true;
+  }
+  IOLockUnlock(gAudioLock);
+  if (auto *owner = audioOwner()) {
+    owner->setProperty("PlaybackEqEnabled", enabled ? kOSBooleanTrue : kOSBooleanFalse);
+  }
+}
+
 void muyu_adsp_set_mic_gain(int adcGain, int decGain)
 {
   muyucapture::setCaptureHardwareGain(adcGain, decGain);
@@ -498,6 +517,9 @@ bool MuyuAudioBackend::start(IOService *provider)
   IOLockLock(gAudioLock);
   playback.targetAtten = gCfg.audioAtten;
   playback.swapLR = gCfg.audioSwapLR;
+  playback.eqEnabled = gCfg.eqEnabled;
+  playback.acfSlot = gCfg.acfSlot;
+  playback.speakerEq.reset();
   IOLockUnlock(gAudioLock);
   if (gCfg.micAdcGain >= 0 || gCfg.micDecGain >= 0) {
     muyucapture::setCaptureHardwareGain(gCfg.micAdcGain, gCfg.micDecGain);
@@ -522,10 +544,11 @@ IOReturn MuyuAudioBackend::setProperties(OSObject *properties)
   if (callerPrivilege(current_task()) != CallerPrivilege::Root) return kIOReturnNotPrivileged;
   OSObject *attenObj = dict->getObject("muyu-audio-atten");
   OSObject *swapObj = dict->getObject("muyu-audio-swap-lr");
+  OSObject *eqObj = dict->getObject("muyu-audio-eq");
   OSObject *micAdcObj = dict->getObject("muyu-mic-adc-gain");
   OSObject *micDecObj = dict->getObject("muyu-mic-dec-gain");
-  if (!attenObj && !swapObj && !micAdcObj && !micDecObj) return kIOReturnBadArgument;
-  if ((attenObj || swapObj) && !muyuAudioCore()) return kIOReturnNotPermitted;
+  if (!attenObj && !swapObj && !eqObj && !micAdcObj && !micDecObj) return kIOReturnBadArgument;
+  if ((attenObj || swapObj || eqObj) && !muyuAudioCore()) return kIOReturnNotPermitted;
   if ((micAdcObj || micDecObj) && !muyuAudioCoreMic()) return kIOReturnNotPermitted;
 
   uint16_t newAtten = 0;
@@ -552,6 +575,21 @@ IOReturn MuyuAudioBackend::setProperties(OSObject *properties)
     }
   }
 
+  bool newEq = false;
+  bool setEq = false;
+  if (eqObj) {
+    if (OSBoolean *b = OSDynamicCast(OSBoolean, eqObj)) {
+      newEq = b->getValue();
+      setEq = true;
+    } else if (OSNumber *n = OSDynamicCast(OSNumber, eqObj)) {
+      if (n->unsigned64BitValue() > 1) return kIOReturnBadArgument;
+      newEq = n->unsigned32BitValue() != 0;
+      setEq = true;
+    } else {
+      return kIOReturnBadArgument;
+    }
+  }
+
   int micAdcGain = -1;
   if (micAdcObj) {
     OSNumber *n = OSDynamicCast(OSNumber, micAdcObj);
@@ -571,6 +609,9 @@ IOReturn MuyuAudioBackend::setProperties(OSObject *properties)
   }
   if (setSwap) {
     muyuadsp::muyu_adsp_set_audio_swap_lr(newSwap);
+  }
+  if (setEq) {
+    muyuadsp::muyu_adsp_set_audio_eq(newEq);
   }
   if (micAdcGain >= 0 || micDecGain >= 0) {
     muyuadsp::muyu_adsp_set_mic_gain(micAdcGain, micDecGain);

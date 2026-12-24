@@ -9,7 +9,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/muyu-keyboard-tests.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 CXX="${CXX:-clang++}"
-CXXFLAGS=(-std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+CXXFLAGS=(-std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
 
 echo "Running MuyuKeyboard ASan+UBSan host tests..."
 "$CXX" "${CXXFLAGS[@]}" -I"$DIR" "$DIR/tests/keyboard_host.cpp" -o "$TMP_DIR/keyboard_host"

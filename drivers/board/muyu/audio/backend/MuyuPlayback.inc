@@ -22,7 +22,9 @@ struct Playback {
   uint32_t playbackEpoch = 0, openedEpoch = 0, failedEpoch = 0, generation = 0;
   uint32_t starts = 0, stops = 0, midStreamRestarts = 0, coreProbeAttempts = 0;
   int32_t lastLeftGainQ15 = 0, lastRightGainQ15 = 0;
-  bool mute = false, requested = false, swapLR = false, attenDirty = false;
+  bool mute = false, requested = false, swapLR = false, attenDirty = false, eqEnabled = false, eqDirty = false;
+  unsigned acfSlot = 0u;
+  muyuaudio::SpeakerEq speakerEq{};
   uint16_t targetAtten = muyuaudio::kDefaultCoreAudioAtten, appliedAtten = 0;
   bool coreReady = false, speakerFailed = false, sleeping = false, unmapUncertain = false;
   uint32_t sleepReqSeq = 0, sleepAckSeq = 0;
@@ -37,7 +39,7 @@ struct Playback {
       if (!mapWindow(reset[i], 0xf100000 + muyuaudio::kAmps[i].resetGpio * 4096u, 4096)) return false;
       amps.bus.reset[i] = reinterpret_cast<volatile uint32_t *>(reset[i].va);
     }
-    if (!amps.bus.probe(amps.ids, sleepUs, true, true) || !amps.preset(sleepUs, atten)) return false;
+    if (!amps.bus.probe(amps.ids, sleepUs, true, true) || !amps.preset(sleepUs, atten, acfSlot)) return false;
     appliedAtten = atten;
     if (!gCfg.coreAudio) say("play Music muted matched=%#x", unsigned(amps.ids.matched));
     return muyupcm::preparePcmWindow();
@@ -277,7 +279,7 @@ struct Playback {
     unsigned n = sink.pull(sink.context, stereo, 480, lastRxTime);
     if (n > 480) n = 480;
     uint32_t vol = 100, volL = 100, volR = 100;
-    bool muted = false, swap = false;
+    bool muted = false, swap = false, eqOn = false, resetEq = false;
     if (gAudioLock) {
       IOLockLock(gAudioLock);
       vol = volume;
@@ -285,12 +287,21 @@ struct Playback {
       volR = volumeRight;
       muted = mute;
       swap = swapLR;
+      eqOn = eqEnabled;
+      resetEq = eqDirty;
+      eqDirty = false;
       IOLockUnlock(gAudioLock);
     }
     ++periods;
     if (n < 480) {
       ++zeroPadPeriods;
       missingFrames += 480u - n;
+    }
+    if (resetEq) {
+      speakerEq.reset();
+    }
+    if (eqOn && n > 0u) {
+      speakerEq.processStereoInPlace(stereo, n, true);
     }
     const int32_t targetL = muyuaudio::muyu_channel_gain_q15(int(vol), int(volL), muted);
     const int32_t targetR = muyuaudio::muyu_channel_gain_q15(int(vol), int(volR), muted);
@@ -340,7 +351,8 @@ struct Playback {
     coreProbeNextMs = 0;
     uint32_t gainQ15 = 0, gainLeftQ15 = 0, gainRightQ15 = 0;
     uint32_t attenProp = muyuaudio::kDefaultCoreAudioAtten;
-    bool swapProp = false;
+    bool swapProp = false, eqProp = false;
+    unsigned acfProp = 0u;
     if (gAudioLock) {
       IOLockLock(gAudioLock);
       gainQ15 = mute ? 0u : uint32_t(erhai_output_volume_q15(int(volume)));
@@ -348,16 +360,20 @@ struct Playback {
       gainRightQ15 = uint32_t(muyuaudio::muyu_channel_gain_q15(int(volume), int(volumeRight), mute));
       attenProp = targetAtten;
       swapProp = swapLR;
+      eqProp = eqEnabled;
+      acfProp = acfSlot;
       IOLockUnlock(gAudioLock);
     }
-    say("audio CoreAudio transport ready matched=%#x atten=%#x swap=%u",
-        unsigned(probed.matched), unsigned(attenProp), unsigned(swapProp));
+    say("audio CoreAudio transport ready matched=%#x atten=%#x swap=%u eq=%u acf=%u",
+        unsigned(probed.matched), unsigned(attenProp), unsigned(swapProp), unsigned(eqProp), acfProp);
     if (auto *owner = audioOwner()) {
       owner->setProperty("PlaybackGainQ15", gainQ15, 32);
       owner->setProperty("PlaybackGainLeftQ15", gainLeftQ15, 32);
       owner->setProperty("PlaybackGainRightQ15", gainRightQ15, 32);
       owner->setProperty("PlaybackAudioAtten", attenProp, 32);
       owner->setProperty("PlaybackSwapLR", swapProp ? kOSBooleanTrue : kOSBooleanFalse);
+      owner->setProperty("PlaybackEqEnabled", eqProp ? kOSBooleanTrue : kOSBooleanFalse);
+      owner->setProperty("PlaybackAcfSlot", uint64_t(acfProp), 32);
     }
     audioReady(1u);
   }
@@ -375,6 +391,14 @@ struct Playback {
     mutedOnStop = false;
     lastLeftGainQ15 = 0;
     lastRightGainQ15 = 0;
+    speakerEq.reset();
+    if (gAudioLock) {
+      IOLockLock(gAudioLock);
+      eqDirty = false;
+      IOLockUnlock(gAudioLock);
+    } else {
+      eqDirty = false;
+    }
     periods = 0;
     zeroPadPeriods = 0;
     missingFrames = 0;

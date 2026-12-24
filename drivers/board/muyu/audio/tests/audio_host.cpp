@@ -9,6 +9,8 @@
 #include "AudioGpr.h"
 #include "AmpBus.h"
 #include "MuyuAudio.h"
+#include "MuyuAudioAcf.h"
+#include "MuyuSpeakerEq.h"
 #include "MuyuMicBoard.h"
 #include "MuyuAdspGlink.h"
 #include "PlaybackAmps.h"
@@ -871,6 +873,155 @@ static void testCaptureClientWantFifoReset() {
     assert(!cap.want && cap.epoch == 2u);
 }
 
+static void testSpeakerEq() {
+    using namespace muyuaudio;
+    static_assert(kSpeakerEqStages == 7u, "expected 7-band EQ");
+    assert(kSpeakerEqPreGainQ15 == 25566LL);
+    assert(kSpeakerEqSoftClipKnee == 28672LL);
+    assert(kSpeakerEqSoftClipHeadroom == 4095LL);
+
+    // Coefficient magnitude bound guarantees zero signed int64 overflow with kSpeakerEqStateLimit.
+    for (unsigned s = 0; s < kSpeakerEqStages; ++s) {
+        const auto &c = kSpeakerEqStagesTable[s];
+        const int64_t vals[5] = {c.b0, c.b1, c.b2, c.ma1, c.ma2};
+        for (int64_t v : vals) {
+            assert(v > -(1LL << 28) && v < (1LL << 28));
+        }
+    }
+
+    // Soft-clipper: linear up to knee, asymptotic & odd-symmetric above knee, bounded to [-32767, 32767].
+    assert(speakerEqSoftClip(0) == 0);
+    assert(speakerEqSoftClip(28672) == 28672);
+    assert(speakerEqSoftClip(-28672) == -28672);
+    assert(speakerEqSoftClip(100000) > 28672 && speakerEqSoftClip(100000) <= 32767);
+    assert(speakerEqSoftClip(-100000) < -28672 && speakerEqSoftClip(-100000) >= -32767);
+    assert(speakerEqSoftClip(100000) == -speakerEqSoftClip(-100000));
+
+    // Default bypass (enabled = false) is bit-exact pass-through and preserves state.
+    SpeakerEq eq;
+    int16_t bypassBuf[8] = {0, 1234, -5678, 32767, -32768, 42, -42, 1};
+    int16_t origBuf[8];
+    memcpy(origBuf, bypassBuf, sizeof(origBuf));
+    eq.processStereoInPlace(bypassBuf, 4u, false);
+    assert(memcmp(bypassBuf, origBuf, sizeof(origBuf)) == 0);
+    for (unsigned ch = 0; ch < 2u; ++ch) {
+        for (unsigned s = 0; s < kSpeakerEqStages; ++s) {
+            assert(eq.z1[ch][s] == 0 && eq.z2[ch][s] == 0);
+        }
+    }
+
+    // Impulse response on L channel: non-zero peak, R strictly isolated at 0, decays to exact 0.
+    constexpr unsigned kImpulseFrames = 48000u;
+    std::vector<int16_t> imp(kImpulseFrames * 2u, 0);
+    imp[0] = 30000;
+    eq.processStereoInPlace(imp.data(), kImpulseFrames, true);
+    int16_t maxAbsL = 0;
+    for (unsigned i = 0; i < kImpulseFrames; ++i) {
+        const int16_t l = imp[2u * i + 0u];
+        const int16_t r = imp[2u * i + 1u];
+        assert(r == 0);
+        assert(l >= -32767 && l <= 32767);
+        const int16_t al = static_cast<int16_t>(l < 0 ? -l : l);
+        if (al > maxAbsL) maxAbsL = al;
+    }
+    assert(maxAbsL > 5000);
+    // Tail must be strictly silent (stability + anti-denormal flush).
+    for (unsigned i = kImpulseFrames - 256u; i < kImpulseFrames; ++i) {
+        assert(imp[2u * i] == 0);
+    }
+    for (unsigned s = 0; s < kSpeakerEqStages; ++s) {
+        assert(eq.z1[0][s] == 0 && eq.z2[0][s] == 0);
+    }
+
+    // Extreme full-scale alternating square wave: strictly bounded, zero UB overflow.
+    eq.reset();
+    std::vector<int16_t> sq(4096u * 2u);
+    for (unsigned i = 0; i < 4096u; ++i) {
+        sq[2u * i + 0u] = (i & 1u) ? -32768 : 32767;
+        sq[2u * i + 1u] = (i & 1u) ? 32767 : -32768;
+    }
+    eq.processStereoInPlace(sq.data(), 4096u, true);
+    for (int16_t v : sq) {
+        assert(v >= -32767 && v <= 32767);
+    }
+
+    // Saturation guard inside single-stage biquad step with huge adversarial input.
+    int64_t z1 = kSpeakerEqStateLimit;
+    int64_t z2 = -kSpeakerEqStateLimit;
+    const int64_t y = speakerEqBiquadStep(kSpeakerEqStagesTable[0], INT64_MAX / 4, z1, z2);
+    assert(y >= -kSpeakerEqStateLimit && y <= kSpeakerEqStateLimit);
+    assert(z1 >= -kSpeakerEqStateLimit && z1 <= kSpeakerEqStateLimit);
+    assert(z2 >= -kSpeakerEqStateLimit && z2 <= kSpeakerEqStateLimit);
+
+    // reset() guarantees deterministic repeatability.
+    eq.reset();
+    int16_t a[4] = {12000, -12000, 0, 0};
+    int16_t b[4] = {12000, -12000, 0, 0};
+    eq.processStereoInPlace(a, 2u, true);
+    eq.reset();
+    eq.processStereoInPlace(b, 2u, true);
+    assert(memcmp(a, b, sizeof(a)) == 0);
+}
+
+static void testAcfMultiProfileSelector() {
+    using namespace muyuaudio;
+    Survey full{};
+    full.responded = 0xfu;
+    full.matched = 0xfu;
+    Survey partial{};
+    partial.responded = 0x7u;
+    partial.matched = 0x7u;
+
+    Bank bank{};
+    const uint8_t pids[3] = {0u, 6u, 10u};
+    for (unsigned ch = 0u; ch < 4u; ++ch) {
+        for (unsigned k = 0u; k < 3u; ++k) {
+            const unsigned slot = ch * 3u + k;
+            bank.profiles[slot].channel = static_cast<uint8_t>(ch);
+            bank.profiles[slot].id = pids[k];
+            bank.profiles[slot].registers[0] = {0x0001u, static_cast<uint16_t>(0x100u + slot)};
+        }
+    }
+
+    // All 12 valid slots 0..11 resolve directly without fallback.
+    for (unsigned slot = 0u; slot < kAcfSlotCount; ++slot) {
+        assert(clampAcfSlot(slot) == slot);
+        const AcfSlotSelection sel = selectAcfProfileSlot(bank, full, slot);
+        assert(sel.valid && !sel.usedFallback);
+        assert(sel.profile == &bank.profiles[slot]);
+        assert(sel.slot == slot);
+        assert(sel.channel == slot / 3u);
+        assert(sel.profileId == pids[slot % 3u]);
+    }
+
+    // Out-of-bounds slots safely fall back to slot 0.
+    for (unsigned badSlot : {12u, 13u, 99u, 0xffffffffu}) {
+        assert(clampAcfSlot(badSlot) == 0u);
+        const AcfSlotSelection sel = selectAcfProfileSlot(bank, full, badSlot);
+        assert(sel.valid && sel.usedFallback);
+        assert(sel.profile == &bank.profiles[0] && sel.slot == 0u);
+    }
+
+    // Invalid entry (unknown profile ID) triggers fallback; invalid fallback fails closed.
+    bank.profiles[5].id = 99u;
+    const AcfSlotSelection badEntry = selectAcfProfileSlot(bank, full, 5u, 0u);
+    assert(badEntry.valid && badEntry.usedFallback && badEntry.profile == &bank.profiles[0]);
+    const AcfSlotSelection badBoth = selectAcfProfileSlot(bank, full, 5u, 5u);
+    assert(!badBoth.valid && badBoth.profile == nullptr);
+
+    // Incomplete chip survey always fails closed.
+    const AcfSlotSelection noSurvey = selectAcfProfileSlot(bank, partial, 0u);
+    assert(!noSurvey.valid && noSurvey.profile == nullptr);
+
+    // Channel + profileId lookup and fallback to profile 0.
+    const AcfSlotSelection ch1p6 = selectAcfChannelProfile(bank, full, 1u, 6u);
+    assert(ch1p6.valid && !ch1p6.usedFallback && ch1p6.channel == 1u && ch1p6.profileId == 6u);
+    const AcfSlotSelection ch1p10 = selectAcfChannelProfile(bank, full, 1u, 10u);
+    assert(ch1p10.valid && ch1p10.usedFallback && ch1p10.channel == 1u && ch1p10.profileId == 0u);
+    const AcfSlotSelection badCh = selectAcfChannelProfile(bank, full, 4u, 0u);
+    assert(!badCh.valid && badCh.profile == nullptr);
+}
+
 int main() {
     testOutputVolume();
     testSpeakerMix();
@@ -884,6 +1035,8 @@ int main() {
     testCaptureSequenceAndPump();
     testCaptureVrmOffSymmetry();
     testCaptureClientWantFifoReset();
+    testSpeakerEq();
+    testAcfMultiProfileSelector();
     printf("muyu audio_host: all tests passed\n");
     return 0;
 }
