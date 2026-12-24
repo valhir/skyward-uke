@@ -142,31 +142,43 @@ inline void splitBayer(BayerFmt fmt, int32_t p00, int32_t p01, int32_t p10, int3
     }
 }
 
+inline int32_t clampBlk8(int32_t blk8)
+{
+    if (blk8 < 0) return 0;
+    if (blk8 > 255) return 255;
+    return blk8;
+}
+
+inline int32_t subBlk8(uint8_t px8, int32_t blk8)
+{
+    const int32_t v = static_cast<int32_t>(px8) - blk8;
+    return v < 0 ? 0 : v;
+}
+
 inline AeAwbGains computeAeAwbGains(const uint8_t *raw, uint32_t rawW, uint32_t rawH,
                                      uint32_t rawStride, BayerFmt fmt, int32_t blk8 = kDefaultBlk8)
 {
     AeAwbGains out{kGainMinG, kGainMinG, kGainMinG};
-    if (!raw || rawW < 4U || rawH < 4U || rawStride < minRaw10Stride(rawW)) return out;
+    if (!raw || rawW < 4U || rawH < 4U) return out;
+    const size_t minStride = minRaw10Stride(rawW);
+    if (minStride == 0U || static_cast<size_t>(rawStride) < minStride) return out;
 
+    const int32_t blk = clampBlk8(blk8);
     uint64_t sumR = 1ULL, sumG = 1ULL, sumB = 1ULL;
     uint32_t samples = 0U;
 
     for (uint32_t gy = 1U; gy < 17U; ++gy) {
-        uint32_t sy = ((gy * rawH) / 18U) & ~1U;
+        uint32_t sy = static_cast<uint32_t>(((static_cast<uint64_t>(gy) * rawH) / 18ULL) & ~1ULL);
         if (sy + 1U >= rawH) sy = (rawH - 2U) & ~1U;
         const uint8_t *r0 = raw + static_cast<size_t>(sy) * rawStride;
         const uint8_t *r1 = r0 + rawStride;
         for (uint32_t gx = 1U; gx < 31U; ++gx) {
-            uint32_t sx = ((gx * rawW) / 32U) & ~1U;
+            uint32_t sx = static_cast<uint32_t>(((static_cast<uint64_t>(gx) * rawW) / 32ULL) & ~1ULL);
             if (sx + 1U >= rawW) sx = (rawW - 2U) & ~1U;
-            int32_t p00 = static_cast<int32_t>(raw10Px8(r0, sx))      - blk8;
-            int32_t p01 = static_cast<int32_t>(raw10Px8(r0, sx + 1U)) - blk8;
-            int32_t p10 = static_cast<int32_t>(raw10Px8(r1, sx))      - blk8;
-            int32_t p11 = static_cast<int32_t>(raw10Px8(r1, sx + 1U)) - blk8;
-            if (p00 < 0) p00 = 0;
-            if (p01 < 0) p01 = 0;
-            if (p10 < 0) p10 = 0;
-            if (p11 < 0) p11 = 0;
+            const int32_t p00 = subBlk8(raw10Px8(r0, sx), blk);
+            const int32_t p01 = subBlk8(raw10Px8(r0, sx + 1U), blk);
+            const int32_t p10 = subBlk8(raw10Px8(r1, sx), blk);
+            const int32_t p11 = subBlk8(raw10Px8(r1, sx + 1U), blk);
             int32_t rr = 0, gg = 0, bb = 0;
             splitBayer(fmt, p00, p01, p10, p11, rr, gg, bb);
             sumR += static_cast<uint64_t>(rr * 2);
@@ -181,40 +193,45 @@ inline AeAwbGains computeAeAwbGains(const uint8_t *raw, uint32_t rawW, uint32_t 
     if (gainG < kGainMinG) gainG = kGainMinG;
     if (gainG > kGainMaxG) gainG = kGainMaxG;
 
-    uint32_t gainR = static_cast<uint32_t>((static_cast<uint64_t>(gainG) * sumG) / (sumR + 1ULL));
-    uint32_t gainB = static_cast<uint32_t>((static_cast<uint64_t>(gainG) * sumG) / (sumB + 1ULL));
-    const uint32_t lo = gainG / 2U;
-    const uint32_t hi = gainG * 3U;
+    const uint64_t lo = gainG / 2U;
+    const uint64_t hi = static_cast<uint64_t>(gainG) * 3U;
+    uint64_t gainR = (static_cast<uint64_t>(gainG) * sumG) / (sumR + 1ULL);
+    uint64_t gainB = (static_cast<uint64_t>(gainG) * sumG) / (sumB + 1ULL);
     if (gainR < lo) gainR = lo;
     if (gainR > hi) gainR = hi;
     if (gainB < lo) gainB = lo;
     if (gainB > hi) gainB = hi;
 
-    out.gainR = gainR;
+    out.gainR = static_cast<uint32_t>(gainR);
     out.gainG = gainG;
-    out.gainB = gainB;
+    out.gainB = static_cast<uint32_t>(gainB);
     return out;
+}
+
+inline uint8_t applyGainGamma(int32_t lin, uint32_t gain)
+{
+    if (lin <= 0) return kGammaLut[0];
+    const uint64_t scaled = (static_cast<uint64_t>(lin) * static_cast<uint64_t>(gain)) >> 8;
+    const uint8_t idx = (scaled >= 255ULL) ? 255U : static_cast<uint8_t>(scaled);
+    return kGammaLut[idx];
 }
 
 inline void debayerPixelRgb(const uint8_t *r0, const uint8_t *r1, uint32_t sx,
                             BayerFmt fmt, int32_t blk8, const AeAwbGains &g,
                             uint8_t &outR, uint8_t &outG, uint8_t &outB)
 {
-    int32_t p00 = static_cast<int32_t>(raw10Px8(r0, sx))      - blk8;
-    int32_t p01 = static_cast<int32_t>(raw10Px8(r0, sx + 1U)) - blk8;
-    int32_t p10 = static_cast<int32_t>(raw10Px8(r1, sx))      - blk8;
-    int32_t p11 = static_cast<int32_t>(raw10Px8(r1, sx + 1U)) - blk8;
-    if (p00 < 0) p00 = 0;
-    if (p01 < 0) p01 = 0;
-    if (p10 < 0) p10 = 0;
-    if (p11 < 0) p11 = 0;
+    const int32_t blk = clampBlk8(blk8);
+    const int32_t p00 = subBlk8(raw10Px8(r0, sx), blk);
+    const int32_t p01 = subBlk8(raw10Px8(r0, sx + 1U), blk);
+    const int32_t p10 = subBlk8(raw10Px8(r1, sx), blk);
+    const int32_t p11 = subBlk8(raw10Px8(r1, sx + 1U), blk);
 
     int32_t rLin = 0, gLin = 0, bLin = 0;
     splitBayer(fmt, p00, p01, p10, p11, rLin, gLin, bLin);
 
-    outR = kGammaLut[clampU8Range(static_cast<int32_t>((static_cast<uint64_t>(rLin) * g.gainR) >> 8), 0U, 255U)];
-    outG = kGammaLut[clampU8Range(static_cast<int32_t>((static_cast<uint64_t>(gLin) * g.gainG) >> 8), 0U, 255U)];
-    outB = kGammaLut[clampU8Range(static_cast<int32_t>((static_cast<uint64_t>(bLin) * g.gainB) >> 8), 0U, 255U)];
+    outR = applyGainGamma(rLin, g.gainR);
+    outG = applyGainGamma(gLin, g.gainG);
+    outB = applyGainGamma(bLin, g.gainB);
 }
 
 inline int debayerRaw10ToYuy2(const uint8_t *raw, uint32_t rawW, uint32_t rawH,
@@ -230,9 +247,10 @@ inline int debayerRaw10ToYuy2(const uint8_t *raw, uint32_t rawW, uint32_t rawH,
     if (minStride == 0U || static_cast<size_t>(rawStride) < minStride) return -2;
     if (yuy2Bytes(dstW, dstH) == 0U) return -1;
 
-    const AeAwbGains gains = computeAeAwbGains(raw, rawW, rawH, rawStride, fmt, blk8);
-    const uint32_t stepX = static_cast<uint32_t>((static_cast<uint64_t>(rawW - 2U) << 16) / dstW);
-    const uint32_t stepY = static_cast<uint32_t>((static_cast<uint64_t>(rawH - 2U) << 16) / dstH);
+    const int32_t blk = clampBlk8(blk8);
+    const AeAwbGains gains = computeAeAwbGains(raw, rawW, rawH, rawStride, fmt, blk);
+    const uint64_t stepX = (static_cast<uint64_t>(rawW - 2U) << 16) / dstW;
+    const uint64_t stepY = (static_cast<uint64_t>(rawH - 2U) << 16) / dstH;
 
     for (uint32_t dy = 0U; dy < dstH; ++dy) {
         uint32_t sy = static_cast<uint32_t>(((static_cast<uint64_t>(dy) * stepY) >> 16) & ~1ULL);
@@ -252,8 +270,8 @@ inline int debayerRaw10ToYuy2(const uint8_t *raw, uint32_t rawW, uint32_t rawH,
 
             uint8_t r0p = 0, g0p = 0, b0p = 0;
             uint8_t r1p = 0, g1p = 0, b1p = 0;
-            debayerPixelRgb(r0, r1, sx0, fmt, blk8, gains, r0p, g0p, b0p);
-            debayerPixelRgb(r0, r1, sx1, fmt, blk8, gains, r1p, g1p, b1p);
+            debayerPixelRgb(r0, r1, sx0, fmt, blk, gains, r0p, g0p, b0p);
+            debayerPixelRgb(r0, r1, sx1, fmt, blk, gains, r1p, g1p, b1p);
 
             const int32_t rm = (static_cast<int32_t>(r0p) + static_cast<int32_t>(r1p)) >> 1;
             const int32_t gm = (static_cast<int32_t>(g0p) + static_cast<int32_t>(g1p)) >> 1;
@@ -281,11 +299,12 @@ inline int debayerRaw10ToNv12(const uint8_t *raw, uint32_t rawW, uint32_t rawH,
     if (minStride == 0U || static_cast<size_t>(rawStride) < minStride) return -2;
     if (nv12Bytes(dstW, dstH) == 0U) return -1;
 
-    const AeAwbGains gains = computeAeAwbGains(raw, rawW, rawH, rawStride, fmt, blk8);
+    const int32_t blk = clampBlk8(blk8);
+    const AeAwbGains gains = computeAeAwbGains(raw, rawW, rawH, rawStride, fmt, blk);
     uint8_t *yPlane  = nv12Dst;
     uint8_t *uvPlane = nv12Dst + static_cast<size_t>(dstW) * dstH;
-    const uint32_t stepX = static_cast<uint32_t>((static_cast<uint64_t>(rawW - 2U) << 16) / dstW);
-    const uint32_t stepY = static_cast<uint32_t>((static_cast<uint64_t>(rawH - 2U) << 16) / dstH);
+    const uint64_t stepX = (static_cast<uint64_t>(rawW - 2U) << 16) / dstW;
+    const uint64_t stepY = (static_cast<uint64_t>(rawH - 2U) << 16) / dstH;
 
     for (uint32_t dy = 0U; dy < dstH; ++dy) {
         uint32_t sy = static_cast<uint32_t>(((static_cast<uint64_t>(dy) * stepY) >> 16) & ~1ULL);
@@ -300,7 +319,7 @@ inline int debayerRaw10ToNv12(const uint8_t *raw, uint32_t rawW, uint32_t rawH,
             uint32_t sx = static_cast<uint32_t>((fx >> 16) & ~1ULL);
             if (sx + 1U >= rawW) sx = (rawW - 2U) & ~1U;
             uint8_t r8 = 0, g8 = 0, b8 = 0;
-            debayerPixelRgb(r0, r1, sx, fmt, blk8, gains, r8, g8, b8);
+            debayerPixelRgb(r0, r1, sx, fmt, blk, gains, r8, g8, b8);
 
             yRow[dx] = clampU8Range(((66 * r8 + 129 * g8 + 25 * b8 + 128) >> 8) + 16, kBt601YMin, kBt601YMax);
             if (uvRow && ((dx & 1U) == 0U)) {

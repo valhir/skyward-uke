@@ -371,6 +371,33 @@ static void testPowerUpSleepWakeAndRollback()
     assert(ctl.enterSleep() == Status::kRollbackPartial);
     assert(ctl.state() == CamState::kError);
     assert(ctl.report().stuckVotesMask == kVoteBitMmcx);
+
+    // 5b. shutdown() from kError while still stuck fails closed; succeeds once unblocked
+    assert(ctl.shutdown() == Status::kRollbackPartial);
+    assert(ctl.state() == CamState::kError);
+    assert(ctl.report().stuckVotesMask == kVoteBitMmcx);
+    hw.failVoteOffBit = 0U;
+    assert(ctl.shutdown() == Status::kOk);
+    assert(ctl.state() == CamState::kOff);
+    assert(ctl.report().heldVotesMask == 0U && ctl.report().activeGdscMask == 0U);
+    assert(ctl.report().stuckVotesMask == 0U && ctl.report().stuckGdscMask == 0U);
+
+    // 6. Power-up rollback where titan_top refuses to collapse returns kRollbackPartial
+    hw.resetRegs();
+    hw.failGdscOnOff = kGdscIfe0Off;
+    hw.failGdscOffOff = kGdscTitanTopOff;
+    ctl.configure(hw.voteOps(), hw.gdscOps(), hw.sensorOps(), true);
+    assert(ctl.powerUp(kGdscBitIfe0) == Status::kRollbackPartial);
+    assert(ctl.state() == CamState::kError);
+    assert(ctl.report().lastError == Status::kRollbackPartial);
+    assert(ctl.report().stuckGdscMask == kGdscBitTitanTop);
+    assert(ctl.report().heldVotesMask == kVoteBitAll); // Votes kept held while GDSC stuck!
+
+    // Once unblocked, shutdown() retries reverse-order collapse + vote withdrawal cleanly
+    hw.failGdscOffOff = 0U;
+    assert(ctl.shutdown() == Status::kOk);
+    assert(ctl.state() == CamState::kOff);
+    assert(ctl.report().heldVotesMask == 0U && ctl.report().activeGdscMask == 0U);
 }
 
 static void testSharedMmVotesCoexistence()

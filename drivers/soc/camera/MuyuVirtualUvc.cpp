@@ -632,6 +632,13 @@ public:
         thread_terminate(current_thread());
     }
 
+    bool isStreamerStopped() {
+        IOLockLock(qLock);
+        const bool stop = streamerStop;
+        IOLockUnlock(qLock);
+        return stop;
+    }
+
     void bulkStreamerLoop() {
         if (!yuy2Buf) yuy2Buf = static_cast<uint8_t *>(IOMallocData(kFrameBytes));
         if (!yuy2Buf) {
@@ -649,7 +656,7 @@ public:
         uint8_t  fid = 0U;
         uint32_t framePts = 0U;
 
-        while (!streamerStop) {
+        while (!isStreamerStopped()) {
             QueuedReq qr{};
             if (!waitPopBulkReq(qr)) break;
 

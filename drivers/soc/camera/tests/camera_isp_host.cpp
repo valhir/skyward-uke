@@ -128,6 +128,17 @@ static void testAeAwbBounds()
     assert(g.gainG >= kGainMinG && g.gainG <= kGainMaxG);
     assert(abs(static_cast<int>(g.gainR) - static_cast<int>(g.gainG)) <= 4);
     assert(abs(static_cast<int>(g.gainB) - static_cast<int>(g.gainG)) <= 4);
+
+    // 5. Extreme blk8 values (INT32_MIN, INT32_MAX, -50, 999) clamp safely without UB
+    AeAwbGains gMin = computeAeAwbGains(raw.data(), W, H, stride, BayerFmt::kGrbg, INT32_MIN);
+    AeAwbGains gMax = computeAeAwbGains(raw.data(), W, H, stride, BayerFmt::kGrbg, INT32_MAX);
+    assert(gMin.gainG >= kGainMinG && gMin.gainG <= kGainMaxG);
+    assert(gMax.gainG == kGainMaxG);
+    assert(clampBlk8(-1) == 0 && clampBlk8(300) == 255 && clampBlk8(16) == 16);
+
+    // 6. minRaw10Stride overflow (rawW = UINT32_MAX) returns default gains safely
+    AeAwbGains gOvf = computeAeAwbGains(raw.data(), UINT32_MAX, 4U, 0U, BayerFmt::kGrbg);
+    assert(gOvf.gainR == kGainMinG && gOvf.gainG == kGainMinG && gOvf.gainB == kGainMinG);
 }
 
 static void testDebayerAllPatternsAnd720p()

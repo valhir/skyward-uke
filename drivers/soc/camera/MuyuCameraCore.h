@@ -623,14 +623,33 @@ public:
         return rc;
     }
 
-    // Full shutdown to kOff (safe from any state).
+    // Full shutdown to kOff (safe from any state, including kError / kPoweringUp).
+    // Always retries reverse-order GDSC collapse and vote withdrawal when hardware remains
+    // uncollapsed or votes remain held; fails closed if anything is still stuck.
     Status shutdown()
     {
-        if (!enabled_ || state_ == CamState::kOff) return Status::kOk;
-        if (state_ == CamState::kSuspended) {
+        if (!enabled_) return Status::kOk;
+        if (state_ == CamState::kOff && activeGdscs_ == 0U && heldVotes_ == 0U) {
+            return Status::kOk;
+        }
+        if (state_ == CamState::kSuspended && activeGdscs_ == 0U && heldVotes_ == 0U) {
             state_ = CamState::kOff;
             syncReport();
             return Status::kOk;
+        }
+        if (state_ == CamState::kError || state_ == CamState::kPoweringUp ||
+            state_ == CamState::kSuspended) {
+            quiesceSensors();
+            const Status rc = rollbackPowerUp(Status::kOk, 0U);
+            if (rc == Status::kOk && activeGdscs_ == 0U && heldVotes_ == 0U) {
+                report_.lastError = Status::kOk;
+                report_.failedStepBit = 0U;
+                report_.stuckGdscMask = 0U;
+                report_.stuckVotesMask = 0U;
+                state_ = CamState::kOff;
+                syncReport();
+            }
+            return rc;
         }
         const Status rc = enterSleep();
         if (rc == Status::kOk) {
@@ -750,7 +769,7 @@ private:
                      ? CamState::kError
                      : CamState::kOff;
         syncReport();
-        return cause;
+        return report_.lastError;
     }
 };
 
