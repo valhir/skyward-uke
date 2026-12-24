@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import plistlib
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,12 @@ WORK = Path.cwd()
 INPUTS = Path('/build/driver-inputs')
 OBJECTS = Path('/build/native-kexts')
 KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
+KC_PAGE_SIZE = 0x4000
+LC_SEGMENT_64 = 0x19
+LC_SYMTAB = 0x2
+LC_FUNCTION_STARTS = 0x26
+CHAINED_PTR_TARGET_MASK = 0x3fffffff
+CHAINED_PTR_WINDOW = 1 << 30
 
 
 def profile_paths(page_profile='4k'):
@@ -40,6 +47,8 @@ MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
 
 SANDBOX = 'com.apple.security.sandbox'
 SANDBOX_SYSCTLBYNAME = '_k27_sandbox_sysctlbyname'
+AMFI = 'com.apple.driver.AppleMobileFileIntegrity'
+AMFI_PAGE_SHIFT = '_k27_amfi_page_shift'
 
 
 def _defined_kernel_symbols(kc, names):
@@ -69,6 +78,459 @@ def sandbox_sysctlbyname_slot(kc):
         raise ValueError(f'{SANDBOX} has {len(sites)} pointers to _sysctlbyname, expected one')
     print(f'Sandbox _sysctlbyname slot {sites[0]:#x} -> {SANDBOX_SYSCTLBYNAME}')
     return sites[0]
+
+
+def amfi_page_shift_slot(kc):
+    """Locate AMFI's sole chained pointer to _PAGE_SHIFT_CONST."""
+    targets = _defined_kernel_symbols(kc, {'_PAGE_SHIFT_CONST'})
+    if not targets:
+        raise ValueError('com.apple.kernel does not define _PAGE_SHIFT_CONST')
+    amfi = _bundle_ranges(kc, AMFI)
+    sites = [site for site, value, target, *_ in kc.chained_sites()
+             if target in targets and _in_ranges(site, amfi)]
+    if len(sites) != 1:
+        raise ValueError(f'{AMFI} has {len(sites)} pointers to _PAGE_SHIFT_CONST, expected one')
+    print(f'AMFI _PAGE_SHIFT_CONST slot {sites[0]:#x} -> {AMFI_PAGE_SHIFT}')
+    return sites[0]
+
+
+def _protected_slots(kc):
+    """Collect invariant chained-pointer slots (Sandbox, AMFI) present in kc."""
+    slots = {}
+    all_sites = None
+    specs = (
+        ('sandbox_sysctlbyname_slot', SANDBOX,
+         {'_sysctlbyname', '_kernel_sysctlbyname', SANDBOX_SYSCTLBYNAME}),
+        ('amfi_page_shift_slot', AMFI,
+         {'_PAGE_SHIFT_CONST', AMFI_PAGE_SHIFT}),
+    )
+    for label, bundle, sym_names in specs:
+        if bundle not in kc.entries or 'com.apple.kernel' not in kc.entries:
+            continue
+        targets = _defined_kernel_symbols(kc, sym_names)
+        if not targets:
+            continue
+        if all_sites is None:
+            all_sites = list(kc.chained_sites())
+        ranges = _bundle_ranges(kc, bundle)
+        sites = [(site, value) for site, value, target, *_ in all_sites
+                 if target in targets and _in_ranges(site, ranges)]
+        if len(sites) != 1:
+            raise ValueError(f'{label}: {bundle} has {len(sites)} matching pointers, expected one')
+        site, value = sites[0]
+        slots[label] = (site, value)
+    return slots
+
+
+def _sext(value, bits):
+    return value - (1 << bits) if value >> (bits - 1) else value
+
+
+def _adrp_decode(word, pc):
+    if (word & 0x9f000000) != 0x90000000:
+        return None
+    imm = _sext((((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3), 21)
+    return (pc & ~0xfff) + (imm << 12)
+
+
+def _adrp_encode(word, new_pc, target_page):
+    diff = target_page - (new_pc & ~0xfff)
+    if diff & 0xfff:
+        raise ValueError(f'ADRP target {target_page:#x} is not 4 KiB aligned')
+    imm_pages = diff >> 12
+    if not -(1 << 20) <= imm_pages < (1 << 20):
+        raise ValueError(
+            f'ADRP at {new_pc:#x} cannot reach target page {target_page:#x} '
+            f'(delta {imm_pages:#x} pages exceeds signed 21-bit range)')
+    immlo = imm_pages & 0x3
+    immhi = (imm_pages >> 2) & 0x7ffff
+    return (word & 0x9f00001f) | (immlo << 29) | (immhi << 5)
+
+
+def _rewrite_adrp(image, start_off, size, old_va, new_va, moved_ranges=()):
+    """Rewrite ADRP instructions in relocated __TEXT_EXEC bytes."""
+    if size % 4:
+        raise ValueError(f'__TEXT_EXEC size {size:#x} is not 4-byte aligned')
+    delta = new_va - old_va
+    old_end = old_va + size
+    old_page_lo = old_va & ~0xfff
+    old_page_hi = (old_end - 1) & ~0xfff
+    rewritten = 0
+    for idx in range(0, size, 4):
+        word, = struct.unpack_from('<I', image, start_off + idx)
+        old_pc = old_va + idx
+        target_page = _adrp_decode(word, old_pc)
+        if target_page is None:
+            continue
+        if old_page_lo <= target_page <= old_page_hi:
+            # Self-referencing ADRP shifts identically with PC under page-offset-preserving move.
+            continue
+        dest_page = target_page
+        for m_lo, m_hi, m_delta in moved_ranges:
+            if (m_lo & ~0xfff) <= target_page <= ((m_hi - 1) & ~0xfff):
+                dest_page = target_page + m_delta
+                break
+        new_pc = old_pc + delta
+        new_word = _adrp_encode(word, new_pc, dest_page)
+        struct.pack_into('<I', image, start_off + idx, new_word)
+        rewritten += 1
+    return rewritten
+
+
+def _decode_uleb128_stream(blob):
+    values = []
+    idx = 0
+    while idx < len(blob):
+        result = 0
+        shift = 0
+        while True:
+            if idx >= len(blob):
+                raise ValueError('truncated ULEB128 in LC_FUNCTION_STARTS')
+            byte = blob[idx]
+            idx += 1
+            result |= (byte & 0x7f) << shift
+            if not (byte & 0x80):
+                break
+            shift += 7
+        if result == 0:
+            break
+        values.append(result)
+    return values
+
+
+def _encode_uleb128_stream(values):
+    out = bytearray()
+    for val in values:
+        if val <= 0:
+            raise ValueError(f'non-positive LC_FUNCTION_STARTS delta {val:#x}')
+        while True:
+            byte = val & 0x7f
+            val >>= 7
+            if val:
+                out.append(byte | 0x80)
+            else:
+                out.append(byte)
+                break
+    out.append(0)
+    return bytes(out)
+
+
+def _update_segment_headers(image, macho, new_va, delta, base):
+    """Update __TEXT_EXEC LC_SEGMENT_64 and its section headers for a relocated segment."""
+    header_at = macho['header_at']
+    ncmds, = struct.unpack_from('<I', image, header_at + 16)
+    off = header_at + 32
+    updated = False
+    for _ in range(ncmds):
+        cmd, clen = struct.unpack_from('<II', image, off)
+        if cmd == LC_SEGMENT_64:
+            name = image[off + 8:off + 24].split(b'\0')[0].decode()
+            if name == '__TEXT_EXEC':
+                struct.pack_into('<Q', image, off + 24, new_va)
+                struct.pack_into('<Q', image, off + 40, new_va - base)
+                nsects, = struct.unpack_from('<I', image, off + 64)
+                for sidx in range(nsects):
+                    sat = off + 72 + sidx * 80
+                    saddr, = struct.unpack_from('<Q', image, sat + 32)
+                    soff, = struct.unpack_from('<I', image, sat + 48)
+                    struct.pack_into('<Q', image, sat + 32, saddr + delta)
+                    if soff:
+                        new_soff = soff + delta
+                        if new_soff < 0 or new_soff > 0xffffffff:
+                            raise ValueError(
+                                f'{macho["name"]}: section fileoff {new_soff:#x} out of uint32 range')
+                        struct.pack_into('<I', image, sat + 48, new_soff)
+                updated = True
+                break
+        off += clen
+    if not updated:
+        raise ValueError(f'{macho["name"]}: missing __TEXT_EXEC LC_SEGMENT_64')
+
+
+def _update_symtab(image, macho, old_va, old_end, delta):
+    """Shift defined symbols in [old_va, old_end) inside macho's LC_SYMTAB."""
+    if macho['symtab'] is None:
+        return 0
+    symoff, nsyms, _stroff, _strsize = macho['symtab']
+    updated = 0
+    for idx in range(nsyms):
+        at = symoff + idx * 16
+        _strx, kind, _sect, _desc, value = struct.unpack_from('<IBBHQ', image, at)
+        if (kind & 0x0e) == 0x0e and not (kind & 0xe0) and old_va <= value < old_end:
+            struct.pack_into('<Q', image, at + 8, value + delta)
+            updated += 1
+    return updated
+
+
+def _update_function_starts(image, macho, old_va, old_end, delta):
+    """Shift LC_FUNCTION_STARTS entries in [old_va, old_end) by delta."""
+    header_at = macho['header_at']
+    header_va = macho['header_va']
+    ncmds, = struct.unpack_from('<I', image, header_at + 16)
+    off = header_at + 32
+    fs_cmd = None
+    for _ in range(ncmds):
+        cmd, clen = struct.unpack_from('<II', image, off)
+        if cmd == LC_FUNCTION_STARTS:
+            fs_cmd = struct.unpack_from('<II', image, off + 8)
+            break
+        off += clen
+    if fs_cmd is None:
+        return 0
+    dataoff, datasize = fs_cmd
+    if datasize == 0:
+        return 0
+    deltas = _decode_uleb128_stream(bytes(image[dataoff:dataoff + datasize]))
+    if not deltas:
+        return 0
+    addrs = []
+    cur = header_va
+    for d in deltas:
+        cur += d
+        addrs.append(cur)
+    moved = 0
+    new_addrs = []
+    for addr in addrs:
+        if old_va <= addr < old_end:
+            new_addrs.append(addr + delta)
+            moved += 1
+        else:
+            new_addrs.append(addr)
+    if moved == 0:
+        return 0
+    new_addrs.sort()
+    new_deltas = []
+    prev = header_va
+    for addr in new_addrs:
+        if addr <= prev:
+            raise ValueError(
+                f'{macho["name"]}: relocated function start {addr:#x} is not strictly above {prev:#x}')
+        new_deltas.append(addr - prev)
+        prev = addr
+    encoded = _encode_uleb128_stream(new_deltas)
+    if len(encoded) > datasize:
+        raise ValueError(
+            f'{macho["name"]}: relocated LC_FUNCTION_STARTS ({len(encoded)} bytes) '
+            f'exceeds allocated slot ({datasize} bytes)')
+    image[dataoff:dataoff + datasize] = encoded + bytes(datasize - len(encoded))
+    return moved
+
+
+def _choose_exec_holes(evictions, region_lo, region_hi, occupied, page_size=KC_PAGE_SIZE):
+    """Best-fit placement for evicted __TEXT_EXEC segments preserving page offset."""
+    placements = {}
+    used = sorted(occupied)
+    for bundle, old_va, size in sorted(evictions, key=lambda item: (-item[2], item[1], item[0])):
+        page_off = old_va % page_size
+        gaps = []
+        cursor = region_lo
+        for lo, hi in used:
+            if hi <= cursor:
+                continue
+            if lo >= region_hi:
+                break
+            if lo > cursor:
+                gaps.append((cursor, min(lo, region_hi)))
+            cursor = max(cursor, hi)
+        if cursor < region_hi:
+            gaps.append((cursor, region_hi))
+        best = None
+        largest = 0
+        for gap_lo, gap_hi in gaps:
+            largest = max(largest, gap_hi - gap_lo)
+            aligned = gap_lo + ((page_off - gap_lo) % page_size)
+            if aligned + size <= gap_hi:
+                candidate = (gap_hi - gap_lo, aligned, gap_lo, gap_hi)
+                if best is None or candidate < best:
+                    best = candidate
+        if best is None:
+            raise ValueError(
+                f'evict: no same-page-offset hole for {bundle} '
+                f'(size={size:#x}, page_offset={page_off:#x}, largest_gap={largest:#x})')
+        _, new_va, _, _ = best
+        placements[bundle] = new_va
+        used.append((new_va, new_va + size))
+        used.sort()
+    return placements
+
+
+def _dependency_closure(info, roots, exclude=()):
+    by_id = {entry['CFBundleIdentifier']: entry for entry in info}
+    keep, todo = set(), list(roots)
+    while todo:
+        name = todo.pop()
+        if name in keep or name not in by_id or name in exclude:
+            continue
+        keep.add(name)
+        todo.extend(by_id[name].get('OSBundleLibraries', {}))
+    return keep
+
+
+def _kernel_exec_range_for_kc(kernel_path, kc_base):
+    """Return custom kernel __TEXT_EXEC (lo, hi) mapped into kc_base address space."""
+    data = Path(kernel_path).read_bytes()
+    ncmds, = struct.unpack_from('<I', data, 16)
+    off = 32
+    text_va = None
+    exec_seg = None
+    for _ in range(ncmds):
+        cmd, clen = struct.unpack_from('<II', data, off)
+        if cmd == LC_SEGMENT_64:
+            name = data[off + 8:off + 24].split(b'\0')[0].decode()
+            va, size = struct.unpack_from('<QQ', data, off + 24)
+            if name == '__TEXT':
+                text_va = va
+            elif name == '__TEXT_EXEC':
+                exec_seg = (va, size)
+        off += clen
+    if text_va is None or exec_seg is None:
+        raise ValueError(f'{kernel_path}: missing __TEXT or __TEXT_EXEC segment')
+    kernel_base = text_va - KC_PAGE_SIZE
+    exec_lo = kc_base + (exec_seg[0] - kernel_base)
+    return (exec_lo, exec_lo + exec_seg[1])
+
+
+def evict(path, kernel_exec_range, keep_bundles, *, fileset_kc=None, out_path=None):
+    """Relocate kept kext __TEXT_EXEC segments overlapping kernel_exec_range into pruned gaps.
+
+    When no kept kext overlaps kernel_exec_range, returns [] without modifying path
+    (if out_path is supplied and differs from path, copies path verbatim).
+    """
+    path = Path(path)
+    if fileset_kc is None:
+        sys.path.insert(0, str(WORK / 'scripts'))
+        import fileset_kc as _fileset_kc
+        fileset_kc = _fileset_kc
+    raw = path.read_bytes()
+    kc = fileset_kc.Kernelcache(raw)
+    keep = {b for b in keep_bundles if b in kc.entries and b != 'com.apple.kernel'}
+    k_lo, k_hi = kernel_exec_range
+    if k_hi <= k_lo:
+        raise ValueError(f'evict: invalid kernel __TEXT_EXEC range {k_lo:#x}-{k_hi:#x}')
+
+    evictions = []
+    evict_info = {}
+    for bundle in sorted(keep):
+        macho = kc.macho(bundle)
+        exec_seg = next((s for s in macho['segments'] if s['name'] == '__TEXT_EXEC' and s['size']), None)
+        if exec_seg is None:
+            continue
+        va, size = exec_seg['va'], exec_seg['size']
+        if va < k_hi and k_lo < va + size:
+            evictions.append((bundle, va, size))
+            evict_info[bundle] = (macho, exec_seg)
+
+    if not evictions:
+        if out_path is not None and Path(out_path) != path:
+            Path(out_path).write_bytes(raw)
+        return []
+
+    protected = _protected_slots(kc)
+    top_exec = next((s for s in kc.segments if s['name'] == '__TEXT_EXEC'), None)
+    if top_exec is None:
+        raise ValueError('evict: collection has no top-level __TEXT_EXEC segment')
+    region_lo = top_exec['va']
+    region_hi = top_exec['va'] + top_exec['size']
+
+    # Reserve custom kernel __TEXT_EXEC, every non-evicted segment of kept kexts,
+    # and the exact page of every protected pointer slot.
+    occupied = [(k_lo, k_hi)]
+    evict_set = {b for b, _, _ in evictions}
+    for bundle in keep:
+        for seg in kc.macho(bundle)['segments']:
+            if not seg['size'] or seg['name'] == '__LINKEDIT':
+                continue
+            if bundle in evict_set and seg['name'] == '__TEXT_EXEC':
+                continue
+            occupied.append((seg['va'], seg['va'] + seg['size']))
+    for label, (slot_va, _) in protected.items():
+        slot_page = slot_va & ~(KC_PAGE_SIZE - 1)
+        occupied.append((slot_page, slot_page + KC_PAGE_SIZE))
+
+    placements = _choose_exec_holes(evictions, region_lo, region_hi, occupied, KC_PAGE_SIZE)
+
+    # Fail closed if any placement overlaps a protected slot or kernel __TEXT_EXEC.
+    moves = []
+    moved_ranges = []
+    for bundle, old_va, size in evictions:
+        new_va = placements[bundle]
+        if new_va % KC_PAGE_SIZE != old_va % KC_PAGE_SIZE:
+            raise ValueError(
+                f'evict: {bundle} placement {new_va:#x} lost page offset of {old_va:#x}')
+        if new_va < k_hi and k_lo < new_va + size:
+            raise ValueError(
+                f'evict: {bundle} placement {new_va:#x}-{new_va + size:#x} '
+                f'overlaps kernel __TEXT_EXEC {k_lo:#x}-{k_hi:#x}')
+        for label, (slot_va, _) in protected.items():
+            if new_va <= slot_va < new_va + size:
+                raise ValueError(
+                    f'evict: {bundle} placement {new_va:#x}-{new_va + size:#x} '
+                    f'would clobber {label} at {slot_va:#x}')
+        delta = new_va - old_va
+        moves.append((bundle, old_va, new_va, size))
+        moved_ranges.append((old_va, old_va + size, delta))
+
+    image = bytearray(raw)
+    # Stage source code buffers before zeroing old regions to handle overlapping moves safely.
+    staged = {}
+    for bundle, old_va, new_va, size in moves:
+        old_off = kc.file_offset(old_va, size)
+        staged[bundle] = bytes(image[old_off:old_off + size])
+    for bundle, old_va, new_va, size in moves:
+        old_off = kc.file_offset(old_va, size)
+        image[old_off:old_off + size] = bytes(size)
+    for bundle, old_va, new_va, size in moves:
+        new_off = kc.file_offset(new_va, size)
+        image[new_off:new_off + size] = staged[bundle]
+        _rewrite_adrp(image, new_off, size, old_va, new_va, moved_ranges)
+
+    # Rewrite chained pointers targeting any moved __TEXT_EXEC range.
+    protected_vas = {slot_va: label for label, (slot_va, _) in protected.items()}
+    base = kc.base
+    for site_va, value, target_va, *_ in kc.chained_sites():
+        for old_va, old_end, delta in moved_ranges:
+            if old_va <= site_va < old_end:
+                raise ValueError(
+                    f'evict: chained pointer site {site_va:#x} lies inside moved __TEXT_EXEC '
+                    f'{old_va:#x}-{old_end:#x}')
+            if old_va <= target_va < old_end:
+                if site_va in protected_vas:
+                    raise ValueError(
+                        f'evict: relocating target {target_va:#x} would modify '
+                        f'{protected_vas[site_va]} at {site_va:#x}')
+                new_target = target_va + delta
+                rel = new_target - base
+                if not 0 <= rel < CHAINED_PTR_WINDOW:
+                    raise ValueError(
+                        f'evict: chained pointer at {site_va:#x} targets {new_target:#x} '
+                        f'outside 1 GiB collection window')
+                site_off = kc.file_offset(site_va, 8)
+                new_value = (value & ~CHAINED_PTR_TARGET_MASK) | rel
+                struct.pack_into('<Q', image, site_off, new_value)
+                break
+
+    # Update Mach-O headers, symtab, and LC_FUNCTION_STARTS for every relocated kext.
+    for bundle, old_va, new_va, size in moves:
+        macho, _ = evict_info[bundle]
+        delta = new_va - old_va
+        _update_segment_headers(image, macho, new_va, delta, base)
+        _update_symtab(image, macho, old_va, old_va + size, delta)
+        _update_function_starts(image, macho, old_va, old_va + size, delta)
+
+    # Final invariant verification for Sandbox and AMFI protected slots.
+    for label, (slot_va, orig_value) in protected.items():
+        slot_off = kc.file_offset(slot_va, 8)
+        cur_value, = struct.unpack_from('<Q', image, slot_off)
+        if cur_value != orig_value:
+            raise ValueError(
+                f'evict: invariant violated: {label} at {slot_va:#x} changed '
+                f'from {orig_value:#x} to {cur_value:#x}')
+
+    target_path = Path(out_path) if out_path is not None else path
+    target_path.write_bytes(image)
+    for bundle, old_va, new_va, size in moves:
+        print(f'evict: {bundle} __TEXT_EXEC {old_va:#x} -> {new_va:#x} ({size:#x} bytes)')
+    return moves
 
 
 def extra_rebinds(path, fileset_kc):
@@ -236,6 +698,18 @@ def main(argv=None):
             "['extra_rebinds']([a for a in sys.argv[1:] if not a.startswith('-')][0], module.fileset_kc)")
         driver.write_text(driver_source)
         layout = staging / 'segments.json'
+        sys.path.insert(0, str(builder / 'scripts'))
+        import fileset_kc
+        norm_kc = fileset_kc.Kernelcache(normalized.read_bytes())
+        prelink = next(s for s in norm_kc.segments if s['name'] == '__PRELINK_INFO')['sections'][0]
+        prelink_info = plistlib.loads(
+            norm_kc.data[prelink['fileoff']:prelink['fileoff'] + prelink['size']].split(b'\0')[0]
+        )['_PrelinkInfoDictionary']
+        evict_roots = list(keep) + [lib for spec in descriptors for lib in spec.get('libraries', {})]
+        stand_ins = {name for spec in descriptors for name in spec.get('stands_in_for', ())}
+        evict_keep = _dependency_closure(prelink_info, evict_roots, stand_ins) & set(norm_kc.entries)
+        kernel_exec = _kernel_exec_range_for_kc(kernel, norm_kc.base)
+        evict(normalized, kernel_exec, evict_keep, fileset_kc=fileset_kc)
         subprocess.run(['python3', builder / 'k27/kc27-layout.py', normalized, kernel,
                         '--natives', objects], check=True)
         segments = tomllib.loads(Path('/project/pins/kernel-build.lock.toml').read_text())['mac17j_segments']
