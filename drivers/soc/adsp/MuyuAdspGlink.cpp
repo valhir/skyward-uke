@@ -34,9 +34,11 @@ int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, ui
 void piano_rpmh_adsp_handover(void);
 #include "MuyuAdspHw.h"
 #include "MuyuAdspFirmware.h"
+#include "QcomFastrpcProto.h"
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomQmp.h"
+#include "QcomQrtr.h"
 #include "QcomRpmh.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
@@ -763,6 +765,162 @@ void serviceSmp2p()
 QcomGlinkChannel *gAudioChannel = nullptr;
 uint8_t gAudioStorage[20 * 512];
 
+// ---- Opt-in IPCRTR / QRTR / servloc / FastRPC compute_cb12 (muyu-sensors=1, default 0) ----
+constexpr uint32_t kQrtrLocalNode = 1u;
+constexpr uint32_t kQrtrServlocPort = 1u;
+constexpr uint32_t kQrtrIntentSize = 2048u;   // live-fdt.dts: intents = <0x800 5, 0x2000 3, 0x4400 2>
+constexpr uint32_t kQrtrIntentCount = 5u;
+constexpr uint32_t kFastrpcIntentSize = 256u; // live-fdt.dts: intents = <0x64 0x40>
+constexpr uint32_t kFastrpcIntentCount = 4u;
+
+const char *const kDomainAudio[] = {"avs/audio", nullptr};
+const char *const kDomainRoot[] = {"kernel/elf_loader", "diag/diag", nullptr};
+const char *const kDomainCharger[] = {"charger/charger", nullptr};
+const char *const kDomainGps[] = {"gps/gps_service", nullptr};
+const char *const kDomainSensors[] = {"sns/sensors", "qsh/sensors", "sensors/registry", nullptr};
+const QcomPdDomain kDomainsSensors[] = {
+    {"msm/adsp/audio_pd", 74u, kDomainAudio},
+    {"msm/adsp/root_pd", 74u, kDomainRoot},
+    {"msm/adsp/charger_pd", 74u, kDomainCharger},
+    {"msm/adsp/sensor_pd", 74u, kDomainSensors},
+    {"msm/cdsp/root_pd", 76u, nullptr},
+    {"msm/modem/root_pd", 180u, kDomainGps},
+};
+
+bool gSensorsEnabled = false;
+volatile uint32_t gSensorsPaused = 0;
+thread_t gGlinkPollThread = nullptr;
+
+QcomGlinkChannel *gQrtrChannel = nullptr;
+uint8_t gQrtrStorage[kQrtrIntentSize * kQrtrIntentCount];
+QcomQrtr gQrtr;
+int32_t gQrtrStats[16] = {};
+char gQrtrText[96] = {};
+uint32_t gServlocAnswered = 0;
+MuyuAdspQrtrSvcFn gExtSvcHook = nullptr;
+void *gExtSvcHookCtx = nullptr;
+MuyuAdspQrtrRxFn gExtDataHook = nullptr;
+void *gExtDataHookCtx = nullptr;
+struct ExtQrtrSlot {
+  uint32_t port = 0;
+  MuyuAdspQrtrRxFn fn = nullptr;
+  void *ctx = nullptr;
+  bool used = false;
+};
+ExtQrtrSlot gExtPorts[QCOM_QRTR_MAX_LOCAL];
+
+QcomGlinkChannel *gFastrpcChannel = nullptr;
+uint8_t gFastrpcStorage[kFastrpcIntentSize * kFastrpcIntentCount];
+QcomFastrpcState gFastrpc;
+
+void updateQrtrStatsLocked()
+{
+  gQrtrStats[1] = static_cast<int32_t>(gQrtr.rx_packets);
+  gQrtrStats[2] = static_cast<int32_t>(gQrtr.rx_data);
+  gQrtrStats[3] = static_cast<int32_t>(gQrtr.rx_bad);
+  gQrtrStats[4] = static_cast<int32_t>(gQrtr.tx_packets);
+  gQrtrStats[5] = static_cast<int32_t>(gQrtr.tx_refused);
+  gQrtrStats[8] = gQrtr.hello_received ? static_cast<int32_t>(gQrtr.remote_node) : -1;
+  gQrtrStats[9] = static_cast<int32_t>(gQrtr.remote_count);
+  gQrtrStats[12] = static_cast<int32_t>(gQrtr.rx_unrouted);
+  gQrtrStats[14] = static_cast<int32_t>(gQrtr.resumes_sent);
+  if (gQrtr.hello_received && gQrtrStats[0] == 2) gQrtrStats[0] = 3;
+  qcom_qrtr_format_services(&gQrtr, gQrtrText, sizeof gQrtrText);
+}
+
+int qrtrGlinkSendLocked(void *, const uint8_t *packet, uint32_t length)
+{
+  if (__atomic_load_n(&gSensorsPaused, __ATOMIC_ACQUIRE) != 0u) return -1;
+  if (!gGlinkStarted || !gQrtrChannel || !gQrtrChannel->up || gGlink.broken) return -1;
+  return qcom_glink_send(&gGlink, gQrtrChannel, packet, length) == QcomGlinkOk ? 0 : -1;
+}
+
+void qrtrLocatorReceive(void *, QcomQrtr *q, uint32_t port, uint32_t node,
+                        uint32_t from, const uint8_t *data, uint32_t length)
+{
+  uint8_t answer[480];
+  QcomQmiMessage m;
+  uint32_t size = 0;
+  gQrtrStats[6]++;
+  if (!qcom_qmi_parse(data, length, &m)) {
+    const uint8_t *name = qcom_qmi_tlv(&m, 0x01u, &size);
+    if (name) gQrtrStats[13] = static_cast<int32_t>(size | (size ? (static_cast<uint32_t>(name[0]) << 8) : 0u));
+  }
+  const uint32_t n = qcom_servloc_answer(
+      kDomainsSensors, static_cast<unsigned>(sizeof kDomainsSensors / sizeof kDomainsSensors[0]),
+      data, length, answer, sizeof answer);
+  if (n && !qcom_qrtr_send_data(q, port, node, from, answer, n)) {
+    gQrtrStats[7]++;
+    gServlocAnswered++;
+    gFastrpc.servloc_seen = gServlocAnswered;
+  }
+}
+
+void qrtrExtPortReceive(void *ctx, QcomQrtr *, uint32_t port, uint32_t node,
+                        uint32_t from, const uint8_t *data, uint32_t length)
+{
+  auto *slot = static_cast<ExtQrtrSlot *>(ctx);
+  if (slot && slot->used && slot->fn) slot->fn(slot->ctx, port, node, from, data, length);
+}
+
+void qrtrExtServiceHook(void *, QcomQrtr *, uint32_t service, uint32_t instance,
+                        uint32_t node, uint32_t port, int added)
+{
+  if (gExtSvcHook) gExtSvcHook(gExtSvcHookCtx, service, instance, node, port, added);
+}
+
+void qrtrExtDataHook(void *, QcomQrtr *, uint32_t port, uint32_t node,
+                     uint32_t from, const uint8_t *data, uint32_t length)
+{
+  if (gExtDataHook) gExtDataHook(gExtDataHookCtx, port, node, from, data, length);
+}
+
+void qrtrGlinkState(void *, QcomGlinkChannel *, int up)
+{
+  if (up) {
+    gQrtrStats[10]++;
+    qcom_qrtr_reset_link(&gQrtr);
+    gQrtrStats[0] = 2;
+    if (__atomic_load_n(&gSensorsPaused, __ATOMIC_ACQUIRE) == 0u) qcom_qrtr_start(&gQrtr);
+    say("IPCRTR: link up (QRTR hello sent=%u)", gQrtr.hello_sent);
+  } else {
+    gQrtrStats[11]++;
+    qcom_qrtr_reset_link(&gQrtr);
+    gQrtrStats[0] = 1;
+    say("IPCRTR: link down");
+  }
+  updateQrtrStatsLocked();
+}
+
+void qrtrGlinkReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length)
+{
+  (void)qcom_qrtr_receive(&gQrtr, data, length);
+  updateQrtrStatsLocked();
+}
+
+void fastrpcGlinkState(void *, QcomGlinkChannel *, int up)
+{
+  gFastrpc.ch_up = up ? 1u : 0u;
+  if (!up) {
+    gFastrpc.stage = QcomFastrpcIdle;
+    say("FastRPC: fastrpcglink-apps-dsp down");
+  } else {
+    say("FastRPC: fastrpcglink-apps-dsp up (compute_cb%u pd=%u sid=0x%x/0x%x)",
+        gFastrpc.cb, gFastrpc.pd_type, gFastrpc.sid_a, gFastrpc.sid_b);
+  }
+}
+
+void fastrpcGlinkReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length)
+{
+  gFastrpc.rx_count++;
+  uint64_t rctx = 0;
+  int32_t rv = -1;
+  if (qcom_fastrpc_parse_rsp(data, length, &rctx, &rv) == 0) {
+    gFastrpc.last_rv = rv;
+    if (rv != 0) gFastrpc.stage = QcomFastrpcFault;
+  }
+}
+
 AudioBinding gBinding;
 const AudioClient *gClient = nullptr;  // worker only
 
@@ -790,7 +948,9 @@ void serviceGlink()
   }
   if (gAudioChannel && !gClient) gClient = gBinding.attach(gAudioChannel->up);
   const bool wasAgreed = gGlink.version_agreed;
+  __atomic_store_n(&gGlinkPollThread, current_thread(), __ATOMIC_RELEASE);
   qcom_glink_poll(&gGlink);
+  __atomic_store_n(&gGlinkPollThread, nullptr, __ATOMIC_RELEASE);
   if (gGlink.rx.head) gLastRxHead = *gGlink.rx.head;
   if (!wasAgreed && gGlink.version_agreed) say("GLINK: version agreed (features %#x)", gGlink.features);
   const bool agreedNow = gGlink.version_agreed && gStatus.stage >= MuyuAdspReady && gStatus.stage < MuyuAdspGlink;
@@ -935,6 +1095,35 @@ bool startGlink()
     gAudioChannel = qcom_glink_channel(&gGlink, "adsp_apps", 512, 20, gAudioStorage,
                                        &audioClient, nullptr, 0);
     say("audio adsp_apps %s", gAudioChannel ? "registered" : "registration failed");
+  }
+  if (gSensorsEnabled) {
+    IOLockLock(gStateLock);
+    qcom_qrtr_init(&gQrtr, kQrtrLocalNode, qrtrGlinkSendLocked, nullptr);
+    qcom_qrtr_set_service_hook(&gQrtr, qrtrExtServiceHook, nullptr);
+    qcom_qrtr_set_data_hook(&gQrtr, qrtrExtDataHook, nullptr);
+    (void)qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE,
+                                kQrtrServlocPort, qrtrLocatorReceive, nullptr);
+    for (unsigned i = 0; i < QCOM_QRTR_MAX_LOCAL; ++i) {
+      if (gExtPorts[i].used && gExtPorts[i].fn) {
+        (void)qcom_qrtr_add_service(&gQrtr, 0u, 0u, gExtPorts[i].port,
+                                    qrtrExtPortReceive, &gExtPorts[i]);
+      }
+    }
+    qcom_fastrpc_state_init(&gFastrpc);
+    const QcomGlinkClient qrtrClient = {qrtrGlinkState, qrtrGlinkReceive};
+    gQrtrChannel = qcom_glink_channel(&gGlink, "IPCRTR", kQrtrIntentSize, kQrtrIntentCount,
+                                      gQrtrStorage, &qrtrClient, nullptr, 0);
+    gQrtrStats[0] = gQrtrChannel ? 1 : -1;
+    const QcomGlinkClient fastrpcClient = {fastrpcGlinkState, fastrpcGlinkReceive};
+    gFastrpcChannel = qcom_glink_channel(&gGlink, MUYU_FASTRPC_CHANNEL, kFastrpcIntentSize,
+                                         kFastrpcIntentCount, gFastrpcStorage,
+                                         &fastrpcClient, nullptr, 0);
+    updateQrtrStatsLocked();
+    IOLockUnlock(gStateLock);
+    say("sensors opt-in (muyu-sensors=1): IPCRTR %s, %s %s (cb%u pd=%u sid=0x%x/0x%x)",
+        gQrtrChannel ? "registered" : "FAILED", MUYU_FASTRPC_CHANNEL,
+        gFastrpcChannel ? "registered" : "FAILED", MUYU_FASTRPC_COMPUTE_CB,
+        MUYU_FASTRPC_PD_SENSORS, MUYU_FASTRPC_SID_A, MUYU_FASTRPC_SID_B);
   }
   gGlinkStarted = true;
   serviceGlink();
@@ -1143,8 +1332,17 @@ void stopTransport()
   gOwnDsp = false;
   voted = gVoted;
   gVoted = false;
+  if (gSensorsEnabled) {
+    __atomic_store_n(&gGlinkPollThread, current_thread(), __ATOMIC_RELEASE);
+    qcom_qrtr_reset_link(&gQrtr);
+    gQrtrStats[0] = 0;
+    gFastrpc.ch_up = 0u;
+    gFastrpc.stage = QcomFastrpcIdle;
+    updateQrtrStatsLocked();
+    __atomic_store_n(&gGlinkPollThread, nullptr, __ATOMIC_RELEASE);
+  }
   qcom_glink_deinit(&gGlink);
-  gAudioChannel = gPmicChannel = nullptr;
+  gAudioChannel = gPmicChannel = gQrtrChannel = gFastrpcChannel = nullptr;
   if (gStateLock) IOLockUnlock(gStateLock);
   // Do not hold gStateLock across SMC/RPMh calls: secureCall() locks gStateLock.
   // Do not shut down an ADSP that was already running on entry.
@@ -1315,6 +1513,10 @@ void muyu_adsp_start()
   if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
   while (__atomic_load_n(&gSurveyBusy, __ATOMIC_SEQ_CST)) IOSleep(1); // no-poll-exempt: one-time startup wait for in-flight survey
   gCfg = buildAdspConfig();
+  gSensorsEnabled = (adspBootArg("muyu-sensors", 0) != 0);
+  if (gSensorsEnabled) {
+    qcom_fastrpc_state_init(&gFastrpc);
+  }
   IOLock *stateLock = IOLockAlloc();
   IOLock *scmLock = IOLockAlloc();
   if (!stateLock || !scmLock) {
@@ -1373,4 +1575,157 @@ extern "C" int muyu_adsp_vrm_enable(const char *resource, uint32_t millivolts)
 extern "C" int muyu_adsp_vrm_disable(const char *resource)
 {
   return muyuadsp::vrmDisableImpl(resource);
+}
+
+extern "C" int muyu_adsp_sensors_enabled(void)
+{
+  return muyuadsp::gSensorsEnabled ? 1 : 0;
+}
+
+extern "C" int muyu_adsp_qrtr_register_port(uint32_t service, uint32_t instance, uint32_t port,
+                                            muyuadsp::MuyuAdspQrtrRxFn receive, void *context)
+{
+  if (!muyuadsp::gSensorsEnabled || !receive || port == QCOM_QRTR_PORT_CTRL) return -1;
+  IOLock *lock = __atomic_load_n(&muyuadsp::gStateLock, __ATOMIC_ACQUIRE);
+  const bool inPoll = (__atomic_load_n(&muyuadsp::gGlinkPollThread, __ATOMIC_ACQUIRE) == current_thread());
+  if (lock && !inPoll) IOLockLock(lock);
+  muyuadsp::ExtQrtrSlot *slot = nullptr;
+  for (unsigned i = 0; i < QCOM_QRTR_MAX_LOCAL; ++i) {
+    if (muyuadsp::gExtPorts[i].used && muyuadsp::gExtPorts[i].port == port) {
+      slot = &muyuadsp::gExtPorts[i];
+      break;
+    }
+    if (!muyuadsp::gExtPorts[i].used && !slot) slot = &muyuadsp::gExtPorts[i];
+  }
+  int rc = -1;
+  if (slot) {
+    slot->used = true;
+    slot->port = port;
+    slot->fn = receive;
+    slot->ctx = context;
+    if (muyuadsp::gQrtrChannel) {
+      rc = qcom_qrtr_add_service(&muyuadsp::gQrtr, service, instance, port,
+                                 muyuadsp::qrtrExtPortReceive, slot);
+    } else {
+      rc = 0;
+    }
+  }
+  if (lock && !inPoll) IOLockUnlock(lock);
+  return rc;
+}
+
+extern "C" int muyu_adsp_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port,
+                                        const uint8_t *data, uint32_t length)
+{
+  if (!muyuadsp::gSensorsEnabled || !data || !length) return -1;
+  if (__atomic_load_n(&muyuadsp::gSensorsPaused, __ATOMIC_ACQUIRE) != 0u) return -1;
+  IOLock *lock = __atomic_load_n(&muyuadsp::gStateLock, __ATOMIC_ACQUIRE);
+  if (!lock) return -1;
+  const bool inPoll = (__atomic_load_n(&muyuadsp::gGlinkPollThread, __ATOMIC_ACQUIRE) == current_thread());
+  if (!inPoll) IOLockLock(lock);
+  int rc = -1;
+  if (muyuadsp::gQrtrChannel && muyuadsp::gQrtrChannel->up && !muyuadsp::gGlink.broken) {
+    rc = qcom_qrtr_send_data(&muyuadsp::gQrtr, from_port, node, port, data, length);
+    muyuadsp::updateQrtrStatsLocked();
+  }
+  if (!inPoll) IOLockUnlock(lock);
+  return rc;
+}
+
+extern "C" int muyu_adsp_qrtr_find_remote(uint32_t service, uint32_t *node_out, uint32_t *port_out)
+{
+  if (!muyuadsp::gSensorsEnabled) return -1;
+  IOLock *lock = __atomic_load_n(&muyuadsp::gStateLock, __ATOMIC_ACQUIRE);
+  const bool inPoll = (__atomic_load_n(&muyuadsp::gGlinkPollThread, __ATOMIC_ACQUIRE) == current_thread());
+  if (lock && !inPoll) IOLockLock(lock);
+  const int idx = muyuadsp::gQrtrChannel ? qcom_qrtr_find_remote(&muyuadsp::gQrtr, service) : -1;
+  if (idx >= 0) {
+    if (node_out) *node_out = muyuadsp::gQrtr.remote[idx].node;
+    if (port_out) *port_out = muyuadsp::gQrtr.remote[idx].port;
+  }
+  if (lock && !inPoll) IOLockUnlock(lock);
+  return idx >= 0 ? 0 : -1;
+}
+
+extern "C" void muyu_adsp_qrtr_set_service_hook(muyuadsp::MuyuAdspQrtrSvcFn hook, void *context)
+{
+  if (!muyuadsp::gSensorsEnabled) return;
+  IOLock *lock = __atomic_load_n(&muyuadsp::gStateLock, __ATOMIC_ACQUIRE);
+  const bool inPoll = (__atomic_load_n(&muyuadsp::gGlinkPollThread, __ATOMIC_ACQUIRE) == current_thread());
+  if (lock && !inPoll) IOLockLock(lock);
+  muyuadsp::gExtSvcHook = hook;
+  muyuadsp::gExtSvcHookCtx = context;
+  if (hook && muyuadsp::gQrtrChannel) {
+    if (!inPoll) __atomic_store_n(&muyuadsp::gGlinkPollThread, current_thread(), __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < muyuadsp::gQrtr.remote_count; ++i) {
+      const auto &r = muyuadsp::gQrtr.remote[i];
+      hook(context, r.service, r.instance, r.node, r.port, 1);
+    }
+    if (!inPoll) __atomic_store_n(&muyuadsp::gGlinkPollThread, nullptr, __ATOMIC_RELEASE);
+  }
+  if (lock && !inPoll) IOLockUnlock(lock);
+}
+
+extern "C" void muyu_adsp_qrtr_set_data_hook(muyuadsp::MuyuAdspQrtrRxFn hook, void *context)
+{
+  if (!muyuadsp::gSensorsEnabled) return;
+  IOLock *lock = __atomic_load_n(&muyuadsp::gStateLock, __ATOMIC_ACQUIRE);
+  const bool inPoll = (__atomic_load_n(&muyuadsp::gGlinkPollThread, __ATOMIC_ACQUIRE) == current_thread());
+  if (lock && !inPoll) IOLockLock(lock);
+  muyuadsp::gExtDataHook = hook;
+  muyuadsp::gExtDataHookCtx = context;
+  if (lock && !inPoll) IOLockUnlock(lock);
+}
+
+extern "C" uint32_t muyu_adsp_qrtr_servloc_answered(void)
+{
+  if (!muyuadsp::gSensorsEnabled) return 0u;
+  return __atomic_load_n(&muyuadsp::gServlocAnswered, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void muyu_adsp_sensors_set_power_paused(int paused)
+{
+  if (!muyuadsp::gSensorsEnabled) return;
+  const uint32_t next = paused ? 1u : 0u;
+  __atomic_store_n(&muyuadsp::gSensorsPaused, next, __ATOMIC_RELEASE);
+  IOLock *lock = __atomic_load_n(&muyuadsp::gStateLock, __ATOMIC_ACQUIRE);
+  const bool inPoll = (__atomic_load_n(&muyuadsp::gGlinkPollThread, __ATOMIC_ACQUIRE) == current_thread());
+  if (lock && !inPoll) IOLockLock(lock);
+  muyuadsp::gFastrpc.paused = next;
+  if (!next && muyuadsp::gQrtrChannel && muyuadsp::gQrtrChannel->up &&
+      !muyuadsp::gQrtr.hello_sent && !muyuadsp::gGlink.broken) {
+    qcom_qrtr_start(&muyuadsp::gQrtr);
+    muyuadsp::updateQrtrStatsLocked();
+  }
+  if (lock && !inPoll) IOLockUnlock(lock);
+}
+
+extern "C" void muyu_adsp_sensors_get_status(muyuadsp::MuyuAdspSensorsStatus *out)
+{
+  if (!out) return;
+  *out = muyuadsp::MuyuAdspSensorsStatus{};
+  out->enabled = muyuadsp::gSensorsEnabled ? 1 : 0;
+  out->paused = __atomic_load_n(&muyuadsp::gSensorsPaused, __ATOMIC_ACQUIRE) ? 1 : 0;
+  out->fastrpcSidA = MUYU_FASTRPC_SID_A;
+  out->fastrpcSidB = MUYU_FASTRPC_SID_B;
+  out->fastrpcPdType = MUYU_FASTRPC_PD_SENSORS;
+  out->fastrpcStats[2] = static_cast<int32_t>(MUYU_FASTRPC_COMPUTE_CB);
+  if (!muyuadsp::gSensorsEnabled) return;
+  IOLock *lock = __atomic_load_n(&muyuadsp::gStateLock, __ATOMIC_ACQUIRE);
+  const bool inPoll = (__atomic_load_n(&muyuadsp::gGlinkPollThread, __ATOMIC_ACQUIRE) == current_thread());
+  if (lock && !inPoll) IOLockLock(lock);
+  out->qrtrStage = muyuadsp::gQrtrStats[0];
+  for (size_t i = 0; i < 16; ++i) out->qrtrStats[i] = muyuadsp::gQrtrStats[i];
+  strlcpy(out->qrtrText, muyuadsp::gQrtrText, sizeof out->qrtrText);
+  out->servlocAnswered = muyuadsp::gServlocAnswered;
+  out->fastrpcStats[0] = muyuadsp::gFastrpc.stage;
+  out->fastrpcStats[1] = muyuadsp::gFastrpc.last_rv;
+  out->fastrpcStats[2] = static_cast<int32_t>(muyuadsp::gFastrpc.cb);
+  out->fastrpcStats[3] = static_cast<int32_t>(muyuadsp::gFastrpc.rx_count);
+  out->fastrpcStats[10] = static_cast<int32_t>(muyuadsp::gFastrpc.ch_up);
+  out->fastrpcStats[12] = static_cast<int32_t>(muyuadsp::gFastrpc.tx_count);
+  out->fastrpcStats[13] = static_cast<int32_t>(muyuadsp::gFastrpc.last_sc);
+  out->fastrpcStats[14] = static_cast<int32_t>(muyuadsp::gFastrpc.last_handle);
+  out->fastrpcStats[15] = 1;
+  if (lock && !inPoll) IOLockUnlock(lock);
 }

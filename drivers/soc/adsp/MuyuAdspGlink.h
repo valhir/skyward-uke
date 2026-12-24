@@ -70,6 +70,19 @@ struct MuyuAdspStatus {
   char crash[80] = {};
 };
 
+struct MuyuAdspSensorsStatus {
+  int32_t enabled = 0;            // 1 iff muyu-sensors=1
+  int32_t paused = 0;             // 1 while s2idle power-paused
+  int32_t qrtrStage = 0;          // 0 off, 1 registered, 2 link up, 3 hello rx, <0 err
+  int32_t qrtrStats[16] = {};     // mirrors UniXNU-sheng native_qrtr_stats layout
+  char qrtrText[96] = {};         // announced remote services ("svc:inst ...")
+  uint32_t servlocAnswered = 0;
+  int32_t fastrpcStats[16] = {};  // [2]=compute_cb12, [10]=ch_up, [15]=ro/sid_ready
+  uint16_t fastrpcSidA = 0x1005u;
+  uint16_t fastrpcSidB = 0x1045u;
+  uint32_t fastrpcPdType = 2u;
+};
+
 struct VrmBatch {
   uint32_t addrs[3] = {};
   uint32_t vals[3] = {};
@@ -125,3 +138,21 @@ void muyu_adsp_snapshot(MuyuAdspStatus *st);
 
 extern "C" int muyu_adsp_vrm_enable(const char *resource, uint32_t millivolts);
 extern "C" int muyu_adsp_vrm_disable(const char *resource);
+
+// Opt-in sensors transport ABI (muyu-sensors=1, default 0). Zero side effects when disabled.
+typedef void (*MuyuAdspQrtrRxFn)(void *context, uint32_t port, uint32_t node, uint32_t from_port,
+                                 const uint8_t *data, uint32_t length);
+typedef void (*MuyuAdspQrtrSvcFn)(void *context, uint32_t service, uint32_t instance,
+                                  uint32_t node, uint32_t port, int added);
+
+extern "C" int muyu_adsp_sensors_enabled(void);
+extern "C" int muyu_adsp_qrtr_register_port(uint32_t service, uint32_t instance, uint32_t port,
+                                            MuyuAdspQrtrRxFn receive, void *context);
+extern "C" int muyu_adsp_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port,
+                                        const uint8_t *data, uint32_t length);
+extern "C" int muyu_adsp_qrtr_find_remote(uint32_t service, uint32_t *node_out, uint32_t *port_out);
+extern "C" void muyu_adsp_qrtr_set_service_hook(MuyuAdspQrtrSvcFn hook, void *context);
+extern "C" void muyu_adsp_qrtr_set_data_hook(MuyuAdspQrtrRxFn hook, void *context);
+extern "C" uint32_t muyu_adsp_qrtr_servloc_answered(void);
+extern "C" void muyu_adsp_sensors_set_power_paused(int paused);
+extern "C" void muyu_adsp_sensors_get_status(muyuadsp::MuyuAdspSensorsStatus *out);
