@@ -361,11 +361,15 @@ static inline void probeAndEnableWb (Port &port, bool enable, UfsWbState &wb, bo
     decodeDeviceDescWb (desc, len, wb);
     wb.probed = true;
   }
-  if (wb.supported) {
-    len = 0;
-    if (port.readDesc (kDescIdnGeometry, 0, 0, desc, kGeometryDescReadLen, &len)) {
-      decodeGeometryDescWb (desc, len, wb);
-    }
+  if (!wb.devDescValid || !wb.supported) {
+    *why = !wb.probed ? "WriteBooster not probed"
+         : !wb.devDescValid ? "invalid or unsupported UFS device descriptor"
+         : "WriteBooster unsupported by device";
+    return;
+  }
+  len = 0;
+  if (port.readDesc (kDescIdnGeometry, 0, 0, desc, kGeometryDescReadLen, &len)) {
+    decodeGeometryDescWb (desc, len, wb);
   }
   uint32_t v = 0;
   if (port.readFlag (kFlagWbEn, 0, &v) && v <= 1U) { wb.enabled = v != 0; wb.flagsValid |= 1U << 0; }
