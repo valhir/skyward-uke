@@ -930,7 +930,7 @@ TryBundle:
     // excluding kMuyuBoardReserved and probed FDT reservations; skip non-12 GB SKUs.
     {
         mm_u32 xramCount = 0;
-        const BOOLEAN is12G = !use_dynamic || mMemorySelection.layout.dram_size == MM_MUYU_12G_DRAM_SIZE;
+        const BOOLEAN is12G = use_dynamic && mMemorySelection.layout.dram_size == MM_MUYU_12G_DRAM_SIZE;
         if (!is12G) {
             checkpoint(box, "DarwinBoot piano-extra-ram emit skipped (non-12G DRAM)\n");
         } else if (muyu_mem_emit_extra_ram_checked(
