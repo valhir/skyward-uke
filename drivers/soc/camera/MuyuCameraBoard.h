@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// MuyuCameraBoard.h - Verified SM8635 (muyu, cliffs) camera subsystem board constants.
+//
+// Every physical address, register offset, IRQ (GIC SPI), GPIO, and supply identifier
+// in this header is copied verbatim from /Users/yujiale/muyu-private-dump/os4040/live-fdt.dts.
+// Sensor model strings are NOT present in live-fdt.dts; do not fabricate SM8635 sensor
+// identities here (see MuyuCameraCore.h fail-closed probe table).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace muyu_cam {
+
+// ---------------------------------------------------------------------------
+// Clock controller & GDSCs (cam_cc @ 0xade0000, size 0x20000)
+// ---------------------------------------------------------------------------
+inline constexpr uint64_t kCamCcPa             = 0x0ADE0000ULL;
+inline constexpr uint32_t kCamCcSize           = 0x00020000U;
+inline constexpr uint64_t kCamCcCrmcPa         = 0x0ADDA000ULL;
+inline constexpr uint32_t kCamCcCrmcSize       = 0x00002000U;
+
+// GDSC physical addresses (verbatim from live-fdt.dts)
+inline constexpr uint64_t kGdscBpsPa           = 0x0ADF0004ULL;
+inline constexpr uint64_t kGdscIpe0Pa          = 0x0ADF0080ULL;
+inline constexpr uint64_t kGdscIfe0Pa          = 0x0ADF1004ULL;
+inline constexpr uint64_t kGdscIfe1Pa          = 0x0ADF2004ULL;
+inline constexpr uint64_t kGdscIfe2Pa          = 0x0ADF2054ULL;
+inline constexpr uint64_t kGdscSfe0Pa          = 0x0ADF3058ULL;
+inline constexpr uint64_t kGdscSfe1Pa          = 0x0ADF30A8ULL;
+inline constexpr uint64_t kGdscTitanTopPa      = 0x0ADF32BCULL;
+
+// GDSC offsets relative to cam_cc base
+inline constexpr uint32_t kGdscBpsOff          = static_cast<uint32_t>(kGdscBpsPa - kCamCcPa);
+inline constexpr uint32_t kGdscIpe0Off         = static_cast<uint32_t>(kGdscIpe0Pa - kCamCcPa);
+inline constexpr uint32_t kGdscIfe0Off         = static_cast<uint32_t>(kGdscIfe0Pa - kCamCcPa);
+inline constexpr uint32_t kGdscIfe1Off         = static_cast<uint32_t>(kGdscIfe1Pa - kCamCcPa);
+inline constexpr uint32_t kGdscIfe2Off         = static_cast<uint32_t>(kGdscIfe2Pa - kCamCcPa);
+inline constexpr uint32_t kGdscSfe0Off         = static_cast<uint32_t>(kGdscSfe0Pa - kCamCcPa);
+inline constexpr uint32_t kGdscSfe1Off         = static_cast<uint32_t>(kGdscSfe1Pa - kCamCcPa);
+inline constexpr uint32_t kGdscTitanTopOff     = static_cast<uint32_t>(kGdscTitanTopPa - kCamCcPa);
+
+static_assert(kGdscTitanTopOff == 0x132BCU, "cam_cc_titan_top_gdsc offset mismatch");
+static_assert(kGdscBpsOff      == 0x10004U, "bps_gdsc offset mismatch");
+static_assert(kGdscIpe0Off     == 0x10080U, "ipe_0_gdsc offset mismatch");
+static_assert(kGdscIfe0Off     == 0x11004U, "ife_0_gdsc offset mismatch");
+static_assert(kGdscIfe1Off     == 0x12004U, "ife_1_gdsc offset mismatch");
+static_assert(kGdscIfe2Off     == 0x12054U, "ife_2_gdsc offset mismatch");
+static_assert(kGdscSfe0Off     == 0x13058U, "sfe_0_gdsc offset mismatch");
+static_assert(kGdscSfe1Off     == 0x130A8U, "sfe_1_gdsc offset mismatch");
+
+// Standard Qualcomm GDSCR register layout
+inline constexpr uint32_t kGdscCfgOff          = 0x04U;
+inline constexpr uint32_t kGdscrSwCollapseBit  = (1U << 0);
+inline constexpr uint32_t kGdscrHwControlBit   = (1U << 1);
+inline constexpr uint32_t kGdscrPowerOnBit     = (1U << 31);
+inline constexpr uint32_t kGdscCfgPwrDownAck   = (1U << 15);
+inline constexpr uint32_t kGdscCfgPwrUpAck     = (1U << 16);
+
+// Bitmask indices for tracking active camera GDSCs
+enum GdscBit : uint32_t {
+    kGdscBitTitanTop = (1U << 0),
+    kGdscBitBps      = (1U << 1),
+    kGdscBitIpe0     = (1U << 2),
+    kGdscBitIfe0     = (1U << 3),
+    kGdscBitIfe1     = (1U << 4),
+    kGdscBitIfe2     = (1U << 5),
+    kGdscBitSfe0     = (1U << 6),
+    kGdscBitSfe1     = (1U << 7),
+};
+
+struct GdscDesc {
+    uint32_t    bit;
+    uint32_t    offset;
+    const char *name;
+};
+
+// Dependency-ordered GDSC list: Titan Top first (parent), sub-GDSCs after.
+// Power-down/rollback iterates in exact reverse order.
+inline constexpr GdscDesc kGdscTable[] = {
+    { kGdscBitTitanTop, kGdscTitanTopOff, "cam_cc_titan_top_gdsc" },
+    { kGdscBitBps,      kGdscBpsOff,      "bps_gdsc"              },
+    { kGdscBitIpe0,     kGdscIpe0Off,     "ipe_0_gdsc"            },
+    { kGdscBitIfe0,     kGdscIfe0Off,     "ife_0_gdsc"            },
+    { kGdscBitIfe1,     kGdscIfe1Off,     "ife_1_gdsc"            },
+    { kGdscBitIfe2,     kGdscIfe2Off,     "ife_2_gdsc"            },
+    { kGdscBitSfe0,     kGdscSfe0Off,     "sfe_0_gdsc"            },
+    { kGdscBitSfe1,     kGdscSfe1Off,     "sfe_1_gdsc"            },
+};
+inline constexpr size_t kGdscCount = sizeof(kGdscTable) / sizeof(kGdscTable[0]);
+
+// Camera RPMh power rails & BCM names (withdrawn on sleep)
+inline constexpr const char *kRpmhMmcxName = "mmcx.lvl";
+inline constexpr const char *kRpmhMxcName  = "mxc.lvl";
+inline constexpr const char *kRpmhMm0Name  = "MM0";
+inline constexpr const char *kRpmhMm1Name  = "MM1";
+
+enum VoteBit : uint32_t {
+    kVoteBitMmcx = (1U << 0),
+    kVoteBitMxc  = (1U << 1),
+    kVoteBitMm0  = (1U << 2),
+    kVoteBitMm1  = (1U << 3),
+    kVoteBitAll  = kVoteBitMmcx | kVoteBitMxc | kVoteBitMm0 | kVoteBitMm1,
+};
+
+// Default minimum corner voltage levels (vlvl) for SM8635 camera subsystem
+inline constexpr uint32_t kDefaultMmcxFloorVlvl = 0x140U; // NOM_L1 boot display floor
+inline constexpr uint32_t kDefaultMmcxNeedVlvl  = 0x040U; // LOW_SVS
+inline constexpr uint32_t kDefaultMxcNeedVlvl   = 0x040U; // LOW_SVS
+
+// ---------------------------------------------------------------------------
+// CPAS, CAMNOC, Camera RPMh / CESTA
+// ---------------------------------------------------------------------------
+inline constexpr uint64_t kCamCpasPa           = 0x0AC13000ULL;
+inline constexpr uint64_t kCamNocPa            = 0x0AC19000ULL;
+inline constexpr uint64_t kCamRpmhPa           = 0x0BBF0000ULL;
+inline constexpr uint64_t kCamCestaPa          = 0x0ADD7000ULL;
+inline constexpr uint32_t kCamCpasSpi          = 0x1CBU; // 459
+
+// ---------------------------------------------------------------------------
+// Control buses (Rear CCI0 vs Front GENI SE8 I2C)
+// ---------------------------------------------------------------------------
+inline constexpr uint64_t kCamCci0Pa           = 0x0AC15000ULL;
+inline constexpr uint32_t kCamCci0Size         = 0x00001000U;
+inline constexpr uint32_t kCamCci0Spi          = 0x1AAU; // 426
+inline constexpr uint32_t kRearCciMaster       = 1U;
+inline constexpr uint32_t kRearCciM1SdaGpio    = 72U;
+inline constexpr uint32_t kRearCciM1SclGpio    = 73U;
+
+inline constexpr uint64_t kQupv3Se8I2cPa       = 0x00880000ULL;
+inline constexpr uint32_t kQupv3Se8I2cSpi      = 0x175U; // 373
+inline constexpr uint32_t kFrontI2cSdaGpio     = 0U;
+inline constexpr uint32_t kFrontI2cSclGpio     = 1U;
+inline constexpr uint8_t  kFrontSensorI2cAddr7 = 0x20U;
+inline constexpr uint8_t  kFrontEepromI2cAddr7 = 0x51U;
+
+// ---------------------------------------------------------------------------
+// CSIPHY blocks
+// ---------------------------------------------------------------------------
+inline constexpr uint64_t kCsiphy1Pa           = 0x0ACE6000ULL;
+inline constexpr uint32_t kCsiphy1Size         = 0x00002000U;
+inline constexpr uint32_t kCsiphy1Spi          = 0x1DEU; // 478
+
+inline constexpr uint64_t kCsiphy4Pa           = 0x0ACEC000ULL;
+inline constexpr uint32_t kCsiphy4Size         = 0x00002000U;
+inline constexpr uint32_t kCsiphy4Spi          = 0x07AU; // 122
+
+// ---------------------------------------------------------------------------
+// CSID / VFE / LITE blocks (verbatim from live-fdt.dts)
+// ---------------------------------------------------------------------------
+inline constexpr uint64_t kCsidTopPa           = 0x0ACB6000ULL;
+
+inline constexpr uint64_t kCsid0Pa             = 0x0ACB8000ULL;
+inline constexpr uint64_t kCsid1Pa             = 0x0ACBA000ULL;
+inline constexpr uint64_t kCsid2Pa             = 0x0ACBC000ULL;
+inline constexpr uint32_t kCsidSize            = 0x00000D00U;
+inline constexpr uint32_t kCsid0Spi            = 0x259U; // 601
+inline constexpr uint32_t kCsid1Spi            = 0x25BU; // 603
+inline constexpr uint32_t kCsid2Spi            = 0x1AFU; // 431
+
+inline constexpr uint64_t kVfe0Pa              = 0x0AC62000ULL;
+inline constexpr uint64_t kVfe1Pa              = 0x0AC71000ULL;
+inline constexpr uint64_t kVfe2Pa              = 0x0AC80000ULL;
+inline constexpr uint32_t kVfeSize             = 0x0000F000U;
+inline constexpr uint32_t kVfe0Spi             = 0x25AU; // 602
+inline constexpr uint32_t kVfe1Spi             = 0x25CU; // 604
+inline constexpr uint32_t kVfe2Spi             = 0x2B0U; // 688
+
+// Note: live-fdt.dts reports the same base 0xaccb000 for csid_lite0/vfe_lite0
+// and 0xacd0000 for csid_lite1/vfe_lite1; preserved verbatim.
+inline constexpr uint64_t kCsidLite0Pa         = 0x0ACCB000ULL;
+inline constexpr uint32_t kCsidLite0Size       = 0x00000A00U;
+inline constexpr uint32_t kCsidLite0Spi        = 0x25DU; // 605
+inline constexpr uint64_t kVfeLite0Pa          = 0x0ACCB000ULL;
+inline constexpr uint32_t kVfeLite0Size        = 0x00002800U;
+inline constexpr uint32_t kVfeLite0Spi         = 0x25EU; // 606
+
+inline constexpr uint64_t kCsidLite1Pa         = 0x0ACD0000ULL;
+inline constexpr uint32_t kCsidLite1Spi        = 0x178U; // 376
+inline constexpr uint64_t kVfeLite1Pa          = 0x0ACD0000ULL;
+inline constexpr uint32_t kVfeLite1Spi         = 0x179U; // 377
+
+// ---------------------------------------------------------------------------
+// SMMU Stream IDs (apps_smmu)
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kSmmuIfeSid          = 0x0800U; // "ife","sfe"
+inline constexpr uint32_t kSmmuIfeMask         = 0x0020U;
+inline constexpr uint32_t kSmmuIfeSidAlt       = (kSmmuIfeSid | kSmmuIfeMask); // 0x0820
+
+inline constexpr uint32_t kSmmuIcpSid0         = 0x1800U;
+inline constexpr uint32_t kSmmuIcpSid1         = 0x1820U;
+inline constexpr uint32_t kSmmuIcpSid2         = 0x1840U;
+inline constexpr uint32_t kSmmuCdmSid          = 0x1860U;
+inline constexpr uint32_t kSmmuIcpSid3         = 0x1880U;
+inline constexpr uint32_t kSmmuJpegSid         = 0x18A0U;
+inline constexpr uint32_t kSmmuIcpSid4         = 0x18C0U;
+inline constexpr uint32_t kSmmuCreSid          = 0x18E0U;
+
+// ---------------------------------------------------------------------------
+// Camera sensor slots & verified board routing (no fabricated model names)
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kCamRear             = 0U; // qcom,cam-sensor0
+inline constexpr uint32_t kCamFront            = 1U; // qcom,cam-sensor1 (aon-camera-id=0)
+inline constexpr uint32_t kCamCount            = 2U;
+
+enum class ControlBusKind : uint8_t {
+    kCci     = 0,
+    kGeniI2c = 1,
+};
+
+struct BoardSensorRoute {
+    uint32_t       camIdx;
+    const char    *dtNodeName;
+    int16_t        yawDeg;
+    int16_t        rollDeg;
+    int16_t        aonCameraId; // -1 if none
+    ControlBusKind busKind;
+    uint64_t       busPa;
+    uint32_t       busSpi;
+    uint8_t        cciMaster;   // valid if busKind == kCci
+    uint8_t        i2cAddr7;    // 0 if determined by probe table
+    uint8_t        eepromAddr7; // 0 if none
+    uint16_t       sdaGpio;
+    uint16_t       sclGpio;
+    uint8_t        csiphyId;
+    uint64_t       csiphyPa;
+    uint32_t       csiphySize;
+    uint32_t       csiphySpi;
+    uint16_t       mclkGpio;
+    uint32_t       mclkHz;
+    uint32_t       mclkCamccClkId;
+    uint16_t       resetGpio;
+    const char    *supplies;
+};
+
+inline constexpr BoardSensorRoute kRearSensorRoute = {
+    kCamRear,
+    "qcom,cam-sensor0",
+    180,
+    90,
+    -1,
+    ControlBusKind::kCci,
+    kCamCci0Pa,
+    kCamCci0Spi,
+    static_cast<uint8_t>(kRearCciMaster),
+    0x00U, // sensor model / address not present in live-fdt.dts
+    0x00U,
+    static_cast<uint16_t>(kRearCciM1SdaGpio),
+    static_cast<uint16_t>(kRearCciM1SclGpio),
+    1U,
+    kCsiphy1Pa,
+    kCsiphy1Size,
+    kCsiphy1Spi,
+    64U,
+    19200000U,
+    0x69U,
+    14U,
+    "pm8010n_l3,pm8010n_l4,pm8010n_l1,pm8010n_l7,pmxr2230_s2,pmxr2230_bob",
+};
+
+inline constexpr BoardSensorRoute kFrontSensorRoute = {
+    kCamFront,
+    "qcom,cam-sensor1",
+    0,
+    270,
+    0,
+    ControlBusKind::kGeniI2c,
+    kQupv3Se8I2cPa,
+    kQupv3Se8I2cSpi,
+    0U,
+    kFrontSensorI2cAddr7,
+    kFrontEepromI2cAddr7,
+    static_cast<uint16_t>(kFrontI2cSdaGpio),
+    static_cast<uint16_t>(kFrontI2cSclGpio),
+    4U,
+    kCsiphy4Pa,
+    kCsiphy4Size,
+    kCsiphy4Spi,
+    68U,
+    19200000U,
+    0x71U,
+    3U,
+    "pm8010n_l6,pm8010n_l5,pm8010n_l2,pmxr2230_s2,pmxr2230_s1,pmxr2230_bob",
+};
+
+inline constexpr const BoardSensorRoute *boardRoute(uint32_t camIdx)
+{
+    if (camIdx == kCamRear)  return &kRearSensorRoute;
+    if (camIdx == kCamFront) return &kFrontSensorRoute;
+    return nullptr;
+}
+
+// Opt-in boot-arg gate (strictly default 0).
+inline constexpr const char *kBootArgCamera = "muyu-camera";
+inline constexpr uint32_t    kBootArgCameraDefault = 0U;
+
+} // namespace muyu_cam
