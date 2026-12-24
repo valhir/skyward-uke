@@ -439,8 +439,13 @@ def _kernel_exec_range_for_kc(kernel_path, kc_base):
     return (exec_lo, exec_lo + exec_seg[1])
 
 
-def evict(path, kernel_exec_range, keep_bundles, *, fileset_kc=None, out_path=None):
+def evict(path, kernel_exec_range, keep_bundles, *, fileset_kc=None, out_path=None,
+          reserved_bundles=()):
     """Relocate kept kext __TEXT_EXEC segments overlapping kernel_exec_range into pruned gaps.
+
+    `reserved_bundles` names bundles that are not kept (such as `com.apple.kernel` and
+    `stands_in_for` targets) whose original segment VA ranges kc-build.py still inspects
+    during relocation and stand-in rebinding, so no evicted segment may land in them.
 
     When no kept kext overlaps kernel_exec_range, returns [] without modifying path
     (if out_path is supplied and differs from path, copies path verbatim).
@@ -482,8 +487,10 @@ def evict(path, kernel_exec_range, keep_bundles, *, fileset_kc=None, out_path=No
     region_hi = top_exec['va'] + top_exec['size']
 
     # Reserve custom kernel __TEXT_EXEC, every non-evicted segment of kept kexts,
-    # and the exact page of every protected pointer slot.
+    # every original segment of reserved bundles (old kernel / stand-in targets that
+    # kc-build.py inspects by VA), and the exact page of every protected pointer slot.
     occupied = [(k_lo, k_hi)]
+    reserved_ranges = []
     evict_set = {b for b, _, _ in evictions}
     for bundle in keep:
         for seg in kc.macho(bundle)['segments']:
@@ -492,13 +499,22 @@ def evict(path, kernel_exec_range, keep_bundles, *, fileset_kc=None, out_path=No
             if bundle in evict_set and seg['name'] == '__TEXT_EXEC':
                 continue
             occupied.append((seg['va'], seg['va'] + seg['size']))
+    for bundle in sorted(set(reserved_bundles)):
+        if bundle not in kc.entries:
+            continue
+        for seg in kc.macho(bundle)['segments']:
+            if not seg['size'] or seg['name'] == '__LINKEDIT':
+                continue
+            r_lo, r_hi = seg['va'], seg['va'] + seg['size']
+            occupied.append((r_lo, r_hi))
+            reserved_ranges.append((r_lo, r_hi, bundle, seg['name']))
     for label, (slot_va, _) in protected.items():
         slot_page = slot_va & ~(KC_PAGE_SIZE - 1)
         occupied.append((slot_page, slot_page + KC_PAGE_SIZE))
 
     placements = _choose_exec_holes(evictions, region_lo, region_hi, occupied, KC_PAGE_SIZE)
 
-    # Fail closed if any placement overlaps a protected slot or kernel __TEXT_EXEC.
+    # Fail closed if any placement overlaps a protected slot, reserved bundle, or kernel __TEXT_EXEC.
     moves = []
     moved_ranges = []
     for bundle, old_va, size in evictions:
@@ -510,6 +526,11 @@ def evict(path, kernel_exec_range, keep_bundles, *, fileset_kc=None, out_path=No
             raise ValueError(
                 f'evict: {bundle} placement {new_va:#x}-{new_va + size:#x} '
                 f'overlaps kernel __TEXT_EXEC {k_lo:#x}-{k_hi:#x}')
+        for r_lo, r_hi, r_bundle, r_seg in reserved_ranges:
+            if new_va < r_hi and r_lo < new_va + size:
+                raise ValueError(
+                    f'evict: {bundle} placement {new_va:#x}-{new_va + size:#x} '
+                    f'overlaps reserved bundle {r_bundle} {r_seg} {r_lo:#x}-{r_hi:#x}')
         for label, (slot_va, _) in protected.items():
             if new_va <= slot_va < new_va + size:
                 raise ValueError(
@@ -736,6 +757,45 @@ def main(argv=None):
             specs[index].write_text(json.dumps(spec))
         linker = builder / 'scripts/kc-build.py'
         source = linker.read_text()
+        clear_marker = (
+            "    for name in kc.entries:\n"
+            "        if name in keep:\n"
+            "            continue\n"
+            "        for segment in kc.macho(name)['segments']:\n"
+            "            if segment['name'] != '__LINKEDIT' and segment['name'] != '__LINKINFO' and segment['size']:\n"
+            "                at = old_off(segment['va'])\n"
+            "                image[at:at + segment['size']] = bytes(segment['size'])"
+        )
+        clear_replacement = (
+            "    keep_ranges = sorted(\n"
+            "        (old_off(segment['va']), old_off(segment['va']) + segment['size'])\n"
+            "        for name in keep\n"
+            "        for segment in kc.macho(name)['segments']\n"
+            "        if segment['name'] != '__LINKEDIT' and segment['size']\n"
+            "    )\n"
+            "    def _clear_unkept(start, end):\n"
+            "        cursor = start\n"
+            "        for lo, hi in keep_ranges:\n"
+            "            if hi <= cursor:\n"
+            "                continue\n"
+            "            if lo >= end:\n"
+            "                break\n"
+            "            if lo > cursor:\n"
+            "                image[cursor:lo] = bytes(lo - cursor)\n"
+            "            cursor = max(cursor, hi)\n"
+            "        if cursor < end:\n"
+            "            image[cursor:end] = bytes(end - cursor)\n"
+            "    for name in kc.entries:\n"
+            "        if name in keep:\n"
+            "            continue\n"
+            "        for segment in kc.macho(name)['segments']:\n"
+            "            if segment['name'] != '__LINKEDIT' and segment['name'] != '__LINKINFO' and segment['size']:\n"
+            "                at = old_off(segment['va'])\n"
+            "                _clear_unkept(at, at + segment['size'])"
+        )
+        if source.count(clear_marker) != 1:
+            raise ValueError('Unsupported KC Step 1 clear loop')
+        source = source.replace(clear_marker, clear_replacement)
         marker = "    plist['_PrelinkInfoDictionary'] = entries"
         if source.count(marker) != 1:
             raise ValueError('Unsupported KC metadata serializer')
@@ -767,7 +827,8 @@ def main(argv=None):
         stand_ins = {name for spec in descriptors for name in spec.get('stands_in_for', ())}
         evict_keep = _dependency_closure(prelink_info, evict_roots, stand_ins) & set(norm_kc.entries)
         kernel_exec = _kernel_exec_range_for_kc(kernel, norm_kc.base)
-        evict(normalized, kernel_exec, evict_keep, fileset_kc=fileset_kc)
+        evict(normalized, kernel_exec, evict_keep, fileset_kc=fileset_kc,
+              reserved_bundles=stand_ins | {'com.apple.kernel'})
         subprocess.run(['python3', builder / 'k27/kc27-layout.py', normalized, kernel,
                         '--natives', objects], check=True)
         segments = tomllib.loads(Path('/project/pins/kernel-build.lock.toml').read_text())['mac17j_segments']

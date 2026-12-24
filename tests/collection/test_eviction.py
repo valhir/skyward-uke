@@ -843,9 +843,52 @@ class TestEviction(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds allocated slot"):
             self.col._update_function_starts(bytearray(raw), vm, BASE + 0x70000, BASE + 0x74000, 0x40000000)
 
+    def test_reserved_bundles_excluded_from_holes(self) -> None:
+        # Regression test: evicted kext must NOT be placed into a stand-in-replaced or old-kernel
+        # segment range (kc-build.py:stand_in() / remap.in_old_kernel() inspect those VAs).
+        # Best-fit gap 0x30000..0x38000 is owned by a stood-in kext; victim must skip it and
+        # land in the next smallest gap (0x24000..0x30000 -> 0x28f00 with page offset 0xf00).
+        old_va = BASE + 0x70f00
+        size = 0x2200
+        raw = build_synthetic_kc(
+            kext_entries=[
+                self._standard_kernel_entry(),
+                {
+                    "name": "com.apple.test.stood_in",
+                    "header_off": 0x5000,
+                    "segments": [("__TEXT_EXEC", 0x30000, 0x8000, [("__text", 0, 0x8000, 0x80000400)])],
+                },
+                {
+                    "name": "com.apple.test.victim",
+                    "header_off": 0x6000,
+                    "segments": [("__TEXT_EXEC", 0x70f00, size, [("__text", 0, size, 0x80000400)])],
+                },
+            ],
+            chained_ptrs=[],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "kc.bin"
+            p.write_bytes(raw)
+            moves = self.col.evict(
+                p,
+                (BASE + 0x60000, BASE + 0x90000),
+                {"com.apple.test.victim"},
+                fileset_kc=FakeFilesetModule,
+                reserved_bundles={"com.apple.kernel", "com.apple.test.stood_in"},
+            )
+            self.assertEqual(len(moves), 1)
+            _, m_old, m_new, m_size = moves[0]
+            self.assertEqual((m_old, m_size), (old_va, size))
+            self.assertFalse(m_new < BASE + 0x38000 and BASE + 0x30000 < m_new + size)
+            self.assertFalse(m_new < BASE + 0x24000 and BASE + 0x20000 < m_new + size)
+            self.assertEqual(m_new % PAGE, old_va % PAGE)
+
     def test_wiring_and_keep_list(self) -> None:
         source = COLLECTION_PY.read_text(encoding="utf-8")
         self.assertIn("evict(normalized,", source)
+        self.assertIn("reserved_bundles=stand_ins | {'com.apple.kernel'}", source)
+        self.assertIn("def _clear_unkept(start, end):", source)
+        self.assertIn("Unsupported KC Step 1 clear loop", source)
         self.assertLess(source.index("evict(normalized,"), source.index("kc27-layout.py"))
         self.assertLess(source.index("evict(normalized,"), source.index("readback(candidate,"))
 
@@ -860,6 +903,46 @@ class TestEviction(unittest.TestCase):
             self.assertIn(bundle, keep)
         # Excluded until AppleAudioClockLibs::getUSBAudioAlignmentEv is provided by ARMPlatformStandIn
         self.assertNotIn("com.apple.driver.AppleUSBAudio", keep)
+
+    def test_step1_clear_unkept_preserves_evicted_ranges(self) -> None:
+        # Extract and execute the exact clear_replacement snippet injected into kc-build.py Step 1
+        # against a dropped segment overlapping relocated kept kext segments.
+        import ast, textwrap
+        tree = ast.parse(COLLECTION_PY.read_text(encoding="utf-8"))
+        snippet = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "clear_replacement":
+                        snippet = ast.literal_eval(node.value)
+        self.assertIsNotNone(snippet)
+
+        class _FakeKc:
+            entries = {"com.apple.test.kept", "com.apple.test.dropped"}
+            _segs = {
+                "com.apple.test.kept": [
+                    {"name": "__TEXT_EXEC", "va": 8, "size": 8},
+                    {"name": "__DATA", "va": 20, "size": 4},
+                    {"name": "__LINKEDIT", "va": 28, "size": 4},
+                ],
+                "com.apple.test.dropped": [
+                    {"name": "__TEXT_EXEC", "va": 4, "size": 24},
+                    {"name": "__LINKINFO", "va": 0, "size": 4},
+                ],
+            }
+            def macho(self, name: str) -> dict:
+                return {"segments": self._segs[name]}
+
+        image = bytearray(range(1, 33))  # 32 non-zero bytes
+        ns = {"kc": _FakeKc(), "keep": {"com.apple.test.kept"}, "old_off": lambda va: va, "image": image}
+        exec(textwrap.dedent(snippet), ns)
+        self.assertEqual(bytes(image[0:4]), bytes(range(1, 5)))
+        self.assertEqual(bytes(image[4:8]), bytes(4))
+        self.assertEqual(bytes(image[8:16]), bytes(range(9, 17)))
+        self.assertEqual(bytes(image[16:20]), bytes(4))
+        self.assertEqual(bytes(image[20:24]), bytes(range(21, 25)))
+        self.assertEqual(bytes(image[24:28]), bytes(4))
+        self.assertEqual(bytes(image[28:32]), bytes(range(29, 33)))
 
 
 if __name__ == "__main__":
