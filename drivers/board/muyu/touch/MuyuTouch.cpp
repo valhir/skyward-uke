@@ -1091,7 +1091,7 @@ bool MuyuTouchHID::isLidClosed(uint64_t nowMs)
     }
     kbPollMs = nowMs;
     if (!kbSvc) {
-        if (kbLookupMs == 0u || (nowMs - kbLookupMs) >= 2000u) {
+        if (kbLookupMs == 0u || nowMs < kbLookupMs || (nowMs - kbLookupMs) >= 2000u) {
             kbLookupMs = nowMs;
             OSDictionary *match = IOService::serviceMatching("MuyuKeyboard");
             if (match) {

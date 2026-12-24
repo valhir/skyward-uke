@@ -7818,6 +7818,7 @@ const OSSymbol *gBtCoexSym;
 uint64_t gBtCoexLookupMs;
 bool gBtCoexSent;
 bool gBtCoexSentActive;
+bool gBgScanHas24Ghz;
 
 void btCoexSync(bool active, uint64_t now)
 {
@@ -8554,7 +8555,7 @@ bool level8Turn(uint64_t now)
   }
   if (gL8.live && !gRelRecordsLogged && gDp.st.relRecorded >= kDpRelRecords) level8Releases("after 16 releases", true);
   if (gL8.live && gSta.authorized) psTurn(now);
-  btCoexSync(wmiNeedsBt24GhzCoex(gBgScan == kBgScanSent, gLink.request, gL8.live, gSta.choice.freq), now);
+  btCoexSync((gBgScan == kBgScanSent && gBgScanHas24Ghz) || (gL8.live && wmiFreqIs24Ghz(gSta.choice.freq)), now);
   if (gArgs.l8status && gL8.live && now >= gL8.lastStatus + gArgs.l8status) {
     gL8.lastStatus = now;
     level8Status(now, "while associated");
@@ -8566,6 +8567,7 @@ bool level8Turn(uint64_t now)
 void level8End(IOService *owner, uint64_t now)
 {
   if (!gL8.on) return;
+  gBgScanHas24Ghz = false;
   btCoexRelease(now);
   reportStack("level 8 ends");
   if (gL8.saeAuth || gL8.live) {
@@ -8773,12 +8775,15 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
     ++gBgScanCount;
     gBgScan = rc == 1 ? kBgScanSent : kBgScanOver;
     if (rc == 1) {
+      gBgScanHas24Ghz = wmiScanHas24Ghz(request);
       scanAirMark(gBgScanAir, nullptr, 0, policyNow);
-      btCoexSync(wmiNeedsBt24GhzCoex(true, request, gL8.live, gSta.choice.freq), now);
-    }
-    else if (gScanReqActiveSeq) {
-      __atomic_store_n(&gScanReqDoneSeq, gScanReqActiveSeq, __ATOMIC_RELEASE);
-      gScanReqActiveSeq = 0;
+      btCoexSync(gBgScanHas24Ghz || (gL8.live && wmiFreqIs24Ghz(gSta.choice.freq)), now);
+    } else {
+      gBgScanHas24Ghz = false;
+      if (gScanReqActiveSeq) {
+        __atomic_store_n(&gScanReqDoneSeq, gScanReqActiveSeq, __ATOMIC_RELEASE);
+        gScanReqActiveSeq = 0;
+      }
     }
     // an idle scan is a round of the list (scanExpire); soon after an association ended by itself the idle ones come quicker
     // T-18 (office): a full scan while associated is a round too (wpa_supplicant counts every full scan), so that a long
@@ -8795,7 +8800,8 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
   }
   if (gBgScan == kBgScanSent && (gBgScanDone || now > gBgScanAt + gArgs.scanWaitMs + 3000 || stopping)) {
     gBgScan = kBgScanOver;
-    btCoexSync(wmiNeedsBt24GhzCoex(false, gLink.request, gL8.live, gSta.choice.freq), now);
+    gBgScanHas24Ghz = false;
+    btCoexSync(gL8.live && wmiFreqIs24Ghz(gSta.choice.freq), now);
     // 2026-11-23 (PianoWifiScanExpireV1): an idle scan that ran to its end forgets the networks it and the one before did not
     // hear, and the suspect already when it did not hear it; an idle scan that did not end is no round at all
     uint32_t expired = 0;
