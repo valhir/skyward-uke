@@ -3,7 +3,7 @@
 // MuyuCameraBoard.h - Verified SM8635 (muyu, cliffs) camera subsystem board constants.
 //
 // Every physical address, register offset, IRQ (GIC SPI), GPIO, and supply identifier
-// in this header is copied verbatim from /Users/yujiale/muyu-private-dump/os4040/live-fdt.dts.
+// in this header is copied verbatim from the board's os4040 live-fdt.dts dump.
 // Sensor model strings are NOT present in live-fdt.dts; do not fabricate SM8635 sensor
 // identities here (see MuyuCameraCore.h fail-closed probe table).
 #pragma once
