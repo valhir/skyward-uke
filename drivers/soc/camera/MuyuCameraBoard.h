@@ -3,9 +3,11 @@
 // MuyuCameraBoard.h - Verified SM8635 (muyu, cliffs) camera subsystem board constants.
 //
 // Every physical address, register offset, IRQ (GIC SPI), GPIO, and supply identifier
-// in this header is copied verbatim from the board's os4040 live-fdt.dts dump.
-// Sensor model strings are NOT present in live-fdt.dts; do not fabricate SM8635 sensor
-// identities here (see MuyuCameraCore.h fail-closed probe table).
+// in this header is copied verbatim from the board's live FDT dump (android-live-fdt.dtb
+// / os4040 live-fdt.dts).
+// Sensor/actuator/EEPROM module identities below are verified from the device's ODM
+// sensormodule metadata (com.qti.sensormodule.o81_*.bin); chip IDs are NOT recorded
+// here and probing remains fail-closed (see MuyuCameraCore.h kDefaultProbeTable).
 #pragma once
 
 #include <stddef.h>
@@ -49,6 +51,15 @@ static_assert(kGdscIfe1Off     == 0x12004U, "ife_1_gdsc offset mismatch");
 static_assert(kGdscIfe2Off     == 0x12054U, "ife_2_gdsc offset mismatch");
 static_assert(kGdscSfe0Off     == 0x13058U, "sfe_0_gdsc offset mismatch");
 static_assert(kGdscSfe1Off     == 0x130A8U, "sfe_1_gdsc offset mismatch");
+
+// Optional GDSCs present in android-live-fdt.dtb with status = "disabled".
+// Intentionally excluded from active kGdscTable.
+inline constexpr uint64_t kGdscSbiPa           = 0x0ADF00E4ULL;
+inline constexpr uint64_t kGdscSfe2Pa          = 0x0ADF30F8ULL;
+inline constexpr uint32_t kGdscSbiOff          = static_cast<uint32_t>(kGdscSbiPa - kCamCcPa);
+inline constexpr uint32_t kGdscSfe2Off         = static_cast<uint32_t>(kGdscSfe2Pa - kCamCcPa);
+static_assert(kGdscSbiOff      == 0x100E4U, "cam_cc_sbi_gdsc offset mismatch");
+static_assert(kGdscSfe2Off     == 0x130F8U, "cam_cc_sfe_2_gdsc offset mismatch");
 
 // Standard Qualcomm GDSCR register layout
 inline constexpr uint32_t kGdscCfgOff          = 0x04U;
@@ -198,11 +209,54 @@ inline constexpr uint32_t kSmmuIcpSid4         = 0x18C0U;
 inline constexpr uint32_t kSmmuCreSid          = 0x18E0U;
 
 // ---------------------------------------------------------------------------
-// Camera sensor slots & verified board routing (no fabricated model names)
+// Camera sensor slots, verified module identities & board routing
 // ---------------------------------------------------------------------------
 inline constexpr uint32_t kCamRear             = 0U; // qcom,cam-sensor0
 inline constexpr uint32_t kCamFront            = 1U; // qcom,cam-sensor1 (aon-camera-id=0)
 inline constexpr uint32_t kCamCount            = 2U;
+
+// Verified module identities from ODM com.qti.sensormodule.o81_*.bin + live FDT.
+// Chip IDs are intentionally NOT listed here until verified against real sensor
+// register reads; kDefaultProbeTable in MuyuCameraCore.h remains nullptr (fail-closed).
+inline constexpr const char *kRearSensorName   = "S5KJN1SQ03"; // Samsung (Qtech wide)
+inline constexpr const char *kRearModuleName   = "o81_qtech_s5kjn1sq03_wide_i";
+inline constexpr const char *kRearActuatorName = "GT9764";     // qcom,actuator0 (phandle 0x5da)
+inline constexpr const char *kRearEepromName   = "GT24O128E";  // qcom,eeprom0 (phandle 0x5dc)
+inline constexpr uint32_t    kRearFlashPhandle = 0x5DBU;       // qcom,camera-flash0
+
+inline constexpr const char *kFrontSensorName  = "OV32D40";    // OmniVision (AAC front, AON, 0x20, fixed-focus)
+inline constexpr const char *kFrontModuleName  = "o81_aac_ov32d40_front_i";
+inline constexpr const char *kFrontEepromName  = "P24C64E";    // qcom,eeprom1 (phandle 0x5df, addr 0x51)
+
+struct SensorSupplySpec {
+    const char *supplyName;    // regulator-names entry
+    const char *regulatorName; // resolved PMIC regulator node name
+    uint32_t    minUv;         // rgltr-min-voltage (uV)
+    uint32_t    maxUv;         // rgltr-max-voltage (uV)
+    uint32_t    loadUa;        // rgltr-load-current (uA)
+};
+
+// Exact voltage/current specs from android-live-fdt.dtb (qcom,cam-sensor0 / cam-sensor1).
+// Note: cam_clk (phandle 0x1c4, cam_cc_titan_top_gdsc) is 0 uV / 0 uA and managed via GDSCs.
+inline constexpr SensorSupplySpec kRearSupplySpecs[] = {
+    { "cam_vana",      "pm8010n_l3",   2800000U, 2800000U,   90000U }, // 2.8V / 90mA
+    { "cam_vio",       "pm8010n_l4",   1800000U, 1800000U,    3000U }, // 1.8V / 3mA
+    { "cam_vdig",      "pm8010n_l1",   1050000U, 1050000U,  290000U }, // 1.05V / 290mA
+    { "cam_vaf",       "pm8010n_l7",   2800000U, 2800000U,  120000U }, // 2.8V / 120mA
+    { "cam_v_custom1", "pmxr2230_s2",  1256000U, 1256000U,  454000U }, // 1.256V / 454mA
+    { "cam_bob",       "pmxr2230_bob", 3296000U, 3296000U,  103000U }, // 3.296V / 103mA
+};
+inline constexpr size_t kRearSupplySpecCount = sizeof(kRearSupplySpecs) / sizeof(kRearSupplySpecs[0]);
+
+inline constexpr SensorSupplySpec kFrontSupplySpecs[] = {
+    { "cam_vana",      "pm8010n_l6",   2800000U, 2800000U,   42000U }, // 2.8V / 42mA
+    { "cam_vio",       "pm8010n_l5",   1800000U, 1800000U,    2000U }, // 1.8V / 2mA
+    { "cam_vdig",      "pm8010n_l2",   1200000U, 1200000U,   67000U }, // 1.2V / 67mA
+    { "cam_v_custom1", "pmxr2230_s2",  1256000U, 1256000U,  454000U }, // 1.256V / 454mA
+    { "cam_v_custom2", "pmxr2230_s1",  1856000U, 1856000U, 6340000U }, // 1.856V / 6.34A
+    { "cam_bob",       "pmxr2230_bob", 3296000U, 3296000U,  103000U }, // 3.296V / 103mA
+};
+inline constexpr size_t kFrontSupplySpecCount = sizeof(kFrontSupplySpecs) / sizeof(kFrontSupplySpecs[0]);
 
 enum class ControlBusKind : uint8_t {
     kCci     = 0,
@@ -244,7 +298,7 @@ inline constexpr BoardSensorRoute kRearSensorRoute = {
     kCamCci0Pa,
     kCamCci0Spi,
     static_cast<uint8_t>(kRearCciMaster),
-    0x00U, // sensor model / address not present in live-fdt.dts
+    0x00U, // I2C/CCI address not listed in live FDT; determined once chip IDs are verified
     0x00U,
     static_cast<uint16_t>(kRearCciM1SdaGpio),
     static_cast<uint16_t>(kRearCciM1SclGpio),

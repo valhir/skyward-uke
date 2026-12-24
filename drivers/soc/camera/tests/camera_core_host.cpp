@@ -30,7 +30,31 @@ static void testBoardConstants()
     assert(kGdscBpsPa == 0x0ADF0004ULL && kGdscIpe0Pa == 0x0ADF0080ULL);
     assert(kGdscIfe0Pa == 0x0ADF1004ULL && kGdscIfe1Pa == 0x0ADF2004ULL && kGdscIfe2Pa == 0x0ADF2054ULL);
     assert(kGdscSfe0Pa == 0x0ADF3058ULL && kGdscSfe1Pa == 0x0ADF30A8ULL);
+    assert(kGdscSbiPa == 0x0ADF00E4ULL && kGdscSbiOff == 0x100E4U);
+    assert(kGdscSfe2Pa == 0x0ADF30F8ULL && kGdscSfe2Off == 0x130F8U);
+    assert(kGdscCount == 8U); // Disabled optional GDSCs stay out of active table
     assert(kGdscTable[0].bit == kGdscBitTitanTop); // Parent always index 0
+
+    // Verified module identities & supply specs (chip IDs still fail-closed)
+    assert(strcmp(kRearSensorName, "S5KJN1SQ03") == 0);
+    assert(strcmp(kRearActuatorName, "GT9764") == 0);
+    assert(strcmp(kRearEepromName, "GT24O128E") == 0);
+    assert(kRearFlashPhandle == 0x5DBU);
+    assert(kRearSupplySpecCount == 6U);
+    assert(kRearSupplySpecs[0].minUv == 2800000U && kRearSupplySpecs[0].loadUa == 90000U);
+    assert(kRearSupplySpecs[2].minUv == 1050000U && kRearSupplySpecs[2].loadUa == 290000U);
+    assert(kRearSupplySpecs[3].minUv == 2800000U && kRearSupplySpecs[3].loadUa == 120000U);
+    assert(kRearSupplySpecs[4].minUv == 1256000U && kRearSupplySpecs[4].loadUa == 454000U);
+    assert(kRearSupplySpecs[5].minUv == 3296000U && kRearSupplySpecs[5].loadUa == 103000U);
+
+    assert(strcmp(kFrontSensorName, "OV32D40") == 0);
+    assert(strcmp(kFrontEepromName, "P24C64E") == 0);
+    assert(kFrontSupplySpecCount == 6U);
+    assert(kFrontSupplySpecs[0].minUv == 2800000U && kFrontSupplySpecs[0].loadUa == 42000U);
+    assert(kFrontSupplySpecs[2].minUv == 1200000U && kFrontSupplySpecs[2].loadUa == 67000U);
+    assert(kFrontSupplySpecs[4].minUv == 1856000U && kFrontSupplySpecs[4].loadUa == 6340000U);
+    assert(kFrontSupplySpecs[5].minUv == 3296000U && kFrontSupplySpecs[5].loadUa == 103000U);
+    assert(kDefaultProbeTable == nullptr && kDefaultProbeTableCount == 0U);
 
     // Rear route (CCI0 m1, CSIPHY1, MCLK0 GPIO64, RST GPIO14)
     const auto *rear = boardRoute(kCamRear);
