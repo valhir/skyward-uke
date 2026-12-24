@@ -11,7 +11,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 CC="${CC:-clang}"
 CXX="${CXX:-clang++}"
-SANITIZE_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+SANITIZE_FLAGS=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
 C_WARN_FLAGS=(
   -std=c11 -Wall -Wextra -Werror
   -Wsign-compare -Wunused-function -Wmissing-field-initializers

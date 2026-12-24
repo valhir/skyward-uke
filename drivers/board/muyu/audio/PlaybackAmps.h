@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 #include "AmpBus.h"
+#include "MuyuAudioAcf.h"
 #if __has_include(<MuyuAudioBank.h>)
 #include <MuyuAudioBank.h>
 #endif
@@ -60,15 +61,18 @@ struct PlaybackAmps {
                read(i, 4, v) && (v & 0x4103u) == bits;
     }
 
-    bool preset(void (*delay)(void *, unsigned), uint16_t atten = 0x100) {
+    bool preset(void (*delay)(void *, unsigned), uint16_t atten = 0x100, unsigned acfSlot = 0u) {
 #if __has_include(<MuyuAudioBank.h>)
         if (ids.matched != 15 || configured) return false;
         for (unsigned i = 0; i < 4; ++i)
             if (!validCalibration(kStockBank, i)) return false;
         ivFaults = 0;
         const uint16_t clampedAtten = atten & 0x3ffu;
+        const unsigned safeSlot = clampAcfSlot(acfSlot);
+        const unsigned requestedProfileId = (safeSlot < kAcfSlotCount) ? kStockBank.profiles[safeSlot].id : 0u;
         for (unsigned i = 0; i < 4; ++i) {
-            const auto *p = lookup(kStockBank, ids, i, 0);
+            const AcfSlotSelection sel = selectAcfChannelProfile(kStockBank, ids, i, requestedProfileId);
+            const auto *p = sel.valid ? sel.profile : nullptr;
             if (!p || !write(i, 0, 0x55aa)) return false;
             delay(nullptr, 2000);
             for (auto r : p->registers) {
@@ -95,6 +99,7 @@ struct PlaybackAmps {
 #else
         (void)delay;
         (void)atten;
+        (void)acfSlot;
 #endif
         return configured;
     }

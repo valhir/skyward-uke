@@ -416,12 +416,298 @@ static void testHidDescriptors() {
   CHECK(kPointerDescriptor[sizeof(kPointerDescriptor) - 1] == 0xc0u);
 }
 
+static void testMtCompactV7Descriptors() {
+  // Cover keyboard stays generic (non-Apple VID) and omits iPadOS usage 0x66 power key.
+  CHECK(kCoverKeyboardVendorId != 0x05acu);
+  CHECK(kCoverKeyboardVendorId == 0x15d9u);
+  CHECK(kCoverKeyboardProductId == 0x00a3u);
+  CHECK(sizeof(kCoverKeyboardDescriptor) > 30u);
+  CHECK(kCoverKeyboardDescriptor[sizeof(kCoverKeyboardDescriptor) - 1] == 0xc0u);
+  for (size_t i = 0; i + 1 < sizeof(kCoverKeyboardDescriptor); ++i) {
+    CHECK(!(kCoverKeyboardDescriptor[i] == 0x09u && kCoverKeyboardDescriptor[i + 1] == 0x66u));
+  }
+
+  // Trackpad matches AppleTopCaseDriverV2 FIFO / Family ID 110 identity.
+  CHECK(strcmp(kCoverTrackpadTransport, "FIFO") == 0);
+  CHECK(kCoverTrackpadVendorId == 0u && kCoverTrackpadProductId == 0u);
+  CHECK(kCoverMtFamilyId == 110u);
+  CHECK(kTrackpadMtDescriptor[sizeof(kTrackpadMtDescriptor) - 1] == 0xc0u);
+
+  // Verify all 6 static device-property Feature Reports and reject unknown IDs.
+  const uint8_t ids[6] = {0xd1u, 0xd3u, 0xd9u, 0xd0u, 0xa1u, 0x7fu};
+  const size_t lens[6] = {2u, 15u, 17u, 16u, 7u, 3u};
+  for (unsigned i = 0; i < 6u; ++i) {
+    const uint8_t *bytes = nullptr;
+    size_t len = 0;
+    CHECK(lookupMtFeatureReport(ids[i], &bytes, &len));
+    CHECK(bytes != nullptr && len == lens[i] && bytes[0] == ids[i]);
+  }
+  CHECK(kMtFeatureD1[1] == kCoverMtFamilyId);
+  const uint8_t *bad = nullptr;
+  size_t badLen = 0;
+  CHECK(!lookupMtFeatureReport(0xeeu, &bad, &badLen));
+}
+
+static int16_t decodeMtX(const uint8_t c[9]) {
+  const uint32_t ux = uint32_t(c[0]) | (uint32_t(c[1] & 0x1fu) << 8);
+  return static_cast<int16_t>((ux & 0x1000u) ? (int32_t(ux) - 0x2000) : int32_t(ux));
+}
+
+static int16_t decodeMtY(const uint8_t c[9]) {
+  const uint32_t uy = (uint32_t(c[1]) >> 5) | (uint32_t(c[2]) << 3) | (uint32_t(c[3] & 0x03u) << 11);
+  return static_cast<int16_t>((uy & 0x1000u) ? (int32_t(uy) - 0x2000) : int32_t(uy));
+}
+
+static void testMtTrackerContacts() {
+  MtTracker mt;
+  MtBatch batch{};
+
+  // Single contact land at (0, kTouchpadMaxY) -> after Y inversion (0, 0) -> (-2337, -2500).
+  TouchpadReport r{};
+  r.count = 1;
+  r.fingers[0] = TouchpadFinger{true, true, true, 1u, 0u, kTouchpadMaxY};
+  CHECK(mt.processTouchpad(r, 100u, batch) == 1u);
+  CHECK(batch.length[0] == 4u + 9u);
+  CHECK(batch.data[0][0] == kMtReportId);
+  CHECK(((batch.data[0][4 + 3] >> 5) & 0x7u) == 3u);  // state 3 = land
+  const uint8_t firstSlot = batch.data[0][4 + 8] & 0x0fu;
+  CHECK(firstSlot >= 1u && firstSlot <= 15u);
+  CHECK(decodeMtX(batch.data[0] + 4) == -2337);
+  CHECK(decodeMtY(batch.data[0] + 4) == -2500);
+
+  // Move to (kTouchpadMaxX, 0) -> after Y inversion (3199, 2135) -> (+2337, +275).
+  r.fingers[0].x = kTouchpadMaxX;
+  r.fingers[0].y = 0u;
+  CHECK(mt.processTouchpad(r, 110u, batch) == 1u);
+  CHECK(((batch.data[0][4 + 3] >> 5) & 0x7u) == 4u);  // state 4 = tracking
+  CHECK((batch.data[0][4 + 8] & 0x0fu) == firstSlot);
+  CHECK(decodeMtX(batch.data[0] + 4) == 2337);
+  CHECK(decodeMtY(batch.data[0] + 4) == 275);
+
+  // Lift last finger -> state 7 lift frame + 4-byte empty convergence frame.
+  TouchpadReport empty{};
+  CHECK(mt.processTouchpad(empty, 120u, batch) == 2u);
+  CHECK(batch.length[0] == 4u + 9u);
+  CHECK(((batch.data[0][4 + 3] >> 5) & 0x7u) == 7u);
+  CHECK(batch.length[1] == 4u && batch.data[1][0] == kMtReportId);
+  CHECK(mt.activeContacts() == 0u);
+
+  // Slot reuse avoidance: after frame lift without empty frame (e.g., button held or
+  // direct replacement), new landing contact picks a different slot.
+  r.fingers[0] = TouchpadFinger{true, true, true, 2u, 100u, 100u};
+  CHECK(mt.processTouchpad(r, 130u, batch) == 1u);
+  const uint8_t sA = batch.data[0][4 + 8] & 0x0fu;
+  TouchpadReport rNew{};
+  rNew.count = 1;
+  rNew.fingers[0] = TouchpadFinger{true, true, true, 3u, 200u, 200u};
+  CHECK(mt.processTouchpad(rNew, 140u, batch) == 1u);
+  CHECK(batch.length[0] == 4u + 18u);  // 1 retired + 1 landing
+  CHECK((batch.data[0][4 + 8] & 0x0fu) == sA);
+  CHECK((batch.data[0][4 + 9 + 8] & 0x0fu) != sA);
+
+  // Jump retirement after > 60 ms pause with distance > 300 counts.
+  const uint32_t restartsBefore = mt.restarts;
+  rNew.fingers[0].x = 1200u;
+  rNew.fingers[0].y = 1000u;
+  CHECK(mt.processTouchpad(rNew, 250u, batch) == 1u);
+  CHECK(mt.restarts == restartsBefore + 1u);
+  CHECK(batch.length[0] == 4u + 18u);
+
+  // 4-finger PTP hybrid staging (count=4 + continuation count=0 within 8 ms).
+  mt.reset();
+  TouchpadReport p1{};
+  p1.count = 4;
+  p1.fingers[0] = TouchpadFinger{true, true, true, 10u, 100u, 100u};
+  p1.fingers[1] = TouchpadFinger{true, true, true, 11u, 300u, 100u};
+  p1.fingers[2] = TouchpadFinger{true, true, true, 12u, 500u, 100u};
+  CHECK(mt.processTouchpad(p1, 300u, batch) == 0u);  // staged
+  TouchpadReport p2{};
+  p2.count = 0;
+  p2.fingers[0] = TouchpadFinger{true, true, true, 13u, 700u, 100u};
+  CHECK(mt.processTouchpad(p2, 304u, batch) == 1u);  // flushed 4 fingers
+  CHECK(batch.length[0] == 4u + 9u * 4u);
+  CHECK(mt.activeContacts() == 4u);
+
+  // releaseAll emits lift frame + 4-byte empty convergence frame and clears all contacts.
+  CHECK(mt.releaseAll(310u, batch) == 2u);
+  CHECK(batch.length[0] == 4u + 9u * 4u);
+  CHECK(batch.length[1] == 4u);
+  CHECK(mt.activeContacts() == 0u);
+
+  // Palm filtering: lone unconfident contact kept when keepLoneContact=true, lifted when false.
+  mt.reset();
+  TouchpadReport lonePalm{};
+  lonePalm.count = 1;
+  lonePalm.fingers[0] = TouchpadFinger{true, true, false, 20u, 500u, 500u};
+  CHECK(mt.processTouchpad(lonePalm, 400u, batch) == 1u);
+  CHECK(mt.activeContacts() == 1u);
+  mt.reset();
+  mt.keepLoneContact = false;
+  CHECK(mt.processTouchpad(lonePalm, 410u, batch) == 0u);
+  CHECK(mt.palmsLifted == 1u && mt.activeContacts() == 0u);
+  // Two unconfident contacts lifted even with keepLoneContact=true.
+  mt.reset();
+  mt.keepLoneContact = true;
+  TouchpadReport twoPalms{};
+  twoPalms.count = 2;
+  twoPalms.fingers[0] = TouchpadFinger{true, true, false, 21u, 400u, 400u};
+  twoPalms.fingers[1] = TouchpadFinger{true, true, false, 22u, 800u, 400u};
+  CHECK(mt.processTouchpad(twoPalms, 420u, batch) == 0u);
+  CHECK(mt.palmsLifted == 2u && mt.activeContacts() == 0u);
+}
+
+static void testFirmwareUpload() {
+  // Build valid image spanning 2 data chunks (503 + 17 = 520 bytes).
+  constexpr uint32_t kCodeLen = kRomDataChunkBytes + 17u;
+  uint8_t fw[kImageCodeOffset + kCodeLen] = {};
+  memcpy(fw + kImageHeaderOffset, "NANO IC", 7);
+  fw[kImageHeaderOffset + 48] = static_cast<uint8_t>(kCodeLen & 0xffu);
+  fw[kImageHeaderOffset + 49] = static_cast<uint8_t>((kCodeLen >> 8) & 0xffu);
+  uint32_t s = 0;
+  for (uint32_t i = 0; i < kCodeLen; ++i) {
+    fw[kImageCodeOffset + i] = static_cast<uint8_t>((i * 7u + 3u) & 0xffu);
+    s += fw[kImageCodeOffset + i];
+  }
+  fw[kImageHeaderOffset + 52] = static_cast<uint8_t>(s);
+  fw[kImageHeaderOffset + 53] = static_cast<uint8_t>(s >> 8);
+  fw[kImageHeaderOffset + 54] = static_cast<uint8_t>(s >> 16);
+  fw[kImageHeaderOffset + 55] = static_cast<uint8_t>(s >> 24);
+
+  struct MockRom {
+    uint8_t romId = kBootIdExpected;
+    uint8_t headerState = kRomStateHeader;
+    uint8_t verifyState = kRomStateVerified;
+    uint8_t lastReply = 0;
+    unsigned dataPackets = 0;
+    bool sawBoot = false;
+    int abortAtData = -1;
+  } rom;
+
+  FirmwareUploadOps ops{};
+  ops.ctx = &rom;
+  ops.writeBytes = [](void *p, const uint8_t *data, size_t len) -> bool {
+    auto *m = static_cast<MockRom *>(p);
+    if (len == 2 && data[0] == kRegBoot && data[1] == kRomCmdId) {
+      m->lastReply = m->romId;
+    } else if (len == kRomHeaderWireBytes && data[1] == kRomCmdHeader) {
+      m->lastReply = m->headerState;
+    } else if (len == kRomDataWireBytes && data[1] == kRomCmdData) {
+      ++m->dataPackets;
+    } else if (len == 2 && data[1] == kRomCmdVerify) {
+      m->lastReply = m->verifyState;
+    } else if (len == 2 && data[1] == kRomCmdBoot) {
+      m->sawBoot = true;
+    }
+    return true;
+  };
+  ops.readBootByte = [](void *p, uint8_t *out) -> bool {
+    *out = static_cast<MockRom *>(p)->lastReply;
+    return true;
+  };
+  ops.shouldAbort = [](void *p) -> bool {
+    auto *m = static_cast<MockRom *>(p);
+    return m->abortAtData >= 0 && static_cast<int>(m->dataPackets) == m->abortAtData;
+  };
+
+  CHECK(uploadWn8030Firmware(fw, sizeof(fw), ops) == FwUploadStatus::ok);
+  CHECK(rom.dataPackets == 2u && rom.sawBoot);
+
+  rom = MockRom{};
+  rom.romId = 0x11u;
+  CHECK(uploadWn8030Firmware(fw, sizeof(fw), ops) == FwUploadStatus::badRomId);
+
+  rom = MockRom{};
+  rom.headerState = 0u;
+  CHECK(uploadWn8030Firmware(fw, sizeof(fw), ops) == FwUploadStatus::headerRejected);
+
+  rom = MockRom{};
+  rom.verifyState = 0u;
+  CHECK(uploadWn8030Firmware(fw, sizeof(fw), ops) == FwUploadStatus::verifyRejected);
+
+  rom = MockRom{};
+  rom.abortAtData = 1;
+  CHECK(uploadWn8030Firmware(fw, sizeof(fw), ops) == FwUploadStatus::aborted);
+
+  fw[kImageCodeOffset] ^= 0xffu;
+  CHECK(uploadWn8030Firmware(fw, sizeof(fw), ops) == FwUploadStatus::invalidImage);
+}
+
+static void testSleepResumeRecovery() {
+  PollPlan poll;
+  poll.reset(true);
+  poll.noteMcuAlive(true, true);
+
+  HallDebounce lid, table;
+  lid.update(true);    // open
+  table.update(true);  // dock
+
+  KeyStateTracker keys;
+  KeyboardReport kb{};
+  kb.modifiers = 0x08u;  // Left GUI
+  kb.keys[0] = 0x04u;    // 'a'
+  keys.onKeyboard(kb);
+  keys.onConsumer(ConsumerReport{0x00e9u});
+  keys.onMouse(MouseReport{0x01u, 0, 0, 0});
+  CHECK(keys.hasHeldInput());
+
+  MtTracker mt;
+  TouchpadReport tp{};
+  tp.count = 2;
+  tp.fingers[0] = TouchpadFinger{true, true, true, 1u, 100u, 100u};
+  tp.fingers[1] = TouchpadFinger{true, true, true, 2u, 300u, 300u};
+  MtBatch tmp{};
+  CHECK(mt.processTouchpad(tp, 1000u, tmp) == 1u);
+  CHECK(mt.activeContacts() == 2u);
+
+  SleepResumeState sr;
+  sr.irqArmed = true;
+  uint8_t kbRel[9] = {};
+  uint8_t consRel[3] = {};
+  MtBatch mtRel{};
+  const bool released = sr.enterSleep(true, keys, mt, 1050u, kbRel, consRel, mtRel, poll);
+  CHECK(released);
+  CHECK(!sr.irqArmed && sr.sleepPinAsserted && sr.needsResync);
+  CHECK(sr.sleepCycles == 1u && sr.stuckKeyReleases == 1u);
+  CHECK(poll.state == LinkState::sleeping && poll.nextPollMs() == 0u);
+  CHECK(!keys.hasHeldInput());
+  CHECK(kbRel[0] == kReportKeyboard && kbRel[1] == 0u && kbRel[3] == 0u);
+  CHECK(consRel[0] == kReportConsumer && consRel[1] == 0u && consRel[2] == 0u);
+  CHECK(mtRel.count == 2u && mtRel.length[1] == 4u && mt.activeContacts() == 0u);
+
+  // Simulate lid closing and folding into tablet mode during s2idle sleep.
+  const bool needResync = sr.exitSleep(false, false, lid, table, poll);
+  CHECK(needResync && !sr.sleepPinAsserted);
+  CHECK(lid.closed && table.closed);  // No stranded Hall state!
+
+  sr.beginResetPulse();
+  sr.completeResync(true, poll);
+  CHECK(sr.resetPulses == 1u && sr.resyncCount == 1u && sr.irqArmed && !sr.needsResync);
+  CHECK(poll.state == LinkState::detachedIdle);
+
+  // Absent-parked keyboard stays parked across s2idle without reset pulse.
+  PollPlan absentPoll;
+  absentPoll.reset(true);
+  absentPoll.noteProbeFailure();
+  absentPoll.noteProbeFailure();
+  absentPoll.noteProbeFailure();
+  CHECK(absentPoll.state == LinkState::absentParked);
+  SleepResumeState srAbsent;
+  srAbsent.enterSleep(false, keys, mt, 2000u, kbRel, consRel, mtRel, absentPoll);
+  CHECK(!srAbsent.exitSleep(true, true, lid, table, absentPoll));
+  CHECK(!lid.closed && !table.closed);
+  CHECK(absentPoll.state == LinkState::absentParked && absentPoll.nextPollMs() == 0u);
+}
+
 int main() {
   testDtbConstants();
   testBitI2c();
   testWn8030Protocol();
   testHallAndPollPlan();
   testHidDescriptors();
+  testMtCompactV7Descriptors();
+  testMtTrackerContacts();
+  testFirmwareUpload();
+  testSleepResumeRecovery();
   if (gFailures == 0) {
     printf("PASS: MuyuKeyboard host tests (all checks passed)\n");
     return 0;

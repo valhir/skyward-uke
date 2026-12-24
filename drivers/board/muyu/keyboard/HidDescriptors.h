@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 xiaomipad7pro-macos contributors.
 //
-// Standard HID 1.11 report descriptors for the Xiaomi Pad 7 Pro (muyu) Nanosic
-// WN8030 keyboard cover: boot-compatible keyboard + consumer control, and
-// relative pointer (touchpad). Uses non-Apple vendor ID 0x1af4 so Apple's
-// built-in AppleMultitouchHIDService does not hijack the device.
+// HID 1.11 report descriptors for the Xiaomi Pad 7 Pro (muyu) Nanosic WN8030
+// magnetic keyboard cover:
+//   - Generic keyboard + consumer control (I2C, HIDDefaultBehavior = true)
+//   - Built-in Apple Multitouch trackpad (FIFO, VID=0, PID=0, Built-In = true,
+//     Family ID 110, MTCompactV7 report 0x31 + 6 static device-property
+//     Feature Reports matching AppleTopCaseDriverV2's Mac MTP MT personality)
+//   - Legacy relative pointer descriptor retained for fallback/compatibility.
 #ifndef MUYU_KEYBOARD_HID_DESCRIPTORS_H
 #define MUYU_KEYBOARD_HID_DESCRIPTORS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace muyukb {
 
+// Legacy non-Apple IDs (retained for fallback pointer descriptor tests).
 constexpr uint32_t kHidVendorId = 0x1af4u;
 constexpr uint32_t kHidKeyboardProductId = 0x4b42u;    // 'KB'
 constexpr uint32_t kHidPointerProductId = 0x5450u;     // 'TP'
@@ -22,8 +27,34 @@ constexpr uint8_t kHidReportIdKeyboard = 1u;
 constexpr uint8_t kHidReportIdConsumer = 2u;
 constexpr uint8_t kHidReportIdPointer = 1u;
 
-// Keyboard (Report ID 1: 1 mod + 1 reserved + 6 key usages = 9 bytes total) +
-// Consumer Control (Report ID 2: 1x LE16 usage = 3 bytes total).
+// Dual-device macOS cover identities:
+// - Keyboard stays generic (non-Apple VID) so Apple's TopCase keyboard mapper
+//   does not alter Xiaomi's key layout.
+// - Trackpad uses Transport="FIFO", VID=0, PID=0, Built-In=true to match
+//   AppleTopCaseDriverV2's Mac MTP MT personality (Family ID 110).
+constexpr uint32_t kCoverKeyboardVendorId = 0x15d9u;
+constexpr uint32_t kCoverKeyboardProductId = 0x00a3u;
+constexpr const char *kCoverKeyboardTransport = "I2C";
+constexpr const char *kCoverKeyboardProduct = "Xiaomi Keyboard";
+
+constexpr uint32_t kCoverTrackpadVendorId = 0u;
+constexpr uint32_t kCoverTrackpadProductId = 0u;
+constexpr const char *kCoverTrackpadTransport = "FIFO";
+constexpr const char *kCoverTrackpadProduct = "Apple Internal Keyboard / Trackpad";
+
+constexpr uint8_t kCoverReportIdKeyboard = 0x05u;  // 9 bytes: id + mod + rsv + 6 keys
+constexpr uint8_t kCoverReportIdConsumer = 0x06u;  // 3 bytes: id + LE16 usage
+constexpr uint8_t kCoverReportIdMtMouse = 0x02u;
+constexpr uint8_t kCoverReportIdMtCount = 0x3fu;
+constexpr uint8_t kCoverReportIdMtCompactV7 = 0x31u;
+constexpr uint8_t kCoverMtFamilyId = 0x6eu;        // 110
+
+constexpr uint32_t kCoverKeyboardReportBytes = 9u;
+constexpr uint32_t kCoverConsumerReportBytes = 3u;
+constexpr uint32_t kCoverMaxKeyboardReportBytes = 21u;
+constexpr uint32_t kCoverMtMaxReportBytes = 144u;
+
+// Legacy keyboard + consumer descriptor (Report IDs 1, 2).
 constexpr uint8_t kKeyboardDescriptor[] = {
     0x05, 0x01,        // Usage Page (Generic Desktop)
     0x09, 0x06,        // Usage (Keyboard)
@@ -64,7 +95,96 @@ constexpr uint8_t kKeyboardDescriptor[] = {
     0xc0,              // End Collection
 };
 
-// Relative pointer (Report ID 1: 3 buttons + 5 pad + LE16 X + LE16 Y + i8 wheel + i8 pan = 8 bytes).
+// macOS cover keyboard + Caps Lock LED output (Report ID 0x05) + Consumer (Report ID 0x06).
+// Keyboard Power usage 0x66 is intentionally omitted on macOS.
+constexpr uint8_t kCoverKeyboardDescriptor[] = {
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, kCoverReportIdKeyboard,
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x03,
+    0x05, 0x08, 0x19, 0x02, 0x29, 0x02, 0x95, 0x01, 0x75, 0x01, 0x91, 0x02,
+    0x75, 0x07, 0x91, 0x03,
+    0x05, 0x07, 0x19, 0x00, 0x2a, 0xa4, 0x00, 0x15, 0x00, 0x26, 0xa4, 0x00,
+    0x95, 0x06, 0x75, 0x08, 0x81, 0x00,
+    0xc0,
+    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, kCoverReportIdConsumer,
+    0x19, 0x00, 0x2a, 0xff, 0x02, 0x15, 0x00, 0x26, 0xff, 0x02,
+    0x75, 0x10, 0x95, 0x01, 0x81, 0x00,
+    0xc0,
+};
+
+// Apple FIFO Multitouch trackpad descriptor (MTCompactV7 report 0x31 + 6 static Feature Reports).
+constexpr uint8_t kTrackpadMtDescriptor[] = {
+    // Mouse (0x01:0x02) matching Mac MTP MT DeviceUsagePairs.
+    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,
+    0x85, kCoverReportIdMtMouse, 0x09, 0x01, 0xa1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x01, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x95, 0x07, 0x81, 0x03,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f,
+    0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
+    0xc0, 0xc0,
+
+    // Touch Pad (0x0d:0x05) contact count.
+    0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01,
+    0x85, kCoverReportIdMtCount, 0x09, 0x54, 0x15, 0x00, 0x25, 0x0f,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+    0xc0,
+
+    // Apple Vendor Multitouch (0xff00:0x0c): MTCompactV7 (0x31) + 6 property Feature Reports.
+    0x06, 0x00, 0xff, 0x09, 0x0c, 0xa1, 0x01,
+    0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+    0x85, kCoverReportIdMtCompactV7, 0x09, 0x01, 0x95, 0x8f, 0x81, 0x02,
+    0x85, 0xd1, 0x09, 0x01, 0x95, 0x01, 0xb1, 0x02,
+    0x85, 0xd3, 0x09, 0x01, 0x95, 0x0e, 0xb1, 0x02,
+    0x85, 0xd9, 0x09, 0x01, 0x95, 0x10, 0xb1, 0x02,
+    0x85, 0xd0, 0x09, 0x01, 0x95, 0x0f, 0xb1, 0x02,
+    0x85, 0xa1, 0x09, 0x01, 0x95, 0x06, 0xb1, 0x02,
+    0x85, 0x7f, 0x09, 0x01, 0x95, 0x02, 0xb1, 0x02,
+    0xc0,
+};
+
+// Static Apple Multitouch device-property Feature Reports (report ID + payload).
+// Family ID 110 (0x6e) enables native macOS trackpad gestures via AppleTopCaseDriverV2.
+constexpr uint8_t kMtFeatureD1[] = {0xd1, kCoverMtFamilyId};
+constexpr uint8_t kMtFeatureD3[] = {
+    0xd3, 0x01, 18, 26, 0x07, 0x95, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+};
+// Surface geometry: Width=9350 (93.50 mm), Height=5550 (55.50 mm),
+// minX=-4674, minY=0, maxX=+4674, maxY=+5550.
+constexpr uint8_t kMtFeatureD9[] = {
+    0xd9,
+    0x86, 0x24, 0x00, 0x00,
+    0xae, 0x15, 0x00, 0x00,
+    0xbe, 0xed,
+    0x00, 0x00,
+    0x42, 0x12,
+    0xae, 0x15,
+};
+constexpr uint8_t kMtFeatureD0[] = {
+    0xd0, 0x02, 0x01, 0x00, 0x10, 0x01, 0x00, 0x1a, 0x00, 0x02, 0x10, 0x02, 0x01, 0x0c, 0x02, 0x00,
+};
+constexpr uint8_t kMtFeatureA1[] = {0xa1, 0x00, 0x00, 0x04, 0x00, 0x00, 0x02};
+constexpr uint8_t kMtFeature7F[] = {0x7f, 0x00, 0x00};
+
+inline bool lookupMtFeatureReport(uint8_t reportId, const uint8_t **outBytes, size_t *outLen) {
+  const uint8_t *bytes = nullptr;
+  size_t len = 0;
+  switch (reportId) {
+  case 0xd1u: bytes = kMtFeatureD1; len = sizeof(kMtFeatureD1); break;
+  case 0xd3u: bytes = kMtFeatureD3; len = sizeof(kMtFeatureD3); break;
+  case 0xd9u: bytes = kMtFeatureD9; len = sizeof(kMtFeatureD9); break;
+  case 0xd0u: bytes = kMtFeatureD0; len = sizeof(kMtFeatureD0); break;
+  case 0xa1u: bytes = kMtFeatureA1; len = sizeof(kMtFeatureA1); break;
+  case 0x7fu: bytes = kMtFeature7F; len = sizeof(kMtFeature7F); break;
+  default: return false;
+  }
+  if (outBytes) *outBytes = bytes;
+  if (outLen) *outLen = len;
+  return true;
+}
+
+// Legacy relative pointer descriptor (Report ID 1: 3 buttons + 5 pad + LE16 X + LE16 Y + i8 wheel + i8 pan = 8 bytes).
 constexpr uint8_t kPointerDescriptor[] = {
     0x05, 0x01,        // Usage Page (Generic Desktop)
     0x09, 0x02,        // Usage (Mouse)
