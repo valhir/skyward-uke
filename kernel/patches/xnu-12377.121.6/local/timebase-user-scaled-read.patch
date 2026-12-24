@@ -23,17 +23,11 @@ and local/native-text-fixup.patch.
 
 SPDX-License-Identifier: APSL-2.0
 ---
- bsd/kern/decmpfs.c             |  13 ++-
- bsd/kern/ubc_subr.c            | 228 ++++++++++++++++++++++++++++++++++++++---
- osfmk/arm64/machine_routines.c |  57 ++++++++++-
- osfmk/vm/vm_fault.c            |   6 ++
- 4 files changed, 287 insertions(+), 17 deletions(-)
-
 diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
-index 1234567..2345678 100644
+index 4c4b204..9409556 100644
 --- a/bsd/kern/decmpfs.c
 +++ b/bsd/kern/decmpfs.c
-@@ -1596,7 +1596,18 @@ decmpfs_validate_compressed_file(
+@@ -1596,7 +1596,18 @@ decompress:
  	if (!err && verify_block_size) {
  		size_t cur_verify_block_size = verify_block_size;
  
@@ -54,10 +48,10 @@ index 1234567..2345678 100644
  			    err, (long long)uplPos, (int)rounded_uplSize, (int)did_read, num_valid_pages, num_invalid_pages, file_tail_page_valid);
  		}
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index 3d96b9ac..9f2c8d1 100644
+index 551ef4b..00e8741 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
-@@ -5869,6 +5869,11 @@ ubc_get_cs_mtime(
+@@ -5873,6 +5873,11 @@ ubc_get_cs_mtime(
  	cs_mtime->tv_nsec = uip->cs_mtime.tv_nsec;
  }
  
@@ -68,7 +62,7 @@ index 3d96b9ac..9f2c8d1 100644
 +
  unsigned long cs_validate_page_no_hash = 0;
  unsigned long cs_validate_page_bad_hash = 0;
- #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+ 
 @@ -5998,7 +6003,8 @@ cs4k_verify(void *context, uint64_t block, const uint8_t *data, uint32_t length)
  	const bool stats = CS_NATIVE4K_STATS_ENABLED();
  	const uint64_t hash_start = stats ? mach_absolute_time() : 0;
@@ -89,14 +83,26 @@ index 3d96b9ac..9f2c8d1 100644
  	job->md->cs_final(digest, &ctx);
  	if (stats) {
  		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
-@@ -6199,5 +6206,5 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
- 		const uint64_t hash_start = stats ? mach_absolute_time() : 0;
+@@ -6198,7 +6205,7 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 			goto out;
+ 		}
  		md->cs_init(&ctx);
 -		md->cs_update(&ctx, buffer, length);
 +		cs_text_fixup_hash(vp, position, buffer, length, md, &ctx);
  		md->cs_final(digest, &ctx);
  		if (bcmp(expected, digest, md->cs_size)) {
-@@ -6600,6 +6607,6 @@ cs_native4k_lazy_block(struct vnode *vp, const struct cs_blob *blob, uint32_t bl
+ 			if (stats) {
+@@ -6213,7 +6220,7 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 			size_t bytes = MIN((size_t)PAGE_SIZE, length - sub);
+ 			vm_size_t index = (offset + sub) >> PAGE_SHIFT;
+ 			md->cs_init(&ctx);
+-			md->cs_update(&ctx, buffer + sub, bytes);
++			cs_text_fixup_hash(vp, position + (off_t)sub, buffer + sub, bytes, md, &ctx);
+ 			md->cs_final(digest, &ctx);
+ 			memcpy((void *)(storage + index * md->cs_size), digest, md->cs_size);
+ 		}
+@@ -6663,7 +6670,7 @@ cs_native4k_lazy_block(struct vnode *vp, const struct cs_blob *blob, uint32_t bl
+ 		os_atomic_add(&cs_native4k_bytes, (uint64_t)length, relaxed);
  		if (expected != NULL) {
  			md->cs_init(&ctx);
 -			md->cs_update(&ctx, buffer, length);
@@ -104,7 +110,8 @@ index 3d96b9ac..9f2c8d1 100644
  			md->cs_final(digest, &ctx);
  			matches = bcmp(expected, digest, md->cs_size) == 0;
  		}
-@@ -6609,6 +6616,7 @@ cs_native4k_lazy_block(struct vnode *vp, const struct cs_blob *blob, uint32_t bl
+@@ -6671,7 +6678,8 @@ cs_native4k_lazy_block(struct vnode *vp, const struct cs_blob *blob, uint32_t bl
+ 			bzero(derived, sizeof(derived));
  			for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
  				md->cs_init(&ctx);
 -				md->cs_update(&ctx, buffer + sub, MIN((size_t)PAGE_SIZE, length - sub));
@@ -113,7 +120,7 @@ index 3d96b9ac..9f2c8d1 100644
  				md->cs_final(digest, &ctx);
  				memcpy(derived[sub >> PAGE_SHIFT], digest, md->cs_size);
  			}
-@@ -6890,7 +6898,9 @@ cs_validate_hash(
+@@ -7003,7 +7011,9 @@ cs_validate_hash(
  				size_t partial_size = MIN(size - i, (1U << blob->csb_hash_firstlevel_pageshift));
  
  				hashtype->cs_init(&partialctx);
@@ -124,7 +131,7 @@ index 3d96b9ac..9f2c8d1 100644
  				hashtype->cs_final(partial_digest, &partialctx);
  
  				/* Update cumulative multi-level hash */
-@@ -6899,7 +6909,9 @@ cs_validate_hash(
+@@ -7012,7 +7022,9 @@ cs_validate_hash(
  				i += partial_size;
  			}
  		} else {
@@ -135,7 +142,7 @@ index 3d96b9ac..9f2c8d1 100644
  		}
  		hashtype->cs_final(actual_hash, &mdctx);
  
-@@ -7060,6 +7072,222 @@ cs_text_fixup_init(void)
+@@ -7219,6 +7231,222 @@ cs_text_fixup_init(void)
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, cs_text_fixup_init);
  
@@ -359,10 +366,10 @@ index 3d96b9ac..9f2c8d1 100644
   * Applies the fixups that fall in this validated page of vp. kva is a writable kernel address of the page. Returns the
   * number of fixups written, so the caller makes the instruction cache coherent.
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 7a8e2b1..8c3e1f4 100644
+index 5f51fd7..05a8b0f 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -498,12 +498,66 @@ user_cont_hwclock_allowed(void)
+@@ -509,12 +509,66 @@ user_cont_hwclock_allowed(void)
  
  extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;   /* the timebase's scale (below, droidvm-timebase-hz) */
  
@@ -432,11 +439,10 @@ index 7a8e2b1..8c3e1f4 100644
  #if HAS_ACNTVCT
  	return USER_TIMEBASE_NOSPEC_APPLE;
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
-index 5c2d9a1..7b4e2c3 100644
+index f51bbf9..1350e72 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
-@@ -9128,7 +9128,13 @@ vm_page_validate_cs_mapped_slow_site(
- 	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
+@@ -9129,6 +9129,12 @@ vm_page_validate_cs_mapped_slow_site(
  	    cs_text_fixup_page(vnode, mo_offset, (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT)) != 0) {
  		cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
  	}

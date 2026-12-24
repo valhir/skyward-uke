@@ -32,26 +32,20 @@ Safety guarantees:
 
 SPDX-License-Identifier: APSL-2.0
 ---
- osfmk/arm64/machine_routines.c    | 66 ++++++++++++++++++++++++++++++++++++++-
- osfmk/arm64/piano_pm.c            | 44 ++++++++++++++++++++++++++
- osfmk/arm64/piano_pm.h            |  4 +++
- osfmk/arm64/piano_s2idle_policy.h | 15 ++++++++-
- 4 files changed, 127 insertions(+), 2 deletions(-)
-
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 6c0d70a..7a8e2b1 100644
+index e1022e0..5f51fd7 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -982,6 +982,8 @@ ml_read_psci_conduit(void)
- #define GH_WDT_CONTROL  0x86000005ULL
+@@ -984,6 +984,8 @@ ml_read_psci_conduit(void)
  #define GH_WDT_STATUS   0x86000006ULL
  #define GH_WDT_PING     0x86000007ULL
+ #define GH_WDT_SET_TIME 0x86000008ULL
 +#define GH_WDT_DISABLE  2ULL
 +#define GH_WDT_ENABLE   3ULL
  
  static uint64_t piano_reset_after_ns;
  static thread_call_t piano_reset_call;
-@@ -1005,6 +1007,8 @@ piano_smc(uint64_t fn, uint64_t a1, uint64_t a2)
+@@ -1010,6 +1012,8 @@ piano_smc(uint64_t fn, uint64_t a1, uint64_t a2)
  static SIMPLE_LOCK_DECLARE(piano_wdt_lock, 0);
  static uint32_t piano_wdt_holders;
  static uint32_t piano_wdt_on;              /* 1: enabled in Gunyah */
@@ -60,18 +54,16 @@ index 6c0d70a..7a8e2b1 100644
  
  bool
  piano_watchdog_hold(uint32_t who)
-@@ -1016,8 +1020,8 @@ piano_watchdog_hold(uint32_t who)
- 	piano_wdt_holders |= who;
+@@ -1022,7 +1026,7 @@ piano_watchdog_hold(uint32_t who)
  	bool on = os_atomic_load(&piano_wdt_on, relaxed) != 0;
  	if (piano_wdt_change(piano_wdt_holders, on) == 1) {
--		on = (int64_t)piano_smc(GH_WDT_STATUS, 0, 0) >= 0 && (int64_t)piano_smc(GH_WDT_SET_TIME, 30000, 32000) == 0 &&
+ 		on = (int64_t)piano_smc(GH_WDT_STATUS, 0, 0) >= 0 && (int64_t)piano_smc(GH_WDT_SET_TIME, 30000, 32000) == 0 &&
 -		    (int64_t)piano_smc(GH_WDT_CONTROL, 3, 0) == 0;
-+		on = (int64_t)piano_smc(GH_WDT_STATUS, 0, 0) >= 0 && (int64_t)piano_smc(GH_WDT_SET_TIME, 30000, 32000) == 0 &&
 +		    (int64_t)piano_smc(GH_WDT_CONTROL, GH_WDT_ENABLE, 0) == 0;
  		os_atomic_store(&piano_wdt_on, on ? 1u : 0u, relaxed);
  	}
  	simple_unlock(&piano_wdt_lock);
-@@ -1029,16 +1033,68 @@ piano_watchdog_release(uint32_t who)
+@@ -1035,8 +1039,9 @@ piano_watchdog_release(uint32_t who)
  	simple_lock(&piano_wdt_lock, LCK_GRP_NULL);
  	piano_wdt_holders &= ~who;
  	if (piano_wdt_change(piano_wdt_holders, os_atomic_load(&piano_wdt_on, relaxed) != 0) == -1) {
@@ -82,7 +74,7 @@ index 6c0d70a..7a8e2b1 100644
  	}
  	simple_unlock(&piano_wdt_lock);
  }
- 
+@@ -1044,11 +1049,62 @@ piano_watchdog_release(uint32_t who)
  void
  piano_watchdog_ping(void)
  {
@@ -92,7 +84,7 @@ index 6c0d70a..7a8e2b1 100644
  		(void)piano_smc(GH_WDT_PING, 0, 0);
  	}
  }
-+
+ 
 +/*
 + * Opt-in deep-sleep pause for the Gunyah watchdog (piano-sleep-wdt-suspend=1).
 + * Clean-room adaptation of BootReset.c:186-202 (MIT): disable before entering
@@ -142,8 +134,12 @@ index 6c0d70a..7a8e2b1 100644
 +		*rc_out = os_atomic_load(&piano_wdt_sleep_stats[2], relaxed);
 +	}
 +}
++
+ bool
+ piano_watchdog_enabled(void)
+ {
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 3ccd713..5c1f402 100644
+index 33ae4ed..63ca281 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -425,6 +425,8 @@ static uint32_t piano_sleep_mmcx_release;         /* piano-sleep-mmcx-release=0/
@@ -188,7 +184,7 @@ index 3ccd713..5c1f402 100644
  				if (from_reset != 0) {
  					/* Resumed via piano_cpuidle_reset_resume(): already accounted and unmasked. */
  					return level;
-@@ -3511,7 +3529,14 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+@@ -3511,7 +3530,14 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
  		uint32_t param = 0;
  		uint64_t abs = mach_absolute_time();
  		int l = piano_idle_pick(pc, cdp->cpu_number, level, abs, abs + step_abs, &param);
@@ -203,7 +199,7 @@ index 3ccd713..5c1f402 100644
  		if (came_back == 0u) {
  			/* SDAM2 forensics flags bit 5: the first idle in this loop returned. */
  			came_back = PIANO_S2IDLE_SDAM_CAME_BACK;
-@@ -3554,6 +3579,10 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+@@ -3559,6 +3585,10 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
  			break;
  		}
  	}
@@ -214,7 +210,7 @@ index 3ccd713..5c1f402 100644
  	const uint32_t exit_irq = (reason == PIANO_WAKE_IRQ) ? piano_sleep_last_irq : 0u;
  	piano_sdam2_write_forensics((uint32_t)((piano_counter() - start) / frq), (uint32_t)piano_sleep_last_polls,
  	    exit_irq, reason, piano_sdam2_collapse_flags(rpmh0, true) | came_back);
-@@ -4311,6 +4340,14 @@ piano_sleep_format(char *buf, size_t len)
+@@ -4311,6 +4341,14 @@ piano_sleep_format(char *buf, size_t len)
  			piano_append_fmt(&n, len, snprintf(buf + n, len - n, "; vx=%s", vx_buf));
  		}
  	}
@@ -230,10 +226,10 @@ index 3ccd713..5c1f402 100644
  		piano_append_fmt(&n, len, snprintf(buf + n, len - n, "\n"));
  	}
 diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
-index a1b2c3d..d4e5f60 100644
+index 29048db..67736c2 100644
 --- a/osfmk/arm64/piano_pm.h
 +++ b/osfmk/arm64/piano_pm.h
-@@ -106,6 +106,10 @@ void piano_watchdog_release(uint32_t who);
+@@ -109,6 +109,10 @@ void piano_watchdog_release(uint32_t who);
  void piano_watchdog_ping(void);
  bool piano_watchdog_enabled(void);
  uint32_t piano_watchdog_holders(void);
@@ -245,7 +241,7 @@ index a1b2c3d..d4e5f60 100644
  void piano_boot_guard_exec(const char *comm);
  size_t piano_boot_guard_format(char *buf, size_t len);
 diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
-index 2e09de9..9b4c1d2 100644
+index 2e09de9..c0f6a14 100644
 --- a/osfmk/arm64/piano_s2idle_policy.h
 +++ b/osfmk/arm64/piano_s2idle_policy.h
 @@ -404,9 +404,10 @@ struct piano_s2idle_gates {

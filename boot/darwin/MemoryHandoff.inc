@@ -160,6 +160,9 @@ static BOOLEAN finalize_outside_ex(
     return TRUE;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
 static BOOLEAN finalize_outside(
     UINT8 *out,
     CONST struct mm_range *eligible,

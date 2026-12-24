@@ -1418,7 +1418,7 @@ extern "C" volatile dev_t native_owner_data_device __attribute__((weak_import));
 extern "C" volatile int native_owner_data_stage __attribute__((weak_import));
 extern "C" volatile int native_owner_data_status __attribute__((weak_import));
 extern "C" volatile int native_owner_data_readonly __attribute__((weak_import));
-extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
+extern "C" __attribute__((weak)) int32_t native_aks_keybag_load_slots(const uint8_t *, const uint8_t *) { return 0; }
 
 namespace {
 static IOLock *volatile gMuyuKeybagLock = nullptr;
@@ -1842,8 +1842,7 @@ extern "C" void native_aks_keybag_try_load(void)
     if (rc == muyu_keybag::kOk || rc == muyu_keybag::kErrNotFound) {
         gMuyuKeybagState = loaded;
         IOLockUnlock(lk);
-        if (&native_aks_keybag_load_slots)
-            (void)native_aks_keybag_load_slots(buf, buf + muyu_keybag::kSlotSize);
+        (void)native_aks_keybag_load_slots(buf, buf + muyu_keybag::kSlotSize);
         __atomic_store_n(&gMuyuKeybagLoadState, 2u, __ATOMIC_RELEASE);
     } else {
         // Any non-ENOENT error (bad perms/device/truncation/dual corruption) fails closed.
