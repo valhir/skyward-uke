@@ -1155,13 +1155,16 @@ class ChargeThermalController {
             return in.batteryMc;
         }
         if (fallbackOut) *fallbackOut = false;
+        // Virtual skin sensor weights from odm/etc/thermal-chg-only.conf [VIRTUAL-SENSOR]:
+        //   sensors: battery, quiet_therm, charger_therm0, wifi_therm, cpu_therm
+        //   weight:  408, 175, -29, 204, 200; weight_sum: 1000; compensation: 1100 mC
         const int64_t weighted =
-            373LL  * static_cast<int64_t>(in.batteryMc) +
-            1000LL * static_cast<int64_t>(in.quietMc) +
-            66LL   * static_cast<int64_t>(in.charger0Mc) -
-            716LL  * static_cast<int64_t>(in.wifiMc) +
-            248LL  * static_cast<int64_t>(in.cpuMc);
-        return static_cast<int32_t>(weighted / 1000LL + 865LL);
+            408LL * static_cast<int64_t>(in.batteryMc) +
+            175LL * static_cast<int64_t>(in.quietMc) -
+            29LL  * static_cast<int64_t>(in.charger0Mc) +
+            204LL * static_cast<int64_t>(in.wifiMc) +
+            200LL * static_cast<int64_t>(in.cpuMc);
+        return static_cast<int32_t>(weighted / 1000LL + 1100LL);
     }
 
     static uint8_t updateJeita(uint8_t curTier, int32_t batteryMc)

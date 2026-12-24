@@ -101,17 +101,19 @@ constexpr uint32_t kEocDelayUs = 200u;
 constexpr int32_t kTempMinMc = -30000;
 constexpr int32_t kTempMaxMc = 110000;
 
-// Provisional board thermistor channels (require live calibration on muyu before default-on).
+// Board thermistor channels verified against live android-live-fdt.dtb vadc@9000
+// (all qcom,ratiometric, hw-settle-time=0xc8 / 200 us, pre-scaling=<1 1>, adc-tm-type=<1>;
+// keep muyu-adc5-ntc=0 default pending live macOS/XNU readback calibration).
 constexpr uint8_t kQuietSid = 1u;
-constexpr uint8_t kQuietCh = 0x44u;
+constexpr uint8_t kQuietCh = 0x47u;  // pmxr2230_quiet_therm (reg=<0x147>)
 constexpr uint8_t kCpuSid = 1u;
-constexpr uint8_t kCpuCh = 0x46u;
-constexpr uint8_t kWifiSid = 1u;
-constexpr uint8_t kWifiCh = 0x4du;
+constexpr uint8_t kCpuCh = 0x45u;    // pmxr2230_ap_therm (reg=<0x145>)
+constexpr uint8_t kWifiSid = 7u;
+constexpr uint8_t kWifiCh = 0x4cu;   // pm7550ba_wifi_therm (reg=<0x74c>)
 constexpr uint8_t kChg0Sid = 7u;
-constexpr uint8_t kChg0Ch = 0x49u;
+constexpr uint8_t kChg0Ch = 0x49u;   // pm7550ba_charger_therm (reg=<0x749>)
 constexpr uint8_t kUsbSid = 7u;
-constexpr uint8_t kUsbCh = 0x47u;
+constexpr uint8_t kUsbCh = 0x47u;    // pm7550ba_conn_therm (reg=<0x747>)
 
 constexpr uint32_t kBitQuiet = 1u << 0;
 constexpr uint32_t kBitCpu = 1u << 1;
