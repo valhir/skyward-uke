@@ -1735,6 +1735,11 @@ static bool hostBringUp (const char **why)
         return false;
       }
       hostProbeAndTuneLinkAndWb ();
+      if (gHost.poisoned) {
+        gHost.ready = false;
+        *why = "transport quarantined during link/WriteBooster probe";
+        return false;
+      }
       hostEnableInterrupt ();
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
       if (hostRecoverEnabled () || gPowerArg) {

@@ -71,6 +71,9 @@ struct FakeWbPort {
   std::map<uint8_t, uint32_t> attrs;
   bool refuseSetFlag = false;
   bool ignoreSetFlagEffect = false;
+  unsigned readDescGeoCalls = 0;
+  unsigned readFlagCalls = 0;
+  unsigned readAttrCalls = 0;
   unsigned setFlagCalls = 0;
   std::vector<uint8_t> setFlagLog;
 
@@ -114,6 +117,7 @@ struct FakeWbPort {
       return true;
     }
     if (idn == ufs_link::kDescIdnGeometry) {
+      ++readDescGeoCalls;
       const uint32_t n = geoDescLen < cap ? geoDescLen : cap;
       memcpy (out, geoDesc, n);
       *outLen = n;
@@ -123,6 +127,7 @@ struct FakeWbPort {
   }
   bool readFlag (uint8_t idn, uint8_t, uint32_t *val)
   {
+    ++readFlagCalls;
     auto it = flags.find (idn);
     if (it == flags.end ()) return false;
     *val = it->second;
@@ -130,6 +135,7 @@ struct FakeWbPort {
   }
   bool readAttr (uint8_t idn, uint8_t, uint32_t *val)
   {
+    ++readAttrCalls;
     auto it = attrs.find (idn);
     if (it == attrs.end ()) return false;
     *val = it->second;
@@ -324,16 +330,73 @@ void testWriteBoosterProbeAndEnable ()
     assert (!changed && !wb.enabled && wp.setFlagCalls == 0);
   }
 
-  // Refused when short/unsupported Device Descriptor.
+  // Refused when short/unsupported Device Descriptor, or WriteBooster unsupported bit:
+  // zero geometry desc, readFlag, readAttr, or setFlag ops must be issued (both enable=false and true).
   {
-    FakeWbPort wp;
-    wp.seedSupported (false);
-    wp.devDescLen = 0x20;
-    ufs_link::UfsWbState wb;
-    bool changed = false;
-    const char *why = "";
-    ufs_link::probeAndEnableWb (wp, true, wb, &changed, &why);
-    assert (wb.probed && !wb.supported && !changed && wp.setFlagCalls == 0);
+    for (int enableInt = 0; enableInt <= 1; ++enableInt) {
+      const bool enable = enableInt != 0;
+
+      // Device descriptor read failure (probed=false, devDescValid=false, supported=false).
+      {
+        FakeWbPort wp;
+        wp.seedSupported (false);
+        wp.failDevDesc = true;
+        ufs_link::UfsWbState wb;
+        bool changed = false;
+        const char *why = "";
+        ufs_link::probeAndEnableWb (wp, enable, wb, &changed, &why);
+        assert (!wb.probed && !wb.devDescValid && !wb.supported && !wb.enabled && !changed);
+        assert (wp.readDescGeoCalls == 0 && wp.readFlagCalls == 0 &&
+                wp.readAttrCalls == 0 && wp.setFlagCalls == 0);
+        assert (why && strcmp (why, "WriteBooster not probed") == 0);
+      }
+
+      // Short Device Descriptor (probed=true, devDescValid=false, supported=false).
+      {
+        FakeWbPort wp;
+        wp.seedSupported (false);
+        wp.devDescLen = 0x20;
+        ufs_link::UfsWbState wb;
+        bool changed = false;
+        const char *why = "";
+        ufs_link::probeAndEnableWb (wp, enable, wb, &changed, &why);
+        assert (wb.probed && !wb.devDescValid && !wb.supported && !wb.enabled && !changed);
+        assert (wp.readDescGeoCalls == 0 && wp.readFlagCalls == 0 &&
+                wp.readAttrCalls == 0 && wp.setFlagCalls == 0);
+        assert (why && strcmp (why, "invalid or unsupported UFS device descriptor") == 0);
+      }
+
+      // Unsupported spec version UFS 3.0 (probed=true, devDescValid=false, supported=false).
+      {
+        FakeWbPort wp;
+        wp.seedSupported (false);
+        wp.devDesc[0x10] = 0x03U;
+        wp.devDesc[0x11] = 0x00U;
+        ufs_link::UfsWbState wb;
+        bool changed = false;
+        const char *why = "";
+        ufs_link::probeAndEnableWb (wp, enable, wb, &changed, &why);
+        assert (wb.probed && !wb.devDescValid && !wb.supported && !wb.enabled && !changed);
+        assert (wp.readDescGeoCalls == 0 && wp.readFlagCalls == 0 &&
+                wp.readAttrCalls == 0 && wp.setFlagCalls == 0);
+        assert (why && strcmp (why, "invalid or unsupported UFS device descriptor") == 0);
+      }
+
+      // Valid Device Descriptor but WriteBooster bit clear (devDescValid=true, supported=false).
+      {
+        FakeWbPort wp;
+        wp.seedSupported (false);
+        wp.devDesc[0x51] = 0x00U;  // clear dExtendedUFSFeaturesSupport bit 8
+        ufs_link::UfsWbState wb;
+        bool changed = false;
+        const char *why = "";
+        ufs_link::probeAndEnableWb (wp, enable, wb, &changed, &why);
+        assert (wb.probed && wb.devDescValid && !wb.supported && !wb.enabled && !changed);
+        assert (wp.readDescGeoCalls == 0 && wp.readFlagCalls == 0 &&
+                wp.readAttrCalls == 0 && wp.setFlagCalls == 0);
+        assert (why && strcmp (why, "WriteBooster unsupported by device") == 0);
+      }
+    }
   }
 
   // Ignored SET FLAG readback stays 0 and changed=false.
