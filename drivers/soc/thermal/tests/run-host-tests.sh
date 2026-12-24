@@ -16,7 +16,7 @@ fi
 CXX=${CXX:-clang++}
 WARN_FLAGS=(-Wall -Wextra -Werror)
 
-for test in muyu_thermal_host governor_host sched_governor_host muyu_rpmh_cmddb_host; do
+for test in muyu_thermal_host governor_host sched_governor_host muyu_rpmh_cmddb_host muyu_thermal_pressure_host; do
   "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -fno-sanitize-recover=all \
     "$TESTS_DIR/$test.cpp" -o "$TMP/$test"
   "$TMP/$test"

@@ -49,7 +49,14 @@ enum {
     PbmPropXmAdapterSvid = 0x1e,    /* partner SVID (0x2717 = Xiaomi) */
     PbmPropXmPdVerified = 0x1f,     /* PD/PPS adapter verified (1 = unlock >8.69A FCC) */
     PbmPropXmPdo2 = 0x20,           /* partner PDO2 (0 on 5V-only hosts) */
+    PbmPropXmSmartChg = 0x70,       /* smart_chg hardware bypass charging */
     PbmPropXmSlaveAuthentic = 0xd2, /* fg2 slave battery auth (1 = authentic) */
+    /* smart_chg (0x70) mode flags (high 16 bits carry charge limit % on enable). */
+    PbmSmartChgNavDisable = 0x02,
+    PbmSmartChgNavEnable = 0x03,
+    PbmSmartChgGlobalDisable = 0x10,
+    PbmSmartChgGlobalEnable = 0x11,
+    PbmSmartChgMaxTries = 3,
     /* OPLUS-only properties (never permitted on PbmLayoutQti). */
     PbmPropOplusChargeEnable = 24,
     PbmPropOplusSetPdo = 25,
@@ -65,7 +72,7 @@ enum {
     PbmStatus, PbmPresent, PbmCapacity, PbmVoltage, PbmCurrent, PbmChargeType, PbmChargeLimit, PbmHealth,
     PbmTemperature, PbmChargeCounter, PbmTimeToFull, PbmTimeToEmpty, PbmChargeEnable, PbmCycles, PbmDesign, PbmFull,
     PbmUsbOnline, PbmUsbVoltage, PbmUsbCurrent, PbmUsbCurrentMax, PbmUsbInputLimit, PbmUsbType, PbmUsbAdapter, PbmUsbRealType,
-    PbmProbe12, PbmProbe13, PbmChargeLimitMax, PbmXmAdapterSvid, PbmXmPdo2,
+    PbmProbe12, PbmProbe13, PbmChargeLimitMax, PbmXmAdapterSvid, PbmXmPdo2, PbmXmSmartChg,
     PbmFields
 };
 

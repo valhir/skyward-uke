@@ -8,6 +8,7 @@
 #include "MuyuPowerSource.h"
 #include "PmicGlinkUcsi.h"
 #include "MuyuAdspBoot.h"
+#include "MuyuAdc5Gen3.h"
 #include "PowerStartup.h"
 #include "PmicDieTemp.h"
 #include <IOKit/IODeviceMemory.h>
@@ -25,6 +26,8 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 
+extern "C" void read_random(void *buffer, unsigned int numBytes);
+
 namespace {
 using namespace muyuadsp;
 constexpr const char *kPanicAction = "IOPlatformPanicAction", *kHaltRestartAction = "IOPlatformHaltRestartAction";
@@ -33,6 +36,7 @@ struct Args {
   uint32_t hostLevel, usbLevel;
   uint32_t power, powerDelay, chargeLimit, chargeCapMa, powerCurrentSign;
   bool powerEmergency, powerSelftest, pmicDieProbe;
+  bool adc5Ntc, chargeThermal, smartChg, mippsAuth, bypassCharging;
 };
 Args gArgs;
 IOLock *gStateLock = nullptr;
@@ -99,6 +103,124 @@ void readArgs()
   gArgs.powerEmergency = bootArg("muyu-power-emergency", 0) != 0;
   gArgs.powerSelftest = bootArg("muyu-power-selftest", 0) != 0;
   gArgs.pmicDieProbe = bootArg("muyu-power-pmic-die", 1) != 0;
+  // Opt-in hardware/policy features (default 0 pending live calibration/verification).
+  gArgs.adc5Ntc = bootArg("muyu-adc5-ntc", 0) != 0;
+  gArgs.chargeThermal = bootArg("muyu-charge-thermal", 0) != 0;
+  gArgs.smartChg = bootArg("muyu-smart-chg", 0) != 0;
+  gArgs.mippsAuth = bootArg("muyu-mipps-auth", 0) != 0;
+  gArgs.bypassCharging = bootArg("muyu-bypass-charging", 0) != 0;
+}
+
+void mippsRandom(uint8_t *out, uint32_t len)
+{
+  if (out && len) read_random(out, len);
+}
+
+// Opt-in PMK8550 ADC5_GEN3 SDAM0 board thermistor sampling (muyu-adc5-ntc=1, default 0).
+// Strictly inactive unless explicitly opted in; fail-closed on APID owner (EE 0) and PERPH_TYPE (0x2e).
+struct Adc5Runtime {
+  IOMemoryMap *coreMap = nullptr;
+  IOMemoryMap *cnfgMap = nullptr;
+  IOMemoryMap *obsvMap = nullptr;
+  IOMemoryMap *chnlMap = nullptr;
+  uintptr_t obsChVa = 0;
+  uintptr_t wrChVa = 0;
+  int apid = -1;
+  bool probed = false;
+  bool ready = false;
+};
+Adc5Runtime gAdc5;
+
+void releaseAdc5()
+{
+  OSSafeReleaseNULL(gAdc5.chnlMap);
+  OSSafeReleaseNULL(gAdc5.obsvMap);
+  OSSafeReleaseNULL(gAdc5.cnfgMap);
+  OSSafeReleaseNULL(gAdc5.coreMap);
+  gAdc5.obsChVa = 0;
+  gAdc5.wrChVa = 0;
+  gAdc5.apid = -1;
+  gAdc5.ready = false;
+}
+
+bool initAdc5Once()
+{
+  using namespace muyupower::adc5;
+  if (!gArgs.adc5Ntc || gAdc5.probed) return gAdc5.ready;
+  gAdc5.probed = true;
+  auto mapWin = [](uint64_t pa, uint32_t bytes, IOMemoryMap **outMap) -> uintptr_t {
+    IODeviceMemory *m = IODeviceMemory::withRange(pa, bytes);
+    *outMap = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (m) m->release();
+    return *outMap ? uintptr_t((*outMap)->getVirtualAddress()) : 0u;
+  };
+  const uintptr_t coreVa = mapWin(kSpmiCoreBase, kSpmiCoreBytes, &gAdc5.coreMap);
+  const uintptr_t cnfgVa = mapWin(kSpmiCnfgBase, kSpmiCnfgBytes, &gAdc5.cnfgMap);
+  if (!coreVa || !cnfgVa) {
+    releaseAdc5();
+    say("adc5-ntc: core/cnfg map failed");
+    return false;
+  }
+  FoundApid found;
+  const int findRc = findSdam0(
+      [coreVa](uint32_t off) { return spmiRd32(coreVa + off); },
+      [cnfgVa](uint32_t off) { return spmiRd32(cnfgVa + off); },
+      0u, found);
+  if (findRc != 0) {
+    releaseAdc5();
+    say("adc5-ntc: findSdam0 failed rc=%d ver=%#x apid=%d owner=%d",
+        findRc, found.version, found.apid, found.owner);
+    return false;
+  }
+  const uint32_t obsvBytes = (uint32_t(kSpmiObsvStride * found.apids + 0xfffu)) & ~0xfffu;
+  const uint32_t chnlBytes = kSpmiChnlStride * found.apids;
+  const uintptr_t obsvVa = mapWin(kSpmiObsvBase, obsvBytes, &gAdc5.obsvMap);
+  const uintptr_t chnlVa = mapWin(kSpmiChnlBase, chnlBytes, &gAdc5.chnlMap);
+  if (!obsvVa || !chnlVa) {
+    releaseAdc5();
+    say("adc5-ntc: obsv/chnl map failed");
+    return false;
+  }
+  gAdc5.apid = found.apid;
+  gAdc5.obsChVa = obsvVa + kSpmiObsvStride * uintptr_t(found.apid);
+  gAdc5.wrChVa = chnlVa + kSpmiChnlStride * uintptr_t(found.apid);
+  Device dev(
+      [](uint32_t off) { return spmiRd32(gAdc5.obsChVa + off); },
+      [](uint32_t off, uint32_t val) { spmiWr32(gAdc5.obsChVa + off, val); },
+      [](uint32_t off) { return spmiRd32(gAdc5.wrChVa + off); },
+      [](uint32_t off, uint32_t val) { spmiWr32(gAdc5.wrChVa + off, val); },
+      [](uint32_t us) { IODelay(us); });
+  const int probeRc = dev.probe();
+  if (probeRc != 0) {
+    say("adc5-ntc: SDAM0 probe failed rc=%d type=%#x", probeRc, dev.perphType);
+    releaseAdc5();
+    return false;
+  }
+  gAdc5.ready = true;
+  say("adc5-ntc: SDAM0 ready (apid=%d type=%#x, opt-in calibration mode)", gAdc5.apid, dev.perphType);
+  return true;
+}
+
+void sampleAdc5BoardTherms()
+{
+  using namespace muyupower::adc5;
+  if (!gArgs.adc5Ntc || !initAdc5Once() || !gStateLock) return;
+  Device dev(
+      [](uint32_t off) { return spmiRd32(gAdc5.obsChVa + off); },
+      [](uint32_t off, uint32_t val) { spmiWr32(gAdc5.obsChVa + off, val); },
+      [](uint32_t off) { return spmiRd32(gAdc5.wrChVa + off); },
+      [](uint32_t off, uint32_t val) { spmiWr32(gAdc5.wrChVa + off, val); },
+      [](uint32_t us) { IODelay(us); });
+  dev.ready = true;
+  BoardTherms therms;
+  dev.readBoardTherms(ChannelConfig{}, therms);
+  IOLockLock(gStateLock);
+  gPmic.battmgr.updateBoardTherms(therms);
+  IOLockUnlock(gStateLock);
+  if (gService) {
+    gService->setProperty("Adc5NtcValidMask", uint64_t(therms.validMask), 32);
+    gService->setProperty("Adc5NtcFaults", uint64_t(therms.faults), 32);
+  }
 }
 
 inline uint32_t spmiRd32(uintptr_t addr)
@@ -559,6 +681,7 @@ void powerThread(void *, wait_result_t)
   uint32_t lastGen = 0;
   int32_t lastStage = 0;
   uint64_t selftestBaseMs = 0;
+  uint64_t nextAdc5Ms = 0;
   uint32_t selftestStep = 0;
   bool pmicDieProbed = false;
   IOService *lastHost = nullptr;
@@ -568,6 +691,13 @@ void powerThread(void *, wait_result_t)
     if (!pmicDieProbed && gArgs.pmicDieProbe) {
       pmicDieProbed = true;
       probePmicDieTempsReadOnly();
+    }
+    if (gArgs.adc5Ntc) {
+      const uint64_t tAdc = nowMs();
+      if (tAdc >= nextAdc5Ms) {
+        sampleAdc5BoardTherms();
+        nextAdc5Ms = tAdc + muyupower::kCtPollMs;
+      }
     }
     muyuadsp::MuyuAdspStatus adspSt;
     muyu_adsp_snapshot(&adspSt);
@@ -615,6 +745,7 @@ void powerThread(void *, wait_result_t)
     }
   }
   if (selftestStep == 7) muyu_adsp_request_stop();
+  releaseAdc5();
 }
 
 }  // namespace
@@ -822,6 +953,10 @@ bool MuyuPower::start(IOService *provider)
     pcfg.enabled = true;
     pcfg.activeMode = gArgs.power >= 2;
     pcfg.xmFastChargeUnlock = gArgs.power >= 2;
+    pcfg.useSmartChg = gArgs.smartChg;
+    pcfg.realMippsAuth = gArgs.mippsAuth;
+    pcfg.chargeThermal = gArgs.chargeThermal;
+    pcfg.bypassCharging = gArgs.bypassCharging;
     pcfg.chargeLimitPct = gArgs.chargeLimit;
     pcfg.chargeCapMa = gArgs.chargeCapMa;
     pcfg.currentSignMode = gArgs.powerCurrentSign == 1   ? muyupower::CurrentSignMode::DischargePositive
@@ -829,6 +964,7 @@ bool MuyuPower::start(IOService *provider)
                                                        : muyupower::CurrentSignMode::Auto;
     IOLockLock(gStateLock);
     gPmic.setPowerConfig(pcfg);
+    gPmic.battmgr.setAuthRandomFn(mippsRandom);
     IOLockUnlock(gStateLock);
   }
   if (muyu_adsp_register_pmic(&kPmicClient)) {
@@ -838,6 +974,10 @@ bool MuyuPower::start(IOService *provider)
     return false;
   }
   setProperty("muyu-power", gArgs.power, 32);
+  setProperty("muyu-adc5-ntc", gArgs.adc5Ntc ? 1u : 0u, 32);
+  setProperty("muyu-charge-thermal", gArgs.chargeThermal ? 1u : 0u, 32);
+  setProperty("muyu-smart-chg", gArgs.smartChg ? 1u : 0u, 32);
+  setProperty("muyu-mipps-auth", gArgs.mippsAuth ? 1u : 0u, 32);
   setProperty(kPanicAction, 1000, 32);
   setProperty(kHaltRestartAction, 1000, 32);
   const bool readyPair = gStartup.serviceReady();

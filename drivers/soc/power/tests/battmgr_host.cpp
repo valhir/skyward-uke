@@ -22,7 +22,7 @@ struct SimFw {
     int layout = PbmLayoutQti;
     int32_t battery[64] = {};
     int32_t usb[128] = {};
-    int32_t xm[64] = {};
+    int32_t xm[256] = {};
     uint64_t batteryFail = 0;
     int32_t setResult = 0;
     unsigned sets = 0;
@@ -100,7 +100,7 @@ uint32_t fwAnswer(SimFw &f, const uint8_t *req, uint8_t *out)
         CHECK(prop < 128u);
         ans = uint32_t(f.usb[prop]);
     } else if (op == PBM_OP_XM_GET) {
-        CHECK(prop < 64u);
+        CHECK(prop < 256u);
         ans = uint32_t(f.xm[prop]);
     } else {
         CHECK(op == PBM_OP_BATTERY_SET || op == PBM_OP_USB_SET || op == PBM_OP_XM_SET);
@@ -112,7 +112,7 @@ uint32_t fwAnswer(SimFw &f, const uint8_t *req, uint8_t *out)
         res = uint32_t(f.setResult);
         if (!res) {
             if (op == PBM_OP_USB_SET) f.usb[prop & 127u] = int32_t(val);
-            else if (op == PBM_OP_XM_SET) f.xm[prop & 63u] = int32_t(val);
+            else if (op == PBM_OP_XM_SET) f.xm[prop & 255u] = int32_t(val);
             else f.battery[prop & 63u] = int32_t(val);
         }
         ans = val;

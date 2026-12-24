@@ -586,6 +586,84 @@ static void testWakeRaceBoundedRetry()
   assert(!dryEngine.systemWake(in, WakeReason::powerKey, 1000u, 1u, true, out, &why, &stale) && !stale);
 }
 
+static void testPowerPolicySettings()
+{
+  PowerPolicyState ps;
+  assert(ps.effectiveMode == kPowerModeAuto);
+  assert(ps.mask == kPmSettingsDefault);
+  // Non-mode settings do not change effectiveMode.
+  assert(!ps.applySetting(kPmBitWakeOnClamshell, false));
+  assert(ps.effectiveMode == kPowerModeAuto);
+  // ProMode -> High.
+  assert(ps.applySetting(kPmBitProMode, true));
+  assert(ps.effectiveMode == kPowerModeHigh);
+  // SilentRunning wins over ProMode for thermal/power safety.
+  assert(ps.applySetting(kPmBitSilentRunning, true));
+  assert(ps.effectiveMode == kPowerModeLow);
+  // Clearing SilentRunning reveals ProMode again.
+  assert(ps.applySetting(kPmBitSilentRunning, false));
+  assert(ps.effectiveMode == kPowerModeHigh);
+  // Explicit userspace override wins over PMSettings.
+  assert(ps.setUserMode(kPowerModeAuto));
+  assert(!ps.applySetting(kPmBitSilentRunning, true));
+  assert(ps.effectiveMode == kPowerModeAuto);
+  assert(!ps.setUserMode(99u));
+  ps.setAcConnected(true);
+  assert((ps.mask & kPmBitAcConnected) != 0u);
+  ps.setAcConnected(false);
+  assert((ps.mask & kPmBitAcConnected) == 0u);
+}
+
+static void testPowerButtonStretch420ms()
+{
+  PowerButtonStretch st;
+  // Brief 50 ms tap is stretched to 420 ms.
+  assert(st.update(true, false, 1000u));
+  assert(!st.needsReleaseTimer());
+  assert(st.update(false, false, 1050u));
+  assert(st.needsReleaseTimer() && st.holdUntilMs == 1420u);
+  assert(!st.tick(1419u) && st.outDown);
+  assert(st.tick(1420u) && !st.outDown && !st.needsReleaseTimer());
+
+  // Long physical hold > 420 ms releases immediately.
+  assert(st.update(true, false, 2000u));
+  assert(!st.update(false, false, 2500u));
+  assert(!st.needsReleaseTimer());
+
+  // Wake swallow cancels stretched hold immediately.
+  assert(st.update(true, false, 3000u));
+  assert(st.update(false, false, 3050u));
+  assert(st.needsReleaseTimer());
+  assert(!st.update(false, true, 3100u));
+  assert(!st.outDown && !st.needsReleaseTimer());
+}
+
+static void testWakeAntiFlashGate()
+{
+  WakeAntiFlashGate g;
+  g.arm(true, 100u, 1000u);
+  assert(!g.poll(true, 100u, 1050u));
+  assert(!g.poll(true, 101u, 1100u));
+  // 2nd new frame releases backlight exactly once.
+  assert(g.poll(true, 102u, 1150u));
+  assert(!g.poll(true, 103u, 1200u));
+
+  // Wrap-around safe unsigned frame subtraction.
+  g.arm(true, 0xffffffffu, 2000u);
+  assert(!g.poll(true, 0u, 2050u));
+  assert(g.poll(true, 1u, 2100u));
+
+  // Timeout fallback (1500 ms) when compositor presents no new frames.
+  g.arm(true, 50u, 3000u);
+  assert(!g.poll(true, 50u, 4499u));
+  assert(g.poll(true, 50u, 4500u));
+
+  // Blind fallback (600 ms) when swap counter is unavailable.
+  g.arm(false, 0u, 5000u);
+  assert(!g.poll(false, 0u, 5599u));
+  assert(g.poll(false, 0u, 5600u));
+}
+
 int main()
 {
   testResolveSleep();
@@ -594,6 +672,9 @@ int main()
   testDualHallLidOptIn();
   testSystemWakeAndDedup();
   testWakeRaceBoundedRetry();
+  testPowerPolicySettings();
+  testPowerButtonStretch420ms();
+  testWakeAntiFlashGate();
   std::printf("policy_host: all passed\n");
   return 0;
 }

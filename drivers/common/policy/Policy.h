@@ -41,6 +41,171 @@ constexpr uint32_t kPostWakePowerKeyDedupMs = 1500u;
 constexpr uint32_t kWakeRetryMax = 2u;
 constexpr uint32_t kWakeRetryDelayMs = 30u;
 
+// macOS loginwindow ignores a power button press shorter than ~350 ms; stretch brief taps to 420 ms.
+constexpr uint32_t kPowerBtnStretchMs = 420u;
+
+// Wake anti-flash gate: keep backlight dark until 2 new display frames are presented (or timeout).
+constexpr uint32_t kWakeAntiFlashFrames = 2u;
+constexpr uint64_t kWakeAntiFlashTimeoutMs = 1500ULL;
+constexpr uint64_t kWakeAntiFlashBlindMs = 600ULL;
+
+// Centralized macOS PMSettingController power policy (mirrors IOPMrootDomain keys).
+enum PowerMode : uint32_t {
+  kPowerModeAuto = 0u,
+  kPowerModeLow = 1u,
+  kPowerModeHigh = 2u,
+};
+
+constexpr uint32_t kPmBitWakeOnClamshell = 1u << 0;
+constexpr uint32_t kPmBitWakeOnAc = 1u << 1;
+constexpr uint32_t kPmBitDisplayDim = 1u << 2;
+constexpr uint32_t kPmBitSilentRunning = 1u << 3;
+constexpr uint32_t kPmBitProMode = 1u << 4;
+constexpr uint32_t kPmBitAcConnected = 1u << 5;
+constexpr uint32_t kPmSettingsDefault = kPmBitWakeOnClamshell | kPmBitWakeOnAc | kPmBitDisplayDim;
+
+inline bool isValidPowerMode(uint32_t mode)
+{
+  return mode <= kPowerModeHigh;
+}
+
+inline uint32_t effectivePowerMode(uint32_t userMode, bool userOverride, uint32_t mask)
+{
+  if (userOverride && isValidPowerMode(userMode)) return userMode;
+  if (mask & kPmBitSilentRunning) return kPowerModeLow;
+  if (mask & kPmBitProMode) return kPowerModeHigh;
+  return kPowerModeAuto;
+}
+
+struct PowerPolicyState {
+  uint32_t mask = kPmSettingsDefault;
+  uint32_t userMode = kPowerModeAuto;
+  bool userOverride = false;
+  uint32_t effectiveMode = kPowerModeAuto;
+  uint32_t settingUpdates = 0u;
+
+  bool applySetting(uint32_t bit, bool enabled)
+  {
+    if (enabled) mask |= bit;
+    else mask &= ~bit;
+    ++settingUpdates;
+    if (bit != kPmBitSilentRunning && bit != kPmBitProMode) return false;
+    const uint32_t next = effectivePowerMode(userMode, userOverride, mask);
+    if (next == effectiveMode) return false;
+    effectiveMode = next;
+    return true;
+  }
+
+  bool setUserMode(uint32_t mode)
+  {
+    if (!isValidPowerMode(mode)) return false;
+    userMode = mode;
+    userOverride = true;
+    const uint32_t next = effectivePowerMode(userMode, userOverride, mask);
+    if (next == effectiveMode) return false;
+    effectiveMode = next;
+    return true;
+  }
+
+  bool setAcConnected(bool connected)
+  {
+    if (connected) mask |= kPmBitAcConnected;
+    else mask &= ~kPmBitAcConnected;
+    return true;
+  }
+};
+
+struct PowerButtonStretch {
+  bool physicalDown = false;
+  bool outDown = false;
+  uint64_t holdUntilMs = 0ULL;
+
+  void cancel()
+  {
+    physicalDown = false;
+    outDown = false;
+    holdUntilMs = 0ULL;
+  }
+
+  // Feed current physical button level and swallow flag. Returns stretched output level.
+  bool update(bool physicalPower, bool swallow, uint64_t nowMs)
+  {
+    physicalDown = physicalPower;
+    if (swallow) {
+      cancel();
+      return false;
+    }
+    if (physicalPower && !outDown) {
+      outDown = true;
+      holdUntilMs = nowMs + kPowerBtnStretchMs;
+    } else if (!physicalPower && outDown) {
+      if (holdUntilMs != 0ULL && nowMs < holdUntilMs) {
+        return true;
+      }
+      outDown = false;
+      holdUntilMs = 0ULL;
+    }
+    return outDown;
+  }
+
+  // Returns true if the caller must keep a release timer armed until holdUntilMs.
+  bool needsReleaseTimer() const
+  {
+    return outDown && !physicalDown && holdUntilMs != 0ULL;
+  }
+
+  // Returns true when an expired timer should emit the synthetic release edge.
+  bool tick(uint64_t nowMs)
+  {
+    if (!needsReleaseTimer() || nowMs < holdUntilMs) return false;
+    outDown = false;
+    holdUntilMs = 0ULL;
+    return true;
+  }
+};
+
+// Wrap-safe readiness check for the 2-frame wake anti-flash gate.
+inline bool wakeAntiFlashReady(bool counted, uint32_t framesAtWake, uint32_t framesNow, uint64_t msSinceWake)
+{
+  if (!counted) return msSinceWake >= kWakeAntiFlashBlindMs;
+  return static_cast<uint32_t>(framesNow - framesAtWake) >= kWakeAntiFlashFrames ||
+         msSinceWake >= kWakeAntiFlashTimeoutMs;
+}
+
+struct WakeAntiFlashGate {
+  bool armed = false;
+  bool counted = false;
+  uint32_t framesAtWake = 0u;
+  uint64_t wakeMs = 0ULL;
+
+  void arm(bool hasCounter, uint32_t framesNow, uint64_t nowMs)
+  {
+    armed = true;
+    counted = hasCounter;
+    framesAtWake = framesNow;
+    wakeMs = nowMs;
+  }
+
+  void cancel()
+  {
+    armed = false;
+    counted = false;
+    framesAtWake = 0u;
+    wakeMs = 0ULL;
+  }
+
+  // Returns true exactly once when the backlight is allowed to unblank.
+  bool poll(bool hasCounter, uint32_t framesNow, uint64_t nowMs)
+  {
+    if (!armed) return false;
+    const uint64_t elapsed = (nowMs >= wakeMs) ? (nowMs - wakeMs) : 0ULL;
+    const bool useCounted = counted && hasCounter;
+    if (!wakeAntiFlashReady(useCounted, framesAtWake, framesNow, elapsed)) return false;
+    cancel();
+    return true;
+  }
+};
+
 struct WakeRetryState {
   bool pending = false;
   uint32_t retries = 0u;

@@ -5,6 +5,7 @@
 #pragma once
 #include <stdint.h>
 #include "protocol/BatteryBattmgr.h"
+#include "MuyuChargeAuth.h"
 #include "MuyuPowerValues.h"
 
 #if defined(__APPLE__) && defined(KERNEL)
@@ -50,6 +51,7 @@ enum PolicyLever : uint32_t {
     kLeverXmSlaveAuthentic = 4,
     kLeverXmPdVerified = 5,
     kLeverXmVdm = 6,
+    kLeverXmSmartChg = 7,
 };
 
 enum class XmVdmStage : uint8_t {
@@ -76,6 +78,241 @@ struct ChargePolicyConfig {
     bool inputSuspend = false;
     bool bypassCharging = false;   // opt-in: halt battery charging while keeping USB input unrestricted
     bool xmFastChargeUnlock = false;
+    bool useSmartChg = false;      // opt-in: hardware XM_PROP_SMART_CHG (0x70) bypass charging
+    bool realMippsAuth = false;    // opt-in: HMAC-SHA256 MiPPS VDM auth (fallback when false)
+    uint32_t chargeThermalCapMa = 0; // optional dynamic cap from ChargeThermalController (0 = unused)
+};
+
+// Random byte generator hook for MiPPS VDM challenge generation (e.g., XNU read_random).
+using ChargeAuthRandomFn = void (*)(uint8_t *out, uint32_t len);
+
+// Xiaomi XM_PROP_SMART_CHG (0x70) hardware bypass state machine.
+// Clean-room adapted from UniXNU-sheng ShengBattmgr.c (BSD-2-Clause-Patent).
+struct SmartChgState {
+    uint8_t mode = 0;            // 0=unset, 1=nav (0x03/0x02), 2=global (0x11/0x10)
+    uint8_t clearStage = 0;      // 0=none, 1=mode-disable, 2=zero-clear
+    uint8_t appliedPct = 0;
+    uint8_t targetPct = 0;
+    bool suspendedByUs = false;
+    bool faulted = false;
+    int8_t wanted = -1;          // -1=none, 0=disable, 1=enable
+    int8_t acked = -1;
+    int8_t inFlight = -1;
+    uint32_t inFlightVal = 0;
+    uint8_t tries = 0;
+    uint8_t verifyPending = 0;   // 1=verify on next cycle finish, 2=skip one stale cycle
+
+    static uint32_t payloadFor(uint8_t m, uint8_t pct, int8_t action, uint8_t clrStage)
+    {
+        if (action == 1) {
+            const uint32_t flag = (m == 2u) ? PbmSmartChgGlobalEnable : PbmSmartChgNavEnable;
+            return (static_cast<uint32_t>(pct) << 16) | flag;
+        }
+        if (clrStage >= 2u) return 0u;
+        return (m == 2u) ? PbmSmartChgGlobalDisable : PbmSmartChgNavDisable;
+    }
+
+    uint32_t payload(int8_t action) const
+    {
+        return payloadFor(mode, targetPct, action, clearStage);
+    }
+
+    void fallbackClear()
+    {
+        faulted = true;
+        verifyPending = 0;
+        wanted = 0;
+        acked = -1;
+        tries = 0;
+        clearStage = 1;
+    }
+
+    void giveUpClear()
+    {
+        faulted = true;
+        verifyPending = 0;
+        wanted = -1;
+        acked = -1;
+        tries = 0;
+        suspendedByUs = false;
+        appliedPct = 0;
+        clearStage = 0;
+        mode = 0;
+    }
+
+    void setTarget(uint32_t limitPct)
+    {
+        if (limitPct != 0u && (limitPct < kMinChargeLimitPct || limitPct > kMaxChargeLimitPct))
+            limitPct = 0u;
+        if (targetPct == static_cast<uint8_t>(limitPct)) return;
+        const bool wasFaulted = faulted;
+        targetPct = static_cast<uint8_t>(limitPct);
+        faulted = false;
+        if (limitPct == 0u) {
+            if (wanted == 0) {
+                if (clearStage == 0) clearStage = 1;
+            } else if (suspendedByUs || appliedPct != 0u || wanted == 1 || inFlight >= 0 || acked == 1) {
+                wanted = 0;
+                acked = -1;
+                tries = 0;
+                verifyPending = 0;
+                clearStage = 1;
+            } else {
+                wanted = -1;
+                acked = -1;
+                tries = 0;
+                verifyPending = 0;
+                clearStage = 0;
+                mode = 0;
+            }
+        } else {
+            if (wasFaulted || mode == 0) mode = 1;
+            clearStage = 0;
+            wanted = 1;
+            acked = -1;
+            tries = 0;
+            verifyPending = 0;
+        }
+    }
+
+    bool nextWrite(uint32_t &valOut)
+    {
+        if (inFlight >= 0 || wanted < 0 || wanted == acked || tries >= PbmSmartChgMaxTries)
+            return false;
+        if (wanted == 1 && mode == 0) mode = 1;
+        if (wanted == 0 && clearStage == 0) clearStage = 1;
+        const uint32_t val = payload(wanted);
+        inFlight = wanted;
+        inFlightVal = val;
+        acked = -1;
+        ++tries;
+        valOut = val;
+        return true;
+    }
+
+    void onWriteFinished(uint32_t val, int32_t result, bool passedField, bool &needRefresh)
+    {
+        if (inFlight < 0) return;
+        const int8_t sent = inFlight;
+        const uint32_t sentVal = inFlightVal ? inFlightVal : val;
+        inFlight = -1;
+        inFlightVal = 0;
+        const bool matches = (wanted == sent && sentVal == payload(sent));
+        if (result == 0) {
+            if (matches) {
+                acked = sent;
+                verifyPending = passedField ? 2 : 1;
+                if (passedField) needRefresh = true;
+            } else {
+                acked = -1;
+                if (sent == 1) appliedPct = static_cast<uint8_t>(sentVal >> 16);
+            }
+            return;
+        }
+        acked = -1;
+        if (matches && tries >= PbmSmartChgMaxTries) {
+            if (sent == 1) {
+                if (suspendedByUs || appliedPct != 0u) {
+                    fallbackClear();
+                } else {
+                    faulted = true;
+                    wanted = -1;
+                    verifyPending = 0;
+                    mode = 0;
+                    clearStage = 0;
+                }
+            } else {
+                giveUpClear();
+            }
+        }
+    }
+
+    void verifyReadback(const PbmState &b, bool externalOnline)
+    {
+        if (verifyPending > 1) {
+            verifyPending = 1;
+            return;
+        }
+        const bool readOk = pagani_bm_has(&b, PbmXmSmartChg) != 0;
+        const uint32_t rb = readOk ? static_cast<uint32_t>(b.value[PbmXmSmartChg]) : 0u;
+        if (verifyPending == 1) {
+            verifyPending = 0;
+            if (acked == 1) {
+                if (readOk && rb != 0u) {
+                    suspendedByUs = true;
+                    appliedPct = targetPct;
+                    clearStage = 0;
+                    tries = 0;
+                    if (wanted == 1) wanted = -1;
+                } else if (readOk && rb == 0u && mode == 1) {
+                    // ADSP ignored nav mode (0x03): fall back once to global mode (0x11).
+                    mode = 2;
+                    suspendedByUs = false;
+                    appliedPct = 0;
+                    acked = -1;
+                    tries = 0;
+                    wanted = 1;
+                } else {
+                    acked = -1;
+                    if (tries >= PbmSmartChgMaxTries) fallbackClear();
+                    else wanted = 1;
+                }
+                return;
+            }
+            if (acked == 0) {
+                if (readOk && rb == 0u) {
+                    suspendedByUs = false;
+                    appliedPct = 0;
+                    mode = 0;
+                    clearStage = 0;
+                    tries = 0;
+                    if (wanted == 0) wanted = -1;
+                } else if (readOk && rb != 0u && clearStage < 2) {
+                    // Two-stage disable: follow up mode-disable (0x02/0x10) with 0x00.
+                    clearStage = 2;
+                    acked = -1;
+                    tries = 0;
+                    wanted = 0;
+                } else {
+                    acked = -1;
+                    if (tries >= PbmSmartChgMaxTries) giveUpClear();
+                    else wanted = 0;
+                }
+                return;
+            }
+        }
+
+        if (targetPct == 0 || faulted) {
+            if (suspendedByUs || appliedPct != 0u || wanted == 1) {
+                if (wanted != 0) {
+                    wanted = 0;
+                    acked = -1;
+                    tries = 0;
+                    verifyPending = 0;
+                    if (clearStage == 0) clearStage = 1;
+                }
+            }
+            return;
+        }
+        if (inFlight >= 0 || wanted >= 0 || verifyPending > 0) return;
+        if (appliedPct != targetPct) {
+            if (mode == 0) mode = 1;
+            clearStage = 0;
+            wanted = 1;
+            acked = -1;
+            tries = 0;
+            return;
+        }
+        // Do NOT clear on unplug. If ADSP resets 0x70 while externally powered, re-apply.
+        if (externalOnline && suspendedByUs && readOk && rb == 0u) {
+            if (mode == 0) mode = 1;
+            suspendedByUs = false;
+            clearStage = 0;
+            wanted = 1;
+            acked = -1;
+            tries = 0;
+        }
+    }
 };
 
 struct ChargePolicyView {
@@ -90,6 +327,10 @@ struct ChargePolicyView {
     bool xmAuthenticOk = false;
     bool xmSlaveAuthenticOk = false;
     bool xmPdVerifiedOk = false;
+    bool smartChgActive = false;
+    bool smartChgFaulted = false;
+    uint8_t smartChgMode = 0;
+    uint8_t smartChgAppliedPct = 0;
     uint8_t xmVdmStage = 0;
     uint32_t chargeLimitPct = 0;
     uint32_t chargeCapMa = 0;
@@ -139,6 +380,15 @@ class MuyuChargePolicy {
     bool wantDrSwapToHost = false;
     uint64_t xmNextStepMs = 0;
     bool needRefreshForSvid = false;
+
+    SmartChgState smartChg = {};
+    ChargeAuthRandomFn randomFn = nullptr;
+    uint8_t mippsSeedIndex = 0;
+    bool mippsSeedPicked = false;
+    uint8_t mippsChallenge[16] = {};
+    uint8_t mippsReverseDigest[16] = {};
+    bool mippsAdapterVerified = false;
+    bool mippsAuthChecked = false;
 
     uint32_t writesSucceeded = 0;
     uint32_t writesRefused = 0;
@@ -238,7 +488,9 @@ class MuyuChargePolicy {
 
     bool needsRestoreWrite() const
     {
-        return cfg.activeMode && stopping && (modifiedChargeLimit || modifiedInputLimit || vdmSessionActive());
+        return cfg.activeMode && stopping &&
+               (modifiedChargeLimit || modifiedInputLimit || vdmSessionActive() ||
+                smartChg.suspendedByUs || smartChg.appliedPct != 0u || smartChg.inFlight >= 0);
     }
 
     uint64_t nextWakeMs(const PbmState &b, const PowerValues &pv, uint64_t nowMs) const
@@ -297,6 +549,19 @@ class MuyuChargePolicy {
         }
 
         if (!canWrite(b, pv)) return;
+        if (cfg.useSmartChg && b.layout == PbmLayoutQti) {
+            const uint32_t wantPct =
+                stopping ? 0u
+                         : (cfg.bypassCharging
+                                ? ((pv.percent >= int64_t(kMinChargeLimitPct) &&
+                                    pv.percent <= int64_t(kMaxChargeLimitPct))
+                                       ? static_cast<uint32_t>(pv.percent)
+                                       : kMaxChargeLimitPct)
+                                : (validLimitPct(cfg.chargeLimitPct) ? cfg.chargeLimitPct : 0u));
+            smartChg.setTarget(wantPct);
+        } else if (smartChg.suspendedByUs || smartChg.appliedPct != 0u || smartChg.wanted == 1) {
+            smartChg.setTarget(0u);
+        }
         if (!pv.online) {
             xmPdVerifiedSent = false;
             vdmStage = XmVdmStage::Idle;
@@ -306,30 +571,58 @@ class MuyuChargePolicy {
             wantDrSwapToHost = false;
             xmNextStepMs = 0;
             needRefreshForSvid = false;
+            mippsSeedPicked = false;
+            mippsAdapterVerified = false;
+            mippsAuthChecked = false;
+            mippsauth::secureZero(mippsChallenge, sizeof mippsChallenge);
+            mippsauth::secureZero(mippsReverseDigest, sizeof mippsReverseDigest);
         }
         if (inFlight || b.set_in_flight != 0 || b.queued > 0) return;
 
         // Lever 0: Xiaomi OEM fast-charge unlock & PD VDM handshake (opcode 0x51 on verified PbmLayoutQti).
         if (evaluateXmFastCharge(b, pv, port, nowMs)) return;
 
+        // Lever 0.5: Opt-in Xiaomi hardware bypass charging (XM_PROP_SMART_CHG = 0x70).
+        if (b.layout == PbmLayoutQti && (cfg.useSmartChg || smartChg.wanted == 0)) {
+            uint32_t scVal = 0u;
+            if (smartChg.nextWrite(scVal)) {
+                if (pagani_bm_set(&b, PBM_OP_XM_SET, PbmPropXmSmartChg, scVal, kLeverXmSmartChg) == 0) {
+                    inFlight = true;
+                    inFlightLever = kLeverXmSmartChg;
+                    inFlightValue = scVal;
+                    return;
+                }
+                smartChg.inFlight = -1;
+                smartChg.inFlightVal = 0u;
+            }
+        }
+
         // Lever 1: Battery charge control limit (BATT_CHG_CTRL_LIM, property 10).
         // On muyu QTI BATTMGR (clmax <= 64), prop 10 is a thermal mitigation index (0..clmax);
         // otherwise it is microamperes.
         if (nowMs >= chargeRetryAtMs) {
             uint32_t wantChargeVal = baselineChargeLimitUa;
-            const bool stopCharging = holdActive || bypassActive;
+            const bool smartBypassOwnsHold = cfg.useSmartChg && b.layout == PbmLayoutQti &&
+                                             !smartChg.faulted && smartChg.suspendedByUs &&
+                                             smartChg.appliedPct > 0u;
+            const bool stopCharging = !smartBypassOwnsHold && (holdActive || bypassActive);
+            uint32_t effectiveCapMa = validChargeCapMa(cfg.chargeCapMa) ? cfg.chargeCapMa : 0u;
+            if (validChargeCapMa(cfg.chargeThermalCapMa) && cfg.chargeThermalCapMa > 0u &&
+                (effectiveCapMa == 0u || cfg.chargeThermalCapMa < effectiveCapMa)) {
+                effectiveCapMa = cfg.chargeThermalCapMa;
+            }
             if (!stopping) {
                 if (thermalIndexMode) {
                     if (stopCharging) {
                         wantChargeVal = baselineMaxUa;
-                    } else if (validChargeCapMa(cfg.chargeCapMa) && cfg.chargeCapMa > 0) {
-                        wantChargeVal = thermalLevelForMa(cfg.chargeCapMa, baselineMaxUa);
+                    } else if (effectiveCapMa > 0u) {
+                        wantChargeVal = thermalLevelForMa(effectiveCapMa, baselineMaxUa);
                     }
                 } else {
                     if (stopCharging) {
                         wantChargeVal = 0u;
-                    } else if (validChargeCapMa(cfg.chargeCapMa) && cfg.chargeCapMa > 0) {
-                        const uint32_t capUa = cfg.chargeCapMa * 1000u;
+                    } else if (effectiveCapMa > 0u) {
+                        const uint32_t capUa = effectiveCapMa * 1000u;
                         wantChargeVal = (baselineMaxUa && capUa > baselineMaxUa) ? baselineMaxUa : capUa;
                     }
                 }
@@ -377,12 +670,20 @@ class MuyuChargePolicy {
     {
         const bool knownTag = (tag == kLeverChargeLimit || tag == kLeverInputLimit ||
                                tag == kLeverXmAuthentic || tag == kLeverXmSlaveAuthentic ||
-                               tag == kLeverXmPdVerified || tag == kLeverXmVdm);
+                               tag == kLeverXmPdVerified || tag == kLeverXmVdm ||
+                               tag == kLeverXmSmartChg);
         const PolicyLever lever = knownTag ? static_cast<PolicyLever>(tag) : inFlightLever;
         const uint32_t val = inFlight ? inFlightValue : value;
         inFlight = false;
         inFlightLever = kLeverNone;
         inFlightValue = 0;
+
+        if (lever == kLeverXmSmartChg) {
+            if (result == 0) ++writesSucceeded;
+            else ++writesRefused;
+            smartChg.onWriteFinished(val, result, true, needRefreshForSvid);
+            return;
+        }
 
         if (result == 0) {
             ++writesSucceeded;
@@ -500,6 +801,10 @@ class MuyuChargePolicy {
         v.xmAuthenticOk = xmAuthenticSent;
         v.xmSlaveAuthenticOk = xmSlaveAuthenticSent;
         v.xmPdVerifiedOk = xmPdVerifiedSent;
+        v.smartChgActive = smartChg.suspendedByUs;
+        v.smartChgFaulted = smartChg.faulted;
+        v.smartChgMode = smartChg.mode;
+        v.smartChgAppliedPct = smartChg.appliedPct;
         v.xmVdmStage = static_cast<uint8_t>(vdmStage);
         v.chargeLimitPct = cfg.chargeLimitPct;
         v.chargeCapMa = cfg.chargeCapMa;
@@ -512,20 +817,40 @@ class MuyuChargePolicy {
         return v;
     }
 
-  private:
-    static void makeVdmWords(bool isRandom, uint64_t nowMs, uint32_t out[4])
+    bool verifyAdapterChallenge(uint32_t adapterId, const uint8_t expectedDigest[16])
     {
-        const uint32_t lo = static_cast<uint32_t>(nowMs);
+        mippsAuthChecked = true;
+        mippsAdapterVerified = mippsauth::verifyAdapterDigest(
+            mippsSeedIndex, mippsChallenge, adapterId, expectedDigest, mippsReverseDigest);
+        return mippsAdapterVerified;
+    }
+
+  private:
+    void makeVdmWords(bool isRandom, uint64_t nowMs, uint32_t out[4])
+    {
+        if (!mippsSeedPicked) {
+            uint8_t pick = static_cast<uint8_t>(nowMs & 0xffu);
+            if (randomFn) randomFn(&pick, 1u);
+            mippsSeedIndex = static_cast<uint8_t>(pick % mippsauth::kSeedCount);
+            mippsSeedPicked = true;
+        }
         if (isRandom) {
-            out[0] = 0x2468ace0u ^ static_cast<uint32_t>(nowMs >> 1);
-            out[1] = 0x13579bdfu ^ lo;
-            out[2] = 0xfedcba98u;
-            out[3] = 0x76543210u;
+            if (randomFn) {
+                randomFn(mippsChallenge, 16u);
+            } else {
+                // Safe non-secret fallback entropy when no CSPRNG hook is installed.
+                uint8_t seedBuf[24] = {};
+                for (uint32_t i = 0u; i < 8u; ++i) seedBuf[i] = static_cast<uint8_t>(nowMs >> (i * 8u));
+                mippsauth::sessionSeedBytes(mippsSeedIndex, seedBuf + 8u);
+                uint8_t digest[32];
+                mippsauth::sha256(seedBuf, sizeof seedBuf, digest);
+                for (uint32_t i = 0u; i < 16u; ++i) mippsChallenge[i] = digest[i];
+                mippsauth::secureZero(seedBuf, sizeof seedBuf);
+                mippsauth::secureZero(digest, sizeof digest);
+            }
+            mippsauth::vdmBytesToWords(mippsChallenge, out);
         } else {
-            out[0] = 0x11223344u ^ lo;
-            out[1] = 0x55667788u;
-            out[2] = 0x99aabbccu;
-            out[3] = 0xddeeff01u;
+            mippsauth::sessionSeedVdmWords(mippsSeedIndex, out);
         }
     }
 
@@ -633,6 +958,12 @@ class MuyuChargePolicy {
             case XmVdmStage::Cmd6Verify:      xmProp = PbmPropXmVdmVerify; xmVal = 1u; break;
             case XmVdmStage::VerifyProcEnd:   xmProp = PbmPropXmVerifyProcess; xmVal = 0u; break;
             case XmVdmStage::SetPdVerified:
+                if (cfg.realMippsAuth && mippsAuthChecked && !mippsAdapterVerified) {
+                    xmPdVerifiedSent = false;
+                    vdmStage = XmVdmStage::Done;
+                    xmNextStepMs = 0;
+                    return false;
+                }
                 xmProp = PbmPropXmPdVerified;
                 xmVal = 1u;
                 xmLever = kLeverXmPdVerified;
