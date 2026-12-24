@@ -28,7 +28,14 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/kauth.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include "KeybagStore.h"
 #endif
 
 namespace erhai_aks {
@@ -1308,6 +1315,10 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient)
 
+#ifndef MUYU_KEYSTORE_HOST_TEST
+extern "C" void native_aks_keybag_try_load(void);
+#endif
+
 class AppleKeyStore final : public IOService {
     OSDeclareDefaultStructors(AppleKeyStore)
     UserBagStore fStore;
@@ -1332,6 +1343,10 @@ class AppleKeyStore final : public IOService {
         }
         if (!caps)
             return kIOReturnNotReady;
+#ifndef MUYU_KEYSTORE_HOST_TEST
+        // Safe outside UserBagStore::fLock; no-op unless aks-keybag=1 and Data is mounted.
+        native_aks_keybag_try_load();
+#endif
         if (!fStore.acquireClient())
             return kIOReturnNotReady;
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
@@ -1395,12 +1410,20 @@ public:
 OSDefineMetaClassAndStructors(AppleKeyStore, IOService)
 
 #ifndef MUYU_KEYSTORE_HOST_TEST
-// Opt-in software keybag board callbacks (reference: UniXNU-sheng eeb3b3c + db7a389).
+// Opt-in pure-integer dual-slot software keybag persistence (aks-keybag=1, default 0 for transition).
+// File: /private/var/.muyu-aks-keybag-v1 (root-only, regular file, mode 0600, 2 x 4 KiB slots).
 // Bind directly to XNU's _copyin symbol to avoid colliding with the copyin() fortify macro in libkern/copyio.h.
 extern "C" int muyu_xnu_copyin(uint64_t uaddr, void *kaddr, size_t len) __asm__("_copyin") __attribute__((weak_import));
+extern "C" volatile dev_t native_owner_data_device __attribute__((weak_import));
+extern "C" volatile int native_owner_data_stage __attribute__((weak_import));
+extern "C" volatile int native_owner_data_status __attribute__((weak_import));
+extern "C" volatile int native_owner_data_readonly __attribute__((weak_import));
+extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
 
 namespace {
 static IOLock *volatile gMuyuKeybagLock = nullptr;
+static volatile uint32_t gMuyuKeybagLoadState = 0;  // 0=unloaded, 1=loading, 2=loaded, 3=failed
+static muyu_keybag::DualSlotState gMuyuKeybagState{};
 
 static IOLock *muyuKeybagLockGet()
 {
@@ -1419,6 +1442,180 @@ static IOLock *muyuKeybagLockGet()
         }
     }
     return lk;
+}
+
+static bool muyuKeybagDataReady()
+{
+    return &native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
+           native_owner_data_stage >= 4 && native_owner_data_status == 0 &&
+           native_owner_data_device != NODEV;
+}
+
+static bool muyuKeybagDataReadOnly()
+{
+    return &native_owner_data_readonly && native_owner_data_readonly != 0;
+}
+
+static bool muyuKeybagMountMatches(vnode_t vp, bool requireWritable)
+{
+    mount_t mp = vnode_mount(vp);
+    if (!mp)
+        return false;
+    if (requireWritable && (vfs_flags(mp) & MNT_RDONLY) != 0)
+        return false;
+    vnode_t devvp = vfs_devvp(mp);
+    if (!devvp)
+        return false;
+    const dev_t actual = vnode_specrdev(devvp);
+    vnode_put(devvp);
+    return actual != NODEV && actual == native_owner_data_device;
+}
+
+static bool muyuKeybagCheckDir(vfs_context_t ctx, bool requireWritable)
+{
+    vnode_t dir = NULLVP;
+    if (vnode_lookup(muyu_keybag::kKeybagDir, VNODE_LOOKUP_NOFOLLOW, &dir, ctx) != 0)
+        return false;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_uid);
+    VATTR_WANTED(&va, va_mode);
+    const bool ok = vnode_isdir(dir) &&
+                    vnode_getattr(dir, &va, ctx) == 0 &&
+                    VATTR_IS_SUPPORTED(&va, va_uid) && VATTR_IS_SUPPORTED(&va, va_mode) &&
+                    va.va_uid == 0 && (va.va_mode & 0022u) == 0 &&
+                    muyuKeybagMountMatches(dir, requireWritable);
+    vnode_put(dir);
+    return ok;
+}
+
+static bool muyuKeybagCheckFile(vnode_t vp, vfs_context_t ctx, bool requireWritable, uint64_t *sizeOut)
+{
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_uid);
+    VATTR_WANTED(&va, va_mode);
+    VATTR_WANTED(&va, va_data_size);
+    if (!vnode_isreg(vp) ||
+        vnode_getattr(vp, &va, ctx) != 0 ||
+        !VATTR_IS_SUPPORTED(&va, va_uid) || !VATTR_IS_SUPPORTED(&va, va_mode) ||
+        !VATTR_IS_SUPPORTED(&va, va_data_size))
+        return false;
+    if (va.va_uid != 0 || (va.va_mode & 0077u) != 0)
+        return false;
+    if (!muyuKeybagMountMatches(vp, requireWritable))
+        return false;
+    if (sizeOut)
+        *sizeOut = va.va_data_size;
+    return true;
+}
+
+static int32_t muyuKeybagVfsGetSize(void *, uint64_t *sizeOut)
+{
+    if (!muyuKeybagDataReady() || !sizeOut)
+        return muyu_keybag::kErrIo;
+    vfs_context_t ctx = vfs_context_kernel();
+    if (!muyuKeybagCheckDir(ctx, false))
+        return muyu_keybag::kErrIo;
+    vnode_t vp = NULLVP;
+    const int err = vnode_lookup(muyu_keybag::kKeybagPath, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+    if (err == ENOENT)
+        return muyu_keybag::kErrNotFound;
+    if (err != 0)
+        return muyu_keybag::kErrIo;
+    const bool ok = muyuKeybagCheckFile(vp, ctx, false, sizeOut);
+    vnode_put(vp);
+    return ok ? muyu_keybag::kOk : muyu_keybag::kErrIo;
+}
+
+static int32_t muyuKeybagVfsReadAt(void *, uint64_t offset, uint8_t *dst, size_t len)
+{
+    if (!muyuKeybagDataReady() || !dst || len == 0 ||
+        offset > muyu_keybag::kDualSlotBytes || len > muyu_keybag::kDualSlotBytes - offset)
+        return muyu_keybag::kErrBadArg;
+    vfs_context_t ctx = vfs_context_kernel();
+    if (!muyuKeybagCheckDir(ctx, false))
+        return muyu_keybag::kErrIo;
+    vnode_t vp = NULLVP;
+    const int openErr = vnode_open(muyu_keybag::kKeybagPath, FREAD | O_NOFOLLOW, 0,
+                                   VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+    if (openErr == ENOENT)
+        return muyu_keybag::kErrNotFound;
+    if (openErr != 0)
+        return muyu_keybag::kErrIo;
+    uint64_t fileSize = 0;
+    int32_t rc = muyu_keybag::kOk;
+    if (!muyuKeybagCheckFile(vp, ctx, false, &fileSize)) {
+        rc = muyu_keybag::kErrIo;
+    } else if (offset + len > fileSize) {
+        rc = muyu_keybag::kErrCorrupt;
+    } else {
+        int resid = static_cast<int>(len);
+        const int rdErr = vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(dst),
+                                  static_cast<int>(len), static_cast<off_t>(offset),
+                                  UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx),
+                                  &resid, vfs_context_proc(ctx));
+        if (rdErr != 0 || resid != 0)
+            rc = muyu_keybag::kErrIo;
+    }
+    vnode_close(vp, FREAD, ctx);
+    return rc;
+}
+
+static int32_t muyuKeybagVfsWriteAt(void *, uint64_t offset, const uint8_t *src,
+                                    size_t len, bool createFull)
+{
+    if (!muyuKeybagDataReady() || !src || len == 0 ||
+        offset > muyu_keybag::kDualSlotBytes || len > muyu_keybag::kDualSlotBytes - offset)
+        return muyu_keybag::kErrBadArg;
+    if (muyuKeybagDataReadOnly())
+        return muyu_keybag::kErrReadOnly;
+    vfs_context_t ctx = vfs_context_kernel();
+    if (!muyuKeybagCheckDir(ctx, true))
+        return muyu_keybag::kErrIo;
+    const int fmode = FREAD | FWRITE | O_NOFOLLOW | (createFull ? O_CREAT : 0);
+    const int cmode = createFull ? (S_IRUSR | S_IWUSR) : 0;
+    vnode_t vp = NULLVP;
+    if (vnode_open(muyu_keybag::kKeybagPath, fmode, cmode, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0)
+        return muyu_keybag::kErrIo;
+    uint64_t fileSize = 0;
+    int32_t rc = muyu_keybag::kOk;
+    if (!muyuKeybagCheckFile(vp, ctx, true, &fileSize)) {
+        rc = muyu_keybag::kErrIo;
+    } else if (createFull && fileSize > muyu_keybag::kDualSlotBytes) {
+        rc = muyu_keybag::kErrCorrupt;
+    } else if (!createFull && fileSize != muyu_keybag::kDualSlotBytes) {
+        rc = muyu_keybag::kErrCorrupt;
+    } else {
+        int resid = static_cast<int>(len);
+        const int wrErr = vn_rdwr(UIO_WRITE, vp,
+                                  const_cast<caddr_t>(reinterpret_cast<const char *>(src)),
+                                  static_cast<int>(len), static_cast<off_t>(offset),
+                                  UIO_SYSSPACE, IO_NOAUTH | IO_SYNC, vfs_context_ucred(ctx),
+                                  &resid, vfs_context_proc(ctx));
+        if (wrErr != 0 || resid != 0)
+            rc = muyu_keybag::kErrIo;
+    }
+    vnode_close(vp, FREAD | FWRITE, ctx);
+    return rc;
+}
+
+static int32_t muyuKeybagVfsSync(void *)
+{
+    // Writes already pass IO_SYNC; reopen/verify read-back validates durable contents.
+    return muyuKeybagDataReady() ? muyu_keybag::kOk : muyu_keybag::kErrIo;
+}
+
+static muyu_keybag::StorageOps muyuKeybagVfsOps()
+{
+    muyu_keybag::StorageOps ops{};
+    ops.ctx = nullptr;
+    ops.readOnly = muyuKeybagDataReadOnly();
+    ops.getSize = muyuKeybagVfsGetSize;
+    ops.readAt = muyuKeybagVfsReadAt;
+    ops.writeAt = muyuKeybagVfsWriteAt;
+    ops.sync = muyuKeybagVfsSync;
+    return ops;
 }
 }  // namespace
 
@@ -1491,5 +1688,169 @@ extern "C" void native_aks_keybag_free_scratch(void *ptr, size_t bytes)
     if (bytes)
         erhai_aks::wipe(ptr, bytes);
     IOFree(ptr, bytes);
+}
+
+extern "C" bool native_aks_keybag_write_slot(uint32_t slotIndex, const uint8_t slotData[4096])
+{
+    if (native_aks_keybag_enabled() <= 0 || !muyuKeybagDataReady() || !slotData ||
+        slotIndex >= muyu_keybag::kSlotCount)
+        return false;
+    muyu_keybag::SlotHeader hdr{};
+    if (muyu_keybag::decodeSlot(slotData, slotIndex, &hdr, nullptr, 0u) != muyu_keybag::kOk)
+        return false;
+    IOLock *lk = muyuKeybagLockGet();
+    if (!lk)
+        return false;
+    IOLockLock(lk);
+    if (gMuyuKeybagState.loaded && gMuyuKeybagState.activeSlot >= 0) {
+        if (static_cast<int32_t>(slotIndex) == gMuyuKeybagState.activeSlot ||
+            hdr.generation <= gMuyuKeybagState.activeHeader.generation) {
+            IOLockUnlock(lk);
+            return false;
+        }
+    }
+    const muyu_keybag::StorageOps ops = muyuKeybagVfsOps();
+    const uint64_t offset = static_cast<uint64_t>(slotIndex) * muyu_keybag::kSlotSize;
+    int32_t rc = ops.writeAt(ops.ctx, offset, slotData, muyu_keybag::kSlotSize, false);
+    if (rc == muyu_keybag::kOk)
+        rc = ops.sync(ops.ctx);
+    if (rc == muyu_keybag::kOk) {
+        gMuyuKeybagState.loaded = true;
+        gMuyuKeybagState.activeSlot = static_cast<int32_t>(slotIndex);
+        gMuyuKeybagState.activeHeader = hdr;
+        gMuyuKeybagState.ambiguousTie = false;
+        gMuyuKeybagState.fellBack = false;
+    }
+    IOLockUnlock(lk);
+    return rc == muyu_keybag::kOk;
+}
+
+extern "C" int32_t native_aks_keybag_persist_commit(const uint8_t *payload, uint32_t payloadBytes,
+                                                    uint32_t entryCount, uint32_t flags,
+                                                    const uint8_t deviceTag[16])
+{
+    if (native_aks_keybag_enabled() <= 0)
+        return muyu_keybag::kErrReadOnly;
+    if (!muyuKeybagDataReady())
+        return muyu_keybag::kErrNotFound;
+    uint8_t *scratch = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(muyu_keybag::kDualSlotBytes));
+    if (!scratch)
+        return muyu_keybag::kErrNoSpace;
+    IOLock *lk = muyuKeybagLockGet();
+    if (!lk) {
+        native_aks_keybag_free_scratch(scratch, muyu_keybag::kDualSlotBytes);
+        return muyu_keybag::kErrIo;
+    }
+    IOLockLock(lk);
+    const muyu_keybag::StorageOps ops = muyuKeybagVfsOps();
+    const int32_t rc = muyu_keybag::commitDualSlot(
+        ops, payload, payloadBytes, entryCount, flags, native_aks_keybag_now_seconds(),
+        deviceTag, &gMuyuKeybagState, scratch, false);
+    IOLockUnlock(lk);
+    native_aks_keybag_free_scratch(scratch, muyu_keybag::kDualSlotBytes);
+    return rc;
+}
+
+extern "C" int32_t native_aks_keybag_persist_wipe(const uint8_t deviceTag[16], bool withTag)
+{
+    if (native_aks_keybag_enabled() <= 0 || native_aks_passcode_reset() <= 0)
+        return muyu_keybag::kErrReadOnly;
+    if (!muyuKeybagDataReady())
+        return muyu_keybag::kErrNotFound;
+    uint8_t *scratch = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(muyu_keybag::kDualSlotBytes));
+    if (!scratch)
+        return muyu_keybag::kErrNoSpace;
+    IOLock *lk = muyuKeybagLockGet();
+    if (!lk) {
+        native_aks_keybag_free_scratch(scratch, muyu_keybag::kDualSlotBytes);
+        return muyu_keybag::kErrIo;
+    }
+    IOLockLock(lk);
+    const muyu_keybag::StorageOps ops = muyuKeybagVfsOps();
+    const int32_t rc = muyu_keybag::wipeDualSlot(
+        ops, native_aks_keybag_now_seconds(), deviceTag, withTag, &gMuyuKeybagState, scratch);
+    IOLockUnlock(lk);
+    native_aks_keybag_free_scratch(scratch, muyu_keybag::kDualSlotBytes);
+    return rc;
+}
+
+extern "C" bool native_aks_keybag_persist_state(uint32_t *activeSlotOut, uint64_t *generationOut,
+                                                uint32_t *flagsOut)
+{
+    IOLock *lk = __atomic_load_n(&gMuyuKeybagLock, __ATOMIC_ACQUIRE);
+    if (!lk)
+        return false;
+    IOLockLock(lk);
+    const bool valid = gMuyuKeybagState.loaded && gMuyuKeybagState.activeSlot >= 0;
+    if (valid) {
+        if (activeSlotOut)
+            *activeSlotOut = static_cast<uint32_t>(gMuyuKeybagState.activeSlot);
+        if (generationOut)
+            *generationOut = gMuyuKeybagState.activeHeader.generation;
+        if (flagsOut)
+            *flagsOut = gMuyuKeybagState.activeHeader.flags;
+    }
+    IOLockUnlock(lk);
+    return valid;
+}
+
+extern "C" void native_aks_keybag_try_load(void)
+{
+    if (__atomic_load_n(&gMuyuKeybagLoadState, __ATOMIC_ACQUIRE) != 0u)
+        return;
+    if (native_aks_keybag_enabled() <= 0 || !muyuKeybagDataReady())
+        return;
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&gMuyuKeybagLoadState, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    // Heap-allocate the 8 KiB dual-slot image (never put 8 KiB on kernel stack).
+    uint8_t *buf = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(muyu_keybag::kDualSlotBytes));
+    if (!buf) {
+        __atomic_store_n(&gMuyuKeybagLoadState, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    IOLock *lk = muyuKeybagLockGet();
+    if (!lk) {
+        native_aks_keybag_free_scratch(buf, muyu_keybag::kDualSlotBytes);
+        __atomic_store_n(&gMuyuKeybagLoadState, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    uint8_t devKey[SHA256_DIGEST_LENGTH]{};
+    uint8_t expectedTag[muyu_keybag::kDeviceTagBytes]{};
+    bool hasExpectedTag = false;
+    if (erhai_aks::deviceKey(devKey)) {
+        static const char kTagLabel[] = "Muyu AKS keybag tag v1";
+        uint8_t digest[SHA256_DIGEST_LENGTH]{};
+        SHA256_CTX ctx;
+        SHA256_Init(&ctx);
+        SHA256_Update(&ctx, devKey, sizeof(devKey));
+        SHA256_Update(&ctx, kTagLabel, sizeof(kTagLabel) - 1);
+        SHA256_Final(digest, &ctx);
+        memcpy(expectedTag, digest, sizeof(expectedTag));
+        hasExpectedTag = true;
+        erhai_aks::wipe(devKey, sizeof(devKey));
+        erhai_aks::wipe(digest, sizeof(digest));
+    }
+    IOLockLock(lk);
+    const muyu_keybag::StorageOps ops = muyuKeybagVfsOps();
+    muyu_keybag::DualSlotState loaded{};
+    const int32_t rc = muyu_keybag::loadDualSlots(ops, buf, &loaded,
+                                                  hasExpectedTag ? expectedTag : nullptr,
+                                                  hasExpectedTag);
+    erhai_aks::wipe(expectedTag, sizeof(expectedTag));
+    if (rc == muyu_keybag::kOk || rc == muyu_keybag::kErrNotFound) {
+        gMuyuKeybagState = loaded;
+        IOLockUnlock(lk);
+        if (&native_aks_keybag_load_slots)
+            (void)native_aks_keybag_load_slots(buf, buf + muyu_keybag::kSlotSize);
+        __atomic_store_n(&gMuyuKeybagLoadState, 2u, __ATOMIC_RELEASE);
+    } else {
+        // Any non-ENOENT error (bad perms/device/truncation/dual corruption) fails closed.
+        gMuyuKeybagState = muyu_keybag::DualSlotState{};
+        IOLockUnlock(lk);
+        __atomic_store_n(&gMuyuKeybagLoadState, 3u, __ATOMIC_RELEASE);
+    }
+    native_aks_keybag_free_scratch(buf, muyu_keybag::kDualSlotBytes);
 }
 #endif
