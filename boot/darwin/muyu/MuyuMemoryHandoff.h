@@ -13,7 +13,7 @@
 #endif
 
 #ifndef MUYU_DYNAMIC_MEMORY_ALLOW_STATIC_FALLBACK
-#define MUYU_DYNAMIC_MEMORY_ALLOW_STATIC_FALLBACK 1
+#define MUYU_DYNAMIC_MEMORY_ALLOW_STATIC_FALLBACK 0
 #endif
 
 // Expected split of the 4 MiB retained region at 0xA7000000 in boards/muyu/muyu.dts.
@@ -32,8 +32,8 @@ struct muyu_mem_run {
 };
 
 enum muyu_mem_fallback_policy {
-    MUYU_MEM_FALLBACK_NONE = 0,          // Strict fail-closed: never fall back to static.
-    MUYU_MEM_FALLBACK_PRE_INJECTED = 1,  // Default: fall back only on missing or pre-injected FDT.
+    MUYU_MEM_FALLBACK_NONE = 0,          // Default strict fail-closed: never fall back to static.
+    MUYU_MEM_FALLBACK_PRE_INJECTED = 1,  // Opt-in: fall back only on missing or pre-injected FDT.
     MUYU_MEM_FALLBACK_PARSE = 2,         // Also fall back on non-safety parse errors (never OOB/overflow/conflict).
 };
 

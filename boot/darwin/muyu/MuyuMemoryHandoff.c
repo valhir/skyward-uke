@@ -628,27 +628,14 @@ int muyu_mem_select(
     }
 
     if (cfg->static_main_span != 0ULL && out->layout.main_span != cfg->static_main_span) {
-        // Never silently hand off the larger span when dynamic FDT and compile-time static
-        // MAIN_SPAN disagree: only accept the side corroborated by ADT /chosen/darwinboot-memory-size;
-        // if neither matches or ADT is unavailable, fail closed.
+        // Live ABL FDT parsed and validated cleanly: trust it unconditionally even if
+        // compile-time static MAIN_SPAN or ADT /chosen/darwinboot-memory-size came from
+        // a different SKU (8G vs 12G vs 16G). Record the mismatch for diagnostics only.
         mh_format_span_mismatch(
             &out->diag,
             out->layout.main_span,
             cfg->static_main_span,
             cfg->adt_window_size);
-        if (cfg->adt_window_size != 0ULL && cfg->adt_window_size == out->layout.main_span) {
-            // ADT corroborates the dynamic FDT span; keep proceeding with dynamic layout.
-        } else if (cfg->adt_window_size != 0ULL &&
-                   cfg->adt_window_size == cfg->static_main_span &&
-                   cfg->fallback_policy != MUYU_MEM_FALLBACK_NONE) {
-            mh_zero(&out->layout, sizeof(out->layout));
-            return mh_apply_static_fallback(cfg, MUYU_MEM_DECISION_FALLBACK_SPAN_MISMATCH, out);
-        } else {
-            mh_zero(&out->layout, sizeof(out->layout));
-            out->diag.decision = MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH;
-            out->diag.fail_closed = 1U;
-            return 0;
-        }
     }
 
     if (cfg->base_regions != NULL || cfg->base_count > 0U) {
