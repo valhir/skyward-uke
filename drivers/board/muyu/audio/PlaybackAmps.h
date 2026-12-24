@@ -99,6 +99,7 @@ struct PlaybackAmps {
 #else
         (void)delay;
         (void)atten;
+        (void)acfSlot;
 #endif
         return configured;
     }

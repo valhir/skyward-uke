@@ -978,6 +978,7 @@ inline FwUploadStatus uploadWn8030Firmware(const uint8_t *image, size_t imageLen
   if (!queryState(state)) return FwUploadStatus::ioError;
   if (state != kRomStateVerified) return FwUploadStatus::verifyRejected;
 
+  if (aborted()) return FwUploadStatus::aborted;
   uint8_t bootCmd[2] = {};
   buildRomCmd(kRomCmdBoot, bootCmd);
   if (!ops.writeBytes(ops.ctx, bootCmd, sizeof(bootCmd))) return FwUploadStatus::ioError;

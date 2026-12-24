@@ -788,8 +788,11 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
         uint8_t kbRel[kCoverKeyboardReportBytes] = {};
         uint8_t consRel[kCoverConsumerReportBytes] = {};
         MtBatch mtRel{};
+        IOLockLock(fLock);
         const bool hadHeld = fSleepResume.enterSleep(mcuAlive, fKeys, fMt, monotonicMs(),
                                                      kbRel, consRel, mtRel, fPoll);
+        const int32_t sleepSt = static_cast<int32_t>(fPoll.state);
+        IOLockUnlock(fLock);
         if (fHid) {
           if (hadHeld) {
             fHid->submitKeyboard(kbRel);
@@ -803,7 +806,7 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
         __atomic_store_n(&gDiagIrqArmed, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&gDiagSleepCycles, fSleepResume.sleepCycles, __ATOMIC_RELEASE);
         __atomic_store_n(&gDiagStuckRel, fSleepResume.stuckKeyReleases, __ATOMIC_RELEASE);
-        __atomic_store_n(&gDiagState, static_cast<int32_t>(fPoll.state), __ATOMIC_RELEASE);
+        __atomic_store_n(&gDiagState, sleepSt, __ATOMIC_RELEASE);
       }
       IOLockLock(fLock);
       while (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE)) {
@@ -817,14 +820,18 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
       wasSleeping = false;
       busCtx.setSleepPin(false);
       busCtx.saveAndEnterGpioMode();
+      IOLockLock(fLock);
       const bool needResync = fSleepResume.exitSleep(busCtx.readLidHigh(), busCtx.readTableHigh(),
                                                      fLidHall, fTableHall, fPoll);
+      const int32_t wakeSt = static_cast<int32_t>(fPoll.state);
+      IOLockUnlock(fLock);
       publishHallProperties();
       if (needResync) {
         mcuAlive = syncAfterWake(busCtx, i2c);
         lastKeepAliveMs = monotonicMs();
+      } else {
+        __atomic_store_n(&gDiagState, wakeSt, __ATOMIC_RELEASE);
       }
-      __atomic_store_n(&gDiagState, static_cast<int32_t>(fPoll.state), __ATOMIC_RELEASE);
       if (!mcuAlive) break;
     }
 
@@ -850,7 +857,7 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
       uint8_t frame[kFrameBytes] = {};
       if (i2c.readReg(kI2cAddr, kRegRuntime, frame, sizeof(frame)) == I2cStatus::ok) {
         const FrameResult fr = parseFrame(frame, &fKeys.keyboard);
-        if (fr.validHeader) {
+        if (fr.validHeader && fr.frameSumOk) {
           __atomic_fetch_add(&gDiagFrames, 1u, __ATOMIC_RELAXED);
           if (fr.hasVendor && fr.vendor.hasAttach) {
             const bool nextAttached = fr.vendor.attached;
