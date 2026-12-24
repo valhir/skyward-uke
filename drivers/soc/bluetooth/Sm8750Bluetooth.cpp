@@ -915,6 +915,9 @@ class Sm8750Bluetooth : public IOService {
   bool start(IOService *provider) override;
   void stop(IOService *provider) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
+  using IOService::callPlatformFunction;
+  IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+                                void *param3, void *param4) override;
   void systemWillShutdown(IOOptionBits specifier) override;
   void quiesce(const char *why, bool releaseRails = false);
   void tearDownRadio(int err, int powerResult = -1, bool releaseRails = false);
@@ -978,6 +981,16 @@ bool Sm8750Bluetooth::start(IOService *provider)
   }
   thread_deallocate(t);
   return true;
+}
+
+IOReturn Sm8750Bluetooth::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1,
+                                               void *param2, void *param3, void *param4)
+{
+  if (functionName && functionName->isEqualTo("Sm8750BtSetWifiCoex")) {
+    qbt_bt_set_wifi_coex(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1)));
+    return kIOReturnSuccess;
+  }
+  return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
 
 void Sm8750Bluetooth::stop(IOService *provider)

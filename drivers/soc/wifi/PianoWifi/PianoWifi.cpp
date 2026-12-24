@@ -7811,6 +7811,50 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
 // TX wake threshold, and mode via WMI (daily default on via piano-wifi-ps=1; =0 opts out; toggled at runtime via
 // machdep.piano_wifi_ps; paused via StaPsConfig::paused when AWDL is active). When
 // machdep.piano_wifi_ps_txexit=1, TX bursts explicitly exit PS via WMI and re-enter after ps_idle_ms of quiet.
+// 2.4 GHz Wi-Fi -> BT coexistence hook (invokes Sm8750Bluetooth::callPlatformFunction("Sm8750BtSetWifiCoex")
+// which calls qbt_bt_set_wifi_coex(1/0) in QbtTty.c:585, avoiding any cross-kext KC link dependency).
+IOService *gBtCoexSvc;
+const OSSymbol *gBtCoexSym;
+uint64_t gBtCoexLookupMs;
+bool gBtCoexSent;
+bool gBtCoexSentActive;
+bool gBgScanHas24Ghz;
+
+void btCoexSync(bool active, uint64_t now)
+{
+  if (gBtCoexSent && gBtCoexSentActive == active) return;
+  if (!gBtCoexSvc) {
+    if (gBtCoexLookupMs && now >= gBtCoexLookupMs && (now - gBtCoexLookupMs) < 1000u) return;
+    gBtCoexLookupMs = now ? now : 1u;
+    OSDictionary *match = IOService::serviceMatching("Sm8750Bluetooth");
+    if (match) {
+      gBtCoexSvc = IOService::copyMatchingService(match);
+      match->release();
+    }
+    if (!gBtCoexSvc) return;
+  }
+  if (!gBtCoexSym) {
+    gBtCoexSym = OSSymbol::withCStringNoCopy("Sm8750BtSetWifiCoex");
+    if (!gBtCoexSym) return;
+  }
+  const IOReturn rc = gBtCoexSvc->callPlatformFunction(
+      gBtCoexSym, false, reinterpret_cast<void *>(uintptr_t(active ? 1u : 0u)), nullptr, nullptr, nullptr);
+  if (rc == kIOReturnSuccess) {
+    gBtCoexSent = true;
+    gBtCoexSentActive = active;
+  }
+}
+
+void btCoexRelease(uint64_t now)
+{
+  if (gBtCoexSent && gBtCoexSentActive) btCoexSync(false, now);
+  gBtCoexSent = false;
+  gBtCoexSentActive = false;
+  gBtCoexLookupMs = 0;
+  OSSafeReleaseNULL(gBtCoexSvc);
+  OSSafeReleaseNULL(gBtCoexSym);
+}
+
 __attribute__((noinline)) void psTurn(uint64_t now)
 {
   StaPsConfig cfg;
@@ -7818,7 +7862,8 @@ __attribute__((noinline)) void psTurn(uint64_t now)
   cfg.idleMs = staPsSanitizeIdleMs(__atomic_load_n(&gPsIdleMsWanted, __ATOMIC_ACQUIRE));
   cfg.txExitPs = __atomic_load_n(&gPsTxExitWanted, __ATOMIC_ACQUIRE) != 0;
   cfg.paused = false;  // AWDL-active pause hook (WifiPs.h StaPsConfig::paused) when AWDL runtime is active.
-  const StaPsAction action = gPs.nextAction(gNetLink.generation, cfg, now);
+  const uint32_t gen = __atomic_load_n(&gNetLink.generation, __ATOMIC_ACQUIRE);
+  const StaPsAction action = gPs.nextAction(gen, cfg, now);
   if (action == StaPsAction::None) return;
   WmiWriter w;
   const uint32_t n = staPsBuildAction(action, w, gL8Out, sizeof gL8Out, gLink.options.vdevId, cfg.idleMs);
@@ -7829,11 +7874,10 @@ __attribute__((noinline)) void psTurn(uint64_t now)
     note("level 8: power save action %u failed (stays %s)", unsigned(action), gPs.applied ? "on" : "off");
     return;
   }
+  const bool wasTxAwake = gPs.txAwake;
   const bool modeChanged = gPs.completeAction(action, cfg, rc);
   if (!modeChanged) return;
-  const char *reason = (action == StaPsAction::SendModeOff && cfg.wanted && cfg.txExitPs) ? "TX exit-PS"
-                       : (action == StaPsAction::SendModeOn && gPs.txReentries)          ? "idle re-entry"
-                                                                                         : "machdep.piano_wifi_ps";
+  const char *reason = staPsTransitionReason(action, cfg, wasTxAwake);
   note("level 8: power save %s (mode %u, idle %u ms, txexit %u), assoc gen %u, change %u (exits %u, reentries %u, %s)",
        gPs.applied ? "on" : "off", gPs.applied, gPs.appliedIdleMs, cfg.txExitPs ? 1u : 0u, gPs.generation, gPs.changes,
        gPs.txExits, gPs.txReentries, reason);
@@ -8511,6 +8555,7 @@ bool level8Turn(uint64_t now)
   }
   if (gL8.live && !gRelRecordsLogged && gDp.st.relRecorded >= kDpRelRecords) level8Releases("after 16 releases", true);
   if (gL8.live && gSta.authorized) psTurn(now);
+  btCoexSync((gBgScan == kBgScanSent && gBgScanHas24Ghz) || (gL8.live && wmiFreqIs24Ghz(gSta.choice.freq)), now);
   if (gArgs.l8status && gL8.live && now >= gL8.lastStatus + gArgs.l8status) {
     gL8.lastStatus = now;
     level8Status(now, "while associated");
@@ -8522,6 +8567,8 @@ bool level8Turn(uint64_t now)
 void level8End(IOService *owner, uint64_t now)
 {
   if (!gL8.on) return;
+  gBgScanHas24Ghz = false;
+  btCoexRelease(now);
   reportStack("level 8 ends");
   if (gL8.saeAuth || gL8.live) {
     gL8.saeAuth = false;
@@ -8716,6 +8763,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
     request.extraIe = nullptr;
     request.extraIeLength = 0;
     if (!request.channelCount) wmiScanChannels(request, true);
+    wmiEnsureFastScanDwell(request);
     WmiWriter w;
     const uint32_t n = wmiBuildStartScan(w, gL8Out, sizeof gL8Out, request);
     const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
@@ -8726,10 +8774,16 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
     gBgScanSeed = gLink.scan.count;
     ++gBgScanCount;
     gBgScan = rc == 1 ? kBgScanSent : kBgScanOver;
-    if (rc == 1) scanAirMark(gBgScanAir, nullptr, 0, policyNow);
-    else if (gScanReqActiveSeq) {
-      __atomic_store_n(&gScanReqDoneSeq, gScanReqActiveSeq, __ATOMIC_RELEASE);
-      gScanReqActiveSeq = 0;
+    if (rc == 1) {
+      gBgScanHas24Ghz = wmiScanHas24Ghz(request);
+      scanAirMark(gBgScanAir, nullptr, 0, policyNow);
+      btCoexSync(gBgScanHas24Ghz || (gL8.live && wmiFreqIs24Ghz(gSta.choice.freq)), now);
+    } else {
+      gBgScanHas24Ghz = false;
+      if (gScanReqActiveSeq) {
+        __atomic_store_n(&gScanReqDoneSeq, gScanReqActiveSeq, __ATOMIC_RELEASE);
+        gScanReqActiveSeq = 0;
+      }
     }
     // an idle scan is a round of the list (scanExpire); soon after an association ended by itself the idle ones come quicker
     // T-18 (office): a full scan while associated is a round too (wpa_supplicant counts every full scan), so that a long
@@ -8746,6 +8800,8 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
   }
   if (gBgScan == kBgScanSent && (gBgScanDone || now > gBgScanAt + gArgs.scanWaitMs + 3000 || stopping)) {
     gBgScan = kBgScanOver;
+    gBgScanHas24Ghz = false;
+    btCoexSync(gL8.live && wmiFreqIs24Ghz(gSta.choice.freq), now);
     // 2026-11-23 (PianoWifiScanExpireV1): an idle scan that ran to its end forgets the networks it and the one before did not
     // hear, and the suspect already when it did not hear it; an idle scan that did not end is no round at all
     uint32_t expired = 0;

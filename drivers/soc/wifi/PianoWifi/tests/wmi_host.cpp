@@ -4810,6 +4810,40 @@ static void testBgScanEventOutcome()
     list.roundFrames = 7;
     scanRoundAbort(list);
     CHECK(list.round == 3 && list.roundFrames == 0);
+
+    // Passive 11D fast-scan dwell clamping + linkLearnPassiveCountry.
+    WmiScanRequest req;
+    req.dwellActiveMs = 500;
+    req.dwellPassiveMs = 800;
+    wmiEnsureFastScanDwell(req);
+    CHECK(req.dwellActiveMs == kWmiScanDwellActiveMs && req.dwellPassiveMs == kWmiScanDwellPassiveMs);
+
+    Link link;
+    link.scan = list;
+    CHECK(linkLearnPassiveCountry(link));
+    CHECK(link.learnedCountry[0] == 'C' && link.learnedCountry[1] == 'N' && link.learnedCountry[2] == 0);
+    // Already learned -> no overwrite.
+    CHECK(!linkLearnPassiveCountry(link));
+
+    // Explicit country configured -> passive learning skipped.
+    Link linkExplicit;
+    linkExplicit.scan = list;
+    linkExplicit.options.country[0] = 'U';
+    linkExplicit.options.country[1] = 'S';
+    CHECK(!linkLearnPassiveCountry(linkExplicit));
+
+    // 2.4 GHz BT coexistence predicate.
+    CHECK(wmiFreqIs24Ghz(2412u) && wmiFreqIs24Ghz(2484u) && !wmiFreqIs24Ghz(5180u) && !wmiFreqIs24Ghz(5955u));
+    req.channelCount = 1;
+    req.channels[0] = 5180u;
+    CHECK(!wmiScanHas24Ghz(req));
+    CHECK(!wmiNeedsBt24GhzCoex(true, req, false, 0u));
+    CHECK(!wmiNeedsBt24GhzCoex(false, req, true, 5180u));
+    CHECK(wmiNeedsBt24GhzCoex(false, req, true, 2437u));
+    req.channels[0] = 2412u;
+    CHECK(wmiScanHas24Ghz(req));
+    CHECK(wmiNeedsBt24GhzCoex(true, req, false, 0u));
+    CHECK(!wmiNeedsBt24GhzCoex(false, req, false, 0u));
   }
 }
 

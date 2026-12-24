@@ -860,6 +860,16 @@ unsigned nvt_peek_type(const uint8_t *h)
     return h[24];
 }
 
+unsigned nvt_peek_data_type(const uint8_t *h)
+{
+    return h[NVT_THP_DATA_TYPE];
+}
+
+unsigned nvt_frame_data_type(const uint8_t *frame)
+{
+    return frame[NVT_THP_HEADER_LEN + NVT_THP_DATA_TYPE];
+}
+
 int nvt_peek_frame_header(struct nvt_chip *c, uint8_t *hdr)
 {
     if (!c || !c->map || !hdr) {

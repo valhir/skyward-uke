@@ -425,6 +425,8 @@ struct Link {
   uint32_t regEvents = 0, regAccepted = 0, regRefused = 0, regApplied = 0, chanListsSent = 0;
   // The country asked for (piano-wifi-country at step 630, or level 7's linkSetCountry), the firmware's status of a refusal
   char countryAsked[3] = {};
+  // Passive 802.11d country alpha2 learned from strongest scanned Country IE (no 11D offload stall).
+  char learnedCountry[3] = {};
   uint32_t countryState = kCountryIdle, countryStatus = 0, countryMark = 0;
   int countryResult = kCountryNone;
   uint64_t countryDeadline = 0, countrySentAt = 0, countryDoneAt = 0;
@@ -468,6 +470,12 @@ struct Link {
   void *hookCtx = nullptr;
   uint32_t hooked = 0;
 };
+
+inline bool linkLearnPassiveCountry(Link &link)
+{
+  if (kWmiUse11dOffload || link.options.country[0] || link.learnedCountry[0]) return false;
+  return wmiLearnCountryFromScan(link.scan, link.learnedCountry);
+}
 
 namespace linkdetail {
 
@@ -1425,6 +1433,7 @@ inline void afterScan(Link &link, uint64_t nowMs)
     return;
   }
   closeRound(link);
+  (void)linkLearnPassiveCountry(link);
   if (link.round == 0 && (pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0 && !link.httVersionSent) {
     enter(link, kLinkHttVersion, nowMs);
     link.pending = kLinkSendHttVersion;

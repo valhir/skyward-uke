@@ -54,6 +54,21 @@ constexpr uint8_t kAttrWbLifeTimeEst       = 0x1e;   // bWBBufferLifeTimeEst
 constexpr uint8_t kAttrWbCurBufSize        = 0x1f;   // dCurrentWBBufferSize (alloc units)
 
 constexpr uint32_t kExtFeatWriteBooster    = 1U << 8; // dExtendedUFSFeaturesSupport bit 8
+constexpr uint16_t kDeviceDescMinSpec31    = 0x0310U; // UFS 3.1
+constexpr uint16_t kDeviceDescSpec22       = 0x0220U; // UFS 2.2
+constexpr uint32_t kWbLifeTimeEol          = 0x0bU;   // JESD220E/F end-of-life sentinel
+
+// Runtime-only WriteBooster flags permitted by JESD220E/F (never CLEAR_FLAG / WRITE_DESCRIPTOR).
+static inline bool wbFlagAllowed (uint8_t idn)
+{
+  return idn == kFlagWbEn || idn == kFlagWbFlushEn || idn == kFlagWbFlushHibernate;
+}
+
+// Health guard (JESD220E/F): life 1..10 (< 0x0b), available 0..10 (10% units), current <= allocUnits.
+static inline bool wbHealthValid (uint32_t life, uint32_t available, uint32_t current, uint32_t allocUnits)
+{
+  return life >= 1U && life < kWbLifeTimeEol && available <= 10U && current <= allocUnits;
+}
 
 enum : uint32_t {
   kValidTxGear       = 1U << 0,
@@ -92,11 +107,13 @@ struct UfsLinkState {
 
 struct UfsWbState {
   bool probed = false;
+  bool devDescValid = false;
   bool supported = false;
   bool enabled = false;
   bool flushEn = false;
   bool flushDuringHibernate = false;
   bool preserveUserSpace = false;
+  uint16_t specVersion = 0;         // bcdDevice / wSpecVersion (e.g. 0x0400 = UFS 4.0)
   uint32_t bufferType = 0;          // 0 = LU-dedicated, 1 = shared
   uint32_t sharedAllocUnits = 0;    // dNumSharedWriteBoosterBufferAllocUnits
   uint32_t maxAllocUnits = 0;       // dWriteBoosterBufferMaxNAllocUnits
@@ -116,15 +133,20 @@ static inline uint32_t be32 (const uint8_t *p)
   return (uint32_t (p[0]) << 24) | (uint32_t (p[1]) << 16) | (uint32_t (p[2]) << 8) | p[3];
 }
 
-// Bounds-checked Device Descriptor decode (JESD220F Table 14.4).
+// Bounds-checked Device Descriptor decode (JESD220E/F Table 14.4).
 static inline void decodeDeviceDescWb (const uint8_t *desc, uint32_t len, UfsWbState &wb)
 {
-  if (!desc || len < 0x53 || desc[1] != kDescIdnDevice) return;
+  if (!desc || len < kDeviceDescReadLen || len > 255U) return;
+  if (desc[0] < kDeviceDescReadLen || desc[0] > len || desc[1] != kDescIdnDevice) return;
+  const uint16_t version = static_cast<uint16_t> ((uint32_t (desc[0x10]) << 8) | desc[0x11]);
+  if (version < kDeviceDescMinSpec31 && version != kDeviceDescSpec22) return;
+  wb.devDescValid = true;
+  wb.specVersion = version;
   wb.extFeatures = be32 (desc + 0x4f);
   wb.supported = (wb.extFeatures & kExtFeatWriteBooster) != 0;
-  if (len > 0x53) wb.preserveUserSpace = desc[0x53] != 0;
-  if (len > 0x54) wb.bufferType = desc[0x54];
-  if (len >= 0x59) wb.sharedAllocUnits = be32 (desc + 0x55);
+  wb.preserveUserSpace = desc[0x53] == 1U;
+  wb.bufferType = desc[0x54];
+  wb.sharedAllocUnits = be32 (desc + 0x55);
 }
 
 // Bounds-checked Geometry Descriptor decode (JESD220F Table 14.12).
@@ -134,21 +156,47 @@ static inline void decodeGeometryDescWb (const uint8_t *geo, uint32_t len, UfsWb
   wb.maxAllocUnits = be32 (geo + 0x4f);
 }
 
+static inline bool wbDescriptorEligible (const UfsWbState &wb)
+{
+  return wb.devDescValid &&
+         wb.supported &&
+         wb.bufferType == 1U &&
+         wb.preserveUserSpace &&
+         wb.sharedAllocUnits != 0U;
+}
+
+static inline bool wbHealthAttrsValid (const UfsWbState &wb)
+{
+  constexpr uint32_t kNeedAttrs = (1U << 1) | (1U << 2) | (1U << 3);  // avail, life, current
+  return (wb.attrsValid & kNeedAttrs) == kNeedAttrs &&
+         wbHealthValid (wb.lifeTimeEst, wb.availUnits, wb.currentBufSize, wb.sharedAllocUnits);
+}
+
 static inline bool wbCanEnable (const UfsWbState &wb, const char **why)
 {
   if (!wb.probed) { *why = "WriteBooster not probed"; return false; }
+  if (!wb.devDescValid) { *why = "invalid or unsupported UFS device descriptor"; return false; }
   if (!wb.supported) { *why = "WriteBooster unsupported by device"; return false; }
   if (wb.enabled) { *why = "already enabled"; return false; }
-  if (wb.bufferType == 1) {
-    if (!wb.sharedAllocUnits && !wb.currentBufSize) {
-      *why = "shared WriteBooster buffer has zero allocation units";
-      return false;
-    }
-  } else {
-    if (!wb.currentBufSize && !wb.sharedAllocUnits) {
-      *why = "LU-dedicated WriteBooster buffer has zero size on LUN 0";
-      return false;
-    }
+  if (wb.bufferType != 1U) {
+    *why = "WriteBooster buffer is not shared (type != 1)";
+    return false;
+  }
+  if (!wb.preserveUserSpace) {
+    *why = "WriteBooster preserve-user-space is not enabled";
+    return false;
+  }
+  if (wb.sharedAllocUnits == 0U) {
+    *why = "shared WriteBooster buffer has zero allocation units";
+    return false;
+  }
+  if ((wb.attrsValid & ((1U << 1) | (1U << 2) | (1U << 3))) != ((1U << 1) | (1U << 2) | (1U << 3))) {
+    *why = "WriteBooster health attributes unavailable";
+    return false;
+  }
+  if (!wbHealthValid (wb.lifeTimeEst, wb.availUnits, wb.currentBufSize, wb.sharedAllocUnits)) {
+    *why = "WriteBooster health/lifetime check refused";
+    return false;
   }
   *why = "";
   return true;
@@ -320,43 +368,57 @@ static inline void probeAndEnableWb (Port &port, bool enable, UfsWbState &wb, bo
     }
   }
   uint32_t v = 0;
-  if (port.readFlag (kFlagWbEn, 0, &v)) { wb.enabled = v != 0; wb.flagsValid |= 1U << 0; }
-  if (port.readFlag (kFlagWbFlushEn, 0, &v)) { wb.flushEn = v != 0; wb.flagsValid |= 1U << 1; }
-  if (port.readFlag (kFlagWbFlushHibernate, 0, &v)) { wb.flushDuringHibernate = v != 0; wb.flagsValid |= 1U << 2; }
+  if (port.readFlag (kFlagWbEn, 0, &v) && v <= 1U) { wb.enabled = v != 0; wb.flagsValid |= 1U << 0; }
+  if (port.readFlag (kFlagWbFlushEn, 0, &v) && v <= 1U) { wb.flushEn = v != 0; wb.flagsValid |= 1U << 1; }
+  if (port.readFlag (kFlagWbFlushHibernate, 0, &v) && v <= 1U) { wb.flushDuringHibernate = v != 0; wb.flagsValid |= 1U << 2; }
   if (port.readAttr (kAttrWbFlushStatus, 0, &v)) { wb.flushStatus = v; wb.attrsValid |= 1U << 0; }
   if (port.readAttr (kAttrWbAvailBufSize, 0, &v)) { wb.availUnits = v; wb.attrsValid |= 1U << 1; }
   if (port.readAttr (kAttrWbLifeTimeEst, 0, &v)) { wb.lifeTimeEst = v; wb.attrsValid |= 1U << 2; }
   if (port.readAttr (kAttrWbCurBufSize, 0, &v)) { wb.currentBufSize = v; wb.attrsValid |= 1U << 3; }
 
   if (!enable) return;
-  if (!wbCanEnable (wb, why)) {
-    if (wb.supported && wb.enabled && !(wb.flagsValid & (1U << 2) && wb.flushDuringHibernate)) {
-      if (port.setFlag (kFlagWbFlushHibernate, 0)) {
-        if (port.readFlag (kFlagWbFlushHibernate, 0, &v)) wb.flushDuringHibernate = v != 0;
-      }
+  if (!wb.enabled) {
+    if (!wbCanEnable (wb, why)) return;
+  } else {
+    *why = "already enabled";
+    if (!wbDescriptorEligible (wb) || !wbHealthAttrsValid (wb)) return;
+  }
+  if ((wb.flagsValid & 0x07U) != 0x07U) {
+    *why = "WriteBooster runtime flags unavailable";
+    return;
+  }
+  // Runtime-only flags 0x0e -> 0x10 -> 0x0f (JESD220E/F; ShengUfs WriteBooster.h).
+  // Existing true flags are preserved; CLEAR_FLAG and WRITE_DESCRIPTOR are never emitted.
+  static constexpr uint8_t kOrder[3] = { kFlagWbEn, kFlagWbFlushHibernate, kFlagWbFlushEn };
+  static constexpr unsigned kBit[3]  = { 0U, 2U, 1U };
+  bool *const dst[3] = { &wb.enabled, &wb.flushDuringHibernate, &wb.flushEn };
+  for (unsigned i = 0; i < 3U; ++i) {
+    const uint8_t idn = kOrder[i];
+    if (*dst[i]) continue;
+    if (!wbFlagAllowed (idn)) {
+      *why = "disallowed WriteBooster flag";
+      return;
     }
-    return;
-  }
-  if (!port.setFlag (kFlagWbEn, 0)) {
-    *why = "SET FLAG fWriteBoosterEn refused";
-    return;
-  }
-  if (!port.readFlag (kFlagWbEn, 0, &v) || !v) {
-    *why = "fWriteBoosterEn did not read back 1";
-    return;
-  }
-  wb.enabled = true;
-  wb.flagsValid |= 1U << 0;
-  *changed = true;
-  if (!wb.flushDuringHibernate && port.setFlag (kFlagWbFlushHibernate, 0)) {
-    if (port.readFlag (kFlagWbFlushHibernate, 0, &v)) {
-      wb.flushDuringHibernate = v != 0;
-      wb.flagsValid |= 1U << 2;
+    if (!port.setFlag (idn, 0)) {
+      *why = idn == kFlagWbEn ? "SET FLAG fWriteBoosterEn refused" : "SET FLAG WriteBooster flush refused";
+      return;
     }
+    if (!port.readFlag (idn, 0, &v) || v != 1U) {
+      *why = idn == kFlagWbEn ? "fWriteBoosterEn did not read back 1" : "WriteBooster flush flag did not read back 1";
+      return;
+    }
+    *dst[i] = true;
+    wb.flagsValid |= 1U << kBit[i];
+    if (idn == kFlagWbEn) *changed = true;
   }
   if (port.readAttr (kAttrWbAvailBufSize, 0, &v)) { wb.availUnits = v; wb.attrsValid |= 1U << 1; }
-  if (port.readAttr (kAttrWbCurBufSize, 0, &v)) { wb.currentBufSize = v; wb.attrsValid |= 1U << 3; }
-  *why = "WriteBooster enabled";
+  if (!port.readAttr (kAttrWbCurBufSize, 0, &v) || v == 0U || v > wb.sharedAllocUnits) {
+    *why = "dCurrentWBBufferSize invalid after enable";
+    return;
+  }
+  wb.currentBufSize = v;
+  wb.attrsValid |= 1U << 3;
+  if (*changed) *why = "WriteBooster enabled";
 }
 
 static inline int formatLinkSummary (char *buf, size_t cap, const UfsLinkState &link, const UfsWbState &wb)

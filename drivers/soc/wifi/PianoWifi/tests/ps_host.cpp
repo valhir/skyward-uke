@@ -224,6 +224,45 @@ static void testPauseFailureAndGenerationReset()
   CHECK(ps.txExits == exitsBefore && !ps.txAwake);
 }
 
+static void testNotWantIntermediateStateAndReason()
+{
+  StaPsState ps;
+  StaPsConfig cfg;
+  cfg.wanted = true;
+  cfg.idleMs = 200;
+
+  // Enter intermediate step 1, then complete next param while !want: must NOT leave step stranded > 0.
+  StaPsAction a = ps.nextAction(5, cfg, 10);
+  CHECK(a == StaPsAction::SendInactivityParam);
+  ps.completeAction(a, cfg, 1);
+  CHECK(ps.step == 1 && ps.applied == 0);
+
+  cfg.wanted = false;
+  ps.completeAction(StaPsAction::SendRxWakePolicy, cfg, 1);
+  CHECK(ps.step == 0 && !ps.txAwake && ps.applied == 0);
+
+  ps.step = 1;
+  ps.completeAction(StaPsAction::SendTxWakeThreshold, cfg, 1);
+  CHECK(ps.paramsReady && ps.step == 0 && !ps.txAwake);
+
+  // SendModeOn racing with !want sets applied=1 so next turn cleanly emits SendModeOff.
+  CHECK(ps.completeAction(StaPsAction::SendModeOn, cfg, 1));
+  CHECK(ps.applied == 1 && ps.step == 0);
+  CHECK(ps.nextAction(5, cfg, 20) == StaPsAction::SendModeOff);
+  CHECK(ps.completeAction(StaPsAction::SendModeOff, cfg, 1));
+  CHECK(ps.applied == 0);
+
+  // Transition reason classification must not misreport paused or manual re-enable.
+  cfg.wanted = true;
+  cfg.txExitPs = true;
+  cfg.paused = true;
+  CHECK(std::strcmp(staPsTransitionReason(StaPsAction::SendModeOff, cfg, false), "machdep.piano_wifi_ps") == 0);
+  cfg.paused = false;
+  CHECK(std::strcmp(staPsTransitionReason(StaPsAction::SendModeOff, cfg, false), "TX exit-PS") == 0);
+  CHECK(std::strcmp(staPsTransitionReason(StaPsAction::SendModeOn, cfg, false), "machdep.piano_wifi_ps") == 0);
+  CHECK(std::strcmp(staPsTransitionReason(StaPsAction::SendModeOn, cfg, true), "idle re-entry") == 0);
+}
+
 int main()
 {
   testSanitizeIdle();
@@ -231,6 +270,7 @@ int main()
   testCancelMidEnableNoSpuriousOff();
   testTxExitPsAndIdleReentry();
   testPauseFailureAndGenerationReset();
+  testNotWantIntermediateStateAndReason();
   std::printf("ps_host: %s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 }
