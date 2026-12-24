@@ -45,6 +45,7 @@ enum {
     EfiRuntimeServicesCode = 5,
     EfiRuntimeServicesData = 6,
     EfiConventionalMemory = 7,
+    EfiMemoryMappedIO = 11,
 };
 
 typedef struct {
@@ -1083,6 +1084,136 @@ static void test_emit_extra_ram_adt(void)
     assert(emitted == 15U);
 }
 
+static void test_reclaim_opt_in_and_exclusions(void)
+{
+    // 1. Boot-arg parser strictness and default-OFF semantics.
+    assert(muyu_mem_boot_arg_enabled(NULL, "outside-splash-tail") == 0);
+    assert(muyu_mem_boot_arg_enabled("", "outside-splash-tail") == 0);
+    assert(muyu_mem_boot_arg_enabled("outside-splash-tail", "outside-splash-tail") == 0);
+    assert(muyu_mem_boot_arg_enabled("outside-splash-tail=0", "outside-splash-tail") == 0);
+    assert(muyu_mem_boot_arg_enabled("outside-splash-tail=2", "outside-splash-tail") == 0);
+    assert(muyu_mem_boot_arg_enabled("outside-splash-tail-extra=1", "outside-splash-tail") == 0);
+    assert(muyu_mem_boot_arg_enabled("foo=1 outside-splash-tail=1 bar=0", "outside-splash-tail") == 1);
+    assert(muyu_mem_boot_arg_enabled("outside-splash-tail=1\toutside-splash-tail=0", "outside-splash-tail") == 0);
+    assert(muyu_mem_boot_arg_enabled("outside-splash-tail=0\noutside-splash-tail=1", "outside-splash-tail") == 1);
+    assert(muyu_mem_boot_arg_enabled("outside-unused-pil=1", "outside-unused-pil") == 1);
+    assert(muyu_mem_boot_arg_enabled("outside-unused-pil=1 outside-unused-pil", "outside-unused-pil") == 0);
+
+    struct mm_range out[MUYU_MAX_RECLAIM_RANGES];
+    mm_u32 count = 0U;
+    struct muyu_reclaim_stats st;
+    struct muyu_reclaim_config cfg;
+
+    // 2. Default OFF: 0 ranges, 0 bytes.
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.video_base = MUYU_SPLASH_BASE;
+    cfg.video_bytes = 3200ULL * 2136ULL * 4ULL;
+    cfg.board_reserved = kMuyuBoardReserved;
+    cfg.board_reserved_count = MUYU_BOARD_RESERVED_COUNT;
+    assert(muyu_mem_compute_reclaim_ranges(&cfg, out, MUYU_MAX_RECLAIM_RANGES, &count, &st) == 1);
+    assert(count == 0U && st.splash_tail_bytes == 0ULL && st.unused_pil_bytes == 0ULL);
+
+    // 3. Opt-in splash tail only: active framebuffer [0xe3940000, 0xe5400000) protected.
+    cfg.enable_splash_tail = 1;
+    assert(muyu_mem_compute_reclaim_ranges(&cfg, out, MUYU_MAX_RECLAIM_RANGES, &count, &st) == 1);
+    assert(count == 1U);
+    assert(out[0].start == 0xe5400000ULL && out[0].end == 0xe6440000ULL);
+    assert(st.splash_tail_ranges == 1U && st.splash_tail_bytes == 0x01040000ULL);
+    assert(st.unused_pil_ranges == 0U && st.unused_pil_bytes == 0ULL);
+    assert((out[0].start % MUYU_RECLAIM_PAGE_ALIGN) == 0ULL);
+    assert((out[0].end % MUYU_RECLAIM_PAGE_ALIGN) == 0ULL);
+
+    // 4. Opt-in unused PIL + splash tail: verify exact ranges and strict exclusions.
+    cfg.enable_unused_pil = 1;
+    assert(muyu_mem_compute_reclaim_ranges(&cfg, out, MUYU_MAX_RECLAIM_RANGES, &count, &st) == 1);
+    assert(count == 3U);
+    assert(out[0].start == 0x99900000ULL && out[0].end == 0x9ad80000ULL); // cdsp + q6_cdsp_dtb
+    assert(out[1].start == 0x9b300000ULL && out[1].end == 0x9bb00000ULL); // camera
+    assert(out[2].start == 0xe5400000ULL && out[2].end == 0xe6440000ULL); // splash tail
+    assert(st.unused_pil_bytes == 0x01c80000ULL); // 28.5 MiB
+    assert(st.splash_tail_bytes == 0x01040000ULL); // 16.25 MiB
+
+    // Strictly zero overlap with cvp_region@9919c000 (Stage 0 mailbox page 0!) and active PIL/board regions.
+    const struct mm_range must_exclude[] = {
+        { 0x9919c000ULL, 0x9919d000ULL }, // Stage 0 mailbox page 0
+        { 0x9919c000ULL, 0x9989c000ULL }, // entire cvp_region
+        { 0x9899c000ULL, 0x9919c000ULL }, // video_region
+        { 0x9bb00000ULL, 0x9d400000ULL }, // wpss_region
+        { 0x9d400000ULL, 0xa1900000ULL }, // adspslpi_region
+        { 0xa6400000ULL, 0xa7000000ULL }, // wlan_msa
+        { 0xa7000000ULL, 0xa7100000ULL }, // ramoops
+        { 0xa7100000ULL, 0xa7400000ULL }, // uefi-fd
+        { 0x80000000ULL, 0x80e00000ULL }, // gunyah-hyp
+        { 0xe3940000ULL, 0xe5353000ULL }, // active framebuffer
+        { 0xff800000ULL, 0xffb80000ULL }, // llcc-lpi
+    };
+    for (mm_u32 i = 0U; i < count; ++i) {
+        for (size_t j = 0U; j < ARRAY_SIZE(must_exclude); ++j) {
+            assert(!(out[i].start < must_exclude[j].end && must_exclude[j].start < out[i].end));
+        }
+    }
+
+    // 5. extra_excluded trims inside unused PIL cleanly.
+    const struct mm_range extra_ex[] = { { 0x99900000ULL, 0x99a00000ULL } };
+    cfg.extra_excluded = extra_ex;
+    cfg.extra_excluded_count = 1U;
+    assert(muyu_mem_compute_reclaim_ranges(&cfg, out, MUYU_MAX_RECLAIM_RANGES, &count, &st) == 1);
+    assert(count == 3U);
+    assert(out[0].start == 0x99a00000ULL && out[0].end == 0x9ad80000ULL);
+    cfg.extra_excluded = NULL;
+    cfg.extra_excluded_count = 0U;
+
+    // 6. Overflow and invalid-input safety.
+    struct muyu_reclaim_config bad = cfg;
+    bad.video_base = UINT64_MAX - 0x1000ULL;
+    bad.video_bytes = 0x2000ULL;
+    assert(muyu_mem_compute_reclaim_ranges(&bad, out, MUYU_MAX_RECLAIM_RANGES, &count, &st) == 0);
+    assert(st.rejected_overflow > 0U && count == 0U);
+
+    bad = cfg;
+    bad.guard_align = 0x3000ULL; // non-power-of-two
+    assert(muyu_mem_compute_reclaim_ranges(&bad, out, MUYU_MAX_RECLAIM_RANGES, &count, &st) == 0);
+
+    bad = cfg;
+    bad.main_base = 0x99900000ULL;
+    bad.main_span = UINT64_MAX;
+    assert(muyu_mem_compute_reclaim_ranges(&bad, out, MUYU_MAX_RECLAIM_RANGES, &count, &st) == 0);
+
+    // 7. Video covering entire splash_region yields 0 splash tail bytes (PIL still safe).
+    bad = cfg;
+    bad.video_bytes = MUYU_SPLASH_END - MUYU_SPLASH_BASE;
+    assert(muyu_mem_compute_reclaim_ranges(&bad, out, MUYU_MAX_RECLAIM_RANGES, &count, &st) == 1);
+    assert(st.splash_tail_bytes == 0ULL && count == 2U);
+
+    // 8. Atomic append rejects overflow and cvp_region@9919c000 without mutating eligible[].
+    struct mm_range elig[2] = { { 0x81800000ULL, 0x81a00000ULL } };
+    mm_u32 elig_n = 1U;
+    const struct mm_range cvp_bad[] = { { 0x9919c000ULL, 0x991a0000ULL } };
+    assert(muyu_mem_append_reclaim_eligible(elig, 2U, &elig_n, cvp_bad, 1U) == 0);
+    assert(elig_n == 1U && elig[0].start == 0x81800000ULL);
+    assert(muyu_mem_append_reclaim_eligible(elig, 2U, &elig_n, out, 2U) == 0);
+    assert(elig_n == 1U);
+
+    // 9. finalize_outside_ex admits EfiReservedMemoryType ONLY inside reclaim[] and never runtime/MMIO.
+    EFI_MEMORY_DESCRIPTOR map[] = {
+        { EfiReservedMemoryType, 0, 0x9919c000ULL, 0, 1U, 0 },       // cvp mailbox page 0 (NOT in reclaim)
+        { EfiReservedMemoryType, 0, 0x99900000ULL, 0, 0x100U, 0 },   // unused PIL (in reclaim)
+        { EfiReservedMemoryType, 0, 0x99a00000ULL, 0, 0x10U, EFI_MEMORY_RUNTIME }, // runtime (MUST reject)
+        { EfiMemoryMappedIO,     0, 0x99a10000ULL, 0, 0x10U, 0 },    // MMIO (MUST reject)
+    };
+    const struct mm_range test_elig[] = {
+        { 0x9919c000ULL, 0x9919d000ULL },
+        { 0x99900000ULL, 0x99a20000ULL },
+    };
+    const struct mm_range test_rec[] = { { 0x99900000ULL, 0x99a20000ULL } };
+    uint8_t out_buf[128 * sizeof(struct memory_run)];
+    assert(finalize_outside_ex(out_buf, test_elig, 2U, test_rec, 1U, map, sizeof(map), sizeof(map[0])) == TRUE);
+    struct memory_run runs[128];
+    memcpy(runs, out_buf, sizeof(runs));
+    assert(runs[0].base == 0x99900000ULL && runs[0].size == 0x100000ULL);
+    assert(runs[1].base == 0ULL && runs[1].size == 0ULL);
+}
+
 int main(void)
 {
     test_board_reserved_split_1_plus_3_mib();
@@ -1092,6 +1223,7 @@ int main(void)
     test_main_span_consistency_checks();
     test_parameterized_finalize_outside();
     test_emit_extra_ram_adt();
+    test_reclaim_opt_in_and_exclusions();
     puts("memory_handoff_test: ok");
     return 0;
 }

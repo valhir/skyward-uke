@@ -23,6 +23,7 @@ DEFAULT_TARGETS = (
     ROOT / "boards/muyu/profiles/winZ29-16k-daily.plist",
     ROOT / "boards/muyu/profiles/winZ29-16k-safe.plist",
     ROOT / "boards/muyu/profiles/winZ39-16k-daily-quiet.plist",
+    ROOT / "boards/muyu/profiles/winZ40-16k-daily-quiet.plist",
 )
 
 
@@ -256,11 +257,12 @@ def self_test() -> int:
 
         assert merge_boot_args("a=1 b=2 c=3", "b=99 !c d=4") == "a=1 b=99 d=4"
 
-    # 5. Latest quiet profile must fit within 1023 B (and <= 895 B HEAD cap)
-    quiet = ROOT / "boards/muyu/profiles/winZ39-16k-daily-quiet.plist"
-    if quiet.is_file():
-        count, max_seen, errors = check_file(quiet)
-        assert count >= 1 and not errors and max_seen <= 895, (quiet, max_seen, errors)
+    # 5. Latest quiet profiles must fit within 1023 B (and <= 895 B HEAD cap)
+    for quiet_name in ("winZ39-16k-daily-quiet.plist", "winZ40-16k-daily-quiet.plist"):
+        quiet = ROOT / "boards/muyu/profiles" / quiet_name
+        if quiet.is_file():
+            count, max_seen, errors = check_file(quiet)
+            assert count >= 1 and not errors and max_seen <= 895, (quiet, max_seen, errors)
     print("check-bootargs-len self-test passed")
     return 0
 

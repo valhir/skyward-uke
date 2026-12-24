@@ -1424,3 +1424,361 @@ int muyu_mem_emit_extra_ram(
         tree, tlen, cap, xnu_base, xnu_size,
         board_reserved, board_reserved_count, NULL, 0U, emitted_out);
 }
+
+static int mh_is_ws(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+int muyu_mem_boot_arg_enabled(const char *boot_args, const char *key)
+{
+    if (boot_args == NULL || key == NULL || key[0] == '\0') {
+        return 0;
+    }
+    mm_size klen = 0U;
+    while (key[klen] != '\0') {
+        klen += 1U;
+    }
+    int enabled = 0;
+    const char *p = boot_args;
+    while (*p != '\0') {
+        while (*p != '\0' && mh_is_ws(*p)) {
+            p += 1;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *tok = p;
+        while (*p != '\0' && !mh_is_ws(*p)) {
+            p += 1;
+        }
+        mm_size tlen = (mm_size)(p - tok);
+        if (tlen >= klen && mh_memeq(tok, key, klen)) {
+            if (tlen == klen) {
+                enabled = 0;
+            } else if (tok[klen] == '=') {
+                enabled = (tlen == klen + 2U && tok[klen + 1U] == '1') ? 1 : 0;
+            }
+        }
+    }
+    return enabled;
+}
+
+static int mh_is_pow2_u64(mm_u64 v)
+{
+    return v != 0ULL && (v & (v - 1ULL)) == 0ULL;
+}
+
+static int mh_align_up_u64(mm_u64 v, mm_u64 align, mm_u64 *out)
+{
+    if (!mh_is_pow2_u64(align)) {
+        return 0;
+    }
+    mm_u64 mask = align - 1ULL;
+    if (v > MH_U64_MAX - mask) {
+        return 0;
+    }
+    *out = (v + mask) & ~mask;
+    return 1;
+}
+
+static int mh_align_inward_range(mm_u64 start, mm_u64 end, mm_u64 align, struct mm_range *out)
+{
+    if (start >= end || !mh_align_up_u64(start, align, &start)) {
+        return 0;
+    }
+    end &= ~(align - 1ULL);
+    if (start >= end) {
+        return 0;
+    }
+    out->start = start;
+    out->end = end;
+    return 1;
+}
+
+static int mh_add_hole(
+    struct mm_range *holes,
+    mm_u32 cap,
+    mm_u32 *count,
+    mm_u64 start,
+    mm_u64 end)
+{
+    if (start >= end) {
+        return 1;
+    }
+    if (*count >= cap) {
+        return 0;
+    }
+    holes[*count].start = start;
+    holes[*count].end = end;
+    *count += 1U;
+    return 1;
+}
+
+// Verified SM8635 muyu live FDT unused PIL candidates (macOS does not boot CDSP or Camera DSP).
+static const struct mm_range kMuyuUnusedPil[] = {
+    { 0x99900000ULL, 0x9ad00000ULL }, // cdsp_region@99900000 (20 MiB)
+    { 0x9ad00000ULL, 0x9ad80000ULL }, // q6_cdsp_dtb_region@9ad00000 (512 KiB)
+    { 0x9b300000ULL, 0x9bb00000ULL }, // camera_region@9b300000 (8 MiB)
+};
+
+// Hard immutable exclusion list that must never be reclaimed regardless of caller input.
+static const struct mm_range kMuyuForbiddenReclaim[] = {
+    { 0x80000000ULL, 0x80e00000ULL }, // gunyah-hyp@80000000
+    { 0x8bc00000ULL, 0x98900000ULL }, // mpss_region@8bc00000
+    { 0x9899c000ULL, 0x9919c000ULL }, // video_region@9899c000 (Iris VPU)
+    { MUYU_CVP_MAILBOX_REGION_BASE, MUYU_CVP_MAILBOX_REGION_END }, // cvp_region@9919c000 (Stage 0 mailbox page 0!)
+    { 0x9bb00000ULL, 0x9d400000ULL }, // wpss_region@9bb00000 (Wi-Fi)
+    { 0x9d400000ULL, 0xa1900000ULL }, // adspslpi_region@9d400000 (ADSP/SLPI)
+    { 0xa1900000ULL, 0xa1980000ULL }, // q6_adsp_dtb_region@a1900000
+    { 0xa6400000ULL, 0xa7000000ULL }, // wlan_msa_region@a6400000
+    { 0xa7000000ULL, 0xa7100000ULL }, // ramoops@a7000000
+    { 0xa7100000ULL, 0xa7400000ULL }, // uefi-fd@a7100000
+    { 0xff800000ULL, 0xffb80000ULL }, // llcc-lpi@ff800000
+};
+
+int muyu_mem_compute_reclaim_ranges(
+    const struct muyu_reclaim_config *cfg,
+    struct mm_range *out,
+    mm_u32 out_cap,
+    mm_u32 *out_count,
+    struct muyu_reclaim_stats *stats_out)
+{
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
+    if (stats_out != NULL) {
+        mh_zero(stats_out, sizeof(*stats_out));
+    }
+    if (cfg == NULL || out == NULL || out_count == NULL) {
+        return 0;
+    }
+    if (!cfg->enable_splash_tail && !cfg->enable_unused_pil) {
+        return 1;
+    }
+    if (cfg->board_reserved_count > MH_MAX_BOARD_RSV ||
+        (cfg->board_reserved_count > 0U && cfg->board_reserved == NULL) ||
+        cfg->extra_excluded_count > MH_MAX_BOARD_RSV ||
+        (cfg->extra_excluded_count > 0U && cfg->extra_excluded == NULL)) {
+        return 0;
+    }
+
+    mm_u64 splash_base = cfg->splash_base ? cfg->splash_base : MUYU_SPLASH_BASE;
+    mm_u64 splash_end = cfg->splash_end ? cfg->splash_end : MUYU_SPLASH_END;
+    mm_u64 guard_align = cfg->guard_align ? cfg->guard_align : MUYU_SPLASH_GUARD_ALIGN;
+    if (splash_base >= splash_end || splash_end > MM_LOW_LIMIT ||
+        !mh_is_pow2_u64(guard_align) || guard_align < MM_PAGE_SIZE) {
+        if (stats_out != NULL) {
+            stats_out->rejected_overflow += 1U;
+        }
+        return 0;
+    }
+    if (cfg->main_span > 0ULL && cfg->main_base > MH_U64_MAX - cfg->main_span) {
+        if (stats_out != NULL) {
+            stats_out->rejected_overflow += 1U;
+        }
+        return 0;
+    }
+
+    enum { MH_MAX_RECLAIM_HOLES = 160U };
+    struct mm_range holes[MH_MAX_RECLAIM_HOLES];
+    mm_u32 hole_count = 0U;
+    const mm_u32 forb_n = (mm_u32)(sizeof(kMuyuForbiddenReclaim) / sizeof(kMuyuForbiddenReclaim[0]));
+    for (mm_u32 i = 0U; i < forb_n; ++i) {
+        if (!mh_add_hole(holes, MH_MAX_RECLAIM_HOLES, &hole_count,
+                         kMuyuForbiddenReclaim[i].start, kMuyuForbiddenReclaim[i].end)) {
+            return 0;
+        }
+    }
+    if (cfg->main_span > 0ULL) {
+        if (!mh_add_hole(holes, MH_MAX_RECLAIM_HOLES, &hole_count,
+                         cfg->main_base, cfg->main_base + cfg->main_span)) {
+            return 0;
+        }
+    }
+    for (mm_u32 i = 0U; i < cfg->board_reserved_count; ++i) {
+        mm_u64 a = cfg->board_reserved[i].start;
+        mm_u64 b = cfg->board_reserved[i].end;
+        if (a >= b) {
+            return 0;
+        }
+        // Keep non-splash board reservations hard-excluded; splash active guard is added below.
+        if (a == splash_base && b == splash_end) {
+            continue;
+        }
+        if (!mh_add_hole(holes, MH_MAX_RECLAIM_HOLES, &hole_count, a, b)) {
+            return 0;
+        }
+    }
+    for (mm_u32 i = 0U; i < cfg->extra_excluded_count; ++i) {
+        mm_u64 a = cfg->extra_excluded[i].start;
+        mm_u64 b = cfg->extra_excluded[i].end;
+        if (a >= b) {
+            return 0;
+        }
+        if (!mh_add_hole(holes, MH_MAX_RECLAIM_HOLES, &hole_count, a, b)) {
+            return 0;
+        }
+    }
+
+    struct mm_range splash_cand[1];
+    mm_u32 splash_cand_count = 0U;
+    if (cfg->enable_splash_tail) {
+        if (cfg->video_base == 0ULL || cfg->video_bytes == 0ULL ||
+            cfg->video_base > MH_U64_MAX - cfg->video_bytes) {
+            if (stats_out != NULL) {
+                stats_out->rejected_overflow += 1U;
+            }
+            return 0;
+        }
+        mm_u64 video_end = cfg->video_base + cfg->video_bytes;
+        mm_u64 guard_end = 0ULL;
+        if (!mh_align_up_u64(video_end, guard_align, &guard_end)) {
+            if (stats_out != NULL) {
+                stats_out->rejected_overflow += 1U;
+            }
+            return 0;
+        }
+        // Active framebuffer must reside inside splash_region before reclaiming its tail.
+        if (cfg->video_base < splash_base || cfg->video_base >= splash_end) {
+            if (stats_out != NULL) {
+                stats_out->rejected_forbidden += 1U;
+            }
+        } else {
+            if (!mh_add_hole(holes, MH_MAX_RECLAIM_HOLES, &hole_count, splash_base, guard_end)) {
+                return 0;
+            }
+            if (guard_end < splash_end) {
+                struct mm_range aligned;
+                if (mh_align_inward_range(guard_end, splash_end, MUYU_RECLAIM_PAGE_ALIGN, &aligned)) {
+                    splash_cand[0] = aligned;
+                    splash_cand_count = 1U;
+                }
+            }
+        }
+    }
+
+    hole_count = mh_merge_ranges(holes, hole_count);
+
+    struct mm_range combined[MUYU_MAX_RECLAIM_RANGES];
+    mm_u32 combined_count = 0U;
+
+    if (splash_cand_count > 0U) {
+        struct mm_range trimmed[MUYU_MAX_RECLAIM_RANGES];
+        mm_u32 trimmed_count = 0U;
+        if (!mh_subtract_ranges(splash_cand, 1U, holes, hole_count,
+                                trimmed, MUYU_MAX_RECLAIM_RANGES, &trimmed_count)) {
+            return 0;
+        }
+        for (mm_u32 i = 0U; i < trimmed_count; ++i) {
+            struct mm_range aligned;
+            if (!mh_align_inward_range(trimmed[i].start, trimmed[i].end, MUYU_RECLAIM_PAGE_ALIGN, &aligned)) {
+                continue;
+            }
+            if (combined_count >= MUYU_MAX_RECLAIM_RANGES) {
+                return 0;
+            }
+            combined[combined_count++] = aligned;
+            if (stats_out != NULL) {
+                stats_out->splash_tail_ranges += 1U;
+                stats_out->splash_tail_bytes += (aligned.end - aligned.start);
+            }
+        }
+    }
+
+    if (cfg->enable_unused_pil) {
+        enum { MH_UNUSED_PIL_COUNT = (int)(sizeof(kMuyuUnusedPil) / sizeof(kMuyuUnusedPil[0])) };
+        struct mm_range pil_in[MH_UNUSED_PIL_COUNT];
+        for (mm_u32 i = 0U; i < (mm_u32)MH_UNUSED_PIL_COUNT; ++i) {
+            pil_in[i] = kMuyuUnusedPil[i];
+        }
+        mm_u32 pil_merged = mh_merge_ranges(pil_in, (mm_u32)MH_UNUSED_PIL_COUNT);
+        struct mm_range trimmed[MUYU_MAX_RECLAIM_RANGES];
+        mm_u32 trimmed_count = 0U;
+        if (!mh_subtract_ranges(pil_in, pil_merged, holes, hole_count,
+                                trimmed, MUYU_MAX_RECLAIM_RANGES, &trimmed_count)) {
+            return 0;
+        }
+        for (mm_u32 i = 0U; i < trimmed_count; ++i) {
+            struct mm_range aligned;
+            if (!mh_align_inward_range(trimmed[i].start, trimmed[i].end, MUYU_RECLAIM_PAGE_ALIGN, &aligned)) {
+                continue;
+            }
+            if (combined_count >= MUYU_MAX_RECLAIM_RANGES) {
+                return 0;
+            }
+            combined[combined_count++] = aligned;
+            if (stats_out != NULL) {
+                stats_out->unused_pil_ranges += 1U;
+                stats_out->unused_pil_bytes += (aligned.end - aligned.start);
+            }
+        }
+    }
+
+    combined_count = mh_merge_ranges(combined, combined_count);
+    // Final belt-and-suspenders check: never emit anything overlapping cvp_region or outside low 4 GiB.
+    for (mm_u32 i = 0U; i < combined_count; ++i) {
+        mm_u64 a = combined[i].start;
+        mm_u64 b = combined[i].end;
+        if (a >= b || b > MM_LOW_LIMIT ||
+            (a < MUYU_CVP_MAILBOX_REGION_END && MUYU_CVP_MAILBOX_REGION_BASE < b)) {
+            if (stats_out != NULL) {
+                stats_out->rejected_forbidden += 1U;
+            }
+            return 0;
+        }
+    }
+    if (combined_count > out_cap) {
+        return 0;
+    }
+    for (mm_u32 i = 0U; i < combined_count; ++i) {
+        out[i] = combined[i];
+    }
+    *out_count = combined_count;
+    return 1;
+}
+
+int muyu_mem_append_reclaim_eligible(
+    struct mm_range *eligible,
+    mm_u32 eligible_cap,
+    mm_u32 *eligible_count,
+    const struct mm_range *reclaim,
+    mm_u32 reclaim_count)
+{
+    if (eligible == NULL || eligible_count == NULL || eligible_cap > MM_MAX_OUTSIDE) {
+        return 0;
+    }
+    if (reclaim_count == 0U) {
+        return 1;
+    }
+    if (reclaim == NULL || *eligible_count > eligible_cap) {
+        return 0;
+    }
+    struct mm_range tmp[MM_MAX_OUTSIDE];
+    mm_u32 n = 0U;
+    for (mm_u32 i = 0U; i < *eligible_count; ++i) {
+        if (eligible[i].start >= eligible[i].end || eligible[i].end > MM_LOW_LIMIT || n >= MM_MAX_OUTSIDE) {
+            return 0;
+        }
+        tmp[n++] = eligible[i];
+    }
+    for (mm_u32 i = 0U; i < reclaim_count; ++i) {
+        if (reclaim[i].start >= reclaim[i].end || reclaim[i].end > MM_LOW_LIMIT || n >= MM_MAX_OUTSIDE) {
+            return 0;
+        }
+        if (reclaim[i].start < MUYU_CVP_MAILBOX_REGION_END &&
+            MUYU_CVP_MAILBOX_REGION_BASE < reclaim[i].end) {
+            return 0;
+        }
+        tmp[n++] = reclaim[i];
+    }
+    n = mh_merge_ranges(tmp, n);
+    if (n > eligible_cap) {
+        return 0;
+    }
+    for (mm_u32 i = 0U; i < n; ++i) {
+        eligible[i] = tmp[i];
+    }
+    *eligible_count = n;
+    return 1;
+}

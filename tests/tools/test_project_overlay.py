@@ -1257,6 +1257,55 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
             self.assertEqual(linux_calls[1][0], "project")
             self.assertEqual(linux_calls[1][1], output_disk)
 
+    def test_daily_driver_overlay_manifest_16k_and_mounts(self):
+        manifest = overlay.build_daily_driver_overlay_manifest(
+            Path("/artifacts/daily-driver"),
+            pagesize=16384,
+            build_id="z40-16k-daily",
+        )
+        self.assertEqual(manifest["pagesize"], 16384)
+        self.assertEqual(manifest["build_id"], "z40-16k-daily")
+        self.assertEqual(
+            manifest["components"],
+            ["muyu-osk", "MuyuControl", "muyu-battery-limit", "PianoMicNS.driver", "airplay-config"],
+        )
+        self.assertEqual(
+            manifest["mounts"],
+            ["Library/Application Support/Muyu", "Library/Audio/Plug-Ins/HAL"],
+        )
+        paths = {e["path"] for e in manifest["entries"]}
+        self.assertIn("Library/Application Support/Muyu/libexec/muyu-osk", paths)
+        self.assertIn("Library/Application Support/Muyu/Applications/MuyuControl.app/Contents/MacOS/MuyuControl", paths)
+        self.assertIn(
+            "Library/Application Support/Muyu/Applications/MuyuControl.app/Contents/_CodeSignature/CodeResources",
+            paths,
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/Applications/MuyuControl.app"],
+            "/Library/Application Support/Muyu/Applications/MuyuControl.app",
+        )
+        self.assertIn("Library/Application Support/Muyu/bin/muyu-battery-limit", paths)
+        self.assertIn("Library/Audio/Plug-Ins/HAL/PianoMicNS.driver/Contents/MacOS/PianoMicNS", paths)
+        self.assertIn("Library/Application Support/Muyu/share/preferences/com.apple.airplay.plist", paths)
+        self.assertIn("Library/Application Support/Muyu/share/preferences/com.apple.coremedia.plist", paths)
+        for entry in manifest["entries"]:
+            if entry["mode"] == "0755":
+                self.assertEqual(entry.get("codesign_pagesize"), 16384)
+        with self.assertRaises(overlay.OverlayError):
+            overlay.build_daily_driver_overlay_manifest(Path("/artifacts"), pagesize=8192)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "daily.json"
+            rc = overlay.main([
+                "--emit-daily-driver-manifest", "/artifacts/daily-driver",
+                "--pagesize", "16384",
+                "--build-id", "z40-cli",
+                "--out-manifest", str(out_path),
+            ])
+            self.assertEqual(rc, 0)
+            loaded = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["pagesize"], 16384)
+            self.assertEqual(loaded["build_id"], "z40-cli")
+
 
 if __name__ == "__main__":
     unittest.main()
