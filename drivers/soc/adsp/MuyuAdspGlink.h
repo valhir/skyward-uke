@@ -148,6 +148,7 @@ typedef void (*MuyuAdspQrtrSvcFn)(void *context, uint32_t service, uint32_t inst
 extern "C" int muyu_adsp_sensors_enabled(void);
 extern "C" int muyu_adsp_qrtr_register_port(uint32_t service, uint32_t instance, uint32_t port,
                                             MuyuAdspQrtrRxFn receive, void *context);
+extern "C" int muyu_adsp_qrtr_unregister_port(uint32_t port);
 extern "C" int muyu_adsp_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port,
                                         const uint8_t *data, uint32_t length);
 extern "C" int muyu_adsp_qrtr_find_remote(uint32_t service, uint32_t *node_out, uint32_t *port_out);

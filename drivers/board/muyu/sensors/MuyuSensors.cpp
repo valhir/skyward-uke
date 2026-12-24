@@ -5,6 +5,10 @@
 // ADSP/SLPI sensor subsystem:
 //   - QSH ALS ("ambient_light") auto-brightness feeding native AppleVendor
 //     0xFF00 / 0x04 IOHIDEventService for macOS CoreBrightness
+//     (Note: MacOSX26.5.sdk ships only a forward-declaration stub for IOHIDEvent;
+//     real IOHIDEvent dispatch compiles automatically when full IOKit/hid/IOHIDEvent.h
+//     defining kIOHIDEventTypeAmbientLightSensor is supplied, and otherwise stays
+//     honestly in stub-no-event mode without inflating events_dispatched.)
 //   - QSH IMU accelerometer ("accel") orientation reporting reusing SensorsCore.c
 //     integer hysteresis filtering (ready for auto-rotation consumers)
 //   - Clean s2idle pause/resume (disables streams & suppresses QRTR TX while sleeping
@@ -79,6 +83,7 @@ extern "C" {
 int muyu_adsp_sensors_enabled(void);
 int muyu_adsp_qrtr_register_port(uint32_t service, uint32_t instance, uint32_t port,
                                  MuyuAdspQrtrRxFn receive, void *context);
+int muyu_adsp_qrtr_unregister_port(uint32_t port);
 int muyu_adsp_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port,
                              const uint8_t *data, uint32_t length);
 int muyu_adsp_qrtr_find_remote(uint32_t service, uint32_t *node_out, uint32_t *port_out);
@@ -92,6 +97,8 @@ volatile int32_t native_qrtr_stats[16] = {};
 char native_qrtr_text[96] = {};
 volatile int32_t native_tftp_stats[8] = {};
 volatile int32_t native_fastrpc_stats[16] = {};
+// [0] stage, [1] reports_in, [2] events_dispatched (live IOHIDEvent only), [3] copy_events,
+// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] stub_no_event_updates
 volatile int32_t native_als_hid_stats[8] = {};
 }
 
@@ -203,7 +210,9 @@ void MuyuAlsHidService::flushPending() {
     __atomic_fetch_add(&native_als_hid_stats[2], 1, __ATOMIC_RELAXED);
   }
 #else
-  __atomic_fetch_add(&native_als_hid_stats[2], 1, __ATOMIC_RELAXED);
+  // MacOSX26.5.sdk supplies only a forward-declaration stub for IOHIDEvent.
+  // Do NOT inflate events_dispatched ([2]); track property-only updates in [7].
+  __atomic_fetch_add(&native_als_hid_stats[7], 1, __ATOMIC_RELAXED);
 #endif
 }
 
@@ -235,6 +244,12 @@ bool MuyuAlsHidService::handleStart(IOService *provider) {
   setProperty("Placement", 1ULL, 32);
   setProperty("ALSSensorType", 0ULL, 32);
   setProperty("ReportInterval", static_cast<unsigned long long>(fFilter.report_interval_us), 32);
+#ifdef kIOHIDEventTypeAmbientLightSensor
+  setProperty("HIDEventDispatchMode", "live-iohidevent");
+#else
+  // Honest stub reporting until full IOKit/hid/IOHIDEvent.h / ABI bridge is present.
+  setProperty("HIDEventDispatchMode", "stub-no-event");
+#endif
   publishContainerID();
 
   __atomic_store_n(&native_als_hid_stats[6], static_cast<int32_t>(fFilter.report_interval_us), __ATOMIC_RELAXED);
@@ -425,7 +440,9 @@ class MuyuSensors : public IOService {
   void finishWorker();
   void registerSysctl();
   void unregisterSysctl();
-  bool sendPb(uint32_t fromPort, const uint8_t *pb, size_t pbLen, bool allowWhileSleeping = false);
+  bool sendPbTo(uint32_t fromPort, uint32_t node, uint32_t port, uint16_t txn,
+                const uint8_t *pb, size_t pbLen, bool allowWhileSleeping = false);
+  bool waitForAdspSensors();
   void sendSuidLookup(uint32_t fromPort, const char *dataType);
   void sendAlsEnable();
   void sendAccelEnable();
@@ -438,7 +455,7 @@ class MuyuSensors : public IOService {
 
   IOLock *fLock = nullptr;
   thread_t fWorker = nullptr;
-  MuyuAlsHidService *fAlsHid = nullptr;
+  MuyuAlsHidService *fAlsHid = nullptr;  // guarded by fLock
   bool fWorkerStarted = false;
   bool fWorkerDone = true;
   bool fPmStarted = false;
@@ -446,6 +463,7 @@ class MuyuSensors : public IOService {
   volatile uint32_t fSleeping = 0;
   uint32_t fMode = 0;
 
+  // All protocol state below is guarded by fLock.
   uint32_t fRemoteNode = 0u;
   uint32_t fRemotePort = 0u;
   uint16_t fTxn = 0u;
@@ -494,17 +512,17 @@ void MuyuSensors::unregisterSysctl() {
 #endif
 }
 
-bool MuyuSensors::sendPb(uint32_t fromPort, const uint8_t *pb, size_t pbLen, bool allowWhileSleeping) {
-  if (!fSvcUp || !pb || !pbLen || pbLen > 360u) return false;
+bool MuyuSensors::sendPbTo(uint32_t fromPort, uint32_t node, uint32_t port, uint16_t txn,
+                           const uint8_t *pb, size_t pbLen, bool allowWhileSleeping) {
+  if (!pb || !pbLen || pbLen > 360u) return false;
   if (!allowWhileSleeping && __atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) != 0u) return false;
   uint8_t qmi[384];
-  const uint16_t txn = ++fTxn;
   const size_t qlen = qsh_qmi_encode_sns_req(qmi, sizeof(qmi), txn, pb, static_cast<uint16_t>(pbLen));
   if (!qlen) {
     __atomic_fetch_add(&native_als_stats[15], 1, __ATOMIC_RELAXED);
     return false;
   }
-  if (muyu_adsp_qrtr_send_data(fromPort, fRemoteNode, fRemotePort, qmi, static_cast<uint32_t>(qlen)) != 0) {
+  if (muyu_adsp_qrtr_send_data(fromPort, node, port, qmi, static_cast<uint32_t>(qlen)) != 0) {
     __atomic_fetch_add(&native_als_stats[15], 1, __ATOMIC_RELAXED);
     return false;
   }
@@ -513,66 +531,141 @@ bool MuyuSensors::sendPb(uint32_t fromPort, const uint8_t *pb, size_t pbLen, boo
 }
 
 void MuyuSensors::sendSuidLookup(uint32_t fromPort, const char *dataType) {
+  uint32_t node = 0u, port = 0u;
+  uint16_t txn = 0u;
+  IOLockLock(fLock);
+  const bool up = fSvcUp;
+  if (up) {
+    node = fRemoteNode;
+    port = fRemotePort;
+    txn = ++fTxn;
+  }
+  IOLockUnlock(fLock);
+  if (!up) return;
+
   uint8_t pb[160];
   const size_t n = qsh_pb_encode_suid_lookup(pb, sizeof(pb), dataType);
-  if (!n || !sendPb(fromPort, pb, n)) {
-    muyu_guard_result(&fGuard, 0);
-    return;
-  }
-  muyu_guard_result(&fGuard, 1);
-  if (fromPort == kAlsClientPort) {
+  const bool ok = n && sendPbTo(fromPort, node, port, txn, pb, n);
+  IOLockLock(fLock);
+  muyu_guard_result(&fGuard, ok ? 1 : 0);
+  IOLockUnlock(fLock);
+  if (ok && fromPort == kAlsClientPort) {
     __atomic_store_n(&native_als_stats[1], 3, __ATOMIC_RELAXED);
   }
 }
 
 void MuyuSensors::sendAlsEnable() {
-  if (!fSvcUp || !fAlsHasSuid || fAlsEnabled) return;
-  uint8_t pb[128];
-  const size_t n = qsh_pb_encode_on_change_enable(pb, sizeof(pb), fAlsSuid);
-  if (n && sendPb(kAlsClientPort, pb, n)) {
+  uint32_t node = 0u, port = 0u;
+  uint16_t txn = 0u;
+  QshSuid suid{};
+  IOLockLock(fLock);
+  const bool go = fSvcUp && fAlsHasSuid && !fAlsEnabled;
+  if (go) {
+    node = fRemoteNode;
+    port = fRemotePort;
+    txn = ++fTxn;
+    suid = fAlsSuid;
     fAlsEnabled = true;
+  }
+  IOLockUnlock(fLock);
+  if (!go) return;
+
+  uint8_t pb[128];
+  const size_t n = qsh_pb_encode_on_change_enable(pb, sizeof(pb), suid);
+  if (n && sendPbTo(kAlsClientPort, node, port, txn, pb, n)) {
     __atomic_store_n(&native_als_stats[1], 5, __ATOMIC_RELAXED);
+  } else {
+    IOLockLock(fLock);
+    fAlsEnabled = false;
+    IOLockUnlock(fLock);
   }
 }
 
 void MuyuSensors::sendAccelEnable() {
-  if (!fSvcUp || !fAccelHasSuid || fAccelEnabled) return;
-  uint8_t pb[128];
-  const size_t n = qsh_pb_encode_sensor_cfg(pb, sizeof(pb), fAccelSuid, QSH_ACCEL_5HZ_F32_BITS);
-  if (n && sendPb(kAccelClientPort, pb, n)) {
+  uint32_t node = 0u, port = 0u;
+  uint16_t txn = 0u;
+  QshSuid suid{};
+  IOLockLock(fLock);
+  const bool go = fSvcUp && fAccelHasSuid && !fAccelEnabled;
+  if (go) {
+    node = fRemoteNode;
+    port = fRemotePort;
+    txn = ++fTxn;
+    suid = fAccelSuid;
     fAccelEnabled = true;
+  }
+  IOLockUnlock(fLock);
+  if (!go) return;
+
+  uint8_t pb[128];
+  const size_t n = qsh_pb_encode_sensor_cfg(pb, sizeof(pb), suid, QSH_ACCEL_5HZ_F32_BITS);
+  if (!n || !sendPbTo(kAccelClientPort, node, port, txn, pb, n)) {
+    IOLockLock(fLock);
+    fAccelEnabled = false;
+    IOLockUnlock(fLock);
   }
 }
 
 void MuyuSensors::sendDisableAll() {
-  uint8_t pb[128];
+  uint32_t node = 0u, port = 0u;
+  uint16_t alsTxn = 0u, accTxn = 0u;
+  QshSuid alsSuid{}, accSuid{};
+  bool doAls = false, doAcc = false;
+
+  IOLockLock(fLock);
+  node = fRemoteNode;
+  port = fRemotePort;
   if (fSvcUp && fAlsEnabled && fAlsHasSuid) {
-    const size_t n = qsh_pb_encode_client_disable(pb, sizeof(pb), fAlsSuid);
-    if (n) (void)sendPb(kAlsClientPort, pb, n, true);
+    doAls = true;
+    alsSuid = fAlsSuid;
+    alsTxn = ++fTxn;
     fAlsEnabled = false;
   }
   if (fSvcUp && fAccelEnabled && fAccelHasSuid) {
-    const size_t n = qsh_pb_encode_client_disable(pb, sizeof(pb), fAccelSuid);
-    if (n) (void)sendPb(kAccelClientPort, pb, n, true);
+    doAcc = true;
+    accSuid = fAccelSuid;
+    accTxn = ++fTxn;
     fAccelEnabled = false;
+  }
+  IOLockUnlock(fLock);
+
+  uint8_t pb[128];
+  if (doAls) {
+    const size_t n = qsh_pb_encode_client_disable(pb, sizeof(pb), alsSuid);
+    if (n) (void)sendPbTo(kAlsClientPort, node, port, alsTxn, pb, n, true);
+  }
+  if (doAcc) {
+    const size_t n = qsh_pb_encode_client_disable(pb, sizeof(pb), accSuid);
+    if (n) (void)sendPbTo(kAccelClientPort, node, port, accTxn, pb, n, true);
   }
 }
 
 void MuyuSensors::handleServiceEvent(uint32_t service, uint32_t node, uint32_t port, int added) {
-  if (service != MUYU_QMI_SVC_SNS_CLIENT || !muyu_guard_allow(&fGuard)) return;
+  if (service != MUYU_QMI_SVC_SNS_CLIENT || !fLock) return;
+
+  bool query = false;
+  IOLockLock(fLock);
+  if (!muyu_guard_allow(&fGuard)) {
+    IOLockUnlock(fLock);
+    return;
+  }
   if (!added) {
     fSvcUp = false;
     fAlsHasSuid = false;
     fAlsEnabled = false;
     fAccelHasSuid = false;
     fAccelEnabled = false;
+    IOLockUnlock(fLock);
     __atomic_store_n(&native_als_stats[1], 1, __ATOMIC_RELAXED);
     __atomic_store_n(&native_als_stats[2], -1, __ATOMIC_RELAXED);
     __atomic_store_n(&native_als_stats[3], -1, __ATOMIC_RELAXED);
     setProperty("muyu-sensors-state", "active-awaiting-qrtr");
     return;
   }
-  if (fSvcUp && fRemoteNode == node && fRemotePort == port) return;
+  if (fSvcUp && fRemoteNode == node && fRemotePort == port) {
+    IOLockUnlock(fLock);
+    return;
+  }
   fRemoteNode = node;
   fRemotePort = port;
   fSvcUp = true;
@@ -580,17 +673,20 @@ void MuyuSensors::handleServiceEvent(uint32_t service, uint32_t node, uint32_t p
   fAlsEnabled = false;
   fAccelHasSuid = false;
   fAccelEnabled = false;
+  query = (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) == 0u);
+  IOLockUnlock(fLock);
+
   __atomic_store_n(&native_als_stats[1], 2, __ATOMIC_RELAXED);
   __atomic_store_n(&native_als_stats[2], static_cast<int32_t>(node), __ATOMIC_RELAXED);
   __atomic_store_n(&native_als_stats[3], static_cast<int32_t>(port), __ATOMIC_RELAXED);
-  if (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) == 0u) {
+  if (query) {
     sendSuidLookup(kAlsClientPort, kAlsDataType);
     sendSuidLookup(kAccelClientPort, kAccelDataType);
   }
 }
 
 void MuyuSensors::handleAlsRx(const uint8_t *data, uint32_t length) {
-  if (!data || !length || data[0] != QSH_QMI_TYPE_IND) return;
+  if (!fLock || !data || !length || data[0] != QSH_QMI_TYPE_IND) return;
   const uint8_t *pb = nullptr;
   size_t pbLen = 0u;
   uint64_t clientId = 0u;
@@ -608,42 +704,66 @@ void MuyuSensors::handleAlsRx(const uint8_t *data, uint32_t length) {
 
   if (ev.has_suid_resp && strEq(ev.suid_data_type, kAlsDataType)) {
     if (ev.found_suid.low != 0u || ev.found_suid.high != 0u) {
+      IOLockLock(fLock);
       fAlsSuid = ev.found_suid;
       fAlsHasSuid = true;
+      IOLockUnlock(fLock);
       __atomic_store_n(&native_als_stats[1], 4, __ATOMIC_RELAXED);
       sendAlsEnable();
     }
     return;
   }
 
-  if (!ev.has_sensor_data || ev.data_count < 1u || !fAlsHasSuid || !qsh_suid_eq(ev.src_suid, fAlsSuid)) {
-    return;
-  }
-  if (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) != 0u) {
-    __atomic_fetch_add(&native_als_stats[12], 1, __ATOMIC_RELAXED);
-    return;
-  }
+  if (!ev.has_sensor_data || ev.data_count < 1u) return;
+
   uint32_t mlux = 0u;
   if (!qsh_f32_bits_to_millilux(ev.data_bits[0], &mlux)) {
     __atomic_fetch_add(&native_als_stats[5], 1, __ATOMIC_RELAXED);
     return;
   }
+
+  bool match = false;
+  bool targetChanged = false;
+  int32_t target = -1;
+  MuyuAlsHidService *hid = nullptr;
+  IOLockLock(fLock);
+  match = fAlsHasSuid && qsh_suid_eq(ev.src_suid, fAlsSuid);
+  if (match && __atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) == 0u) {
+    if (muyu_als_update(&fAls, muyu_als_mlux_to_lux(mlux))) {
+      targetChanged = true;
+      target = fAls.last_target;
+    }
+    if (fAlsHid) {
+      hid = fAlsHid;
+      hid->retain();
+    }
+  }
+  IOLockUnlock(fLock);
+
+  if (!match) return;
+  if (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) != 0u) {
+    __atomic_fetch_add(&native_als_stats[12], 1, __ATOMIC_RELAXED);
+    if (hid) hid->release();
+    return;
+  }
+
   __atomic_store_n(&native_als_stats[1], 6, __ATOMIC_RELAXED);
   __atomic_fetch_add(&native_als_stats[6], 1, __ATOMIC_RELAXED);
   __atomic_store_n(&native_als_stats[8], static_cast<int32_t>(mlux), __ATOMIC_RELAXED);
 
-  if (muyu_als_update(&fAls, muyu_als_mlux_to_lux(mlux))) {
-    setProperty("muyu-sensors-light-target", static_cast<int64_t>(fAls.last_target), 32);
-    __atomic_store_n(&native_als_stats[10], fAls.last_target, __ATOMIC_RELAXED);
+  if (targetChanged) {
+    setProperty("muyu-sensors-light-target", static_cast<int64_t>(target), 32);
+    __atomic_store_n(&native_als_stats[10], target, __ATOMIC_RELAXED);
   }
-  if (fAlsHid) {
-    fAlsHid->onLuxSample(mlux);
+  if (hid) {
+    hid->onLuxSample(mlux);
+    hid->release();
   }
   setProperty("muyu-sensors-state", "streaming");
 }
 
 void MuyuSensors::handleAccelRx(const uint8_t *data, uint32_t length) {
-  if (!data || !length || data[0] != QSH_QMI_TYPE_IND) return;
+  if (!fLock || !data || !length || data[0] != QSH_QMI_TYPE_IND) return;
   const uint8_t *pb = nullptr;
   size_t pbLen = 0u;
   uint64_t clientId = 0u;
@@ -654,16 +774,16 @@ void MuyuSensors::handleAccelRx(const uint8_t *data, uint32_t length) {
 
   if (ev.has_suid_resp && strEq(ev.suid_data_type, kAccelDataType)) {
     if (ev.found_suid.low != 0u || ev.found_suid.high != 0u) {
+      IOLockLock(fLock);
       fAccelSuid = ev.found_suid;
       fAccelHasSuid = true;
+      IOLockUnlock(fLock);
       sendAccelEnable();
     }
     return;
   }
 
-  if (!ev.has_sensor_data || ev.data_count < 3u || !fAccelHasSuid || !qsh_suid_eq(ev.src_suid, fAccelSuid)) {
-    return;
-  }
+  if (!ev.has_sensor_data || ev.data_count < 3u) return;
   if (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) != 0u) return;
 
   int32_t ax = 0, ay = 0, az = 0;
@@ -672,9 +792,23 @@ void MuyuSensors::handleAccelRx(const uint8_t *data, uint32_t length) {
       !qsh_f32_bits_to_mg(ev.data_bits[2], &az)) {
     return;
   }
-  if (muyu_orient_update(&fOrient, ax, ay, az, nowMsSys(), 0)) {
-    setProperty("muyu-sensors-edge", muyu_orient_name(fOrient.current));
-    setProperty("muyu-sensors-orient", static_cast<unsigned long long>(fOrient.current), 32);
+
+  bool match = false;
+  bool orientChanged = false;
+  MuyuOrient orient = MUYU_ORIENT_NONE;
+  const uint64_t now = nowMsSys();
+  IOLockLock(fLock);
+  match = fAccelHasSuid && qsh_suid_eq(ev.src_suid, fAccelSuid);
+  if (match) {
+    orientChanged = (muyu_orient_update(&fOrient, ax, ay, az, now, 0) != 0);
+    orient = fOrient.current;
+  }
+  IOLockUnlock(fLock);
+
+  if (!match) return;
+  if (orientChanged) {
+    setProperty("muyu-sensors-edge", muyu_orient_name(orient));
+    setProperty("muyu-sensors-orient", static_cast<unsigned long long>(orient), 32);
   }
   char mgBuf[48];
   snprintf(mgBuf, sizeof(mgBuf), "%d,%d,%d", ax, ay, az);
@@ -697,7 +831,11 @@ void MuyuSensors::qrtrAccelRxCb(void *ctx, uint32_t, uint32_t, uint32_t,
 }
 
 void MuyuSensors::publishAlsHid() {
-  if (fAlsHid) return;
+  IOLockLock(fLock);
+  const bool exists = (fAlsHid != nullptr);
+  IOLockUnlock(fLock);
+  if (exists) return;
+
   auto *svc = new MuyuAlsHidService;
   if (!svc) return;
   if (!svc->init(nullptr)) {
@@ -714,16 +852,51 @@ void MuyuSensors::publishAlsHid() {
     return;
   }
   svc->registerService();
-  fAlsHid = svc;
+  IOLockLock(fLock);
+  if (fAlsHid == nullptr && __atomic_load_n(&fQuit, __ATOMIC_ACQUIRE) == 0u) {
+    fAlsHid = svc;
+    svc = nullptr;
+  }
+  IOLockUnlock(fLock);
+  if (svc) {
+    svc->setSuspended(true);
+    svc->terminate(kIOServiceSynchronous);
+    svc->release();
+  }
 }
 
 void MuyuSensors::teardownAlsHid() {
-  if (!fAlsHid) return;
-  fAlsHid->setSuspended(true);
-  fAlsHid->stop(this);
-  fAlsHid->detach(this);
-  fAlsHid->release();
+  MuyuAlsHidService *svc = nullptr;
+  IOLockLock(fLock);
+  svc = fAlsHid;
   fAlsHid = nullptr;
+  IOLockUnlock(fLock);
+  if (!svc) return;
+  svc->setSuspended(true);
+  svc->terminate(kIOServiceSynchronous);
+  svc->release();
+}
+
+// Bounded retry waiting for MuyuPower -> muyu_adsp_start() to publish muyu_adsp_sensors_enabled().
+// Wakes immediately on stop() via fQuit wakeup; never polls indefinitely.
+bool MuyuSensors::waitForAdspSensors() {
+  static const uint32_t kDelaysMs[] = {
+      500u, 500u, 1000u, 1000u, 1000u, 2000u, 2000u, 2000u, 2000u, 2000u,
+      2000u, 2000u, 2000u, 2000u, 2000u, 2000u, 2000u, 2000u, 2000u, 2000u,
+      2000u, 2000u, 2000u, 2000u, 2000u, 2000u, 2000u, 2000u, 2000u, 2000u,
+  };
+  for (unsigned i = 0; i < sizeof(kDelaysMs) / sizeof(kDelaysMs[0]); ++i) {
+    if (__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE) != 0u) return false;
+    if (muyu_adsp_sensors_enabled()) return true;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kDelaysMs[i], kMillisecondScale, &deadline);
+    IOLockLock(fLock);
+    if (__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE) == 0u && !muyu_adsp_sensors_enabled()) {
+      (void)IOLockSleepDeadline(fLock, &fQuit, deadline, THREAD_UNINT);
+    }
+    IOLockUnlock(fLock);
+  }
+  return muyu_adsp_sensors_enabled() != 0;
 }
 
 bool MuyuSensors::start(IOService *provider) {
@@ -799,6 +972,7 @@ void MuyuSensors::stop(IOService *provider) {
   __atomic_store_n(&fQuit, 1u, __ATOMIC_RELEASE);
   if (fLock) {
     IOLockLock(fLock);
+    IOLockWakeup(fLock, &fQuit, false);
     while (fWorkerStarted && !fWorkerDone) {
       IOLockSleep(fLock, &fWorkerDone, THREAD_UNINT);
     }
@@ -809,8 +983,11 @@ void MuyuSensors::stop(IOService *provider) {
     fWorker = nullptr;
   }
   if (fMode != 0) {
+    // Unhook and unregister (draining any in-flight callbacks) BEFORE tearing down fAlsHid.
     muyu_adsp_qrtr_set_service_hook(nullptr, nullptr);
     sendDisableAll();
+    (void)muyu_adsp_qrtr_unregister_port(kAlsClientPort);
+    (void)muyu_adsp_qrtr_unregister_port(kAccelClientPort);
     muyu_adsp_sensors_set_power_paused(1);
     teardownAlsHid();
   }
@@ -829,25 +1006,40 @@ void MuyuSensors::stop(IOService *provider) {
 IOReturn MuyuSensors::setPowerState(unsigned long powerStateOrdinal, IOService *) {
   const bool sleeping = (powerStateOrdinal == 0);
   const bool wasSleeping = (__atomic_exchange_n(&fSleeping, sleeping ? 1u : 0u, __ATOMIC_ACQ_REL) != 0u);
-  if (fMode == 0 || sleeping == wasSleeping) return kIOPMAckImplied;
+  if (fMode == 0 || !fLock || sleeping == wasSleeping) return kIOPMAckImplied;
 
   __atomic_store_n(&native_als_stats[14], sleeping ? 0 : 1, __ATOMIC_RELAXED);
+  MuyuAlsHidService *hid = nullptr;
+  IOLockLock(fLock);
+  if (fAlsHid) {
+    hid = fAlsHid;
+    hid->retain();
+  }
+  IOLockUnlock(fLock);
+
   if (sleeping) {
     sendDisableAll();
-    if (fAlsHid) fAlsHid->setSuspended(true);
+    if (hid) hid->setSuspended(true);
     muyu_adsp_sensors_set_power_paused(1);
     setProperty("muyu-sensors-state", "suspended");
   } else {
     muyu_adsp_sensors_set_power_paused(0);
-    if (fAlsHid) fAlsHid->setSuspended(false);
-    if (fSvcUp) {
-      if (fAlsHasSuid) sendAlsEnable();
+    if (hid) hid->setSuspended(false);
+    bool svcUp = false, alsHas = false, accHas = false;
+    IOLockLock(fLock);
+    svcUp = fSvcUp;
+    alsHas = fAlsHasSuid;
+    accHas = fAccelHasSuid;
+    IOLockUnlock(fLock);
+    if (svcUp) {
+      if (alsHas) sendAlsEnable();
       else sendSuidLookup(kAlsClientPort, kAlsDataType);
-      if (fAccelHasSuid) sendAccelEnable();
+      if (accHas) sendAccelEnable();
       else sendSuidLookup(kAccelClientPort, kAccelDataType);
       setProperty("muyu-sensors-state", "active-awaiting-qrtr");
     }
   }
+  if (hid) hid->release();
   // Never block s2idle.
   return kIOPMAckImplied;
 }
@@ -871,7 +1063,10 @@ void MuyuSensors::worker() {
 #ifdef KERNEL
   thread_set_thread_name(current_thread(), "muyu-sensors");
 #endif
-  if (!muyu_guard_allow(&fGuard)) {
+  IOLockLock(fLock);
+  const bool allowed = (muyu_guard_allow(&fGuard) != 0);
+  IOLockUnlock(fLock);
+  if (!allowed) {
     setProperty("muyu-sensors-state", "guard-tripped");
     return;
   }
@@ -881,14 +1076,23 @@ void MuyuSensors::worker() {
   if (!muyu_adsp_sensors_enabled()) {
     __atomic_store_n(&native_als_stats[1], 0, __ATOMIC_RELAXED);
     setProperty("muyu-sensors-state", "awaiting-adsp-transport");
-    IOLog("MuyuSensors: mode=%u armed, waiting for MuyuAdspCore muyu-sensors=1 transport\n", fMode);
-    return;
+    if (!waitForAdspSensors()) {
+      if (__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE) == 0u) {
+        IOLog("MuyuSensors: mode=%u timed out waiting for MuyuAdspCore muyu-sensors=1 transport\n", fMode);
+      }
+      return;
+    }
   }
+  if (__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE) != 0u) return;
 
   const int rcAls = muyu_adsp_qrtr_register_port(0u, 0u, kAlsClientPort, qrtrAlsRxCb, this);
   const int rcAcc = muyu_adsp_qrtr_register_port(0u, 0u, kAccelClientPort, qrtrAccelRxCb, this);
   if (rcAls != 0 || rcAcc != 0) {
+    IOLockLock(fLock);
     muyu_guard_result(&fGuard, 0);
+    IOLockUnlock(fLock);
+    (void)muyu_adsp_qrtr_unregister_port(kAlsClientPort);
+    (void)muyu_adsp_qrtr_unregister_port(kAccelClientPort);
     __atomic_store_n(&native_als_stats[1], -1, __ATOMIC_RELAXED);
     setProperty("muyu-sensors-state", "fault-closed");
     IOLog("MuyuSensors: QRTR port registration failed (als=%d accel=%d)\n", rcAls, rcAcc);
@@ -904,8 +1108,12 @@ void MuyuSensors::worker() {
     handleServiceEvent(MUYU_QMI_SVC_SNS_CLIENT, node, port, 1);
   }
 
+  bool hasHid = false;
+  IOLockLock(fLock);
+  hasHid = (fAlsHid != nullptr);
+  IOLockUnlock(fLock);
   IOLog("MuyuSensors: mode=%u active (ALS 0xFF00/0x04 HID=%d, IMU accel port=0x%x, cb12 pd=%u sid=0x%x/0x%x)\n",
-        fMode, fAlsHid ? 1 : 0, kAccelClientPort,
+        fMode, hasHid ? 1 : 0, kAccelClientPort,
         MUYU_SENSORS_PD_TYPE, MUYU_SENSORS_SMMU_SID_A, MUYU_SENSORS_SMMU_SID_B);
 }
 

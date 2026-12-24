@@ -207,6 +207,18 @@ static inline int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t 
     return 0;
 }
 
+static inline int qcom_qrtr_remove_port(QcomQrtr *q, uint32_t port)
+{
+    if (!q || port == QCOM_QRTR_PORT_CTRL) return -1;
+    for (uint32_t i = 0; i < q->local_count; ++i) {
+        if (q->local[i].port == port) {
+            q->local[i] = q->local[--q->local_count];
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static inline void qcom_qrtr_start(QcomQrtr *q)
 {
     if (!q) return;
@@ -305,8 +317,13 @@ static inline int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t
             q->rx_unrouted++;
         }
         if (confirm) {
-            const uint32_t words[4] = {dst_node, dst_port, 0u, 0u};
-            if (qcom_qrtr_control(q, QCOM_QRTR_RESUME_TX, words) == 0) {
+            uint8_t ctrl[QCOM_QRTR_CTRL_BYTES];
+            for (size_t k = 0; k < sizeof(ctrl); ++k) ctrl[k] = 0u;
+            qcom_qrtr_put32(ctrl + 0, QCOM_QRTR_RESUME_TX);
+            qcom_qrtr_put32(ctrl + 4, dst_node);
+            qcom_qrtr_put32(ctrl + 8, dst_port);
+            if (qcom_qrtr_emit(q, QCOM_QRTR_RESUME_TX, QCOM_QRTR_PORT_CTRL, src_node,
+                               QCOM_QRTR_PORT_CTRL, ctrl, sizeof(ctrl)) == 0) {
                 q->resumes_sent++;
             }
         }

@@ -212,14 +212,22 @@ static void testQrtrFramingAndRouting()
     qcom_qrtr_format_services(&q, svcText, sizeof svcText);
     assert(std::strcmp(svcText, "190:101") == 0);
 
-    // DATA routing to local port 0x4001 with confirm_rx=1 -> sends RESUME_TX.
+    // DATA routing to local port 0x4001 from node 7 with confirm_rx=1 -> sends RESUME_TX to src_node (7), not remote_node (2).
     std::vector<uint8_t> data = {0xde, 0xad, 0xbe, 0xef, 0x42};
     const size_t txBefore = cap.tx.size();
-    pkt = buildQrtrPkt(1u, QCOM_QRTR_DATA, 2u, 0x1002u, 1u, 1u, 0x4001u, data);
+    pkt = buildQrtrPkt(1u, QCOM_QRTR_DATA, 7u, 0x1002u, 1u, 1u, 0x4001u, data);
     assert(qcom_qrtr_receive(&q, pkt.data(), uint32_t(pkt.size())) == 0);
     assert(cap.lastPortRx == 0x4001u && cap.lastData == data);
     assert(q.resumes_sent == 1u && cap.tx.size() == txBefore + 1u);
     assert(qcom_qrtr_le32(cap.tx.back().data() + 4) == QCOM_QRTR_RESUME_TX);
+    assert(qcom_qrtr_le32(cap.tx.back().data() + 24) == 7u);
+
+    // Port removal compacts local table and refuses CTRL port.
+    assert(qcom_qrtr_remove_port(&q, QCOM_QRTR_PORT_CTRL) == -1);
+    assert(qcom_qrtr_remove_port(&q, 0x4001u) == 0);
+    assert(qcom_qrtr_remove_port(&q, 0x4001u) == -1);
+    // Re-add port 0x4001 for subsequent tests.
+    assert(qcom_qrtr_add_service(&q, 0u, 0u, 0x4001u, qrtrPortRxCap, &cap) == 0);
 
     // Unrouted port increments rx_unrouted before data_hook, invokes data_hook after.
     pkt = buildQrtrPkt(1u, QCOM_QRTR_DATA, 2u, 0x1002u, 0u, 1u, 0x5555u, data);
