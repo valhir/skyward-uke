@@ -147,14 +147,40 @@ def _adrp_encode(word, new_pc, target_page):
     return (word & 0x9f00001f) | (immlo << 29) | (immhi << 5)
 
 
-def _rewrite_adrp(image, start_off, size, old_va, new_va, moved_ranges=()):
-    """Rewrite ADRP instructions in relocated __TEXT_EXEC bytes."""
+def _adrp_exact_consumer_addr(image, start_off, idx, size, rd, target_page):
+    """If the instruction after ADRP resolves a concrete byte offset off rd, return it."""
+    if idx + 4 >= size:
+        return None
+    next_w, = struct.unpack_from('<I', image, start_off + idx + 4)
+    # 64-bit ADD (immediate, shift=0): 1001 0001 00 imm12 Rn Rd
+    if (next_w & 0xffc00000) == 0x91000000 and ((next_w >> 5) & 0x1f) == rd:
+        return target_page + ((next_w >> 10) & 0xfff)
+    # Unsigned-offset LDR/STR (GPR or SIMD/FP): xx11 1x01 xx imm12 Rn Rt
+    if (next_w & 0x3b000000) == 0x39000000 and ((next_w >> 5) & 0x1f) == rd:
+        sz = (next_w >> 30) & 3
+        is_vec = (next_w >> 26) & 1
+        opc = (next_w >> 22) & 3
+        scale = 4 if (is_vec and sz == 0 and (opc & 2) == 2) else sz
+        return target_page + (((next_w >> 10) & 0xfff) << scale)
+    return None
+
+
+def _rewrite_adrp(image, start_off, size, old_va, new_va, moved_ranges=(), segment_deltas=None):
+    """Rewrite ADRP instructions in relocated __TEXT_EXEC bytes.
+
+    Fails closed if an ADRP targets a 4 KiB page shared by segments with conflicting
+    relocation deltas and cannot be uniquely disambiguated by the following instruction.
+    """
     if size % 4:
         raise ValueError(f'__TEXT_EXEC size {size:#x} is not 4-byte aligned')
     delta = new_va - old_va
     old_end = old_va + size
-    old_page_lo = old_va & ~0xfff
-    old_page_hi = (old_end - 1) & ~0xfff
+    if segment_deltas is None:
+        all_segs = list(moved_ranges)
+        if not any(lo == old_va and hi == old_end for lo, hi, _ in all_segs):
+            all_segs.append((old_va, old_end, delta))
+    else:
+        all_segs = list(segment_deltas)
     rewritten = 0
     for idx in range(0, size, 4):
         word, = struct.unpack_from('<I', image, start_off + idx)
@@ -162,15 +188,35 @@ def _rewrite_adrp(image, start_off, size, old_va, new_va, moved_ranges=()):
         target_page = _adrp_decode(word, old_pc)
         if target_page is None:
             continue
-        if old_page_lo <= target_page <= old_page_hi:
-            # Self-referencing ADRP shifts identically with PC under page-offset-preserving move.
+        page_end = target_page + 0x1000
+        page_deltas = {
+            seg_delta for seg_lo, seg_hi, seg_delta in all_segs
+            if seg_lo < page_end and target_page < seg_hi
+        }
+        if not page_deltas:
+            target_delta = 0
+        elif len(page_deltas) == 1:
+            target_delta = next(iter(page_deltas))
+        else:
+            rd = word & 0x1f
+            exact_addr = _adrp_exact_consumer_addr(image, start_off, idx, size, rd, target_page)
+            exact_deltas = (
+                {
+                    seg_delta for seg_lo, seg_hi, seg_delta in all_segs
+                    if seg_lo <= exact_addr < seg_hi
+                }
+                if exact_addr is not None else set()
+            )
+            if len(exact_deltas) != 1:
+                raise ValueError(
+                    f'evict: ambiguous ADRP at {old_pc:#x} targets shared 4 KiB boundary page '
+                    f'{target_page:#x} with conflicting deltas {sorted(hex(d) for d in page_deltas)}')
+            target_delta = next(iter(exact_deltas))
+        if target_delta == delta:
+            # Both PC and target move identically under page-offset-preserving relocation.
             continue
-        dest_page = target_page
-        for m_lo, m_hi, m_delta in moved_ranges:
-            if (m_lo & ~0xfff) <= target_page <= ((m_hi - 1) & ~0xfff):
-                dest_page = target_page + m_delta
-                break
         new_pc = old_pc + delta
+        dest_page = target_page + target_delta
         new_word = _adrp_encode(word, new_pc, dest_page)
         struct.pack_into('<I', image, start_off + idx, new_word)
         rewritten += 1
@@ -215,8 +261,11 @@ def _encode_uleb128_stream(values):
     return bytes(out)
 
 
-def _update_segment_headers(image, macho, new_va, delta, base):
+def _update_segment_headers(image, macho, old_va, new_va, size, kc):
     """Update __TEXT_EXEC LC_SEGMENT_64 and its section headers for a relocated segment."""
+    delta = new_va - old_va
+    new_off = kc.file_offset(new_va, size)
+    file_delta = new_off - kc.file_offset(old_va, size)
     header_at = macho['header_at']
     ncmds, = struct.unpack_from('<I', image, header_at + 16)
     off = header_at + 32
@@ -227,7 +276,7 @@ def _update_segment_headers(image, macho, new_va, delta, base):
             name = image[off + 8:off + 24].split(b'\0')[0].decode()
             if name == '__TEXT_EXEC':
                 struct.pack_into('<Q', image, off + 24, new_va)
-                struct.pack_into('<Q', image, off + 40, new_va - base)
+                struct.pack_into('<Q', image, off + 40, new_off)
                 nsects, = struct.unpack_from('<I', image, off + 64)
                 for sidx in range(nsects):
                     sat = off + 72 + sidx * 80
@@ -235,7 +284,7 @@ def _update_segment_headers(image, macho, new_va, delta, base):
                     soff, = struct.unpack_from('<I', image, sat + 48)
                     struct.pack_into('<Q', image, sat + 32, saddr + delta)
                     if soff:
-                        new_soff = soff + delta
+                        new_soff = soff + file_delta
                         if new_soff < 0 or new_soff > 0xffffffff:
                             raise ValueError(
                                 f'{macho["name"]}: section fileoff {new_soff:#x} out of uint32 range')
@@ -470,6 +519,16 @@ def evict(path, kernel_exec_range, keep_bundles, *, fileset_kc=None, out_path=No
         moves.append((bundle, old_va, new_va, size))
         moved_ranges.append((old_va, old_va + size, delta))
 
+    # Track all kept segment deltas so _rewrite_adrp detects shared 4 KiB boundary pages.
+    segment_deltas = list(moved_ranges)
+    for bundle in keep:
+        for seg in kc.macho(bundle)['segments']:
+            if not seg['size'] or seg['name'] == '__LINKEDIT':
+                continue
+            if bundle in evict_set and seg['name'] == '__TEXT_EXEC':
+                continue
+            segment_deltas.append((seg['va'], seg['va'] + seg['size'], 0))
+
     image = bytearray(raw)
     # Stage source code buffers before zeroing old regions to handle overlapping moves safely.
     staged = {}
@@ -482,17 +541,16 @@ def evict(path, kernel_exec_range, keep_bundles, *, fileset_kc=None, out_path=No
     for bundle, old_va, new_va, size in moves:
         new_off = kc.file_offset(new_va, size)
         image[new_off:new_off + size] = staged[bundle]
-        _rewrite_adrp(image, new_off, size, old_va, new_va, moved_ranges)
+        _rewrite_adrp(image, new_off, size, old_va, new_va, moved_ranges, segment_deltas)
 
     # Rewrite chained pointers targeting any moved __TEXT_EXEC range.
     protected_vas = {slot_va: label for label, (slot_va, _) in protected.items()}
     base = kc.base
     for site_va, value, target_va, *_ in kc.chained_sites():
+        if any(old_va <= site_va < old_end for old_va, old_end, _ in moved_ranges):
+            raise ValueError(
+                f'evict: chained pointer site {site_va:#x} lies inside moved __TEXT_EXEC')
         for old_va, old_end, delta in moved_ranges:
-            if old_va <= site_va < old_end:
-                raise ValueError(
-                    f'evict: chained pointer site {site_va:#x} lies inside moved __TEXT_EXEC '
-                    f'{old_va:#x}-{old_end:#x}')
             if old_va <= target_va < old_end:
                 if site_va in protected_vas:
                     raise ValueError(
@@ -513,7 +571,7 @@ def evict(path, kernel_exec_range, keep_bundles, *, fileset_kc=None, out_path=No
     for bundle, old_va, new_va, size in moves:
         macho, _ = evict_info[bundle]
         delta = new_va - old_va
-        _update_segment_headers(image, macho, new_va, delta, base)
+        _update_segment_headers(image, macho, old_va, new_va, size, kc)
         _update_symtab(image, macho, old_va, old_va + size, delta)
         _update_function_starts(image, macho, old_va, old_va + size, delta)
 

@@ -664,7 +664,7 @@ class TestEviction(unittest.TestCase):
         old_a = BASE + 0x70000
         new_a = BASE + 0x30000
         other_old = BASE + 0x80000
-        other_new = BASE + 0x40000
+        other_new = BASE + 0x44000  # distinct delta from A so ADRP immediate must change
         struct.pack_into("<I", img, 0, encode_adrp(9, old_a, target_other_page))
         moved = [(old_a, old_a + 0x4000, new_a - old_a), (other_old, other_old + 0x4000, other_new - other_old)]
         count = self.col._rewrite_adrp(img, 0, 4, old_a, new_a, moved)
@@ -739,6 +739,86 @@ class TestEviction(unittest.TestCase):
                 self.col.evict(
                     p, (BASE + 0xa0000, BASE + 0xa4000), {"com.apple.test.victim"}, fileset_kc=FakeFilesetModule
                 )
+
+    def test_cross_evicted_chained_pointer_site_fails_closed(self) -> None:
+        # Regression test: moved kext B contains a chained pointer targeting moved kext A
+        # (where A appears before B in moved_ranges). Must fail closed instead of rewriting
+        # into B's zeroed old region and breaking out of the loop early.
+        raw = build_synthetic_kc(
+            kext_entries=[
+                self._standard_kernel_entry(),
+                {
+                    "name": "com.apple.test.a",
+                    "header_off": 0x5000,
+                    "segments": [("__TEXT_EXEC", 0x98000, 0x4000, [("__text", 0, 0x4000, 0x80000400)])],
+                },
+                {
+                    "name": "com.apple.test.b",
+                    "header_off": 0x6000,
+                    "segments": [("__TEXT_EXEC", 0xa0000, 0x4000, [("__text", 0, 0x4000, 0x80000400)])],
+                },
+            ],
+            chained_ptrs=[(BASE + 0xa0010, BASE + 0x98020, False, 0, False, 0)],
+            text_exec_off=0x20000,
+            text_exec_size=0x90000,
+            data_off=0xa0000,
+            data_size=0x20000,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "kc.bin"
+            p.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "chained pointer site .* lies inside moved __TEXT_EXEC"):
+                self.col.evict(
+                    p,
+                    (BASE + 0x98000, BASE + 0xa4000),
+                    {"com.apple.test.a", "com.apple.test.b"},
+                    fileset_kc=FakeFilesetModule,
+                )
+
+    def test_shared_boundary_page_adrp_rejected_when_ambiguous(self) -> None:
+        # Unmoved neighbor ends at 0x70ef4; victim starts at 0x70f00 (shared 4 KiB page 0x70000).
+        # An ADRP to 0x70000 followed by NOP has no concrete byte offset and must fail closed.
+        old_va = BASE + 0x70f00
+        new_va = BASE + 0x30f00
+        shared_page = BASE + 0x70000
+        img = bytearray(0x2000)
+        struct.pack_into("<I", img, 0, encode_adrp(16, old_va, shared_page))
+        struct.pack_into("<I", img, 4, 0xd503201f)  # NOP (cannot disambiguate)
+        segment_deltas = [
+            (BASE + 0x60000, BASE + 0x70ef4, 0),
+            (old_va, old_va + 0x2000, new_va - old_va),
+        ]
+        with self.assertRaisesRegex(ValueError, "ambiguous ADRP .* shared 4 KiB boundary page"):
+            self.col._rewrite_adrp(
+                img, 0, len(img), old_va, new_va, moved_ranges=[(old_va, old_va + 0x2000, new_va - old_va)],
+                segment_deltas=segment_deltas,
+            )
+
+    def test_shared_boundary_page_adrp_disambiguated_by_add(self) -> None:
+        # Same shared 4 KiB page 0x70000 (unmoved neighbor 0x60000..0x70ef4, victim 0x70f00..0x72f00).
+        # ADRP x16, 0x70000; ADD x16, x16, #0xf00 unambiguously hits victim -> stays invariant.
+        # ADRP x17, 0x70000; ADD x17, x17, #0x100 unambiguously hits neighbor -> rewritten to keep 0x70000.
+        old_va = BASE + 0x70f00
+        new_va = BASE + 0x30f00
+        delta = new_va - old_va
+        shared_page = BASE + 0x70000
+        img = bytearray(0x2000)
+        struct.pack_into("<I", img, 0, encode_adrp(16, old_va, shared_page))
+        struct.pack_into("<I", img, 4, 0x91000210 | (0xf00 << 10))  # add x16, x16, #0xf00
+        struct.pack_into("<I", img, 8, encode_adrp(17, old_va + 8, shared_page))
+        struct.pack_into("<I", img, 12, 0x91000231 | (0x100 << 10))  # add x17, x17, #0x100
+        segment_deltas = [
+            (BASE + 0x60000, BASE + 0x70ef4, 0),
+            (old_va, old_va + 0x2000, delta),
+        ]
+        count = self.col._rewrite_adrp(
+            img, 0, len(img), old_va, new_va, moved_ranges=[(old_va, old_va + 0x2000, delta)],
+            segment_deltas=segment_deltas,
+        )
+        self.assertEqual(count, 1)
+        w0, _w1, w2, _w3 = struct.unpack_from("<4I", img, 0)
+        self.assertEqual(self.col._adrp_decode(w0, new_va), shared_page + delta)
+        self.assertEqual(self.col._adrp_decode(w2, new_va + 8), shared_page)
 
     def test_function_starts_overflow_and_negative_fail_closed(self) -> None:
         raw = build_synthetic_kc(
