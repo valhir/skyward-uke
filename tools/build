@@ -908,8 +908,33 @@ def _manifest_input_record(path, *, repo_relative=False):
     return {'path': recorded_path, 'sha256': digest(resolved)}
 
 
+def _memory_map_dram_metadata(memory_map):
+    """Return (dram_size, dram_gib) computed from memory-map JSON banks, or (None, None)."""
+    try:
+        record = json.loads(Path(memory_map).read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, None
+    banks = record.get('banks') if isinstance(record, dict) else None
+    if not isinstance(banks, list) or not banks:
+        return None, None
+    total = 0
+    for entry in banks:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            return None, None
+        start, end = entry
+        if isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int) or not isinstance(end, int):
+            return None, None
+        if end <= start:
+            return None, None
+        total += end - start
+    if total <= 0:
+        return None, None
+    gib = total // (1 << 30) if total % (1 << 30) == 0 else None
+    return total, gib
+
+
 def write_bundle_manifest(output, *, memory_map, dtb_path, boot_recipe=None, retroactive=False,
-                          artifacts=None, esp_images=()):
+                          artifacts=None, esp_images=(), memory_mode=None):
     """Write <output>/bundle-manifest.json recording inputs, git HEAD, and output artifact digests."""
     output = output.resolve()
     golden_path = (
@@ -966,15 +991,22 @@ def write_bundle_manifest(output, *, memory_map, dtb_path, boot_recipe=None, ret
             sys.exit(f'Missing artifact for manifest: {target}')
         artifact_records.append({'filename': name, 'sha256': digest(target)})
 
+    resolved_memory_mode = memory_mode if memory_mode is not None else ('static' if retroactive else 'universal-staging')
+    dram_size, dram_gib = _memory_map_dram_metadata(memory_map)
     manifest = {
         'schema_version': 1,
         'git_head': repo_git_head(),
         'retroactive': bool(retroactive),
+        'memory_mode': resolved_memory_mode,
         'memory_map': _manifest_input_record(memory_map),
         'stock_dtb': _manifest_input_record(dtb_path),
         'boot_args_golden': _manifest_input_record(golden_path, repo_relative=True),
         'artifacts': artifact_records,
     }
+    if dram_size is not None:
+        manifest['dram_size'] = dram_size
+    if dram_gib is not None:
+        manifest['dram_gib'] = dram_gib
     manifest_path = output / 'bundle-manifest.json'
     with tempfile.NamedTemporaryFile('w', dir=output, prefix='.bundle-manifest-', suffix='.json',
                                      encoding='utf-8', delete=False) as tmp:
@@ -1020,7 +1052,8 @@ def verify_packed_boot_memory(bundle_path, dtb_path, memory_map):
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
               data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='4k',
               project_image=None, project_trustcache=None, root_image=None, trust_inventory=None, boot_recipe=None,
-              allow_live_fdt=False, write_manifest=True, model_identity=None, root_model=None, display_gamut=None):
+              allow_live_fdt=False, write_manifest=True, model_identity=None, root_model=None, display_gamut=None,
+              memory_mode=None):
     if (data_seed is None) != (trust_cache is None):
         raise ValueError('--data-seed and --trust-cache must be supplied together')
     if project_image is not None and (data_seed is None or trust_cache is None):
@@ -1153,6 +1186,7 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
             boot_recipe=boot_recipe,
             retroactive=False,
             artifacts=produced,
+            memory_mode=memory_mode,
         )
         print(manifest_path)
     return produced
@@ -1265,6 +1299,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='external build directory')
     parser.add_argument('--inputs', type=Path, help='local Apple inputs and caches')
     parser.add_argument('--memory-map', type=Path, help='target DDR/ABL map from tools/muyu-memory.py')
+    parser.add_argument('--memory-mode', choices=('universal-staging', 'static'), default=None,
+                        help='memory_mode recorded in bundle-manifest.json (default: universal-staging for fresh builds, static for retroactive)')
     parser.add_argument('--dtb', type=Path, help='stock ABL DTB (default: <inputs>/muyu-stock-dtb.dtb)')
     parser.add_argument('--write-manifest', action='store_true',
                         help='write <output>/bundle-manifest.json for an existing build directory')
@@ -1397,11 +1433,23 @@ def main():
             boot_recipe=boot_recipe,
             retroactive=retro,
             esp_images=args.esp_image,
+            memory_mode=args.memory_mode,
         )
         print(manifest_path)
         return
     memory_map = (args.memory_map or (inputs / 'muyu-memory.json')).resolve()
     dtb_path = (args.dtb or (inputs / 'muyu-stock-dtb.dtb')).resolve()
+    effective_memory_mode = args.memory_mode or 'universal-staging'
+    if args.target in ('firmware', 'boot') and args.memory_map is None:
+        dram_size, dram_gib = _memory_map_dram_metadata(memory_map)
+        gib_desc = f'{dram_gib} GiB' if dram_gib is not None else (
+            f'{dram_size} B' if dram_size is not None else 'unknown DRAM size'
+        )
+        print(
+            f'WARNING: --memory-map not supplied; defaulting to {memory_map} ({gib_desc}, '
+            f'memory_mode={effective_memory_mode}). Pass --memory-map explicitly to avoid wrong-SKU defaults.',
+            file=sys.stderr,
+        )
 
     if args.target == 'image':
         print(container_image())
@@ -1417,6 +1465,10 @@ def main():
         kc_suffix = f'{page_suffix}-persistent' if args.persistent_data else page_suffix
         print(f'plan target={args.target} output={output}')
         print(f'page-profile={args.page_profile}')
+        if args.target in ('firmware', 'boot'):
+            dram_size, dram_gib = _memory_map_dram_metadata(memory_map)
+            gib_label = str(dram_gib) if dram_gib is not None else 'unknown'
+            print(f'memory-map={memory_map} dram-gib={gib_label} dram-size={dram_size if dram_size is not None else "unknown"} memory-mode={effective_memory_mode}')
         if args.kernel_fast:
             print(f'kernel-fast=true page-profile={args.page_profile} kexts=reuse')
         if args.kext_fast:
@@ -1466,6 +1518,10 @@ def main():
             mode_tag = 'kernel-fast' if args.kernel_fast else 'kext-fast'
             esp_out = output / f'esp-c2{profile_suffix(args.page_profile)}-{mode_tag}.img'
 
+    if args.target in ('firmware', 'boot'):
+        dram_size, dram_gib = _memory_map_dram_metadata(memory_map)
+        gib_label = str(dram_gib) if dram_gib is not None else 'unknown'
+        print(f'memory-map={memory_map} dram-gib={gib_label} memory-mode={effective_memory_mode}')
     if args.target == 'firmware':
         firmware(output, inputs, memory_map=memory_map, esp=args.esp)
     elif args.target == 'native-metal-v2':
@@ -1511,7 +1567,8 @@ def main():
                                  root_image=args.root_image, trust_inventory=args.trust_inventory,
                                  boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt,
                                  write_manifest=False, model_identity=args.model_identity,
-                                 root_model=args.root_model, display_gamut=args.display_gamut)
+                                 root_model=args.root_model, display_gamut=args.display_gamut,
+                                 memory_mode=effective_memory_mode)
             esp_images = []
             if args.esp:
                 bundle_path = output / f'BOOT{profile_suffix(args.page_profile)}.BIN'
@@ -1526,6 +1583,7 @@ def main():
                 retroactive=False,
                 artifacts=produced,
                 esp_images=esp_images,
+                memory_mode=effective_memory_mode,
             )
             print(manifest_path)
             if not args.skip_preflash_check:
@@ -1541,7 +1599,7 @@ def main():
                       root_image=args.root_image, trust_inventory=args.trust_inventory,
                       boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt,
                       model_identity=args.model_identity, root_model=args.root_model,
-                      display_gamut=args.display_gamut)
+                      display_gamut=args.display_gamut, memory_mode=effective_memory_mode)
 
 
 if __name__ == '__main__':

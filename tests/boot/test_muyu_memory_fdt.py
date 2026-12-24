@@ -1298,6 +1298,125 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
             self.assertIn("linux,initrd-start", msg)
             self.assertIn("kaslr-seed", msg)
 
+    def test_universal_staging_window_hole_free_on_8g_and_12g(self) -> None:
+        base = STATIC["UNIVERSAL_STAGING_BASE"]
+        end = STATIC["UNIVERSAL_STAGING_END"]
+        size = STATIC["UNIVERSAL_STAGING_SIZE"]
+        self.assertEqual((base, end, size), (0x880000000, 0x8AF900000, 0x2F900000))
+        self.assertEqual(size, 761 * 1024 * 1024)
+
+        sample_mem_c = (
+            "STATIC CONST ARM_MEMORY_REGION_DESCRIPTOR_EX gDeviceMemoryDescriptorEx[] = {\n"
+            '  {"DXE_Heap", 0xc0000000, 0x13a00000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},\n'
+            '  {"FD_Reserved", 0xa7000000, 0x00100000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},\n'
+            "  // Other Memory Regions\n"
+            "  {0}\n"
+            "};\n"
+        )
+
+        # Synthetic 8G and real-geometry synthetic 12G maps: default fd_map() emits one universal XNU_RAM window.
+        syn12g_real_geom = make_base_fdt_for_negative(
+            ddr_props=[
+                ("region0", reg_pairs((0x80000000, 0x80000000))),
+                ("region1", reg_pairs((0x880000000, 0x100000000))),
+                ("region2", reg_pairs((0x980000000, 0x180000000))),
+            ],
+            mem_nodes=[
+                (
+                    "memory@0",
+                    [
+                        ("device_type", b"memory\0"),
+                        (
+                            "reg",
+                            reg_pairs(
+                                (0x81600000, 0x06A00000),
+                                (0xA6000000, 0x59000000),
+                                (0x880000000, 0x02F900000),
+                                (0x8B0000000, 0x007F00000),
+                                (0x8B8100000, 0x001E00000),
+                                (0x8C0000000, 0x240000000),
+                            ),
+                        ),
+                    ],
+                    [],
+                )
+            ],
+        )
+        for label, blob in (("syn8g", make_synthetic_8g_fdt()), ("syn12g_real_geom", syn12g_real_geom)):
+            with self.subTest(case=label):
+                _, layout, _ = DYN["extract_from_fdt"](
+                    blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
+                )
+                self.assertEqual(DYN["intersection"](layout["main"], base, end), [[base, end]])
+                self.assertEqual(DYN["intersection"](layout["excluded"], base, end), [])
+                self.assertEqual(DYN["intersection"](layout["reserved"], base, end), [])
+
+                mapped_univ, _ = STATIC["fd_map"](layout, sample_mem_c)
+                self.assertIn(f'{{"XNU_RAM", {base:#x}ULL, {size:#x}ULL,', mapped_univ)
+                self.assertNotIn('"XNU_RAM1"', mapped_univ)
+
+                mapped_legacy, _ = STATIC["fd_map"](layout, sample_mem_c, universal_staging=False)
+                self.assertIn(f'{{"XNU_RAM", {layout["main"][0][0]:#x}ULL, {layout["main"][0][1] - layout["main"][0][0]:#x}ULL,', mapped_legacy)
+                self.assertIn('"XNU_RAM1"', mapped_legacy)
+
+        # Negative: oracle syn12g stops 1 MiB short at 0x8af800000 and must fail closed.
+        _, layout_short12, _ = DYN["extract_from_fdt"](
+            make_synthetic_12g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
+        )
+        with self.assertRaises(ValueError):
+            STATIC["fd_map"](layout_short12, sample_mem_c)
+
+        # Negative: hole or reserved overlap inside universal staging window must raise ValueError.
+        _, layout8, _ = DYN["extract_from_fdt"](
+            make_synthetic_8g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
+        )
+        hole_layout = {
+            **layout8,
+            "main": [[0x880000000, 0x890000000], [0x890100000, 0x8B0000000]],
+        }
+        with self.assertRaises(ValueError):
+            STATIC["fd_map"](hole_layout, sample_mem_c)
+
+        excl_layout = {
+            **layout8,
+            "excluded": [[0x8AF800000, 0x8AF900000], *layout8["excluded"]],
+        }
+        with self.assertRaises(ValueError):
+            STATIC["fd_map"](excl_layout, sample_mem_c)
+
+        # Real host memory maps when present locally (read-only).
+        board_rsv = STATIC["board_reserved"]()
+        for label, path in (
+            ("real_8g_json", Path.home() / "muyu-inputs/muyu-memory-8g.json"),
+            ("real_12g_json", Path.home() / "muyu-inputs-12g/muyu-memory-12g.json"),
+        ):
+            if path.is_file():
+                with self.subTest(case=label):
+                    layout = STATIC["load"](path, sku_top_reserve="auto")
+                    self.assertEqual(DYN["intersection"](layout["main"], base, end), [[base, end]])
+                    self.assertEqual(DYN["intersection"](layout["banks"], base, end), [[base, end]])
+                    self.assertEqual(DYN["intersection"](layout["granted"], base, end), [[base, end]])
+                    self.assertEqual(DYN["intersection"](layout["excluded"], base, end), [])
+                    self.assertEqual(DYN["intersection"](layout["reserved"], base, end), [])
+                    mapped, _ = STATIC["fd_map"](layout, sample_mem_c)
+                    self.assertIn(f'{{"XNU_RAM", {base:#x}ULL, {size:#x}ULL,', mapped)
+                    self.assertNotIn('"XNU_RAM1"', mapped)
+
+        live_dtb = Path.home() / "muyu-inputs-12g/muyu-live-fdt.dtb"
+        if live_dtb.is_file():
+            with self.subTest(case="real_12g_live_fdt"):
+                _, layout, _ = DYN["extract_from_fdt"](
+                    live_dtb.read_bytes(), board_dts=None, board_reserved=board_rsv, sku_top_reserve="auto"
+                )
+                self.assertEqual(DYN["intersection"](layout["main"], base, end), [[base, end]])
+                self.assertEqual(DYN["intersection"](layout["banks"], base, end), [[base, end]])
+                self.assertEqual(DYN["intersection"](layout["granted"], base, end), [[base, end]])
+                self.assertEqual(DYN["intersection"](layout["excluded"], base, end), [])
+                self.assertEqual(DYN["intersection"](layout["reserved"], base, end), [])
+                mapped, _ = STATIC["fd_map"](layout, sample_mem_c)
+                self.assertIn(f'{{"XNU_RAM", {base:#x}ULL, {size:#x}ULL,', mapped)
+                self.assertNotIn('"XNU_RAM1"', mapped)
+
 
 if __name__ == "__main__":
     unittest.main()

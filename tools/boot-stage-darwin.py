@@ -227,7 +227,7 @@ def main():
     fdf.write_text(replace_exact(s, "  INF " + old, "\n".join("  INF " + m for m in [*mods, app]), "muyu.fdf INF"))
 
     memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
-    mapped, eligible = mem["fd_map"](layout, memory.read_text())
+    mapped, eligible = mem["fd_map"](layout, memory.read_text(), universal_staging=True)
     memory.write_text(mapped)
     check_mailbox_mapping(mapped, board_cfg.get("boot", {}).get("stage0", {}).get("mailbox_base", 0))
     (driver / "ErhaiMemory.h").write_text(mem["c_header"](layout, eligible))
