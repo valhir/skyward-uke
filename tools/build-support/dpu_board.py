@@ -3,6 +3,43 @@ import json
 import tomllib
 
 
+# CSOT O81 (mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid) 7-step seamless refresh table,
+# aligned to the 3 verified DCS rate groups in drivers/soc/display/PianoDpu/DpuModes.h:
+#   - Group 0 (timing@120, DCS ff 10 / fb 01 / b2 91 / b3 40): 120, 60 Hz (htotal=572, VFP-only)
+#   - Group 1 (timing@144, DCS ff 10 / fb 01 / b2 00 / b3 00): 144 Hz (htotal=477, HFP mode)
+#   - Group 2 (timing@90,  DCS ff 10 / fb 01 / b2 00 / b3 80): 90, 50, 48, 30 Hz (htotal=572, exact pclk VFP steps)
+# Keep (120, 60, 144) as kModes[0..2] for existing index assumptions.
+RATE_GROUPS = {
+    0: ('timing@120', ((0xFF, 0x10), (0xFB, 0x01), (0xB2, 0x91), (0xB3, 0x40))),
+    1: ('timing@144', ((0xFF, 0x10), (0xFB, 0x01), (0xB2, 0x00), (0xB3, 0x00))),
+    2: ('timing@90',  ((0xFF, 0x10), (0xFB, 0x01), (0xB2, 0x00), (0xB3, 0x80))),
+}
+
+# Tuple layout: (hz, hfp_full, hsync_full, hbp_full, vfp, vsync, vbp, rate_group_id)
+MODES = (
+    (120, 226, 32, 32,   26, 2, 146, 0),
+    ( 60, 226, 32, 32, 2336, 2, 146, 0),
+    (144,  36, 32, 32,   26, 2, 146, 1),
+    ( 90, 226, 32, 32,  796, 2, 146, 2),
+    ( 50, 226, 32, 32, 3260, 2, 146, 2),
+    ( 48, 226, 32, 32, 3491, 2, 146, 2),
+    ( 30, 226, 32, 32, 6956, 2, 146, 2),
+)
+
+
+def _format_modes():
+    lines = []
+    last_group = None
+    for hz, hfp, hsync, hbp, vfp, vsync, vbp, group in MODES:
+        if group != last_group:
+            name, dcs = RATE_GROUPS[group]
+            dcs_s = ' / '.join(f'{c:02x} {p:02x}' for c, p in dcs)
+            lines.append(f'  // Group {group} ({name}, DCS {dcs_s}):')
+            last_group = group
+        lines.append(f'  {{{hz}, {hfp}, {hsync}, {hbp}, {vfp}, {vsync}, {vbp}}},')
+    return '\n'.join(lines) + '\n'
+
+
 def write_header(project, include):
     cfg = tomllib.loads((project / 'boards/muyu/board.toml').read_text())
     display = cfg['display']
@@ -54,9 +91,7 @@ def write_header(project, include):
         'constexpr bool kDscBlockPrediction = true;\n'
         'struct Mode { unsigned hz, hfp, hsync, hbp, vfp, vsync, vbp; };\n'
         'constexpr Mode kModes[] = {\n'
-        '  {120, 226, 32, 32, 26, 2, 146},\n'
-        '  {60, 226, 32, 32, 2336, 2, 146},\n'
-        '  {144, 36, 32, 32, 26, 2, 146},\n'
-        '};\n'
+        + _format_modes()
+        + '};\n'
         '} // namespace pianodpu\n'
     )

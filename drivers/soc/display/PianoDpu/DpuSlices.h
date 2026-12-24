@@ -51,6 +51,7 @@ constexpr uint64_t ctlReg(unsigned c, uint32_t off) { return kMdp + kCtlBase + u
 template <class Io>
 unsigned activeMixers(Io &io, unsigned ctl)
 {
+  if (ctl >= kCtlCount) return 0u;
   CtlRegs regs{};
   for (unsigned lm = 0; lm < kLmCount; ++lm) {
     regs.layer[lm] = io.rd(ctlReg(ctl, kCtlLayerBase + 4 * lm));
