@@ -769,6 +769,14 @@ void testSmartChgBypassAndFallback()
         sc.onWriteFinished(val, -5, false, needRefresh);
     }
     CHECK(sc.faulted && sc.wanted == -1);
+
+    // Enqueue failure rollback via abortWrite() must not burn smartChg.tries.
+    SmartChgState rb;
+    rb.setTarget(80u);
+    CHECK(rb.nextWrite(val) && rb.tries == 1u && rb.inFlight == 1);
+    rb.abortWrite();
+    CHECK(rb.tries == 0u && rb.inFlight == -1 && rb.inFlightVal == 0u);
+    CHECK(rb.nextWrite(val) && rb.tries == 1u && rb.inFlight == 1);
 }
 
 void testRealMippsAuthAndThermalCapComposition()

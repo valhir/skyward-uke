@@ -190,6 +190,13 @@ struct SmartChgState {
         return true;
     }
 
+    void abortWrite()
+    {
+        inFlight = -1;
+        inFlightVal = 0u;
+        if (tries > 0u) --tries;
+    }
+
     void onWriteFinished(uint32_t val, int32_t result, bool passedField, bool &needRefresh)
     {
         if (inFlight < 0) return;
@@ -592,8 +599,7 @@ class MuyuChargePolicy {
                     inFlightValue = scVal;
                     return;
                 }
-                smartChg.inFlight = -1;
-                smartChg.inFlightVal = 0u;
+                smartChg.abortWrite();
             }
         }
 

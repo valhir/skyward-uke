@@ -116,6 +116,17 @@ void mippsRandom(uint8_t *out, uint32_t len)
   if (out && len) read_random(out, len);
 }
 
+inline uint32_t spmiRd32(uintptr_t addr)
+{
+  uint32_t v;
+  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
+  return v;
+}
+inline void spmiWr32(uintptr_t addr, uint32_t v)
+{
+  __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(addr) : "memory");
+}
+
 // Opt-in PMK8550 ADC5_GEN3 SDAM0 board thermistor sampling (muyu-adc5-ntc=1, default 0).
 // Strictly inactive unless explicitly opted in; fail-closed on APID owner (EE 0) and PERPH_TYPE (0x2e).
 struct Adc5Runtime {
@@ -221,17 +232,6 @@ void sampleAdc5BoardTherms()
     gService->setProperty("Adc5NtcValidMask", uint64_t(therms.validMask), 32);
     gService->setProperty("Adc5NtcFaults", uint64_t(therms.faults), 32);
   }
-}
-
-inline uint32_t spmiRd32(uintptr_t addr)
-{
-  uint32_t v;
-  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
-  return v;
-}
-inline void spmiWr32(uintptr_t addr, uint32_t v)
-{
-  __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(addr) : "memory");
 }
 
 // Strictly read-only one-shot probe of pmk8550@0/vadc@9000 (adc-sdam0=0x090, adc-sdam1=0x091)
