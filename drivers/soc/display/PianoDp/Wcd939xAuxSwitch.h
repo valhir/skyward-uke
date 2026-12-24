@@ -87,7 +87,9 @@ inline Wcd939xPlan planWcd939x(Wcd939xMode target, uint8_t curEnable, Wcd939xMod
     const bool targetDp = (target == Wcd939xMode::DpNormal || target == Wcd939xMode::DpFlipped);
 
     // Always isolate SBU first when turning SBU off or changing orientation (break-before-make).
-    if (curSbuOn && (target != curMode)) {
+    // When transitioning to Isolated (e.g. cold init with unknown prior silicon state), always
+    // clear kEnSbuMask first if curSbuOn is set.
+    if (curSbuOn && (target != curMode || target == Wcd939xMode::Isolated)) {
         p.needPreIsolate = true;
         p.preEnable = static_cast<uint8_t>(curEnable & static_cast<uint8_t>(~wcd939x_reg::kEnSbuMask));
     }

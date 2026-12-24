@@ -39,6 +39,9 @@ void testBoardConstants() {
     assert(board::kWcdUsbssResetGpio == 119u);
     assert(board::kWcdUsbssI2cAddr == 0x0eu);
     assert(board::kWcdUsbssSupplyUv == 1800000u);
+    assert(board::kWcdUsbssIrq[0] == 0x00u && board::kWcdUsbssIrq[1] == 0xb6u &&
+           board::kWcdUsbssIrq[2] == 0x01u && board::kWcdUsbssIrq[3] == 0x03u);
+    assert(board::kWcdUsbssSdamSize == 0x51u);
     assert(board::kSmmuDpuSid == 0x1c00u);
     assert(board::kSmmuDpuMask == 0x02u);
     assert(board::kDpMdpParentGicSpi == 0x53u);
@@ -156,6 +159,16 @@ void testWcd939xAuxSwitch() {
     hw.wcdFailReset = true;
     assert(sw.init() == Wcd939xStatus::ResetError);
     assert(!sw.isProbed());
+    hw.wcdFailReset = false;
+
+    // Cold init with SBU already enabled in silicon must pre-isolate first (break-before-make).
+    hw.wcdRegs[wcd939x_reg::kSwitchEnable] = static_cast<uint8_t>(wcd939x_reg::kEnMaster | wcd939x_reg::kEnSbuMask);
+    hw.wcdSawPreIsolate = false;
+    Wcd939xAuxSwitch coldSw;
+    coldSw.bind(hw.makeWcdIo());
+    assert(coldSw.init() == Wcd939xStatus::Ok);
+    assert(hw.wcdSawPreIsolate);
+    assert(coldSw.mode() == Wcd939xMode::Isolated);
 }
 
 void testAltModeAndUcsi() {
@@ -463,6 +476,18 @@ void testLinkTrainingAndFallback() {
     const uint8_t prevIdx = phy.auxCalIndex();
     assert(auxDpcdRead(hw.makeAuxBus(), &phy, kDpcdRev, buf, 16u, 10u));
     assert(phy.auxCalIndex() != prevIdx);
+
+    // 7. Oversized DPCD TRAINING_AUX_RD_INTERVAL (> 4) is clamped to 16 ms max.
+    static uint32_t maxEqDelayUs = 0u;
+    maxEqDelayUs = 0u;
+    AuxBus timedBus = hw.makeAuxBus();
+    timedBus.delayUs = [](void *, uint32_t us) {
+        if (us > maxEqDelayUs) maxEqDelayUs = us;
+    };
+    hw.crPassAfterReads = 1u;
+    hw.eqPassAfterReads = 1u;
+    r = trainLink(timedBus, phy, hooks, caps, 270000u, 2u, false, kLaneMapStraight, 0x7fu);
+    assert(r.trained && maxEqDelayUs == 16000u);
 }
 
 void testDpu10AndUbwc() {

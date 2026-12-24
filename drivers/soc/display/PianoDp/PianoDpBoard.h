@@ -109,9 +109,9 @@ constexpr uint8_t  kWcdUsbssI2cAddr     = 0x0eu;         // 7-bit I2C address
 constexpr const char *kWcdUsbssSupply   = "pmxr2230_l7"; // 1.8 V vdd-usb-cp
 constexpr uint32_t kWcdUsbssSupplyUv    = 1800000u;
 constexpr uint32_t kWcdUsbssResetGpio   = 119u;          // reset-gpios
-constexpr uint8_t  kWcdUsbssSpmi[4]     = {0x00u, 0xb6u, 0x01u, 0x03u};
+constexpr uint8_t  kWcdUsbssIrq[4]      = {0x00u, 0xb6u, 0x01u, 0x03u}; // SPMI IRQ spec
 constexpr uint32_t kWcdUsbssSdamOff     = 0xb600u;       // nvmem sdam@b600
-constexpr uint32_t kWcdUsbssSdamSize    = 0x50u;
+constexpr uint32_t kWcdUsbssSdamSize    = 0x51u;         // covers usb-mode@50
 
 // ---- Display SMMU (smmu_sde_unsec) ----
 constexpr uint16_t kSmmuDpuSid          = 0x1c00u;

@@ -1295,7 +1295,9 @@ inline TrainResult trainSingleConfig(const AuxBus &bus, QmpDpPhyDriver &phy, con
     (void)auxDpcdWriteByte(bus, &phy, kDpcdTrainPatSet, dpcdPat);
     (void)writeLevels(v, p);
 
-    const uint32_t rdUs = (rdIntervalRaw & 0x7fu) ? static_cast<uint32_t>(rdIntervalRaw & 0x7fu) * 4000u : 4000u;
+    // DP 1.4 TRAINING_AUX_RD_INTERVAL: values > 4 are reserved; clamp to 4 (16 ms max).
+    const uint32_t rdUnits = (rdIntervalRaw & 0x7fu) > 4u ? 4u : static_cast<uint32_t>(rdIntervalRaw & 0x7fu);
+    const uint32_t rdUs = rdUnits ? (rdUnits * 4000u) : 4000u;
     for (unsigned tries = 0; tries < 6u; ++tries) {
         ++res.eqAttempts;
         if (bus.delayUs) bus.delayUs(bus.ctx, rdUs);

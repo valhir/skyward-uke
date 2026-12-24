@@ -148,8 +148,8 @@ struct PianoDpState {
 
     PianoDpHotplugCb extHotplugCb = nullptr;
     void *extHotplugCtx = nullptr;
-    bool hotplugPending = false;
-    bool hotplugPendingVal = false;
+    bool hotplugDisconnPending = false;
+    bool hotplugConnPending = false;
 
     uint32_t dpuWidth = 0u;
     uint32_t dpuHeight = 0u;
@@ -377,13 +377,16 @@ void dpuStopLocked(PianoDpState *st) {
 
 void dispatchPendingHotplug(PianoDpState *st) {
     IOLockLock(st->lock);
-    const bool pending = st->hotplugPending;
-    const bool val = st->hotplugPendingVal;
+    const bool disconn = st->hotplugDisconnPending;
+    const bool conn = st->hotplugConnPending;
     const PianoDpHotplugCb cb = st->extHotplugCb;
     void *ctx = st->extHotplugCtx;
-    st->hotplugPending = false;
+    st->hotplugDisconnPending = false;
+    st->hotplugConnPending = false;
     IOLockUnlock(st->lock);
-    if (pending && cb) cb(val, ctx);
+    if (!cb) return;
+    if (disconn) cb(false, ctx);
+    if (conn) cb(true, ctx);
 }
 
 void dpWorker(void *param, wait_result_t) {
@@ -490,8 +493,12 @@ void initControllerBindings(PianoDpState *st, uint32_t lvl) {
     st->ctrl.configure(static_cast<uint8_t>(lvl), wcdIo, aux, phyOps, votes, scanout, phyCal);
     st->ctrl.setHotplugCb([](bool connected, void *c) {
         auto *s = static_cast<PianoDpState *>(c);
-        s->hotplugPending = true;
-        s->hotplugPendingVal = connected;
+        if (connected) {
+            s->hotplugConnPending = true;
+        } else {
+            s->hotplugDisconnPending = true;
+            s->hotplugConnPending = false;
+        }
     }, st);
 }
 
@@ -520,6 +527,13 @@ public:
     }
 
     void stop(IOService *provider) override {
+        if (PianoDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE)) {
+            if (st->lock) {
+                IOLockLock(st->lock);
+                st->stopping = true;
+                IOLockUnlock(st->lock);
+            }
+        }
         piano_dp_sleep_quiesce();
         IOService::stop(provider);
     }

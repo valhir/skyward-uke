@@ -28,7 +28,7 @@ Clean-room `BSD-2-Clause-Patent` DisplayPort 1.4 Alt-Mode driver, `WCD939x` SBU/
   - Capabilities: `phy-version=0x600`, `pll-revision="4nm-v1.1"`, `max-pclk=675000 kHz`, `max-lclk=540000 kHz` (HBR2), widebus/DSC/FEC supported
   - Verbatim `aux-cfg0..9`: `[0x20,0x00], [0x24,0x13], [0x28,0xa4], [0x2c,0x00], [0x30,0x0a], [0x34,0x26], [0x38,0x0a], [0x3c,0x03], [0x40,0xb7], [0x44,0x03]`
 - **`dispcc`**: `0x0af00000` (`0x20000`), clock IDs: `aux=0x0c`, `link=0x0f`, `link_src=0x10`, `link_iface=0x12`, `strm0_pclk=0x13`, `pclk_rcg=0x14`, `strm1_pclk=0x15`, `pclk1_rcg=0x16`.
-- **`wcd_usbss`**: `wcd939x_i2c@e` under `qupv3_se0_i2c` (`0x00a80000`, SPI `0x161`), addr `0x0e`, `vdd-usb-cp=pmxr2230_l7` (1.8 V), `reset-gpios` = GPIO **119**, SPMI `0x00 0xb6 0x01 0x03`, nvmem `sdam@b600` (`0x50`).
+- **`wcd_usbss`**: `wcd939x_i2c@e` under `qupv3_se0_i2c` (`0x00a80000`, SPI `0x161`), addr `0x0e`, `vdd-usb-cp=pmxr2230_l7` (1.8 V), `reset-gpios` = GPIO **119**, SPMI IRQ `0x00 0xb6 0x01 0x03`, nvmem `sdam@b600` (`0x51`, covering `usb-mode@50`).
 - **Display SMMU**: `smmu_sde_unsec` SID `0x1c00` mask `0x02`.
 - **DPU 10.0.1 (`cliffs`)**: On SM8635 cliffs, `LM_4`/`LM_5` are dummy (`0xf0f`), so external DP plans `CTL_1` + `INTF_0` with `LM_2`/`LM_3` and `DMA3`/`DMA4` (`MERGE_3D_2` @ MDP `0x66700`). Matches `drivers/soc/display/PianoDpu/DpuHw.h`.
 - **PMIC GLINK**: AltMode owner `0x800c` (PAN) + UCSI owner `0x800b` (`SET_UOR(DFP)` builder).
