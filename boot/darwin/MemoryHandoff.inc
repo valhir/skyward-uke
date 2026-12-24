@@ -76,20 +76,53 @@ static BOOLEAN reclaimable(CONST EFI_MEMORY_DESCRIPTOR *entry)
     }
 }
 
+static BOOLEAN in_reclaim_ranges(
+    UINT64 start,
+    CONST struct mm_range *reclaim,
+    UINTN reclaim_count,
+    UINT64 *next_bound)
+{
+    for (UINTN i = 0; i < reclaim_count; ++i) {
+        UINT64 rs = reclaim[i].start, re = reclaim[i].end;
+        if (rs >= re) continue;
+        if (rs > start) {
+            *next_bound = MIN(*next_bound, rs);
+            continue;
+        }
+        if (start < re) {
+            *next_bound = MIN(*next_bound, re);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN reclaimable_for_outside(
+    CONST EFI_MEMORY_DESCRIPTOR *entry,
+    BOOLEAN inside_reclaim)
+{
+    if (entry->Attribute & EFI_MEMORY_RUNTIME) return FALSE;
+    if (reclaimable(entry)) return TRUE;
+    return inside_reclaim && entry->Type == EfiReservedMemoryType;
+}
+
 // Only pages which the board, ABL and final EFI map all grant can enter VM.
-// The XNU adoption startup runs after the last firmware instruction, stack
-// access and bundle copy. Live transport DMA is allocated as reserved memory.
-static BOOLEAN finalize_outside(
+// Opt-in reclaim ranges (splash tail / unused CDSP+camera PIL, default empty)
+// additionally allow non-runtime EfiReservedMemoryType pages inside those
+// already-validated ranges, while clamping strictly at every range boundary.
+static BOOLEAN finalize_outside_ex(
     UINT8 *out,
     CONST struct mm_range *eligible,
     UINTN eligible_count,
+    CONST struct mm_range *reclaim,
+    UINTN reclaim_count,
     EFI_MEMORY_DESCRIPTOR *map,
     UINTN bytes,
     UINTN stride)
 {
     struct memory_run runs[128];
     UINTN count = 0;
-    if (!out || (!eligible && eligible_count) || (!map && bytes)) return FALSE;
+    if (!out || (!eligible && eligible_count) || (!reclaim && reclaim_count) || (!map && bytes)) return FALSE;
     if (eligible_count > ARRAY_SIZE(runs)) return FALSE;
     if (stride < sizeof(*map) || (bytes % stride)) return FALSE;
     for (UINTN i = 0; i < eligible_count; ++i) {
@@ -98,6 +131,7 @@ static BOOLEAN finalize_outside(
         while (cursor < limit) {
             BOOLEAN present = FALSE, held = FALSE;
             UINT64 next = limit;
+            BOOLEAN in_reclaim = in_reclaim_ranges(cursor, reclaim, reclaim_count, &next);
             for (UINTN off = 0; off < bytes; off += stride) {
                 CONST EFI_MEMORY_DESCRIPTOR *d = (CONST VOID *)((UINT8 *)map + off);
                 UINT64 start = d->PhysicalStart;
@@ -107,7 +141,7 @@ static BOOLEAN finalize_outside(
                 if (start > cursor) { next = MIN(next, start); continue; }
                 if (cursor >= end) continue;
                 present = TRUE;
-                held |= !reclaimable(d);
+                held |= !reclaimable_for_outside(d, in_reclaim);
                 next = MIN(next, end);
             }
             if (present && !held) {
@@ -124,4 +158,15 @@ static BOOLEAN finalize_outside(
     ZeroMem(out, sizeof(runs));
     CopyMem(out, runs, count * sizeof(*runs));
     return TRUE;
+}
+
+static BOOLEAN finalize_outside(
+    UINT8 *out,
+    CONST struct mm_range *eligible,
+    UINTN eligible_count,
+    EFI_MEMORY_DESCRIPTOR *map,
+    UINTN bytes,
+    UINTN stride)
+{
+    return finalize_outside_ex(out, eligible, eligible_count, NULL, 0, map, bytes, stride);
 }

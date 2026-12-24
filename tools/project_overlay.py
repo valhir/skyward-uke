@@ -72,6 +72,152 @@ DISALLOWED_SHARED_DIRS = (
     "private/var",
 )
 
+# Daily-driver userland suite staged into the read-only Project Overlay (mixed16k: 16384 B pages).
+# Binaries and LaunchAgents live under Library/Application Support/Muyu (never over
+# DISALLOWED_SHARED_DIRS); PianoMicNS.driver mounts directly at Library/Audio/Plug-Ins/HAL.
+DAILY_DRIVER_SUPPORT_ROOT = "Library/Application Support/Muyu"
+DAILY_DRIVER_HAL_ROOT = "Library/Audio/Plug-Ins/HAL"
+DAILY_DRIVER_MOUNTS = (
+    DAILY_DRIVER_SUPPORT_ROOT,
+    DAILY_DRIVER_HAL_ROOT,
+)
+DAILY_DRIVER_DEFAULT_PAGESIZE = 16384
+DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
+    {
+        "name": "muyu-osk",
+        "source_dir": "userland/osk",
+        "build_cmd": (
+            "python3",
+            "userland/osk/build.py",
+            "<out>/muyu-osk",
+            "macos27",
+            "--codesign-pagesize",
+            "16384",
+        ),
+        "signed_macho": True,
+        "entries": (
+            {
+                "artifact": "muyu-osk/install/usr/local/libexec/muyu-osk",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/libexec/muyu-osk",
+                "mode": "0755",
+                "runtime_link": "/usr/local/libexec/muyu-osk",
+            },
+            {
+                "artifact": "muyu-osk/install/Library/LaunchAgents/org.muyu.osk.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchAgents/org.muyu.osk.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/LaunchAgents/org.muyu.osk.plist",
+            },
+        ),
+    },
+    {
+        "name": "MuyuControl",
+        "source_dir": "userland/menubar",
+        "build_cmd": (
+            "python3",
+            "userland/menubar/build.py",
+            "<out>/MuyuControl",
+            "--codesign-pagesize",
+            "16384",
+        ),
+        "signed_macho": True,
+        "entries": (
+            {
+                "artifact": "MuyuControl/install/Applications/MuyuControl.app/Contents/Info.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Applications/MuyuControl.app/Contents/Info.plist",
+                "mode": "0644",
+            },
+            {
+                "artifact": "MuyuControl/install/Applications/MuyuControl.app/Contents/MacOS/MuyuControl",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Applications/MuyuControl.app/Contents/MacOS/MuyuControl",
+                "mode": "0755",
+                "runtime_link": "/Applications/MuyuControl.app",
+            },
+            {
+                "artifact": "MuyuControl/install/Library/LaunchAgents/org.muyu.control.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchAgents/org.muyu.control.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/LaunchAgents/org.muyu.control.plist",
+            },
+        ),
+    },
+    {
+        "name": "muyu-battery-limit",
+        "source_dir": "userland/battery-limit",
+        "build_cmd": (
+            "python3",
+            "userland/battery-limit/build.py",
+            "<out>/muyu-battery-limit",
+            "macos27",
+            "--codesign-pagesize",
+            "16384",
+        ),
+        "signed_macho": True,
+        "entries": (
+            {
+                "artifact": "muyu-battery-limit/usr/local/bin/muyu-battery-limit",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/bin/muyu-battery-limit",
+                "mode": "0755",
+                "runtime_link": "/usr/local/bin/muyu-battery-limit",
+            },
+        ),
+    },
+    {
+        "name": "PianoMicNS.driver",
+        "source_dir": "userland/audio-mic-ns",
+        "build_cmd": (
+            "env",
+            "PAGESIZE=16384",
+            "OUT_DIR=<out>/piano-micns",
+            "bash",
+            "userland/audio-mic-ns/build.sh",
+        ),
+        "signed_macho": True,
+        "entries": (
+            {
+                "artifact": "piano-micns/PianoMicNS.driver/Contents/Info.plist",
+                "target": f"{DAILY_DRIVER_HAL_ROOT}/PianoMicNS.driver/Contents/Info.plist",
+                "mode": "0644",
+            },
+            {
+                "artifact": "piano-micns/PianoMicNS.driver/Contents/MacOS/PianoMicNS",
+                "target": f"{DAILY_DRIVER_HAL_ROOT}/PianoMicNS.driver/Contents/MacOS/PianoMicNS",
+                "mode": "0755",
+            },
+            {
+                "artifact": "piano-micns/PianoMicNS.driver/Contents/_CodeSignature/CodeResources",
+                "target": f"{DAILY_DRIVER_HAL_ROOT}/PianoMicNS.driver/Contents/_CodeSignature/CodeResources",
+                "mode": "0644",
+            },
+        ),
+    },
+    {
+        "name": "airplay-config",
+        "source_dir": "userland/airplay-config",
+        "build_cmd": (
+            "python3",
+            "userland/airplay-config/generate.py",
+            "--stage-root",
+            "<out>/airplay-config",
+        ),
+        "signed_macho": False,
+        "entries": (
+            {
+                "artifact": "airplay-config/Library/Preferences/com.apple.airplay.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/share/preferences/com.apple.airplay.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/Preferences/com.apple.airplay.plist",
+            },
+            {
+                "artifact": "airplay-config/Library/Preferences/com.apple.coremedia.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/share/preferences/com.apple.coremedia.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/Preferences/com.apple.coremedia.plist",
+            },
+        ),
+    },
+)
+
 # Mach-O and code-signing constants.
 MH_MAGIC = 0xFEEDFACE
 MH_CIGAM = 0xCEFAEDFE
@@ -1915,6 +2061,60 @@ def pack_project_dbdisk(
     )
 
 
+def build_daily_driver_overlay_manifest(
+    artifact_root: Path | str,
+    *,
+    pagesize: int = DAILY_DRIVER_DEFAULT_PAGESIZE,
+    build_id: str = "daily-driver-16k",
+    extra_entries: Iterable[dict[str, object]] = (),
+    extra_mounts: Iterable[str] = (),
+) -> dict[str, object]:
+    """Build a validated Project Overlay manifest for the 5-component daily-driver suite.
+
+    All Mach-O components are required to be signed with ``pagesize`` (default 16384 for
+    mixed16k). Target paths respect DISALLOWED_SHARED_DIRS: executables, LaunchAgents, and
+    AirPlay preferences stage under Library/Application Support/Muyu, while PianoMicNS.driver
+    mounts directly under Library/Audio/Plug-Ins/HAL.
+    """
+    validate_pagesize(pagesize)
+    root = Path(artifact_root)
+    entries: list[dict[str, object]] = []
+    runtime_links: dict[str, str] = {}
+    for spec in DAILY_DRIVER_SUITE_SPECS:
+        for item in spec["entries"]:  # type: ignore[union-attr]
+            rel_artifact = str(item["artifact"])
+            target = normalize_rel_path(str(item["target"]), label="daily-driver target")
+            entry: dict[str, object] = {
+                "path": target,
+                "source": str(root / rel_artifact),
+                "mode": str(item["mode"]),
+                "component": str(spec["name"]),
+            }
+            if spec.get("signed_macho") and str(item["mode"]) == "0755":
+                entry["codesign_pagesize"] = pagesize
+            entries.append(entry)
+            if "runtime_link" in item:
+                runtime_links[str(item["runtime_link"])] = "/" + target
+    for extra in extra_entries:
+        entries.append(dict(extra))
+    mounts = list(DAILY_DRIVER_MOUNTS)
+    for m in extra_mounts:
+        if m not in mounts:
+            mounts.append(m)
+    entry_paths = [str(e["path"]) for e in entries]
+    ordered_mounts = list(validate_mounts(mounts, entry_paths))
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "volume_uuid": PROJECT_VOLUME_UUID,
+        "build_id": build_id,
+        "pagesize": pagesize,
+        "mounts": ordered_mounts,
+        "entries": sorted(entries, key=lambda e: str(e["path"]).encode("utf-8")),
+        "runtime_links": runtime_links,
+        "components": [str(s["name"]) for s in DAILY_DRIVER_SUITE_SPECS],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -1922,6 +2122,12 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--source-dir", type=Path, help="Validated overlay directory for --backend dbrdisk")
     mode.add_argument("--verify", type=Path, help="Verify an existing deterministic overlay archive")
     mode.add_argument("--probe-tools", action="store_true", help="Report available host APFS/sign tools")
+    mode.add_argument(
+        "--emit-daily-driver-manifest",
+        type=Path,
+        metavar="ARTIFACT_ROOT",
+        help="Emit validated 16K daily-driver Project Overlay manifest JSON for userland/*",
+    )
 
     parser.add_argument("--expected-manifest", type=Path, help="Canonical manifest JSON for --verify")
     parser.add_argument("--source-root", type=Path, help="Optional root directory bounding source paths")
@@ -1948,6 +2154,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.probe_tools:
             print(json.dumps(detect_host_tools(), sort_keys=True, indent=2))
+            return 0
+
+        if args.emit_daily_driver_manifest is not None:
+            dd_manifest = build_daily_driver_overlay_manifest(
+                args.emit_daily_driver_manifest,
+                pagesize=args.pagesize or DAILY_DRIVER_DEFAULT_PAGESIZE,
+                build_id=args.build_id,
+            )
+            payload = _canonical_json(dd_manifest)
+            if args.out_manifest is not None:
+                args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
+                args.out_manifest.write_bytes(payload)
+            else:
+                sys.stdout.buffer.write(payload)
             return 0
 
         if args.verify is not None:

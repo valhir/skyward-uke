@@ -201,9 +201,15 @@ def build_steps(
         ),
         CheckStep(
             name="bootargs-len",
-            description="Validate active winZ29/winZ39 boot-args ASCII and <= 1023 B merged length limit",
+            description="Validate active winZ29/winZ39/winZ40 boot-args ASCII and <= 1023 B merged length limit",
             cmd=(py, "-B", str(tools / "check-bootargs-len.py")),
             required_path=tools / "check-bootargs-len.py",
+        ),
+        CheckStep(
+            name="memory-map-overlap",
+            description="Check reserved-memory, mailbox, and optional uefiplat.cfg vs MemoryMapLib.c overlaps",
+            cmd=(py, "-B", str(tools / "check-memory-map-overlap.py")),
+            required_path=tools / "check-memory-map-overlap.py",
         ),
         CheckStep(
             name="host-tests",

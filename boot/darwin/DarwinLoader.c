@@ -49,6 +49,8 @@ STATIC EFI_HANDLE                mLoaderHandle;
 STATIC struct handoff           *mHandoff;
 STATIC struct mm_fd_plan         mDynamicFdPlan;
 STATIC struct muyu_mem_selection mMemorySelection;
+STATIC struct mm_range           mReclaimRanges[MUYU_MAX_RECLAIM_RANGES];
+STATIC mm_u32                    mReclaimCount;
 STATIC struct muyu_mem_run       mStaticOutside[MM_MAX_OUTSIDE];
 STATIC struct muyu_mem_run       mStaticEligible[MM_MAX_OUTSIDE];
 STATIC struct muyu_core_config   mMuyuCoreCfg;
@@ -979,6 +981,75 @@ TryBundle:
     args->Video[4] = FixedPcdGet32(PcdFrameBufferHeight);
     args->Video[5] = FixedPcdGet32(PcdFrameBufferColorDepth);
     args->Video[2] = args->Video[3] * args->Video[5] / 8;
+
+    // Opt-in safe memory reclaim (both default 0): outside-splash-tail=1 and outside-unused-pil=1.
+    // Strictly excludes active framebuffer guard, cvp_region@9919c000 (Stage 0 mailbox page 0),
+    // active VPU/ADSP/Wi-Fi PILs, and non-splash board-reserved windows.
+    mReclaimCount = 0;
+    {
+        CHAR8 *fullArgs = mMuyuBootArgsA;
+        ZeroMem(mMuyuBootArgsA, sizeof(mMuyuBootArgsA));
+        UINTN headLen = AsciiStrnLenS(args->CommandLine, sizeof(args->CommandLine));
+        if (headLen >= sizeof(mMuyuBootArgsA)) headLen = sizeof(mMuyuBootArgsA) - 1U;
+        CopyMem(mMuyuBootArgsA, args->CommandLine, headLen);
+        mMuyuBootArgsA[headLen] = '\0';
+        UINTN tpos = 0, tlen = 0;
+        UINT8 *tailProp = chosen_property(tree, &tpos, 0, "piano-boot-args", &tlen);
+        if (tailProp && tlen > 0) {
+            UINTN copyLen = tlen;
+            while (copyLen > 0 && tailProp[copyLen - 1] == 0) copyLen--;
+            UINTN sep = (headLen > 0 && copyLen > 0) ? 1U : 0U;
+            if (copyLen > 0 && headLen + sep < sizeof(mMuyuBootArgsA) &&
+                copyLen < sizeof(mMuyuBootArgsA) - headLen - sep) {
+                if (sep) mMuyuBootArgsA[headLen++] = ' ';
+                CopyMem(mMuyuBootArgsA + headLen, tailProp, copyLen);
+                mMuyuBootArgsA[headLen + copyLen] = '\0';
+            }
+        }
+        int wantSplashTail = muyu_mem_boot_arg_enabled(fullArgs, "outside-splash-tail");
+        int wantUnusedPil = muyu_mem_boot_arg_enabled(fullArgs, "outside-unused-pil");
+        if (wantSplashTail || wantUnusedPil) {
+            UINT64 videoBytes = (args->Video[2] != 0 && args->Video[4] != 0 &&
+                                 args->Video[2] <= MAX_UINT64 / args->Video[4])
+                ? (UINT64)args->Video[2] * (UINT64)args->Video[4]
+                : 0ULL;
+            struct muyu_reclaim_config rcfg;
+            struct muyu_reclaim_stats rstats;
+            ZeroMem(&rcfg, sizeof(rcfg));
+            rcfg.enable_splash_tail = wantSplashTail;
+            rcfg.enable_unused_pil = wantUnusedPil;
+            rcfg.splash_base = display.Address;
+            rcfg.splash_end = (display.Length > 0 && display.Address <= MAX_UINT64 - display.Length)
+                ? display.Address + display.Length
+                : 0ULL;
+            rcfg.video_base = args->Video[0];
+            rcfg.video_bytes = videoBytes;
+            rcfg.guard_align = MUYU_SPLASH_GUARD_ALIGN;
+            rcfg.main_base = main_base;
+            rcfg.main_span = main_span;
+            rcfg.board_reserved = kMuyuBoardReserved;
+            rcfg.board_reserved_count = MUYU_BOARD_RESERVED_COUNT;
+            if (muyu_mem_compute_reclaim_ranges(&rcfg, mReclaimRanges, MUYU_MAX_RECLAIM_RANGES,
+                                                &mReclaimCount, &rstats) &&
+                mReclaimCount > 0U) {
+                if (!muyu_mem_append_reclaim_eligible(mMemorySelection.eligible, MM_MAX_OUTSIDE,
+                                                      &mMemorySelection.eligible_count,
+                                                      mReclaimRanges, mReclaimCount)) {
+                    mReclaimCount = 0;
+                    checkpoint(box, "DarwinBoot reclaim skipped (eligible full)\n");
+                } else {
+                    checkpoint(box, "DarwinBoot reclaim splash-tail=");
+                    checkpoint_u32(box, rstats.splash_tail_ranges);
+                    checkpoint(box, " unused-pil=");
+                    checkpoint_u32(box, rstats.unused_pil_ranges);
+                    checkpoint(box, "\n");
+                }
+            } else {
+                mReclaimCount = 0;
+                checkpoint(box, "DarwinBoot reclaim skipped (none or rejected)\n");
+            }
+        }
+    }
     checkpoint(box, "DarwinBoot ADT ready\n");
 
     if (allocated != NULL) {
@@ -1007,8 +1078,8 @@ TryBundle:
         status = gBS->ExitBootServices(mLoaderImage, key);
     } while (status == EFI_INVALID_PARAMETER);
     if (EFI_ERROR(status)) post_exit_failure(box, "ExitBootServices failed\n");
-    if (!finalize_outside(outside, mMemorySelection.eligible, mMemorySelection.eligible_count,
-                          map, size, stride))
+    if (!finalize_outside_ex(outside, mMemorySelection.eligible, mMemorySelection.eligible_count,
+                             mReclaimRanges, mReclaimCount, map, size, stride))
         post_exit_failure(box, "outside memory map full or invalid\n");
     checkpoint(box, "DarwinBoot XNU entry\n");
     DarwinEnter(args_pa, address + kernel.Entry - kernel.Base, address, top - address,

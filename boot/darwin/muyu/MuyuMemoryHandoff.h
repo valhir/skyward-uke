@@ -215,4 +215,67 @@ int muyu_mem_emit_extra_ram(
     mm_u32 board_reserved_count,
     mm_u32 *emitted_out);
 
+// Opt-in DarwinBoot safe memory reclaim constants (SM8635 muyu, verified from live FDT).
+// Both toggles default to 0 (disabled) unless boot-args explicitly set =1.
+#define MUYU_SPLASH_BASE              0xe3940000ULL
+#define MUYU_SPLASH_END               0xe6440000ULL
+#define MUYU_SPLASH_GUARD_ALIGN       0x00200000ULL
+#define MUYU_RECLAIM_PAGE_ALIGN       0x00004000ULL
+
+// Stage 0 mailbox lives at page 0 of cvp_region@9919c000 (7 MiB). Never reclaim.
+#define MUYU_CVP_MAILBOX_REGION_BASE  0x9919c000ULL
+#define MUYU_CVP_MAILBOX_REGION_END   0x9989c000ULL
+
+#define MUYU_MAX_RECLAIM_RANGES       16U
+
+struct muyu_reclaim_config {
+    int enable_splash_tail;       // opt-in outside-splash-tail=1 (default 0)
+    int enable_unused_pil;        // opt-in outside-unused-pil=1 (default 0)
+    mm_u64 splash_base;           // 0 defaults to MUYU_SPLASH_BASE
+    mm_u64 splash_end;            // 0 defaults to MUYU_SPLASH_END
+    mm_u64 video_base;            // active framebuffer base
+    mm_u64 video_bytes;           // active framebuffer byte size (stride * height)
+    mm_u64 guard_align;           // 0 defaults to MUYU_SPLASH_GUARD_ALIGN (power-of-2 >= 4 KiB)
+    mm_u64 main_base;             // XNU main window base (excluded if main_span > 0)
+    mm_u64 main_span;             // XNU main window span
+    const struct mm_range *board_reserved;
+    mm_u32 board_reserved_count;
+    const struct mm_range *extra_excluded;
+    mm_u32 extra_excluded_count;
+};
+
+struct muyu_reclaim_stats {
+    mm_u32 splash_tail_ranges;
+    mm_u32 unused_pil_ranges;
+    mm_u64 splash_tail_bytes;
+    mm_u64 unused_pil_bytes;
+    mm_u32 rejected_forbidden;
+    mm_u32 rejected_overflow;
+};
+
+// Returns 1 iff boot_args contains an exact whitespace-delimited token "<key>=1"
+// as the last occurrence of <key>. Missing, empty, or any other value returns 0.
+int muyu_mem_boot_arg_enabled(const char *boot_args, const char *key);
+
+// Computes validated, 16 KiB-inward-aligned reclaim ranges for optional splash tail
+// and unused CDSP/camera PIL reservations. Strictly excludes cvp_region@9919c000
+// (Stage 0 mailbox page 0), active framebuffer guard, active DSP/VPU/Wi-Fi PILs,
+// board-reserved non-splash windows, main window, and caller extra_excluded[].
+// Returns 1 on success (including when both toggles are 0 and *out_count == 0).
+int muyu_mem_compute_reclaim_ranges(
+    const struct muyu_reclaim_config *cfg,
+    struct mm_range *out,
+    mm_u32 out_cap,
+    mm_u32 *out_count,
+    struct muyu_reclaim_stats *stats_out);
+
+// Atomically appends and merges validated reclaim ranges into eligible[].
+// Leaves eligible[] and *eligible_count untouched on error or capacity overflow.
+int muyu_mem_append_reclaim_eligible(
+    struct mm_range *eligible,
+    mm_u32 eligible_cap,
+    mm_u32 *eligible_count,
+    const struct mm_range *reclaim,
+    mm_u32 reclaim_count);
+
 #endif
