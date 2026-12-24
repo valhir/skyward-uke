@@ -1262,18 +1262,26 @@ static void testDpuCursorModuleAndFaultGrading() {
     };
 
     // Single transient underrun -> cursor-transient, stays ready, slot ownership matches latched scanout.
-    // Also confirms default copyQos=false programs live SM8635 DMA QoS LUTs & PE_OVERRIDE=bit 31.
+    // Also confirms default copyQos=false programs live SM8635 DMA QoS LUTs, PE_OVERRIDE=bit 31,
+    // and SW_PIX_EXT REQ_PIXELS (+8) == sl.srcSize() (LR=0, TB=0).
     m.topIntrStatus |= 1u << 26;
     auto r = makeReq(1580);
     CHECK(f.request(r, true) == kPianoDpuFlipCursorTransient);
     CHECK(f.state == flip::State::ready && f.cursorSlots.shown == 0 && f.cursorSlots.pending == -1);
     CHECK(f.cursorFaults.stats.nonFatalUnderruns == 1);
-    for (uint64_t pb : {dma0, dma1}) {
+    const uint32_t expectedReq[2] = {(64u << 16) | 20u, (64u << 16) | 44u};
+    for (unsigned idx = 0; idx < 2; ++idx) {
+      const uint64_t pb = idx == 0 ? dma0 : dma1;
       CHECK(m.mmio[pb + kOpMode] == cursor::kOpModePeOverrideBit);
       CHECK(m.mmio[pb + kFetchConfig] == cursor::kDmaFetchConfig);
       CHECK(m.mmio[pb + kQosCtrl] == cursor::kDmaQosCtrl);
       for (unsigned j = 0; j < 5; ++j)
         CHECK(m.mmio[pb + cursor::kQosOffsets[j]] == cursor::kDmaQosLut[j]);
+      for (uint32_t ext : cursor::kPixExtOffsets) {
+        CHECK(m.mmio[pb + ext] == 0u);
+        CHECK(m.mmio[pb + ext + 4u] == 0u);
+        CHECK(m.mmio[pb + ext + 8u] == expectedReq[idx]);
+      }
     }
 
     // Healthy flip resets consecutive error count.
@@ -3151,6 +3159,143 @@ static void testPostWakeAndTransientUnderrunTolerance() {
   }
 }
 
+static void testZ40CursorQosLayerActiveAnd7Modes() {
+  // 1. copyQos=true propagates VIG0 DANGER/SAFE/CREQ/CDP LUTs, falls back on 0 for indices 0..3
+  //    (never zeroes a priority LUT), allows CDP=0, and writes SW_PIX_EXT REQ_PIXELS=sl.srcSize().
+  {
+    Sm8635Model m;
+    m.useVigSplash();
+    const uint64_t vig0 = kMdp + kPipes[0].base;
+    const uint64_t dma0 = kMdp + kPipes[2].base;
+    const uint64_t dma1 = kMdp + kPipes[3].base;
+    m.mmio[vig0 + cursor::kQosOffsets[0]] = 0x0000ffffu;  // DANGER_LUT (non-zero -> copied)
+    m.mmio[vig0 + cursor::kQosOffsets[1]] = 0u;           // SAFE_LUT (zero -> fallback to kDmaSafeLut)
+    m.mmio[vig0 + cursor::kQosOffsets[2]] = 0x44556666u;  // CREQ_LUT_0 (non-zero -> copied)
+    m.mmio[vig0 + cursor::kQosOffsets[3]] = 0x00112233u;  // CREQ_LUT_1 (non-zero -> copied)
+    m.mmio[vig0 + cursor::kQosOffsets[4]] = 0u;           // CDP_CNTL (0 allowed)
+    m.mmio[vig0 + kFetchConfig] = 0x000c0087u;
+    m.mmio[vig0 + kQosCtrl] = 0x00000001u;
+
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+    flip::Flipper<Sm8635Model> f(m);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    f.cfg.cursorEnabled = true;
+    f.cfg.cursorCopyQos = true;
+    CHECK(f.ladder(s, sm, false));
+    CHECK(f.path.cursorPlan.refFetchConfig == 0x87u);  // HBB bits [20:18] stripped for linear DMA
+
+    int base0 = 1, baseMem0 = 11, cur0 = 100, curMem0 = 110;
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    req.surface = &base0; req.memory = &baseMem0;
+    req.rowBytes = kSplashStride; req.width = kPanelWidth; req.height = kPanelHeight;
+    req.format = flip::kFourccBgra; req.planes = 1;
+    req.flags = kPianoDpuFlipFlagCursorPresent;
+    req.cursorSurface = &cur0; req.cursorMemory = &curMem0;
+    req.cursorRowBytes = 256; req.cursorWidth = req.cursorHeight = 64;
+    req.cursorSrcW = req.cursorSrcH = 64; req.cursorDstX = 1580; req.cursorDstY = 100;
+    CHECK(f.request(req, true) == kPianoDpuFlipShown);
+
+    const uint32_t expectedReq[2] = {(64u << 16) | 20u, (64u << 16) | 44u};
+    for (unsigned idx = 0; idx < 2; ++idx) {
+      const uint64_t pb = idx == 0 ? dma0 : dma1;
+      CHECK(m.mmio[pb + cursor::kQosOffsets[0]] == 0x0000ffffu);
+      CHECK(m.mmio[pb + cursor::kQosOffsets[1]] == cursor::kDmaSafeLut);
+      CHECK(m.mmio[pb + cursor::kQosOffsets[2]] == 0x44556666u);
+      CHECK(m.mmio[pb + cursor::kQosOffsets[3]] == 0x00112233u);
+      CHECK(m.mmio[pb + cursor::kQosOffsets[4]] == 0u);
+      CHECK(m.mmio[pb + kFetchConfig] == 0x87u);
+      CHECK(m.mmio[pb + kQosCtrl] == 0x1u);
+      CHECK(m.mmio[pb + kOpMode] == cursor::kOpModePeOverrideBit);
+      for (uint32_t ext : cursor::kPixExtOffsets) {
+        CHECK(m.mmio[pb + ext] == 0u);
+        CHECK(m.mmio[pb + ext + 4u] == 0u);
+        CHECK(m.mmio[pb + ext + 8u] == expectedReq[idx]);
+      }
+    }
+  }
+
+  // 2. SM8635 DPU 10.x kCtlLayerActive (0x130) reads 0: activeMixers() / readPath() / PCC
+  //    must derive active LMs/DSPPs from CTL_LAYER*, and out-of-range ctl must return 0.
+  {
+    Sm8635Model m;
+    seedCsotO81Timings(m);
+    const uint64_t ctl0 = kMdp + kCtlBase;
+    m.mmio[ctl0 + kCtlLayerActive] = 0u;
+    Sm8635SlicesIo io{m, false, false, {}};
+    CHECK(slices::activeMixers(io, kCtlCount) == 0u);  // bounds guard
+    CHECK(slices::activeMixers(io, 0u) == 0x3u);
+    const slices::LivePath lp = slices::readPath(io, true);
+    CHECK(lp.ok && lp.ctl == 0 && lp.lms == 0x3u && lp.dspps == 0x3u);
+    CHECK(pcc::validPanelDspps(lp));
+
+    // Also verify border-out bit alone identifies active LMs when CTL_LAYER_ACTIVE=0.
+    m.mmio[ctl0 + kCtlLayerBase] = kCtlLayerBorderOut;
+    m.mmio[ctl0 + kCtlLayerBase + 4] = kCtlLayerBorderOut;
+    m.mmio[ctl0 + kCtlLayerExtBase] = 0u;
+    m.mmio[ctl0 + kCtlLayerExtBase + 4] = 0u;
+    CHECK(slices::activeMixers(io, 0u) == 0x3u);
+  }
+
+  // 3. 7-step seamless refresh rates aligned to DpuModes.h's 3 verified DCS rate groups.
+  {
+    CHECK(modes::kModeCount == 7u);
+    const unsigned expectedHz[7] = {120u, 60u, 144u, 90u, 50u, 48u, 30u};
+    const unsigned expectedGrp[7] = {0u, 0u, 1u, 2u, 2u, 2u, 2u};
+    Sm8635Model m;
+    seedCsotO81Timings(m);
+    Sm8635SlicesIo io{m, false, false, {}};
+    const slices::LivePath lp = slices::readPath(io, true);
+    CHECK(lp.ok);
+    const modes::LinkLive live{
+        lp.link[0].hsyncCtl, lp.link[0].period,
+        io.rd(slices::intfReg(1, kIntfVsyncWidth)),
+        io.rd(slices::intfReg(1, kIntfDispVStart)),
+        io.rd(slices::intfReg(1, kIntfDispVEnd)),
+        io.rd(slices::intfReg(1, kIntfDispHctl)),
+        lp.link[0].dsiTotal,
+        io.rd(slices::dsiReg(0, kDsiActiveH)),
+        io.rd(slices::dsiReg(0, kDsiActiveV)),
+        lp.link[0].progFetch,
+    };
+    const modes::Geometry g = modes::geometry(live);
+    CHECK(g.ok);
+    for (unsigned i = 0; i < 7u; ++i) {
+      CHECK(kModes[i].hz == expectedHz[i]);
+      const Mode *found = modes::modeByHz(expectedHz[i]);
+      CHECK(found == &kModes[i]);
+      CHECK(modes::rateGroupId(kModes[i]) == expectedGrp[i]);
+      const modes::LinkWords w = modes::plan(g, kModes[i]);
+      CHECK(w.hz == expectedHz[i]);
+      if (expectedHz[i] != 144u) {
+        CHECK(w.htotal == 572u);
+        CHECK(w.pixelClockHz == 158558400ULL);
+      } else {
+        CHECK(w.htotal == 477u);
+      }
+      const modes::RateGroup rg = modes::rateGroup(kModes[i], false);
+      CHECK(rg.count == 4u && rg.w[0].command == 0xffu && rg.w[0].param == 0x10u &&
+            rg.w[1].command == 0xfbu && rg.w[1].param == 0x01u);
+      if (expectedGrp[i] == 0u) CHECK(rg.w[2].param == 0x91u && rg.w[3].param == 0x40u);
+      else if (expectedGrp[i] == 1u) CHECK(rg.w[2].param == 0x00u && rg.w[3].param == 0x00u);
+      else CHECK(rg.w[2].param == 0x00u && rg.w[3].param == 0x80u);
+    }
+    CHECK(modes::sameGroup(*modes::modeByHz(120u), *modes::modeByHz(60u)));
+    CHECK(modes::sameGroup(*modes::modeByHz(90u), *modes::modeByHz(50u)));
+    CHECK(modes::sameGroup(*modes::modeByHz(90u), *modes::modeByHz(48u)));
+    CHECK(modes::sameGroup(*modes::modeByHz(90u), *modes::modeByHz(30u)));
+    CHECK(!modes::sameGroup(*modes::modeByHz(120u), *modes::modeByHz(90u)));
+    CHECK(!modes::sameGroup(*modes::modeByHz(120u), *modes::modeByHz(144u)));
+    CHECK(!modes::sameGroup(*modes::modeByHz(90u), *modes::modeByHz(144u)));
+  }
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -3171,6 +3316,7 @@ int main() {
   testDpuSmmuDirtyCleanAndTlb();
   testCabcDcsTransmitAndFailClosed();
   testRefresh30HzAndPccUbwcCoexistence();
+  testZ40CursorQosLayerActiveAnd7Modes();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

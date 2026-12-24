@@ -52,15 +52,16 @@ struct PanelModeInfo {
 };
 
 // All 7 modes confirmed by live Android `dumpsys display` on muyu (CSOT O81).
-// Non-repo-table modes (90/50/48/30) require live-FDT/MiCode porch & DCS verification before HW write.
+// All 7 are present in tools/build-support/dpu_board.py kModes[] aligned to DpuModes.h's 3 DCS rate groups;
+// default policy stays OFF (piano-dpu-idle-refresh=0) and safe supportedMask={120, 60} pending live verification.
 constexpr PanelModeInfo kPanelModes[] = {
   {144u, kMode144, false, 0u,    true},
   {120u, kMode120, true,  2310u, true},
-  {90u,  kMode90,  false, 0u,    false},
+  {90u,  kMode90,  false, 0u,    true},
   {60u,  kMode60,  true,  4620u, true},
-  {50u,  kMode50,  true,  5544u, false},
-  {48u,  kMode48,  false, 0u,    false},
-  {30u,  kMode30,  true,  9240u, false},
+  {50u,  kMode50,  true,  5544u, true},
+  {48u,  kMode48,  false, 0u,    true},
+  {30u,  kMode30,  true,  9240u, true},
 };
 
 constexpr uint32_t kConfirmedModeMask =

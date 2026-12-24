@@ -490,8 +490,11 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
     } else if (nowActive) {
       if (!pipe.vig && pipe.id < 2 && !wasActive) {
         if (copyQos) {
+          // Propagate live VIG0 DANGER/SAFE/CREQ/CDP QoS LUTs to DMA0/DMA1 cursor pipes.
+          // Never clobber DANGER/SAFE/CREQ (indices 0..3) with 0; fall back to verified DMA LUTs.
           const QosValues q = readQos(hw, kMdp + kPipes[0].base);
-          for (unsigned j = 0; j < 5; ++j) hw.wr(pb + kQosOffsets[j], q.v[j]);
+          for (unsigned j = 0; j < 5; ++j)
+            hw.wr(pb + kQosOffsets[j], (q.v[j] || j == 4u) ? q.v[j] : kDmaQosLut[j]);
         } else {
           static_assert(kQosLutVerified, "DMA QoS LUT must be verified against SM8635 DPU 10.0.1");
           for (unsigned j = 0; j < 5; ++j) hw.wr(pb + kQosOffsets[j], kDmaQosLut[j]);
@@ -506,14 +509,19 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
       hw.wr(pb + kYStride0, sl.stride & 0xffffu);
       hw.wr(pb + kSrcFormat, kFormatBgra);
       hw.wr(pb + kUnpack, kUnpackBgra);
-      // PE_OVERRIDE=bit 31 verified live on SM8635 DPU 10.0.1; write explicit 0/0/0 SW_PIX_EXT
-      // matching active VIG0 (PE_OVERRIDE=1) and idle DMA0/1 (PE_OVERRIDE=1) for unscaled 1:1 cursor.
+      // PE_OVERRIDE=bit 31 verified live on SM8635 DPU 10.0.1.
+      // Matching DpuScale.h and ShengDpu9Backend.cpp: under PE_OVERRIDE=1 for unscaled 1:1 BGRA8888,
+      // SW_PIX_EXT_*_LR (+0x0) and _TB (+0x4) are 0, and _REQ_PIXELS (+0x8) MUST be sl.srcSize()
+      // (height << 16 | width) — writing REQ_PIXELS=0 requests 0x0 pixels and causes underrun 0x14000000.
       static_assert(kOpModePeOverrideVerified && kOpModePeOverrideBit == (1u << 31),
                     "PE_OVERRIDE must match verified SM8635 DPU 10.0.1 bit 31");
       hw.wr(pb + kOpMode, kOpModePeOverrideBit);
-      for (unsigned c = 0; c < 3; ++c)
-        for (unsigned w = 0; w < 3; ++w)
-          hw.wr(pb + kPixExtOffsets[c] + 4u * w, kSwPixExtUnscaledZero[c]);
+      const uint32_t reqSize = sl.srcSize();
+      for (unsigned c = 0; c < 3; ++c) {
+        hw.wr(pb + kPixExtOffsets[c], kSwPixExtUnscaledZero[c]);
+        hw.wr(pb + kPixExtOffsets[c] + 4u, kSwPixExtUnscaledZero[c]);
+        hw.wr(pb + kPixExtOffsets[c] + 8u, reqSize);
+      }
       hw.wr(pb + kUbwcStatic, 0u);
       hw.wr(pb + kMultirect, 0u);
       hw.wr(pb + kFetchConfig, p.refFetchConfig);
