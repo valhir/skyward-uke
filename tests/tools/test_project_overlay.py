@@ -1276,6 +1276,14 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
         paths = {e["path"] for e in manifest["entries"]}
         self.assertIn("Library/Application Support/Muyu/libexec/muyu-osk", paths)
         self.assertIn("Library/Application Support/Muyu/Applications/MuyuControl.app/Contents/MacOS/MuyuControl", paths)
+        self.assertIn(
+            "Library/Application Support/Muyu/Applications/MuyuControl.app/Contents/_CodeSignature/CodeResources",
+            paths,
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/Applications/MuyuControl.app"],
+            "/Library/Application Support/Muyu/Applications/MuyuControl.app",
+        )
         self.assertIn("Library/Application Support/Muyu/bin/muyu-battery-limit", paths)
         self.assertIn("Library/Audio/Plug-Ins/HAL/PianoMicNS.driver/Contents/MacOS/PianoMicNS", paths)
         self.assertIn("Library/Application Support/Muyu/share/preferences/com.apple.airplay.plist", paths)

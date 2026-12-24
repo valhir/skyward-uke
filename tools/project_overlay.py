@@ -132,6 +132,12 @@ DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
                 "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Applications/MuyuControl.app/Contents/MacOS/MuyuControl",
                 "mode": "0755",
                 "runtime_link": "/Applications/MuyuControl.app",
+                "runtime_link_target": f"/{DAILY_DRIVER_SUPPORT_ROOT}/Applications/MuyuControl.app",
+            },
+            {
+                "artifact": "MuyuControl/install/Applications/MuyuControl.app/Contents/_CodeSignature/CodeResources",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Applications/MuyuControl.app/Contents/_CodeSignature/CodeResources",
+                "mode": "0644",
             },
             {
                 "artifact": "MuyuControl/install/Library/LaunchAgents/org.muyu.control.plist",
@@ -2094,7 +2100,8 @@ def build_daily_driver_overlay_manifest(
                 entry["codesign_pagesize"] = pagesize
             entries.append(entry)
             if "runtime_link" in item:
-                runtime_links[str(item["runtime_link"])] = "/" + target
+                link_dest = str(item["runtime_link_target"]) if "runtime_link_target" in item else "/" + target
+                runtime_links[str(item["runtime_link"])] = link_dest
     for extra in extra_entries:
         entries.append(dict(extra))
     mounts = list(DAILY_DRIVER_MOUNTS)
