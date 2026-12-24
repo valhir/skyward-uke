@@ -15,6 +15,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EXTERNAL_DIR = Path.home() / "muyu-build/winF-phase1-12g"
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+DRAM_GIB_CHOICES = (8, 12, 16)
+UNIVERSAL_STAGING_MODE = "universal-staging"
 
 
 def resolve_external_dir(explicit: Path | None = None) -> Path:
@@ -127,6 +129,7 @@ def _verify_manifest_bundle(
     require_external: bool,
     boot_bin: Path | None,
     negative_boot_bin: Path | None,
+    expected_dram_gib: int | None = None,
 ) -> tuple[bool, list[str]]:
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -145,6 +148,31 @@ def _verify_manifest_bundle(
     retroactive = manifest.get("retroactive")
     if not isinstance(retroactive, bool):
         errors.append("FAIL bundle-manifest.json missing boolean 'retroactive'")
+    memory_mode = manifest.get("memory_mode")
+    manifest_dram_gib = manifest.get("dram_gib")
+    manifest_dram_size = manifest.get("dram_size")
+    if expected_dram_gib is not None and memory_mode != UNIVERSAL_STAGING_MODE:
+        if manifest_dram_gib is not None:
+            if (
+                isinstance(manifest_dram_gib, bool)
+                or not isinstance(manifest_dram_gib, int)
+                or manifest_dram_gib != expected_dram_gib
+            ):
+                errors.append(
+                    f"FAIL manifest dram_gib mismatch: expected={expected_dram_gib} "
+                    f"actual={manifest_dram_gib!r} (memory_mode={memory_mode!r})"
+                )
+        elif manifest_dram_size is not None:
+            expected_bytes = expected_dram_gib * (1 << 30)
+            if (
+                isinstance(manifest_dram_size, bool)
+                or not isinstance(manifest_dram_size, int)
+                or manifest_dram_size != expected_bytes
+            ):
+                errors.append(
+                    f"FAIL manifest dram_size mismatch: expected={expected_bytes:#x} ({expected_dram_gib} GiB) "
+                    f"actual={manifest_dram_size!r} (memory_mode={memory_mode!r})"
+                )
 
     resolved_inputs: dict[str, Path] = {}
     for key in ("memory_map", "stock_dtb", "boot_args_golden"):
@@ -256,12 +284,36 @@ def _verify_manifest_bundle(
     except (dyn["MemoryLayoutError"], OSError, json.JSONDecodeError) as exc:
         return False, [f"FAIL loading manifest memory_map {mem_json_path}: {exc}"]
 
+    if (
+        expected_dram_gib is not None
+        and memory_mode != UNIVERSAL_STAGING_MODE
+        and manifest_dram_gib is None
+        and manifest_dram_size is None
+    ):
+        derived_size = layout.get("dram_size")
+        expected_bytes = expected_dram_gib * (1 << 30)
+        if derived_size != expected_bytes:
+            actual_desc = (
+                f"{derived_size // (1 << 30)} GiB"
+                if isinstance(derived_size, int) and derived_size % (1 << 30) == 0
+                else repr(derived_size)
+            )
+            return False, [
+                f"FAIL legacy manifest memory_map DRAM mismatch: expected={expected_dram_gib} GiB "
+                f"actual={actual_desc} (memory_mode={memory_mode!r})"
+            ]
+
     try:
         report = dyn["verify_boot_bundle_memory"](pos_bin.read_bytes(), layout)
+        dram_note = ""
+        if memory_mode is not None:
+            dram_note += f", memory_mode={memory_mode}"
+        if manifest_dram_gib is not None:
+            dram_note += f", dram_gib={manifest_dram_gib}"
         notes.append(
             f"PASS external {pos_bin.name} verified via bundle-manifest.json "
             f"(mode={mode}, retroactive={retroactive}, verified_files={verified_count}, "
-            f"main_span={report['main_span']}, sku_top_reserved={report['sku_top_reserved']})"
+            f"main_span={report['main_span']}, sku_top_reserved={report['sku_top_reserved']}{dram_note})"
         )
     except (dyn["MemoryLayoutError"], OSError) as exc:
         ok = False
@@ -289,6 +341,7 @@ def check_preflash_bundles(
     boot_bin: Path | None = None,
     negative_boot_bin: Path | None = None,
     dtb_path: Path | None = None,
+    expected_dram_gib: int | None = None,
 ) -> tuple[bool, list[str]]:
     """Verify BOOT bundle(s) via bundle-manifest.json (preferred) or DTB fallback.
 
@@ -305,6 +358,7 @@ def check_preflash_bundles(
             require_external=require_external,
             boot_bin=boot_bin,
             negative_boot_bin=negative_boot_bin,
+            expected_dram_gib=expected_dram_gib,
         )
 
     resolved_dtb = _resolve_dtb(external_dir, dtb_path)
@@ -339,6 +393,17 @@ def check_preflash_bundles(
         )
     except (dyn["MemoryLayoutError"], OSError) as exc:
         return False, [f"FAIL parsing {resolved_dtb}: {exc}"]
+
+    if expected_dram_gib is not None and layout.get("dram_size") != expected_dram_gib * (1 << 30):
+        derived_size = layout.get("dram_size")
+        actual_desc = (
+            f"{derived_size // (1 << 30)} GiB"
+            if isinstance(derived_size, int) and derived_size % (1 << 30) == 0
+            else repr(derived_size)
+        )
+        return False, [
+            f"FAIL DTB DRAM mismatch: expected={expected_dram_gib} GiB actual={actual_desc}"
+        ]
 
     try:
         report = dyn["verify_boot_bundle_memory"](pos_bin.read_bytes(), layout)
@@ -398,6 +463,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="fail instead of skipping when any external bundle/DTB file is missing",
     )
+    parser.add_argument(
+        "--expected-dram-gib",
+        type=int,
+        choices=DRAM_GIB_CHOICES,
+        default=None,
+        help="reject non-universal-staging manifests whose DRAM size does not match this SKU (8, 12, or 16 GiB)",
+    )
     args = parser.parse_args(argv)
 
     ext_dir = resolve_external_dir(args.external_dir)
@@ -407,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
         boot_bin=args.boot_bin,
         negative_boot_bin=args.negative_boot_bin,
         dtb_path=args.dtb,
+        expected_dram_gib=args.expected_dram_gib,
     )
     for line in notes:
         stream = sys.stdout if ok else sys.stderr

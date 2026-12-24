@@ -30,6 +30,13 @@ MAX_BANKS = _DYN["MAX_BANKS"]
 MAX_MAIN = _DYN["MAX_MAIN"]
 MAX_EXCLUDED = _DYN["MAX_EXCLUDED"]
 MAX_OUTSIDE = _DYN["MAX_OUTSIDE"]
+# Conservative single-window staging XNU_RAM inside real RAM on 8G/12G/16G SKUs
+# (verified hole-free on muyu-memory-8g.json, muyu-memory-12g.json, and muyu-live-fdt.dtb).
+UNIVERSAL_STAGING_BASE = 0x880000000
+UNIVERSAL_STAGING_END = 0x8AF900000
+UNIVERSAL_STAGING_SIZE = UNIVERSAL_STAGING_END - UNIVERSAL_STAGING_BASE  # 0x2f900000 (761 MiB)
+MEMORY_MODE_UNIVERSAL_STAGING = "universal-staging"
+MEMORY_MODE_STATIC = "static"
 MemoryLayoutError = _DYN["MemoryLayoutError"]
 PreInjectedFdtError = _DYN["PreInjectedFdtError"]
 LayoutMismatchError = _DYN["LayoutMismatchError"]
@@ -156,8 +163,15 @@ def load(path, *, sku_top_reserve="auto"):
     return layout
 
 
-def fd_map(info, text):
-    """Keep boot-owned low buffers until handoff; only offer real ABL pages."""
+def fd_map(info, text, *, universal_staging=True):
+    """Keep boot-owned low buffers until handoff; only offer real ABL pages.
+
+    With ``universal_staging=True`` (default), emit a single conservative
+    ``XNU_RAM`` staging window ``[0x880000000, 0x8af900000)`` (761 MiB) verified
+    to lie wholly inside ``info['main']`` with zero overlap against ``excluded``
+    or ``reserved``, so one ``muyu-esp.fd`` works safely across 8G/12G/16G SKUs.
+    Set ``universal_staging=False`` for legacy per-SKU ``XNU_RAM*`` expansion.
+    """
     low = info['outside']
     covered, fixed, rows = [], [], []
     row_pattern = re.compile(r'\s*\{"([^"]+)",\s*(0x[0-9a-f]+),\s*(0x[0-9a-f]+),\s*(.+?)\},', re.I)
@@ -194,8 +208,22 @@ def fd_map(info, text):
     additions = []
     for i,(a,b) in enumerate(subtract(low,covered)):
         additions.append(row(f'ABL_Boot{i}',a,b,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
-    for i,(a,b) in enumerate(info['main']):
-        additions.append(row('XNU_RAM' if not i else f'XNU_RAM{i}',a,b,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
+    if universal_staging:
+        sa, sb = UNIVERSAL_STAGING_BASE, UNIVERSAL_STAGING_END
+        if intersection(info['main'], sa, sb) != [[sa, sb]]:
+            raise ValueError(
+                f'Universal staging window [{sa:#x}, {sb:#x}) is not fully contained in main RAM'
+            )
+        for label in ('excluded', 'reserved'):
+            overlap = intersection(info.get(label, ()), sa, sb)
+            if overlap:
+                raise ValueError(
+                    f'Universal staging window [{sa:#x}, {sb:#x}) overlaps {label}: {overlap}'
+                )
+        additions.append(row('XNU_RAM', sa, sb, 'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
+    else:
+        for i,(a,b) in enumerate(info['main']):
+            additions.append(row('XNU_RAM' if not i else f'XNU_RAM{i}',a,b,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
     # Map the complete retained console, framebuffer report and pmsg region.
     dts = (ROOT/'boards/muyu/muyu.dts').read_text()
     match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>',dts)

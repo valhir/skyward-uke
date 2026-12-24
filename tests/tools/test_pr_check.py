@@ -504,6 +504,161 @@ class PrCheckTests(unittest.TestCase):
             self.assertFalse(ok_bad_manifest, notes_bad_manifest)
             self.assertTrue(any("missing object 'memory_map'" in n for n in notes_bad_manifest), notes_bad_manifest)
 
+    def test_expected_dram_gib_sku_guard_and_manifest_metadata(self):
+        import json
+        from unittest.mock import patch
+
+        bag_loader = SourceFileLoader("check_boot_args_golden_sku", str(REPO_ROOT / "tools/check-boot-args-golden.py"))
+        bag_spec = spec_from_loader(bag_loader.name, bag_loader)
+        assert bag_spec is not None
+        bag = module_from_spec(bag_spec)
+        bag_loader.exec_module(bag)
+
+        cpb_loader = SourceFileLoader("check_preflash_bundles_sku", str(REPO_ROOT / "tools/check-preflash-bundles.py"))
+        cpb_spec = spec_from_loader(cpb_loader.name, cpb_loader)
+        assert cpb_spec is not None
+        cpb = module_from_spec(cpb_spec)
+        cpb_loader.exec_module(cpb)
+
+        banks_8g = [[0x80000000, 0x100000000], [0x880000000, 0xA00000000]]
+        banks_12g = [[0x80000000, 0x100000000], [0x880000000, 0x980000000], [0x980000000, 0xB00000000]]
+
+        def make_bundle(root: Path, name: str, banks: list[list[int]], extra_args: list[str]) -> tuple[Path, Path]:
+            bdir = root / name
+            (bdir / "inputs").mkdir(parents=True)
+            _, _, _, data = bag.load_golden_baseline()
+            bag.build_synthetic_boot_bin(" ".join(data["baseline"]["tokens"]), bdir / "BOOT.BIN")
+            (bdir / "muyu-esp.fd").write_bytes(b"fake-fd")
+            mem_json = bdir / "inputs/muyu-memory.json"
+            mem_json.write_text(json.dumps({"banks": banks, "granted": banks, "reserved": []}) + "\n", encoding="utf-8")
+            stock_dtb = bdir / "inputs/muyu-stock-abl.dtb"
+            stock_dtb.write_bytes(b"fake-stock-dtb")
+            gen = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "tools/build"),
+                    "--write-manifest",
+                    "--output",
+                    str(bdir),
+                    "--memory-map",
+                    str(mem_json),
+                    "--dtb",
+                    str(stock_dtb),
+                    *extra_args,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(gen.returncode, 0, gen.stdout + gen.stderr)
+            return bdir, bdir / "bundle-manifest.json"
+
+        class _FakeErr(Exception):
+            pass
+
+        def make_fake_run_path(dram_size: int):
+            def _fake(path_str: str):
+                if path_str.endswith("muyu_memory_dynamic.py"):
+                    return {
+                        "MemoryLayoutError": _FakeErr,
+                        "LayoutMismatchError": _FakeErr,
+                        "load_json_layout": lambda *a, **kw: ({}, {"dram_size": dram_size}),
+                        "verify_boot_bundle_memory": lambda *a, **kw: {
+                            "main_span": "0x27ff00000" if dram_size == 12 * (1 << 30) else "0x180000000",
+                            "sku_top_reserved": [],
+                        },
+                    }
+                if path_str.endswith("muyu-memory.py"):
+                    return {"board_reserved": lambda: []}
+                raise AssertionError(f"unexpected run_path: {path_str}")
+            return _fake
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Retroactive 8G manifest defaults to memory_mode="static", dram_gib=8.
+            dir_8g_static, man_8g_static = make_bundle(root, "b8-static", banks_8g, [])
+            m8s = json.loads(man_8g_static.read_text(encoding="utf-8"))
+            self.assertEqual(m8s["memory_mode"], "static")
+            self.assertEqual(m8s["dram_size"], 8 * (1 << 30))
+            self.assertEqual(m8s["dram_gib"], 8)
+
+            # 2. Fresh 12G manifest defaults to memory_mode="universal-staging", dram_gib=12.
+            dir_12g_static, man_12g_static = make_bundle(root, "b12-static", banks_12g, ["--memory-mode", "static"])
+            m12s = json.loads(man_12g_static.read_text(encoding="utf-8"))
+            self.assertEqual(m12s["memory_mode"], "static")
+            self.assertEqual(m12s["dram_gib"], 12)
+
+            # 3. Universal-staging manifest built from 8G JSON passes --expected-dram-gib 12.
+            dir_univ, man_univ = make_bundle(root, "b8-univ", banks_8g, ["--no-retroactive"])
+            mu = json.loads(man_univ.read_text(encoding="utf-8"))
+            self.assertEqual(mu["memory_mode"], "universal-staging")
+            self.assertEqual(mu["dram_gib"], 8)
+
+            with patch.object(cpb.runpy, "run_path", side_effect=make_fake_run_path(8 * (1 << 30))):
+                ok_rej, notes_rej = cpb.check_preflash_bundles(
+                    dir_8g_static, require_external=True, expected_dram_gib=12
+                )
+                self.assertFalse(ok_rej, notes_rej)
+                self.assertTrue(any("dram_gib mismatch" in n for n in notes_rej), notes_rej)
+
+                # Without --expected-dram-gib, 8G static still passes.
+                ok_compat, notes_compat = cpb.check_preflash_bundles(dir_8g_static, require_external=True)
+                self.assertTrue(ok_compat, notes_compat)
+
+                # Universal staging passes --expected-dram-gib 12 even with 8G dram_gib.
+                ok_univ, notes_univ = cpb.check_preflash_bundles(
+                    dir_univ, require_external=True, expected_dram_gib=12
+                )
+                self.assertTrue(ok_univ, notes_univ)
+                self.assertTrue(any("memory_mode=universal-staging" in n for n in notes_univ), notes_univ)
+
+                # Legacy manifest lacking memory_mode & dram_gib/dram_size:
+                m_legacy = dict(m8s)
+                for k in ("memory_mode", "dram_gib", "dram_size"):
+                    m_legacy.pop(k, None)
+                man_8g_static.write_text(json.dumps(m_legacy), encoding="utf-8")
+                ok_leg_no_flag, notes_leg_no_flag = cpb.check_preflash_bundles(dir_8g_static, require_external=True)
+                self.assertTrue(ok_leg_no_flag, notes_leg_no_flag)
+                ok_leg_flag, notes_leg_flag = cpb.check_preflash_bundles(
+                    dir_8g_static, require_external=True, expected_dram_gib=12
+                )
+                self.assertFalse(ok_leg_flag, notes_leg_flag)
+                self.assertTrue(any("legacy manifest memory_map DRAM mismatch" in n for n in notes_leg_flag), notes_leg_flag)
+
+            with patch.object(cpb.runpy, "run_path", side_effect=make_fake_run_path(12 * (1 << 30))):
+                ok_12, notes_12 = cpb.check_preflash_bundles(
+                    dir_12g_static, require_external=True, expected_dram_gib=12
+                )
+                self.assertTrue(ok_12, notes_12)
+                self.assertTrue(any("dram_gib=12" in n for n in notes_12), notes_12)
+
+            # 4. tools/build warns loudly when --memory-map is omitted on dry-run.
+            fake_inputs = root / "inputs-default"
+            fake_inputs.mkdir()
+            (fake_inputs / "muyu-memory.json").write_text(
+                json.dumps({"banks": banks_8g, "granted": banks_8g, "reserved": []}) + "\n", encoding="utf-8"
+            )
+            dry = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "tools/build"),
+                    "boot",
+                    "--dry-run",
+                    "--output",
+                    str(root / "dry-out"),
+                    "--inputs",
+                    str(fake_inputs),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            self.assertIn("WARNING: --memory-map not supplied", dry.stderr)
+            self.assertIn("8 GiB", dry.stderr)
+            self.assertIn("dram-gib=8", dry.stdout)
+            self.assertIn("memory-mode=universal-staging", dry.stdout)
+
     def test_kext_compile_mapping_and_cli_passthrough(self):
         ckc_loader = SourceFileLoader("check_kext_compile_mod", str(REPO_ROOT / "tools/check-kext-compile.py"))
         ckc_spec = spec_from_loader(ckc_loader.name, ckc_loader)
