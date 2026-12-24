@@ -24,13 +24,16 @@ Xiaomi Pad 7 Pro (SM8635 / `muyu`).
 | `Info.plist` / `MuyuCamera.json` | Kext bundle descriptor (`com.unixnu.driver.MuyuCamera`). |
 | `tests/` | ASan/UBSan host unit tests (`camera_isp_host.cpp`, `camera_uvc_host.cpp`, `camera_core_host.cpp`, `run-host-tests.sh`). |
 
-## Verified SM8635 Hardware Facts (`live-fdt.dts`)
+## Verified SM8635 Hardware Facts (`android-live-fdt.dtb` + ODM `sensormodule` metadata)
 
 - `cam_cc`: `0x0ADE0000` (`0x20000`), `camcc_crmc`: `0x0ADDA000` (`0x2000`), `cam_cc_titan_top_gdsc`: `0x0ADF32BC` (`+0x132BC`).
-- Sub-GDSCs: `bps` `+0x10004`, `ipe_0` `+0x10080`, `ife_0` `+0x11004`, `ife_1` `+0x12004`, `ife_2` `+0x12054`, `sfe_0` `+0x13058`, `sfe_1` `+0x130A8`.
-- Rear `qcom,cam-sensor0` (`yaw=180, roll=90`): `cam_cci0` (`0x0AC15000`, SPI `0x1AA`, master 1, GPIO72/73), `csiphy1` (`0x0ACE6000`, SPI `0x1DE`), MCLK0 GPIO64 (19.2 MHz, `camcc 0x69`), RST GPIO14.
-- Front `qcom,cam-sensor1` (`yaw=0, roll=270`, `aon-camera-id=0`): **`qupv3_se8_i2c`** (`0x00880000`, addr `0x20`, EEPROM `0x51`, SPI `0x175`, SDA=GPIO0, SCL=GPIO1), `csiphy4` (`0x0ACEC000`, SPI `0x7A`), MCLK4 GPIO68 (19.2 MHz, `camcc 0x71`), RST GPIO3.
-- Sensor model strings are absent from `live-fdt.dts`; `kDefaultProbeTable` is intentionally empty so probing **fails closed** with a clear diagnostic until verified SM8635 chip IDs are confirmed.
+- Active sub-GDSCs: `bps` `+0x10004`, `ipe_0` `+0x10080`, `ife_0` `+0x11004`, `ife_1` `+0x12004`, `ife_2` `+0x12054`, `sfe_0` `+0x13058`, `sfe_1` `+0x130A8`.
+- Optional FDT GDSCs (`status = "disabled"`, excluded from active `kGdscTable`): `cam_cc_sbi_gdsc` `0x0ADF00E4` (`+0x100E4`), `cam_cc_sfe_2_gdsc` `0x0ADF30F8` (`+0x130F8`).
+- Rear `qcom,cam-sensor0` (`yaw=180, roll=90`): Samsung **`S5KJN1SQ03`** (Qtech wide, actuator `GT9764`, EEPROM `GT24O128E`, flash phandle `0x5db`); `cam_cci0` (`0x0AC15000`, SPI `0x1AA`, master 1, GPIO72/73), `csiphy1` (`0x0ACE6000`, SPI `0x1DE`), MCLK0 GPIO64 (19.2 MHz, `camcc 0x69`), RST GPIO14.
+  - Supplies: `vana=2.8V/90mA (pm8010n_l3)`, `vio=1.8V/3mA (pm8010n_l4)`, `vdig=1.05V/290mA (pm8010n_l1)`, `vaf=2.8V/120mA (pm8010n_l7)`, `v_custom1=1.256V/454mA (pmxr2230_s2)`, `bob=3.296V/103mA (pmxr2230_bob)`.
+- Front `qcom,cam-sensor1` (`yaw=0, roll=270`, `aon-camera-id=0`): OmniVision **`OV32D40`** (AAC front, `0x20`, EEPROM `P24C64E` at `0x51`, fixed-focus); **`qupv3_se8_i2c`** (`0x00880000`, SPI `0x175`, SDA=GPIO0, SCL=GPIO1), `csiphy4` (`0x0ACEC000`, SPI `0x7A`), MCLK4 GPIO68 (19.2 MHz, `camcc 0x71`), RST GPIO3.
+  - Supplies: `vana=2.8V/42mA (pm8010n_l6)`, `vio=1.8V/2mA (pm8010n_l5)`, `vdig=1.2V/67mA (pm8010n_l2)`, `v_custom1=1.256V/454mA (pmxr2230_s2)`, `v_custom2=1.856V/6.34A (pmxr2230_s1)`, `bob=3.296V/103mA (pmxr2230_bob)`.
+- `kDefaultProbeTable` remains intentionally empty (`nullptr`) so probing **fails closed** until verified SM8635 chip IDs are confirmed against live register reads.
 - SMMU `msm_cam_smmu_ife` (`"ife","sfe"`): `apps_smmu` SID `0x800` mask `0x20`.
 
 ## Coordinator Build Registration Notes
