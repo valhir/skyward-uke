@@ -891,6 +891,10 @@ class TestEviction(unittest.TestCase):
         self.assertIn("Unsupported KC Step 1 clear loop", source)
         self.assertLess(source.index("evict(normalized,"), source.index("kc27-layout.py"))
         self.assertLess(source.index("evict(normalized,"), source.index("readback(candidate,"))
+        self.assertLess(
+            self.col.MODULES.index("MuyuAdspCore"),
+            self.col.MODULES.index("MuyuSensors"),
+        )
 
         keep = set(KEEP_TXT.read_text(encoding="utf-8").split())
         for bundle in (

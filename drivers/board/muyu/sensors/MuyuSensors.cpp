@@ -892,7 +892,8 @@ bool MuyuSensors::waitForAdspSensors() {
     clock_interval_to_deadline(kDelaysMs[i], kMillisecondScale, &deadline);
     IOLockLock(fLock);
     if (__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE) == 0u && !muyu_adsp_sensors_enabled()) {
-      (void)IOLockSleepDeadline(fLock, &fQuit, deadline, THREAD_UNINT);
+      (void)IOLockSleepDeadline(fLock, const_cast<void *>(static_cast<const volatile void *>(&fQuit)),
+                                deadline, THREAD_UNINT);
     }
     IOLockUnlock(fLock);
   }
@@ -972,7 +973,7 @@ void MuyuSensors::stop(IOService *provider) {
   __atomic_store_n(&fQuit, 1u, __ATOMIC_RELEASE);
   if (fLock) {
     IOLockLock(fLock);
-    IOLockWakeup(fLock, &fQuit, false);
+    IOLockWakeup(fLock, const_cast<void *>(static_cast<const volatile void *>(&fQuit)), false);
     while (fWorkerStarted && !fWorkerDone) {
       IOLockSleep(fLock, &fWorkerDone, THREAD_UNINT);
     }
