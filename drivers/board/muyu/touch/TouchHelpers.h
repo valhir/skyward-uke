@@ -568,6 +568,41 @@ struct ReportTimingStats {
     }
 };
 
+// Lid-closed touch feed gate (clean-room matching UniXNU-sheng TouchLid.h, BSD-2-Clause-Patent).
+// Closed: first frame emits Lift (cancel active contacts, do not process frame); later frames emit Skip.
+// Re-opened: first frame emits Rebuild (reset touch baseline/reference before processing); later frames emit Feed.
+enum class LidFeedAction : uint8_t {
+    Feed = 0,
+    Lift = 1,
+    Skip = 2,
+    Rebuild = 3,
+};
+
+struct LidFeedGate {
+    bool lifted = false;
+
+    void reset()
+    {
+        lifted = false;
+    }
+
+    LidFeedAction step(bool closed)
+    {
+        if (closed) {
+            if (lifted) {
+                return LidFeedAction::Skip;
+            }
+            lifted = true;
+            return LidFeedAction::Lift;
+        }
+        if (lifted) {
+            lifted = false;
+            return LidFeedAction::Rebuild;
+        }
+        return LidFeedAction::Feed;
+    }
+};
+
 }  // namespace muyutouch
 
 #endif

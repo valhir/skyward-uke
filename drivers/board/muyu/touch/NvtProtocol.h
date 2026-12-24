@@ -172,9 +172,11 @@ int nvt_set_custom_cmd(struct nvt_chip *c, uint8_t cmd, uint16_t value);
 int nvt_set_custom_cmd_fast(struct nvt_chip *c, uint8_t cmd, uint16_t value);
 int nvt_set_doze_delay(struct nvt_chip *c, uint16_t value);
 int nvt_start_scanning(struct nvt_chip *c, struct nvt_fw_info *info);
-// A frame is announced by a 32-byte window of its THP header (frame[NVT_THP_HEADER_LEN..+32)): cheap to read,
-// carrying integrity words, counter and type, so the full 5 KB frame is only read when it is new.
-#define NVT_THP_PEEK_LEN            32
+// A frame is announced by a 64-byte window of its THP header (frame[NVT_THP_HEADER_LEN..+64)): cheap to read,
+// carrying integrity words, counter, type and payload data type (+0x38), so the full 5 KB frame is only read when new.
+#define NVT_THP_PEEK_LEN            64
+#define NVT_THP_DATA_TYPE           0x38u
+#define NVT_DATA_TYPE_AUX           0x1du   // Focus Pen / non-matrix 240 Hz auxiliary frame; isolated from finger THP
 
 // Read-only picture of what the controller is doing right now (bring-up diagnostics, no side effects).
 // Useful before nvt_identify() as much as after it: a part running firmware has already filled the event
@@ -197,6 +199,13 @@ int nvt_peek_frame_header(struct nvt_chip *c, uint8_t *hdr);   // hdr: NVT_THP_P
 int nvt_peek_valid(const uint8_t *hdr);
 unsigned nvt_peek_counter(const uint8_t *hdr);
 unsigned nvt_peek_type(const uint8_t *hdr);
+unsigned nvt_peek_data_type(const uint8_t *hdr);
+unsigned nvt_frame_data_type(const uint8_t *frame);
+
+static inline int nvt_data_type_is_aux(unsigned data_type)
+{
+    return data_type == NVT_DATA_TYPE_AUX;
+}
 
 #define NVT_THP_TYPE_BASELINE       2u
 #define NVT_THP_TYPE_DIFF_ALT       3u

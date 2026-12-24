@@ -4167,7 +4167,7 @@ bool NativeUfs::start (IOService *provider)
   gCoherentDma = MuyuConfig::get ("native-ufs-coherent-dma", uint32_t(1), ufsOpts) == 1;
   gEspArg = MuyuConfig::get ("native-ufs-esp", uint32_t(1), ufsOpts) == 1 ? 1 : 0;
   gGear5Arg = MuyuConfig::get ("native-ufs-gear5", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
-  gWbArg = MuyuConfig::get ("native-ufs-wb", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gWbArg = MuyuConfig::get ("native-ufs-wb", uint32_t(1), ufsOpts) == 1 ? 1 : 0;
   gWaitMode = ufsWaitModeNorm (MuyuConfig::get ("native-ufs-wait", kUfsWaitSpin, ufsOpts));
   gSpinUs = ufsClampSpinUs (MuyuConfig::get ("native-ufs-spin-us", kUfsDefaultSpinUs, ufsOpts));
   if (!gPowerArg) gPowerJoin = -1;

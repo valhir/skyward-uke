@@ -477,6 +477,8 @@ private:
         unsigned directReads = 0;
         unsigned badHdr = 0;
         unsigned errors = 0;
+        unsigned auxDropped = 0;
+        unsigned lidDropped = 0;
         unsigned loggedTouches = 0;
         unsigned lastLog = 0;
         unsigned lastType = 0;
@@ -518,6 +520,7 @@ private:
     void adoptDisplay(IOService *service);
     void updateDisplayPower(int next);
     bool isDisplayOff() const;
+    bool isLidClosed(uint64_t nowMs);
     void wakePowerWaiters();
     bool publishNative(const char *uuid);
     void unpublishNative();
@@ -587,6 +590,15 @@ private:
     const OSSymbol *gpuPerfSym = nullptr;
     uint64_t gpuPerfLastNs = 0;
     uint64_t gpuPerfLookupNs = 0;
+    IOService *kbSvc = nullptr;
+    uint64_t kbLookupMs = 0;
+    uint64_t kbPollMs = 0;
+    bool kbLidCached = false;
+    uint32_t lidClosedOverride = 0;   // set via callPlatformFunction("MuyuTouchLidClosed", ...)
+    uint32_t lidOverrideValid = 0;
+    LidFeedGate lidGate{};
+    volatile uint32_t statAuxDropped = 0;
+    volatile uint32_t statLidDropped = 0;
     NativeRouter nativeRouter{};
     ActiveMoveDivider activeMoveDiv{};
     MoveLatchCoalescer moveLatch{};
@@ -765,7 +777,7 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
              "jitter_frames=%llu jitter_max=%d smoothed_max=%d merges=%llu holds_bridged=%llu bad_hdr=%u "
              "active_div=%u active_coalesced=%llu native_sent=%u dup_skipped=%llu "
              "min_interval_us=%u min_inter_report_us=%llu bursts_under_6ms=%llu reports_per_sec=%u "
-             "deadband=%u use_hw_ts=%u",
+             "deadband=%u use_hw_ts=%u aux_dropped=%u lid_dropped=%u",
              spiOn ? 1u : 0u,
              static_cast<unsigned long long>(__atomic_load_n(&spiIrqs, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&spiTimeouts, __ATOMIC_RELAXED)),
@@ -793,7 +805,9 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
              static_cast<unsigned long long>(__atomic_load_n(&reportStats.burstsUnder6ms, __ATOMIC_RELAXED)),
              __atomic_load_n(&reportStats.reportsPerSec, __ATOMIC_RELAXED),
              __atomic_load_n(&gDeadband, __ATOMIC_ACQUIRE),
-             __atomic_load_n(&gUseHwTs, __ATOMIC_ACQUIRE));
+             __atomic_load_n(&gUseHwTs, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&statAuxDropped, __ATOMIC_RELAXED),
+             __atomic_load_n(&statLidDropped, __ATOMIC_RELAXED));
 }
 
 int MuyuTouchHID::spiIrqSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
@@ -1066,6 +1080,41 @@ bool MuyuTouchHID::isDisplayOff() const
            __atomic_load_n(&policyBlank, __ATOMIC_ACQUIRE) != 0u;
 }
 
+bool MuyuTouchHID::isLidClosed(uint64_t nowMs)
+{
+    if (__atomic_load_n(&lidOverrideValid, __ATOMIC_ACQUIRE) != 0u) {
+        return __atomic_load_n(&lidClosedOverride, __ATOMIC_ACQUIRE) != 0u;
+    }
+#ifdef KERNEL
+    if (kbPollMs != 0u && nowMs >= kbPollMs && (nowMs - kbPollMs) < 200u) {
+        return kbLidCached;
+    }
+    kbPollMs = nowMs;
+    if (!kbSvc) {
+        if (kbLookupMs == 0u || (nowMs - kbLookupMs) >= 2000u) {
+            kbLookupMs = nowMs;
+            OSDictionary *match = IOService::serviceMatching("MuyuKeyboard");
+            if (match) {
+                kbSvc = IOService::copyMatchingService(match);
+                match->release();
+            }
+        }
+    }
+    if (!kbSvc) {
+        kbLidCached = false;
+        return false;
+    }
+    OSObject *prop = kbSvc->copyProperty("muyu-keyboard-hall");
+    const OSString *str = OSDynamicCast(OSString, prop);
+    kbLidCached = str && str->isEqualTo("closed");
+    OSSafeReleaseNULL(prop);
+    return kbLidCached;
+#else
+    (void)nowMs;
+    return false;
+#endif
+}
+
 void MuyuTouchHID::updateDisplayPower(int next)
 {
     const uint32_t prevBlank =
@@ -1115,6 +1164,12 @@ IOReturn MuyuTouchHID::callPlatformFunction(const OSSymbol *functionName, bool w
             wakePowerWaiters();
             IOLog("MuyuTouch: policy blank %u\n", blank);
         }
+        return kIOReturnSuccess;
+    }
+    if (functionName && functionName->isEqualTo("MuyuTouchLidClosed")) {
+        const uint32_t closed = param1 != nullptr ? 1u : 0u;
+        __atomic_store_n(&lidClosedOverride, closed, __ATOMIC_RELEASE);
+        __atomic_store_n(&lidOverrideValid, 1u, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
@@ -2286,6 +2341,15 @@ void MuyuTouchHID::pump()
                 st.lastType = frameType;
                 continue;
             }
+            if (nvt_data_type_is_aux(nvt_frame_data_type(frame))) {
+                lastCounter = frameCounter;
+                st.lastType = frameType;
+                ++st.auxDropped;
+#ifdef KERNEL
+                __atomic_store_n(&statAuxDropped, st.auxDropped, __ATOMIC_RELAXED);
+#endif
+                continue;
+            }
 #endif
         } else {
             uint8_t header[NVT_THP_PEEK_LEN];
@@ -2347,6 +2411,15 @@ void MuyuTouchHID::pump()
                 st.lastType = peekType;
                 continue;
             }
+            if (nvt_data_type_is_aux(nvt_peek_data_type(header))) {
+                lastCounter = counter;
+                st.lastType = peekType;
+                ++st.auxDropped;
+#ifdef KERNEL
+                __atomic_store_n(&statAuxDropped, st.auxDropped, __ATOMIC_RELAXED);
+#endif
+                continue;
+            }
             if (dozeState.shouldSkipFrame(now, preActive, idleDiv)) {
                 lastCounter = counter;
                 st.lastType = peekType;
@@ -2373,10 +2446,40 @@ void MuyuTouchHID::pump()
                 IOSleep(kActivePollMs);
                 continue;
             }
+            if (nvt_data_type_is_aux(nvt_frame_data_type(frame))) {
+                lastCounter = frameCounter;
+                st.lastType = frameType;
+                ++st.auxDropped;
+#ifdef KERNEL
+                __atomic_store_n(&statAuxDropped, st.auxDropped, __ATOMIC_RELAXED);
+#endif
+                continue;
+            }
         }
         lastCounter = frameCounter;
         st.lastType = frameType;
         recovery.onValidFrame();
+
+        // Suppress touch processing while Hall lid is closed (referencing UniXNU-sheng TouchLid.h).
+        const LidFeedAction lidAct = lidGate.step(isLidClosed(now));
+        if (lidAct == LidFeedAction::Lift) {
+            cancelActiveTouches();
+            ++st.lidDropped;
+#ifdef KERNEL
+            __atomic_store_n(&statLidDropped, st.lidDropped, __ATOMIC_RELAXED);
+#endif
+            continue;
+        }
+        if (lidAct == LidFeedAction::Skip) {
+            ++st.lidDropped;
+#ifdef KERNEL
+            __atomic_store_n(&statLidDropped, st.lidDropped, __ATOMIC_RELAXED);
+#endif
+            continue;
+        }
+        if (lidAct == LidFeedAction::Rebuild) {
+            nvt_touch_reset(core);
+        }
 
         if (!scanAbs) {
             scanAbs = mach_absolute_time();
@@ -2737,6 +2840,7 @@ void MuyuTouchHID::free()
     unmapRegion(qupMapped);
     unmapRegion(tlmmMapped);
     unmapRegion(gccMapped);
+    OSSafeReleaseNULL(kbSvc);
     OSSafeReleaseNULL(gpuPerfSvc);
     OSSafeReleaseNULL(gpuPerfSym);
     if (powerLock) {

@@ -2728,6 +2728,44 @@ static void testCoalescerBeatDriftAndSafety()
     }
 }
 
+static void testAuxIsolationAndLidGate()
+{
+    // 1. NVT_THP_PEEK_LEN must reach payload data type byte (+0x38).
+    CHECK(NVT_THP_PEEK_LEN >= NVT_THP_DATA_TYPE + 1u);
+    CHECK(NVT_THP_DATA_TYPE == 0x38u);
+    CHECK(NVT_DATA_TYPE_AUX == 0x1du);
+
+    uint8_t hdr[NVT_THP_PEEK_LEN] = {};
+    hdr[NVT_THP_DATA_TYPE] = NVT_DATA_TYPE_AUX;
+    CHECK(nvt_peek_data_type(hdr) == NVT_DATA_TYPE_AUX);
+    CHECK(nvt_data_type_is_aux(nvt_peek_data_type(hdr)) == 1);
+
+    hdr[NVT_THP_DATA_TYPE] = 0x00u;
+    CHECK(nvt_peek_data_type(hdr) == 0x00u);
+    CHECK(nvt_data_type_is_aux(nvt_peek_data_type(hdr)) == 0);
+
+    std::vector<uint8_t> frame(NVT_THP_FRAME_LEN + 1u, 0u);
+    frame[NVT_THP_HEADER_LEN + NVT_THP_DATA_TYPE] = NVT_DATA_TYPE_AUX;
+    CHECK(nvt_frame_data_type(frame.data()) == NVT_DATA_TYPE_AUX);
+    CHECK(nvt_data_type_is_aux(nvt_frame_data_type(frame.data())) == 1);
+
+    frame[NVT_THP_HEADER_LEN + NVT_THP_DATA_TYPE] = 0x01u;
+    CHECK(nvt_data_type_is_aux(nvt_frame_data_type(frame.data())) == 0);
+
+    // 2. Verify LidFeedGate state transitions (matching TouchLid.h semantics).
+    LidFeedGate gate;
+    CHECK(gate.step(false) == LidFeedAction::Feed);
+    CHECK(gate.step(false) == LidFeedAction::Feed);
+    CHECK(gate.step(true) == LidFeedAction::Lift);
+    CHECK(gate.step(true) == LidFeedAction::Skip);
+    CHECK(gate.step(true) == LidFeedAction::Skip);
+    CHECK(gate.step(false) == LidFeedAction::Rebuild);
+    CHECK(gate.step(false) == LidFeedAction::Feed);
+    CHECK(gate.step(true) == LidFeedAction::Lift);
+    gate.reset();
+    CHECK(gate.step(false) == LidFeedAction::Feed);
+}
+
 int main(int argc, char **argv)
 {
     const std::string fwPath = resolveFirmwarePath(argc, argv);
@@ -2741,6 +2779,7 @@ int main(int argc, char **argv)
     testActiveMoveDivider();
     testDedupLatchAndTiming();
     testCoalescerBeatDriftAndSafety();
+    testAuxIsolationAndLidGate();
     testEndToEndWithRealFirmware(fwPath.c_str());
     if (gFailures) {
         std::printf("MUYU TOUCH ADVERSARIAL SUITE: %d FAILURE(S)\n", gFailures);

@@ -162,14 +162,21 @@ struct StaPsState {
     switch (action) {
     case StaPsAction::SendInactivityParam:
       appliedIdleMs = idleMs;
-      if (!applied) step = 1;
+      if (!want) {
+        step = 0;
+        txAwake = false;
+      } else if (!applied) {
+        step = 1;
+      }
       return false;
     case StaPsAction::SendRxWakePolicy:
-      step = 2;
+      step = want ? 2u : 0u;
+      if (!want) txAwake = false;
       return false;
     case StaPsAction::SendTxWakeThreshold:
       paramsReady = true;
-      step = 3;
+      step = want ? 3u : 0u;
+      if (!want) txAwake = false;
       return false;
     case StaPsAction::SendModeOn:
       step = 0;
@@ -197,6 +204,13 @@ struct StaPsState {
     return false;
   }
 };
+
+inline const char *staPsTransitionReason(StaPsAction action, const StaPsConfig &cfg, bool wasTxAwake)
+{
+  if (action == StaPsAction::SendModeOff && !cfg.paused && cfg.wanted && cfg.txExitPs) return "TX exit-PS";
+  if (action == StaPsAction::SendModeOn && wasTxAwake) return "idle re-entry";
+  return "machdep.piano_wifi_ps";
+}
 
 inline uint32_t staPsBuildAction(StaPsAction action, WmiWriter &w, uint8_t *buffer, uint32_t capacity,
                                  uint32_t vdevId, uint32_t idleMs)

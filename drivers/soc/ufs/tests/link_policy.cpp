@@ -72,11 +72,15 @@ struct FakeWbPort {
   bool refuseSetFlag = false;
   bool ignoreSetFlagEffect = false;
   unsigned setFlagCalls = 0;
+  std::vector<uint8_t> setFlagLog;
 
   void seedSupported (bool enabled = false, uint32_t type = 1, uint32_t sharedUnits = 256, uint32_t curSize = 256)
   {
     devDesc[0] = ufs_link::kDeviceDescReadLen;
     devDesc[1] = ufs_link::kDescIdnDevice;
+    // wSpecVersion = 0x0400 (UFS 4.0) big-endian at offset 0x10..0x11
+    devDesc[0x10] = 0x04;
+    devDesc[0x11] = 0x00;
     // dExtendedUFSFeaturesSupport bit 8 (0x100) big-endian at offset 0x4f..0x52
     devDesc[0x51] = 0x01;
     devDesc[0x53] = 1;  // preserve user space
@@ -134,6 +138,7 @@ struct FakeWbPort {
   bool setFlag (uint8_t idn, uint8_t)
   {
     ++setFlagCalls;
+    setFlagLog.push_back (idn);
     if (refuseSetFlag) return false;
     if (!ignoreSetFlagEffect) flags[idn] = 1U;
     return true;
@@ -232,7 +237,7 @@ void testWriteBoosterProbeAndEnable ()
     assert (!changed && wp.setFlagCalls == 0);
   }
 
-  // Enable happy path: sets fWriteBoosterEn + verifies readback + sets flushDuringHibernate.
+  // Enable happy path: sets runtime flags strictly in 0x0e -> 0x10 -> 0x0f order.
   {
     FakeWbPort wp;
     wp.seedSupported (false);
@@ -240,7 +245,72 @@ void testWriteBoosterProbeAndEnable ()
     bool changed = false;
     const char *why = "";
     ufs_link::probeAndEnableWb (wp, true, wb, &changed, &why);
-    assert (changed && wb.enabled && wb.flushDuringHibernate && wp.setFlagCalls == 2);
+    assert (changed && wb.enabled && wb.flushDuringHibernate && wb.flushEn);
+    assert (wp.setFlagCalls == 3);
+    assert (wp.setFlagLog.size () == 3);
+    assert (wp.setFlagLog[0] == ufs_link::kFlagWbEn);
+    assert (wp.setFlagLog[1] == ufs_link::kFlagWbFlushHibernate);
+    assert (wp.setFlagLog[2] == ufs_link::kFlagWbFlushEn);
+  }
+
+  // Flag allowlist rejects non-runtime IDNs.
+  {
+    assert (ufs_link::wbFlagAllowed (0x0eU));
+    assert (ufs_link::wbFlagAllowed (0x0fU));
+    assert (ufs_link::wbFlagAllowed (0x10U));
+    assert (!ufs_link::wbFlagAllowed (0x00U));
+    assert (!ufs_link::wbFlagAllowed (0x0dU));
+    assert (!ufs_link::wbFlagAllowed (0x11U));
+  }
+
+  // JESD220E/F lifetime & safety refusals: life 0 / >=0x0b, preserveUserSpace != 1, bufferType != 1,
+  // available > 10, current > sharedAllocUnits, old specVersion (<0x0310 and !=0x0220).
+  {
+    auto checkRefused = [] (auto mutate) {
+      FakeWbPort wp;
+      wp.seedSupported (false);
+      mutate (wp);
+      ufs_link::UfsWbState wb;
+      bool changed = false;
+      const char *why = "";
+      ufs_link::probeAndEnableWb (wp, true, wb, &changed, &why);
+      assert (!changed && !wb.enabled && wp.setFlagCalls == 0);
+    };
+    checkRefused ([] (FakeWbPort &wp) { wp.attrs[ufs_link::kAttrWbLifeTimeEst] = 0U; });
+    checkRefused ([] (FakeWbPort &wp) { wp.attrs[ufs_link::kAttrWbLifeTimeEst] = 0x0bU; });
+    checkRefused ([] (FakeWbPort &wp) { wp.attrs[ufs_link::kAttrWbLifeTimeEst] = 0x0cU; });
+    checkRefused ([] (FakeWbPort &wp) { wp.attrs[ufs_link::kAttrWbAvailBufSize] = 11U; });
+    checkRefused ([] (FakeWbPort &wp) { wp.attrs[ufs_link::kAttrWbCurBufSize] = 257U; });
+    checkRefused ([] (FakeWbPort &wp) { wp.devDesc[0x53] = 0U; });  // preserveUserSpace == 0
+    checkRefused ([] (FakeWbPort &wp) { wp.devDesc[0x53] = 2U; });  // preserveUserSpace != 1
+    checkRefused ([] (FakeWbPort &wp) { wp.devDesc[0x54] = 0U; });  // LU-dedicated (not shared)
+    checkRefused ([] (FakeWbPort &wp) { wp.devDesc[0x10] = 0x03U; wp.devDesc[0x11] = 0x00U; });  // UFS 3.0
+  }
+
+  // Already enabled with unhealthy lifetime does NOT touch flush flags.
+  {
+    FakeWbPort wp;
+    wp.seedSupported (true);
+    wp.attrs[ufs_link::kAttrWbLifeTimeEst] = 0x0bU;
+    ufs_link::UfsWbState wb;
+    bool changed = false;
+    const char *why = "";
+    ufs_link::probeAndEnableWb (wp, true, wb, &changed, &why);
+    assert (!changed && wb.enabled && wp.setFlagCalls == 0);
+  }
+
+  // Already enabled and healthy sets only missing runtime flags (0x10 -> 0x0f).
+  {
+    FakeWbPort wp;
+    wp.seedSupported (true);
+    ufs_link::UfsWbState wb;
+    bool changed = false;
+    const char *why = "";
+    ufs_link::probeAndEnableWb (wp, true, wb, &changed, &why);
+    assert (!changed && wb.enabled && wb.flushDuringHibernate && wb.flushEn);
+    assert (wp.setFlagLog.size () == 2);
+    assert (wp.setFlagLog[0] == ufs_link::kFlagWbFlushHibernate);
+    assert (wp.setFlagLog[1] == ufs_link::kFlagWbFlushEn);
   }
 
   // Refused when zero buffer allocated.

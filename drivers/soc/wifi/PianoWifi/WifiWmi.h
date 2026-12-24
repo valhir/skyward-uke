@@ -1390,6 +1390,35 @@ inline bool wmiLearnCountryFromScan(const ScanList &list, char outAlpha2[3])
   return found;
 }
 
+inline bool wmiFreqIs24Ghz(uint32_t freqMhz)
+{
+  return freqMhz >= 2400u && freqMhz < 2500u;
+}
+
+inline bool wmiScanHas24Ghz(const WmiScanRequest &request)
+{
+  for (uint32_t i = 0; i < request.channelCount; ++i) {
+    if (wmiFreqIs24Ghz(request.channels[i])) return true;
+  }
+  return false;
+}
+
+inline bool wmiNeedsBt24GhzCoex(bool scanActive, const WmiScanRequest &scanReq, bool staActive, uint32_t staFreqMhz)
+{
+  if (staActive && wmiFreqIs24Ghz(staFreqMhz)) return true;
+  if (scanActive && wmiScanHas24Ghz(scanReq)) return true;
+  return false;
+}
+
+// Enforce passive 802.11d fast-scan dwell limits when 11D offload is disabled (no 4.88 s per-scan stall).
+inline void wmiEnsureFastScanDwell(WmiScanRequest &request)
+{
+  if (!kWmiUse11dOffload) {
+    if (request.dwellActiveMs > kWmiScanDwellActiveMs) request.dwellActiveMs = kWmiScanDwellActiveMs;
+    if (request.dwellPassiveMs > kWmiScanDwellPassiveMs) request.dwellPassiveMs = kWmiScanDwellPassiveMs;
+  }
+}
+
 inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect, const uint8_t *keepBssid)
 {
   if (!list.round || !list.roundFrames || !keep) return 0;
