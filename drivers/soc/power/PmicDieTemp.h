@@ -40,6 +40,7 @@ constexpr uint16_t kChPmxr2230DieTemp = 0x103u;
 constexpr uint16_t kChPm7550baDieTemp = 0x703u;
 
 // Documented provisional scaling constants (NOT hardware-verified on muyu yet).
+// Live Android iio:device0 calibration points: pmxr2230_die_temp=35465 mC, pm7550ba_die_temp=30415 mC.
 constexpr bool kFormulaVerified = false;
 constexpr int64_t kTentativeFullScaleUv = 1875000LL;  // 1.875 V nominal full scale (unverified)
 constexpr int64_t kRawMaxCode = 65535LL;

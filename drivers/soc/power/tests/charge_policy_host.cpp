@@ -585,6 +585,38 @@ void testChargeThermalGlitchAndFallback()
     in.batteryMc = kCtTempNone;
     out = ct.step(in);
     CHECK(out.virtualMc == kCtTempNone && !out.writeDue);
+
+    // Virtual skin temp weights match odm/etc/thermal-chg-only.conf:
+    // (408*batt + 175*quiet - 29*chg0 + 204*wifi + 200*cpu) / 1000 + 1100 mC.
+    bool fb = true;
+    ChargeThermalInput vin{};
+    vin.boardValid = true;
+    vin.batteryMc = 35000;
+    vin.quietMc = 32000;
+    vin.charger0Mc = 40000;
+    vin.wifiMc = 30000;
+    vin.cpuMc = 38000;
+    CHECK(ChargeThermalController::virtualRawMc(vin, &fb) == 33540 && !fb);
+
+    // Negative weighted sum (-29 * chg0 dominant) stays exact with no overflow/wraparound.
+    vin.batteryMc = 0;
+    vin.quietMc = 0;
+    vin.charger0Mc = 100000;
+    vin.wifiMc = 0;
+    vin.cpuMc = 0;
+    CHECK(ChargeThermalController::virtualRawMc(vin, &fb) == -1800 && !fb);
+
+    // All-zero inputs return pure compensation offset (+1100 mC).
+    vin.charger0Mc = 0;
+    CHECK(ChargeThermalController::virtualRawMc(vin, &fb) == 1100 && !fb);
+
+    // High-end NTC range (110 C across all channels) produces no overflow.
+    vin.batteryMc = 110000;
+    vin.quietMc = 110000;
+    vin.charger0Mc = 110000;
+    vin.wifiMc = 110000;
+    vin.cpuMc = 110000;
+    CHECK(ChargeThermalController::virtualRawMc(vin, &fb) == 106480 && !fb);
 }
 
 void testChargeThermalJeitaUsbAndDisconnect()

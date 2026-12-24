@@ -66,6 +66,13 @@ void testFindSdam0()
 void testAdc5ScalingAndDevice()
 {
     using namespace muyupower::adc5;
+    // Live android-live-fdt.dtb vadc@9000 NTC channel IDs (SID, ch).
+    static_assert(kQuietSid == 1u && kQuietCh == 0x47u);  // pmxr2230_quiet_therm
+    static_assert(kCpuSid == 1u && kCpuCh == 0x45u);      // pmxr2230_ap_therm
+    static_assert(kWifiSid == 7u && kWifiCh == 0x4cu);    // pm7550ba_wifi_therm
+    static_assert(kChg0Sid == 7u && kChg0Ch == 0x49u);    // pm7550ba_charger_therm
+    static_assert(kUsbSid == 7u && kUsbCh == 0x47u);      // pm7550ba_conn_therm
+
     int32_t mc = 0;
     // Code 8192 = half of 16384 -> R = 100k -> 25600 mc (25.6 C).
     CHECK(codeToTempMc(8192u, mc) == 0 && mc == 25600);
@@ -133,17 +140,17 @@ void testAdc5ScalingAndDevice()
     // Conversion fault clears error and reports -5.
     sim.convFault = true;
     int32_t tmp = 0;
-    CHECK(dev.readThermMc(1u, 0x44u, tmp) == -5);
+    CHECK(dev.readThermMc(kQuietSid, kQuietCh, tmp) == -5);
     sim.convFault = false;
 
     // EOC timeout returns -60.
     sim.timeoutEoc = true;
-    CHECK(dev.readThermMc(1u, 0x44u, tmp) == -60);
+    CHECK(dev.readThermMc(kQuietSid, kQuietCh, tmp) == -60);
     sim.timeoutEoc = false;
 
     // Wrong code returning < -30 C is rejected (-34).
     sim.nextCode = 16000u;
-    CHECK(dev.readThermMc(1u, 0x44u, tmp) == -34);
+    CHECK(dev.readThermMc(kQuietSid, kQuietCh, tmp) == -34);
 
     // Wrong PERPH_TYPE fails closed (-19).
     sim.regs[kRegPerphType] = 0x10u;
