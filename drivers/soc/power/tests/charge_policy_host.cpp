@@ -712,6 +712,116 @@ void testChargeThermalDeadbandSuppressesSmallDelta()
     CHECK(out.mappedLevel >= out.thermalLevel);
 }
 
+void testSmartChgBypassAndFallback()
+{
+    PbmState b = makeValidQti(50);
+    // Verified QTI permits XM_PROP_SMART_CHG (0x70); OPLUS and assumed QTI refuse.
+    CHECK(pagani_bm_set(&b, PBM_OP_XM_SET, PbmPropXmSmartChg, (80u << 16) | PbmSmartChgNavEnable, kLeverXmSmartChg) == 0);
+    PbmState op = b;
+    op.layout = PbmLayoutOplus;
+    CHECK(pagani_bm_set(&op, PBM_OP_XM_SET, PbmPropXmSmartChg, 0x03u, kLeverXmSmartChg) == -2);
+    PbmState assumed = b;
+    assumed.layout_assumed = 1;
+    CHECK(pagani_bm_set(&assumed, PBM_OP_XM_SET, PbmPropXmSmartChg, 0x03u, kLeverXmSmartChg) == -2);
+
+    // State machine: enable nav mode (0x03), readback 0 -> auto fallback to global mode (0x11).
+    SmartChgState sc;
+    sc.setTarget(80u);
+    uint32_t val = 0u;
+    CHECK(sc.nextWrite(val) && val == ((80u << 16) | PbmSmartChgNavEnable));
+    bool needRefresh = false;
+    sc.onWriteFinished(val, 0, false, needRefresh);
+    b.value[PbmXmSmartChg] = 0;
+    b.valid |= pagani_bm_bit(PbmXmSmartChg);
+    sc.verifyReadback(b, true);
+    CHECK(sc.mode == 2u && !sc.suspendedByUs);
+    CHECK(sc.nextWrite(val) && val == ((80u << 16) | PbmSmartChgGlobalEnable));
+    sc.onWriteFinished(val, 0, false, needRefresh);
+    b.value[PbmXmSmartChg] = static_cast<int32_t>((80u << 16) | PbmSmartChgGlobalEnable);
+    sc.verifyReadback(b, true);
+    CHECK(sc.suspendedByUs && sc.appliedPct == 80u && !sc.faulted);
+
+    // Unplug must NOT clear smart_chg; ADSP reset to 0 while online triggers re-apply.
+    b.value[PbmXmSmartChg] = 0;
+    sc.verifyReadback(b, false);
+    CHECK(sc.suspendedByUs && sc.wanted == -1);
+    sc.verifyReadback(b, true);
+    CHECK(!sc.suspendedByUs && sc.wanted == 1);
+
+    // Two-stage clean disable: 0x10 leaves non-zero -> follows up with 0x00.
+    sc.setTarget(0u);
+    CHECK(sc.nextWrite(val) && val == PbmSmartChgGlobalDisable);
+    sc.onWriteFinished(val, 0, false, needRefresh);
+    b.value[PbmXmSmartChg] = 1;
+    sc.verifyReadback(b, true);
+    CHECK(sc.clearStage == 2u && sc.wanted == 0);
+    CHECK(sc.nextWrite(val) && val == 0u);
+    sc.onWriteFinished(val, 0, false, needRefresh);
+    b.value[PbmXmSmartChg] = 0;
+    sc.verifyReadback(b, true);
+    CHECK(!sc.suspendedByUs && sc.appliedPct == 0u && sc.mode == 0u && sc.clearStage == 0u);
+
+    // Global failure after 3 tries marks faulted so policy falls back cleanly.
+    sc = SmartChgState{};
+    sc.setTarget(75u);
+    for (int i = 0; i < PbmSmartChgMaxTries; ++i) {
+        CHECK(sc.nextWrite(val));
+        sc.onWriteFinished(val, -5, false, needRefresh);
+    }
+    CHECK(sc.faulted && sc.wanted == -1);
+
+    // Enqueue failure rollback via abortWrite() must not burn smartChg.tries.
+    SmartChgState rb;
+    rb.setTarget(80u);
+    CHECK(rb.nextWrite(val) && rb.tries == 1u && rb.inFlight == 1);
+    rb.abortWrite();
+    CHECK(rb.tries == 0u && rb.inFlight == -1 && rb.inFlightVal == 0u);
+    CHECK(rb.nextWrite(val) && rb.tries == 1u && rb.inFlight == 1);
+}
+
+void testRealMippsAuthAndThermalCapComposition()
+{
+    PbmState b = makeValidQti(50);
+    b.value[PbmXmAdapterSvid] = kXiaomiAdapterSvid;
+    b.valid |= pagani_bm_bit(PbmXmAdapterSvid);
+    b.value[PbmXmPdo2] = 0x0002d12c;
+    b.valid |= pagani_bm_bit(PbmXmPdo2);
+    PowerValues pv = makeValidPower(50);
+    pv.adapterKind = AdapterKind::UsbPdPps;
+
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+    pol.cfg.xmFastChargeUnlock = true;
+    pol.cfg.realMippsAuth = true;
+    pol.xmAuthenticSent = true;
+    pol.xmSlaveAuthenticSent = true;
+    pol.vdmStage = XmVdmStage::Cmd4Seed;
+    pol.xmNextStepMs = 100ULL;
+    pol.evaluate(b, pv, 100ULL);
+    CHECK(b.queued == 1u && b.queue[0].property == PbmPropXmVdmSeed);
+    // Must use real public session seed bytes, never legacy dummy 0x11223344.
+    CHECK(b.queue[0].blob[0] != 0x11223344u && b.queue[0].blob[1] != 0x55667788u);
+
+    // Failed adapter HMAC verification must block SetPdVerified.
+    uint8_t badDigest[16] = {};
+    CHECK(!pol.verifyAdapterChallenge(0x01020304u, badDigest));
+    b.queued = 0;
+    pol.inFlight = false;
+    pol.vdmStage = XmVdmStage::SetPdVerified;
+    pol.evaluate(b, pv, 500ULL);
+    CHECK(b.queued == 0u && !pol.xmPdVerifiedSent && pol.vdmStage == XmVdmStage::Done);
+
+    // ChargeThermalController cap composes with manual chargeCapMa by picking tighter limit.
+    PbmState tb = makeValidQti(50, 0, 15);
+    MuyuChargePolicy tpol;
+    tpol.cfg.activeMode = true;
+    tpol.cfg.chargeCapMa = 5000u;
+    tpol.cfg.chargeThermalCapMa = 1000u;  // USB-C hot / JEITA tighter limit
+    tpol.evaluate(tb, pv, 1000ULL);
+    CHECK(tb.queued == 1u && tb.queue[0].property == PbmPropChargeControlLimit);
+    CHECK(tb.queue[0].value == MuyuChargePolicy::thermalLevelForMa(1000u, 15u));
+}
+
 }  // namespace
 
 int main()
@@ -730,6 +840,8 @@ int main()
     testChargeThermalJeitaUsbAndDisconnect();
     testChargeThermalDeadbandAndProfiles();
     testChargeThermalDeadbandSuppressesSmallDelta();
+    testSmartChgBypassAndFallback();
+    testRealMippsAuthAndThermalCapComposition();
     if (failures) {
         std::printf("charge_policy_host: %d FAILURE(S)\n", failures);
         return 1;

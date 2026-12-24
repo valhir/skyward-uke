@@ -18,6 +18,9 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#ifndef kIOPMSettingSilentRunningKey
+#define kIOPMSettingSilentRunningKey "SilentRunning"
+#endif
 #include <LogLine.h>
 #include <MuyuConfig.h>
 #include <Sm8750DisplayFollow.h>
@@ -44,6 +47,7 @@ static_assert(kSleepNow == kIOPMSleepNow && kClamshellClosed == kIOPMClamshellCl
 
 extern "C" {
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+uint64_t native_gop_display_swaps(void) __attribute__((weak));
 volatile int32_t sm8750_policy_stage = 0;
 }
 
@@ -56,6 +60,9 @@ struct Args {
   uint32_t lid;
   uint32_t sleep;
   uint32_t sleepWake;
+  uint32_t pmSettings;
+  uint32_t btnStretch;
+  uint32_t antiFlash;
 };
 Args gArgs;
 
@@ -76,6 +83,10 @@ void readArgs()
   gArgs.lid = bootArg("sm8750-policy-lid", "piano-policy-lid", 0u) != 0u ? 1u : 0u;
   gArgs.sleep = bootArg("sm8750-sleep", "piano-sleep", 0u);
   gArgs.sleepWake = bootArg("sm8750-sleep-wake", "piano-sleep-wake", kWakePowerKey);
+  // Opt-in policy integrations (default 0 pending live verification).
+  gArgs.pmSettings = bootArg("sm8750-policy-pmsettings", "piano-policy-pmsettings", 0u) != 0u ? 1u : 0u;
+  gArgs.btnStretch = bootArg("sm8750-policy-btn-stretch", "piano-policy-btn-stretch", 0u) != 0u ? 1u : 0u;
+  gArgs.antiFlash = bootArg("sm8750-policy-antiflash", "piano-policy-antiflash", 0u) != 0u ? 1u : 0u;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -243,6 +254,8 @@ class Sm8750Policy : public IOService {
  private:
   static void onDisplayChange(void *ctx, int state);
   static void refreshCall(thread_call_param_t self, thread_call_param_t);
+  static void antiFlashCall(thread_call_param_t self, thread_call_param_t);
+  static IOReturn pmSettingCallback(OSObject *target, const OSSymbol *type, OSObject *val, uintptr_t refcon);
   static void lidPollThread(void *self, wait_result_t);
   static bool powerPublished(void *target, void *ref, IOService *service, IONotifier *notifier);
   static IOReturn powerInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
@@ -261,11 +274,20 @@ class Sm8750Policy : public IOService {
   void applyDisplayPower(bool on);
   void executeActions(const Actions &out);
   void refreshState();
+  void registerPmSettings();
+  void applyPmSetting(uint32_t bit, OSObject *val);
+  void armAntiFlashUnblank();
+  void pollAntiFlash();
 
   Config fConfig{};
   Engine fEngine{Config()};
   sm8750display::Follow fDisplay;
   thread_call_t fRefreshCall = nullptr;
+  thread_call_t fAntiFlashCall = nullptr;
+  OSObject *fPmSettingHandle = nullptr;
+  PowerPolicyState fPowerPolicy{};
+  PowerButtonStretch fBtnStretch{};
+  WakeAntiFlashGate fAntiFlash{};
   IOLock *fWakeLock = nullptr;  // Ordered strictly outside gStatusLock; never acquired in sysctlStatus/rootInterest.
   IOLock *fLidLock = nullptr;
   IOMemoryMap *fLidMap = nullptr;
@@ -569,13 +591,165 @@ void Sm8750Policy::applyDisplayPower(bool on)
   panel->release();
 }
 
+void Sm8750Policy::applyPmSetting(uint32_t bit, OSObject *val)
+{
+  bool enabled = false;
+  if (OSNumber *num = OSDynamicCast(OSNumber, val)) enabled = num->unsigned32BitValue() != 0u;
+  else if (OSBoolean *flag = OSDynamicCast(OSBoolean, val)) enabled = flag->isTrue();
+  else return;
+
+  uint32_t mask = 0u;
+  uint32_t mode = 0u;
+  IOLockLock(gStatusLock);
+  const bool modeChanged = fPowerPolicy.applySetting(bit, enabled);
+  mask = fPowerPolicy.mask;
+  mode = fPowerPolicy.effectiveMode;
+  IOLockUnlock(gStatusLock);
+
+  setProperty("sm8750-pm-settings-mask", uint64_t(mask), 32);
+  setProperty("sm8750-effective-power-mode", uint64_t(mode), 32);
+  if (modeChanged) {
+    note("pmsetting mode -> %u (mask=%#x)", mode, mask);
+    (void)callDriver("MuyuThermal", "muyu-thermal-power-mode", mode, false);
+  }
+}
+
+IOReturn Sm8750Policy::pmSettingCallback(OSObject *target, const OSSymbol *type, OSObject *val, uintptr_t)
+{
+  auto *self = OSDynamicCast(Sm8750Policy, target);
+  if (!self || !type || __atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnSuccess;
+  const char *name = type->getCStringNoCopy();
+  if (!name) return kIOReturnSuccess;
+  static const struct { const char *key; uint32_t bit; } kKeys[] = {
+      {kIOPMSettingWakeOnClamshellKey, kPmBitWakeOnClamshell},
+      {kIOPMSettingWakeOnACChangeKey, kPmBitWakeOnAc},
+      {kIOPMSettingDisplaySleepUsesDimKey, kPmBitDisplayDim},
+      {kIOPMSettingSilentRunningKey, kPmBitSilentRunning},
+      {kIOPMSettingProModeControl, kPmBitProMode},
+  };
+  for (const auto &entry : kKeys) {
+    if (strcmp(name, entry.key) == 0) {
+      self->applyPmSetting(entry.bit, val);
+      break;
+    }
+  }
+  return kIOReturnSuccess;
+}
+
+void Sm8750Policy::registerPmSettings()
+{
+  if (!gArgs.pmSettings) return;
+  IOPMrootDomain *root = getPMRootDomain();
+  if (!root) return;
+  static const char *const kKeyNames[] = {
+      kIOPMSettingWakeOnClamshellKey,
+      kIOPMSettingWakeOnACChangeKey,
+      kIOPMSettingDisplaySleepUsesDimKey,
+      kIOPMSettingSilentRunningKey,
+      kIOPMSettingProModeControl,
+  };
+  constexpr unsigned kCount = sizeof(kKeyNames) / sizeof(kKeyNames[0]);
+  const OSSymbol *syms[kCount + 1] = {};
+  bool allocOk = true;
+  for (unsigned i = 0u; i < kCount; ++i) {
+    syms[i] = OSSymbol::withCString(kKeyNames[i]);
+    if (!syms[i]) allocOk = false;
+  }
+  if (allocOk) {
+    const IOReturn rc = root->registerPMSettingController(
+        syms, kIOPMSupportedOnAC | kIOPMSupportedOnBatt, &Sm8750Policy::pmSettingCallback, this, 0u, &fPmSettingHandle);
+    if (rc == kIOReturnSuccess) {
+      for (unsigned i = 0u; i < kCount; ++i) {
+        OSSymbol *key = const_cast<OSSymbol *>(syms[i]);
+#if defined(IOKIT_ENABLE_SHARED_PTR)
+        if (OSSharedPtr<OSObject> cur = root->copyPMSetting(key)) {
+          applyPmSetting(1u << i, cur.get());
+        }
+#else
+        if (OSObject *cur = root->copyPMSetting(key)) {
+          applyPmSetting(1u << i, cur);
+          cur->release();
+        }
+#endif
+      }
+      note("registered %u IOPMrootDomain PM settings (opt-in)", kCount);
+    } else {
+      note("registerPMSettingController failed (%#x)", unsigned(rc));
+    }
+  }
+  for (unsigned i = 0u; i < kCount; ++i) {
+    if (syms[i]) syms[i]->release();
+  }
+}
+
+void Sm8750Policy::antiFlashCall(thread_call_param_t self, thread_call_param_t)
+{
+  auto *p = static_cast<Sm8750Policy *>(self);
+  if (__atomic_load_n(&p->fStopped, __ATOMIC_ACQUIRE) != 0u) return;
+  p->pollAntiFlash();
+}
+
+void Sm8750Policy::armAntiFlashUnblank()
+{
+  const bool hasCounter = (&native_gop_display_swaps != nullptr);
+  const uint32_t swapsNow = hasCounter ? static_cast<uint32_t>(native_gop_display_swaps()) : 0u;
+  const uint64_t tMs = nowMs();
+  IOLockLock(gStatusLock);
+  if (__atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) != 0u) {
+    IOLockUnlock(gStatusLock);
+    return;
+  }
+  fAntiFlash.arm(hasCounter, swapsNow, tMs);
+  if (fAntiFlashCall) {
+    uint64_t deadline = 0u;
+    clock_interval_to_deadline(20u, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(fAntiFlashCall, deadline);
+  }
+  IOLockUnlock(gStatusLock);
+}
+
+void Sm8750Policy::pollAntiFlash()
+{
+  const bool hasCounter = (&native_gop_display_swaps != nullptr);
+  const uint32_t swapsNow = hasCounter ? static_cast<uint32_t>(native_gop_display_swaps()) : 0u;
+  const uint64_t tMs = nowMs();
+  bool ready = false;
+  IOLockLock(gStatusLock);
+  if (__atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) != 0u) {
+    IOLockUnlock(gStatusLock);
+    return;
+  }
+  ready = fAntiFlash.poll(hasCounter, swapsNow, tMs);
+  if (!ready && fAntiFlash.armed && fAntiFlashCall) {
+    uint64_t deadline = 0u;
+    clock_interval_to_deadline(20u, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(fAntiFlashCall, deadline);
+  }
+  IOLockUnlock(gStatusLock);
+  if (ready) {
+    (void)callDriver("ErhaiBacklight", "ErhaiBacklightBlank", 0u, false);
+    __atomic_store_n(&fBlanked, 0u, __ATOMIC_RELEASE);
+    note("anti-flash gate released backlight (swaps=%u)", swapsNow);
+  }
+}
+
 void Sm8750Policy::executeActions(const Actions &out)
 {
   for (unsigned i = 0u; i < out.n; ++i) {
     const sm8750policy::Action &x = out.a[i];
     if (x.kind == Kind::backlightBlank) {
-      (void)callDriver("ErhaiBacklight", "ErhaiBacklightBlank", x.value, false);
-      __atomic_store_n(&fBlanked, x.value ? 1u : 0u, __ATOMIC_RELEASE);
+      if (x.value == 0u && gArgs.antiFlash) {
+        armAntiFlashUnblank();
+      } else {
+        if (x.value != 0u) {
+          IOLockLock(gStatusLock);
+          fAntiFlash.cancel();
+          IOLockUnlock(gStatusLock);
+          if (fAntiFlashCall) thread_call_cancel(fAntiFlashCall);
+        }
+        (void)callDriver("ErhaiBacklight", "ErhaiBacklightBlank", x.value, false);
+        __atomic_store_n(&fBlanked, x.value ? 1u : 0u, __ATOMIC_RELEASE);
+      }
     } else if (x.kind == Kind::touchBlank) {
       (void)callDriver("MuyuTouchHID", "MuyuTouchBlank", x.value, false);
     } else if (x.kind == Kind::displayPower) {
@@ -665,6 +839,9 @@ void Sm8750Policy::processPendingWake(bool forceRetry)
   if (wake && wakeOut.n > 0u) {
     __atomic_add_fetch(&fSystemWakes, 1u, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&fWakes, 1u, __ATOMIC_ACQ_REL);
+    if (gArgs.antiFlash) {
+      armAntiFlashUnblank();
+    }
     executeActions(wakeOut);
     note("s2idle wake by %s -> requestUserActive (suspends=%u, screen=%s, lid=%u, tbl=%u, %s)",
          wakeReasonName(reason), suspends, screenName(in.screen), unsigned(in.lid), unsigned(in.tableClosed), why);
@@ -714,7 +891,8 @@ bool Sm8750Policy::start(IOService *provider)
   gStatusLock = IOLockAlloc();
   fWakeLock = IOLockAlloc();
   fRefreshCall = thread_call_allocate_with_options(refreshCall, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-  if (!gStatusLock || !fWakeLock || !fRefreshCall) {
+  fAntiFlashCall = thread_call_allocate_with_options(antiFlashCall, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+  if (!gStatusLock || !fWakeLock || !fRefreshCall || !fAntiFlashCall) {
     note("FAILED: could not allocate lock or thread_call");
     return false;
   }
@@ -769,6 +947,7 @@ bool Sm8750Policy::start(IOService *provider)
   if (IOPMrootDomain *root = getPMRootDomain()) {
     fRootInterest = root->registerInterest(gIOGeneralInterest, &Sm8750Policy::rootInterest, this, nullptr);
   }
+  registerPmSettings();
 
   fillOid(gOidStatus, "sm8750_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &Sm8750Policy::sysctlStatus, "A",
           "Sm8750Policy: short-press power key, display blank, and sleep status");
@@ -785,6 +964,9 @@ bool Sm8750Policy::start(IOService *provider)
   setProperty("piano-policy", gArgs.level, 32);
   setProperty("sm8750-policy-powerkey", fConfig.powerKey ? 1u : 0u, 32);
   setProperty("piano-policy-powerkey", fConfig.powerKey ? 1u : 0u, 32);
+  setProperty("sm8750-policy-pmsettings", gArgs.pmSettings, 32);
+  setProperty("sm8750-policy-btn-stretch", gArgs.btnStretch, 32);
+  setProperty("sm8750-policy-antiflash", gArgs.antiFlash, 32);
   refreshState();
   registerService();
   sm8750_policy_stage = 2;
@@ -799,6 +981,25 @@ bool Sm8750Policy::start(IOService *provider)
 IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                            void *param3, void *param4)
 {
+  if (functionName && functionName->isEqualTo("sm8750-policy-power-key-edge")) {
+    if (__atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
+    const bool physicalDown = param1 != nullptr;
+    const bool swallow = param2 != nullptr;
+    const uint64_t tMs = nowMs();
+    bool outDown = physicalDown;
+    uint64_t holdUntilMs = 0ULL;
+    IOLockLock(gStatusLock);
+    if (gArgs.btnStretch) {
+      outDown = fBtnStretch.update(physicalDown, swallow, tMs);
+      holdUntilMs = fBtnStretch.needsReleaseTimer() ? fBtnStretch.holdUntilMs : 0ULL;
+    } else {
+      fBtnStretch.cancel();
+    }
+    IOLockUnlock(gStatusLock);
+    if (param3) *static_cast<uint32_t *>(param3) = outDown ? 1u : 0u;
+    if (param4) *static_cast<uint64_t *>(param4) = holdUntilMs;
+    return kIOReturnSuccess;
+  }
   if (functionName &&
       (functionName->isEqualTo("sm8750-policy-power-key") || functionName->isEqualTo("piano-policy-power-key"))) {
     if (__atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
@@ -807,7 +1008,8 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
     const Inputs in = gather();
     Actions out;
     const char *why = "";
-    const uint32_t held = uint32_t(uintptr_t(param1));
+    const uint32_t rawHeld = uint32_t(uintptr_t(param1));
+    const uint32_t held = (gArgs.btnStretch && rawHeld < kPowerBtnStretchMs) ? kPowerBtnStretchMs : rawHeld;
     const uint64_t tMs = nowMs();
     IOLockLock(gStatusLock);
     const Key k = fEngine.powerKey(in, held, out, &why, tMs);
@@ -850,7 +1052,7 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
 
     if (k == Key::unblankDisplay || k == Key::wakeDisplay) {
       clearWakeRetry();
-      __atomic_store_n(&fBlanked, 0u, __ATOMIC_RELEASE);
+      if (!gArgs.antiFlash) __atomic_store_n(&fBlanked, 0u, __ATOMIC_RELEASE);
       __atomic_add_fetch(&fWakes, 1u, __ATOMIC_ACQ_REL);
       executeActions(out);
       if (logged(n)) {
@@ -919,6 +1121,15 @@ void Sm8750Policy::stop(IOService *provider)
   if (fRefreshCall) {
     thread_call_cancel_wait(fRefreshCall);
   }
+  if (gStatusLock) {
+    IOLockLock(gStatusLock);
+    fAntiFlash.cancel();
+    IOLockUnlock(gStatusLock);
+  }
+  if (fAntiFlashCall) {
+    thread_call_cancel_wait(fAntiFlashCall);
+  }
+  OSSafeReleaseNULL(fPmSettingHandle);
   if (gStatusLock) IOLockLock(gStatusLock);
   IOService *ps = __atomic_exchange_n(&fPowerSource, nullptr, __ATOMIC_ACQ_REL);
   if (gStatusLock) IOLockUnlock(gStatusLock);
@@ -931,6 +1142,10 @@ void Sm8750Policy::free()
   if (fLidLock) {
     IOLockFree(fLidLock);
     fLidLock = nullptr;
+  }
+  if (fAntiFlashCall) {
+    thread_call_free(fAntiFlashCall);
+    fAntiFlashCall = nullptr;
   }
   if (fRefreshCall) {
     thread_call_free(fRefreshCall);

@@ -3,7 +3,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <libkern/c++/OSSymbol.h>
 #include <Sm8750PowerContract.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -17,6 +20,7 @@
 #include <string.h>
 #include "MuyuRpmhCmdDb.h"
 #include "Governor.h"
+#include "MuyuThermalPressure.h"
 #include "MuyuFrameDeadline.h"
 #include "../../common/power/MuyuCpuidleGov.h"
 #include "../../common/power/MuyuTimerRegistry.h"
@@ -55,6 +59,7 @@ struct MuyuRpmhCmd {
 };
 int piano_rpmh_write_batch(uint32_t state, const struct MuyuRpmhCmd *cmds, uint32_t count);
 int piano_cpuidle_snapshot_ticks(uint64_t *now_out, uint64_t idle_out[8]) __attribute__((weak));
+int proc_selfpid(void);
 }
 
 
@@ -65,6 +70,151 @@ public:
     IOReturn setPowerState(unsigned long state, IOService *device) override;
     IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
 };
+
+// Opt-in native macOS thermal pressure dispatcher state (muyu-thermal-level=1, default 0).
+namespace {
+uint32_t gThermalLevelEnabled = 0;
+uint32_t gThermalPressureLevel = muyu_thermal::pressure::kNominal;
+IOLock *gPressureLock = nullptr;
+muyu_thermal::pressure::CritOverTempGuard gCritOverTemp;
+muyu_thermal::pressure::IopmWarningGate gIopmWarningGate;
+muyu_thermal::pressure::DispatcherUse gDispatcherUse;
+IOService *gSensorDispatcher = nullptr;
+}  // namespace
+
+// Native macOS thermalmonitord service (published only when boot-arg muyu-thermal-level=1).
+class AppleSMCSensorDispatcher : public IOService {
+    OSDeclareDefaultStructors(AppleSMCSensorDispatcher)
+};
+
+class AppleSMCSensorDispatcherUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(AppleSMCSensorDispatcherUserClient)
+    int32_t fPid = 0;
+
+    static IOReturn sCount(OSObject *, void *, IOExternalMethodArguments *args)
+    {
+        if (!args) return kIOReturnBadArgument;
+        args->scalarOutput[0] = muyu_thermal::pressure::kKeyCount;
+        if (gPressureLock) {
+            IOLockLock(gPressureLock);
+            ++gDispatcherUse.counts;
+            IOLockUnlock(gPressureLock);
+        }
+        return kIOReturnSuccess;
+    }
+
+    static IOReturn sKeys(OSObject *, void *, IOExternalMethodArguments *args)
+    {
+        if (!args || !args->structureOutput) return kIOReturnBadArgument;
+        uint32_t keys[muyu_thermal::pressure::kSlots];
+        muyu_thermal::pressure::fillKeys(keys);
+        memcpy(args->structureOutput, keys, sizeof keys);
+        if (gPressureLock) {
+            IOLockLock(gPressureLock);
+            ++gDispatcherUse.lists;
+            IOLockUnlock(gPressureLock);
+        }
+        return kIOReturnSuccess;
+    }
+
+    static IOReturn sValues(OSObject *target, void *, IOExternalMethodArguments *args)
+    {
+        if (!args || !args->structureOutput) return kIOReturnBadArgument;
+        const uint32_t level = __atomic_load_n(&gThermalPressureLevel, __ATOMIC_ACQUIRE);
+        uint32_t values[muyu_thermal::pressure::kSlots];
+        muyu_thermal::pressure::fillValues(values, level);
+        memcpy(args->structureOutput, values, sizeof values);
+        if (gPressureLock) {
+            auto *self = static_cast<AppleSMCSensorDispatcherUserClient *>(target);
+            IOLockLock(gPressureLock);
+            gDispatcherUse.recordRead(self ? self->fPid : 0);
+            IOLockUnlock(gPressureLock);
+        }
+        return kIOReturnSuccess;
+    }
+
+    static IOReturn sWrite(OSObject *, void *, IOExternalMethodArguments *args)
+    {
+        if (!args || !args->structureInput) return kIOReturnBadArgument;
+        bool ok = false;
+        if (gPressureLock) {
+            IOLockLock(gPressureLock);
+            ok = gDispatcherUse.recordWrite(static_cast<const uint8_t *>(args->structureInput),
+                                            args->structureInputSize);
+            IOLockUnlock(gPressureLock);
+        }
+        return ok ? kIOReturnSuccess : kIOReturnBadArgument;
+    }
+
+public:
+    bool initWithTask(task_t task, void *security, UInt32 type) override
+    {
+        if (!gThermalLevelEnabled) return false;
+        OSObject *ent = copyClientEntitlement(task, muyu_thermal::pressure::kEntitlement);
+        const bool entitled = (ent == kOSBooleanTrue);
+        OSSafeReleaseNULL(ent);
+        if (!entitled) {
+            if (gPressureLock) {
+                IOLockLock(gPressureLock);
+                ++gDispatcherUse.refused;
+                IOLockUnlock(gPressureLock);
+            }
+            return false;
+        }
+        if (!IOUserClient::initWithTask(task, security, type)) return false;
+        fPid = proc_selfpid();
+        return true;
+    }
+
+    bool start(IOService *provider) override
+    {
+        if (!OSDynamicCast(AppleSMCSensorDispatcher, provider) || !IOUserClient::start(provider))
+            return false;
+        setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
+        if (gPressureLock) {
+            IOLockLock(gPressureLock);
+            ++gDispatcherUse.opens;
+            IOLockUnlock(gPressureLock);
+        }
+        return true;
+    }
+
+    IOReturn clientClose() override
+    {
+        if (gPressureLock) {
+            IOLockLock(gPressureLock);
+            ++gDispatcherUse.closes;
+            IOLockUnlock(gPressureLock);
+        }
+        terminate();
+        return kIOReturnSuccess;
+    }
+
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *, OSObject *, void *) override
+    {
+        static const IOExternalMethodDispatch kMethods[muyu_thermal::pressure::kSelectors] = {
+            {&AppleSMCSensorDispatcherUserClient::sCount, 0, 0, 1, 0},
+            {&AppleSMCSensorDispatcherUserClient::sKeys, 0, 0, 0, muyu_thermal::pressure::kArrayBytes},
+            {&AppleSMCSensorDispatcherUserClient::sValues, 0, 0, 0, muyu_thermal::pressure::kArrayBytes},
+            {&AppleSMCSensorDispatcherUserClient::sWrite, 0, muyu_thermal::pressure::kWriteBytes, 0, 0},
+        };
+        if (selector >= muyu_thermal::pressure::kSelectors) {
+            if (gPressureLock) {
+                IOLockLock(gPressureLock);
+                ++gDispatcherUse.unsupported;
+                gDispatcherUse.lastUnsupported = selector;
+                IOLockUnlock(gPressureLock);
+            }
+            return kIOReturnUnsupported;
+        }
+        return IOUserClient::externalMethod(selector, args,
+                                            const_cast<IOExternalMethodDispatch *>(&kMethods[selector]),
+                                            this, nullptr);
+    }
+};
+OSDefineMetaClassAndStructors(AppleSMCSensorDispatcher, IOService)
+OSDefineMetaClassAndStructors(AppleSMCSensorDispatcherUserClient, IOUserClient)
 
 OSDefineMetaClassAndStructors(MuyuThermal, IOService)
 
@@ -135,6 +285,35 @@ static struct sysctl_oid gCapPrimeOid;
 static IOLock *gGovSwitchLock = nullptr;
 static IOService *gThermalService = nullptr;
 static IOMemoryMap *gEpssMaps[3] = {};
+
+static void notifyThermalRootDomain(uint32_t level, uint64_t nowMs)
+{
+    if (!gThermalLevelEnabled || !gPressureLock) return;
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    if (!root) return;
+    IOLockLock(gPressureLock);
+    const int32_t prevVal = gIopmWarningGate.notifiedVal;
+    const auto d = gIopmWarningGate.step(level, nowMs);
+    IOLockUnlock(gPressureLock);
+    if (d.emitWarning) {
+        const OSSymbol *ev = OSSymbol::withCString(kIOPMThermalLevelWarningKey);
+        if (ev) {
+            root->systemPowerEventOccurred(ev, d.warningValue);
+            ev->release();
+            IOLog("MuyuThermal: pressure=%u (%s) -> iopm=%u\n",
+                  level, muyu_thermal::pressure::levelName(level), d.warningValue);
+        } else {
+            IOLockLock(gPressureLock);
+            if (gIopmWarningGate.notifiedVal == static_cast<int32_t>(d.warningValue))
+                gIopmWarningGate.rollbackWarning(prevVal);
+            IOLockUnlock(gPressureLock);
+        }
+    }
+    if (d.emitOverTemp) {
+        IOLog("MuyuThermal: sustained critical overtemp, emitting kIOPMOverTemp\n");
+        root->receivePowerNotification(kIOPMOverTemp);
+    }
+}
 
 using namespace muyu_thermal;
 #include "SchedulerCallbacks.inc"
@@ -1395,6 +1574,17 @@ static void governorThread(void *context, wait_result_t)
                       prevState, nextThermalState, decision.stage, smoothThermal.band,
                       protection.missingHot ? 1u : 0u);
             }
+            if (gThermalLevelEnabled) {
+                const int32_t battDeci = status.power.valid ? status.power.battery : muyu_thermal::pressure::kInvalidDeci;
+                const bool critSleep = gCritOverTemp.step(sample.socMaxDeci, battDeci, nowMs);
+                const uint32_t pLevel = muyu_thermal::pressure::levelFromThermal(
+                    decision.stage, smoothThermal.band, protection.missingHot != 0, critSleep);
+                const uint32_t prevPLevel = __atomic_exchange_n(&gThermalPressureLevel, pLevel, __ATOMIC_ACQ_REL);
+                if (pLevel != prevPLevel) {
+                    service->setProperty("thermal-pressure-level", uint64_t(pLevel), 32);
+                }
+                notifyThermalRootDomain(pLevel, nowMs);
+            }
         }
         if (nowMs >= nextPower && !protection.missingHot) {
             status.power = readPower(performance);
@@ -2079,6 +2269,40 @@ bool MuyuThermal::start(IOService *provider)
     sysctl_register_oid(&gPowerModeOid);
 
     registerService();
+    // Opt-in AppleSMCSensorDispatcher (mTPL -> macOS thermalmonitord). Default 0.
+    gThermalLevelEnabled = bootArg("muyu-thermal-level", 0u) == 1u ? 1u : 0u;
+    setProperty("muyu-thermal-level", uint64_t(gThermalLevelEnabled), 32);
+    if (gThermalLevelEnabled && !gSensorDispatcher) {
+        gPressureLock = IOLockAlloc();
+        gCritOverTemp.reset();
+        gIopmWarningGate.reset();
+        __atomic_store_n(&gThermalPressureLevel, muyu_thermal::pressure::kNominal, __ATOMIC_RELEASE);
+        if (gPressureLock) {
+            const OSSymbol *dispSym = OSSymbol::withCString(muyu_thermal::pressure::kDispatcherClass);
+            const bool taken = dispSym && OSMetaClass::getMetaClassWithName(dispSym) != AppleSMCSensorDispatcher::metaClass;
+            OSSafeReleaseNULL(dispSym);
+            if (!taken) {
+                IOService *disp = OSTypeAlloc(AppleSMCSensorDispatcher);
+                if (disp && disp->init() && disp->attach(IOService::getPlatform())) {
+                    disp->setProperty("IOUserClientClass", muyu_thermal::pressure::kUserClientClass);
+                    if (disp->start(IOService::getPlatform())) {
+                        disp->registerService();
+                        gSensorDispatcher = disp;
+                        IOLog("MuyuThermal: published %s (mTPL -> thermalmonitord)\n",
+                              muyu_thermal::pressure::kDispatcherClass);
+                    } else {
+                        disp->detach(IOService::getPlatform());
+                        disp->release();
+                    }
+                } else {
+                    OSSafeReleaseNULL(disp);
+                }
+            } else {
+                IOLog("MuyuThermal: %s already registered by another kext, skipping\n",
+                      muyu_thermal::pressure::kDispatcherClass);
+            }
+        }
+    }
     const IOReturn pmRc = sm8750power::join(this);
     IOLog("MuyuThermal: power tree join rc=%#x (muyu-thermal-charge=%u)\n",
           pmRc, MuyuConfig::get("muyu-thermal-charge", uint32_t(1)) != 0u ? 1u : 0u);
@@ -2165,6 +2389,18 @@ IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void
     if (name && name->isEqualTo("muyu-thermal-blank")) {
         if (__atomic_exchange_n(&gBlanked, uint32_t(p1 != nullptr), __ATOMIC_ACQ_REL) != uint32_t(p1 != nullptr))
             signalChange();
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("muyu-thermal-power-mode")) {
+        const int mode = static_cast<int>(reinterpret_cast<uintptr_t>(p1));
+        if (!isValidPowerMode(mode)) return kIOReturnBadArgument;
+        const int prev = __atomic_exchange_n(&gPowerMode, mode, __ATOMIC_ACQ_REL);
+        if (mode != prev) {
+            __atomic_store_n(&gForceThermalSample, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gForceLegacyReapply, 1u, __ATOMIC_RELEASE);
+            signalChange();
+            IOLog("MuyuThermal: pmsetting power_mode %d -> %d\n", prev, mode);
+        }
         return kIOReturnSuccess;
     }
     if (name && name->isEqualTo("piano-perf-input")) {

@@ -5,6 +5,7 @@
 #pragma once
 #include <stdint.h>
 #include "protocol/BatteryBattmgr.h"
+#include "MuyuAdc5Gen3.h"
 #include "MuyuPowerValues.h"
 #include "MuyuChargePolicy.h"
 
@@ -25,6 +26,9 @@ struct BattmgrConfig {
     bool inputSuspend = false;
     bool bypassCharging = false;
     bool xmFastChargeUnlock = false;
+    bool useSmartChg = false;
+    bool realMippsAuth = false;
+    bool chargeThermal = false;
     CurrentSignMode currentSignMode = CurrentSignMode::Auto;
 };
 
@@ -71,6 +75,7 @@ struct MuyuBatterySnapshot {
     PowerValues power = {};
     ReserveView reserve = {};
     ChargePolicyView policy = {};
+    ChargeThermalOutput thermalOut = {};
 };
 
 class MuyuBattmgrClient {
@@ -80,6 +85,12 @@ class MuyuBattmgrClient {
     CurrentSignTracker sign = {};
     Reserve reserveState = {};
     MuyuChargePolicy policy = {};
+    ChargeThermalController chargeThermal = {};
+    adc5::BoardTherms boardTherms = {};
+    bool boardThermsSet = false;
+    bool panelOff = false;
+    uint32_t gpuBusyPm = 0;
+    uint64_t lastThermalStepMs = 0;
     PortHint portHint = {};
 
     bool channelUp = false;
@@ -104,6 +115,25 @@ class MuyuBattmgrClient {
         policy.cfg.inputSuspend = c.inputSuspend;
         policy.cfg.bypassCharging = c.bypassCharging;
         policy.cfg.xmFastChargeUnlock = c.xmFastChargeUnlock;
+        policy.cfg.useSmartChg = c.useSmartChg;
+        policy.cfg.realMippsAuth = c.realMippsAuth;
+    }
+
+    void setAuthRandomFn(ChargeAuthRandomFn fn)
+    {
+        policy.randomFn = fn;
+    }
+
+    void updateBoardTherms(const adc5::BoardTherms &t)
+    {
+        boardTherms = t;
+        boardThermsSet = true;
+    }
+
+    void setThermalContext(bool isPanelOff, uint32_t gpuPm)
+    {
+        panelOff = isPanelOff;
+        gpuBusyPm = gpuPm > 1000u ? 1000u : gpuPm;
     }
 
     void setChargeLimit(uint32_t pct, uint64_t nowMs)
@@ -175,6 +205,10 @@ class MuyuBattmgrClient {
         channelUp = up;
         pagani_bm_init(&bm);
         policy.resetAll();
+        chargeThermal.reset();
+        boardTherms = {};
+        boardThermsSet = false;
+        lastThermalStepMs = 0;
         reserveState.reset();
         sign.configure(config.currentSignMode);
         portHint = {};
@@ -287,6 +321,8 @@ class MuyuBattmgrClient {
                     sign.observe(bm.value[PbmStatus], bm.value[PbmCurrent]);
                 }
                 refreshSnapshot(nowMs);
+                policy.smartChg.verifyReadback(bm, latest.power.online);
+                evaluateChargeThermal(nowMs);
                 evaluatePolicy(nowMs);
                 // Re-snapshot if policy updated hold state.
                 refreshSnapshot(nowMs);
@@ -415,12 +451,53 @@ class MuyuBattmgrClient {
             s.reserve = reserve(reserveState, s.power, nowMs);
         }
         s.policy = policy.view();
+        s.thermalOut = lastThermalOut_;
         ++generation;
         s.generation = generation;
         latest = s;
     }
 
   private:
+    void evaluateChargeThermal(uint64_t nowMs)
+    {
+        if (!config.chargeThermal) {
+            policy.cfg.chargeThermalCapMa = 0u;
+            lastThermalOut_ = {};
+            return;
+        }
+        ChargeThermalInput in{};
+        in.external = latest.power.online;
+        in.panelOff = panelOff;
+        in.gpuBusyPm = gpuBusyPm;
+        in.dtMs = (lastThermalStepMs && nowMs >= lastThermalStepMs)
+                      ? static_cast<uint32_t>(nowMs - lastThermalStepMs)
+                      : kCtPollMs;
+        lastThermalStepMs = nowMs;
+        in.maxLevel = (latest.rawChargeLimitMax >= 1 && latest.rawChargeLimitMax <= 15)
+                          ? static_cast<uint32_t>(latest.rawChargeLimitMax)
+                          : kCtMaxThermalLevel;
+        // rawTemp is in 0.01 C; ChargeThermalController uses millidegrees C (0.001 C).
+        in.batteryMc = (pagani_bm_has(&bm, PbmTemperature) && latest.power.temperatureValid)
+                           ? latest.rawTemp * 10
+                           : kCtTempNone;
+        if (boardThermsSet) {
+            in.boardValid = boardTherms.boardValid();
+            in.quietMc = boardTherms.quietMc;
+            in.cpuMc = boardTherms.cpuMc;
+            in.wifiMc = boardTherms.wifiMc;
+            in.charger0Mc = boardTherms.charger0Mc;
+            in.usbValid = boardTherms.usbValid();
+            in.usbMc = boardTherms.usbMc;
+        }
+        lastThermalOut_ = chargeThermal.step(in);
+        if (!in.external || (lastThermalOut_.fccUa >= kCtFccDefaultUa && lastThermalOut_.jeitaTier == 0u &&
+                             !lastThermalOut_.usbHot)) {
+            policy.cfg.chargeThermalCapMa = 0u;
+        } else {
+            policy.cfg.chargeThermalCapMa = lastThermalOut_.fccUa / 1000u;
+        }
+    }
+
     void scheduleNextRefresh(uint64_t nowMs, bool refreshedSlow = false)
     {
         const bool fastActive = (latest.power.online && (latest.power.charging || policy.holdActive)) ||
@@ -438,6 +515,7 @@ class MuyuBattmgrClient {
     bool pendingIsSubscribe_ = false;
     bool pendingIsSet_ = false;
     uint32_t lastSetDoneSeen_ = 0;
+    ChargeThermalOutput lastThermalOut_ = {};
 };
 
 }  // namespace muyupower

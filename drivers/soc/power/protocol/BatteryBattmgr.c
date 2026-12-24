@@ -42,6 +42,7 @@ static const struct {
     [PbmChargeLimitMax] = {PBM_OP_BATTERY_GET, 11, 11, F_SLOW},
     [PbmXmAdapterSvid] = {PBM_OP_XM_GET, NA, PbmPropXmAdapterSvid, F_LAYOUT},
     [PbmXmPdo2] = {PBM_OP_XM_GET, NA, PbmPropXmPdo2, F_LAYOUT},
+    [PbmXmSmartChg] = {PBM_OP_XM_GET, NA, PbmPropXmSmartChg, F_LAYOUT},
 };
 
 static void header(uint8_t *out, uint32_t type, uint32_t opcode)
@@ -178,7 +179,7 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
                 property == PbmPropXmPdVerified || property == PbmPropXmVerifyProcess ||
                 property == PbmPropXmVdmCmd1 || property == PbmPropXmVdmCmd2 ||
                 property == PbmPropXmVdmCmd3 || property == PbmPropXmVdmVerify ||
-                property == PbmPropXmVdmRemoveComp);
+                property == PbmPropXmVdmRemoveComp || property == PbmPropXmSmartChg);
     }
     if (opcode != PBM_OP_BATTERY_SET) return 0;
     if (property == PbmPropFloatVoltage || property == PbmPropChargeControlLimit) return 1;
