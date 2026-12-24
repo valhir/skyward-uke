@@ -207,8 +207,8 @@ extern "C" void muyu_fp_publish_platform_properties(void)
     }
     if (const OSSymbol *serialSym = OSSymbol::withCString("serial-number")) {
         if (!root->getProperty(serialSym)) {
-            if (OSData *serial = answer(MUYU_FP_SERIAL)) {
-                root->setProperty(serialSym, serial);
+            if (OSData *propData = answer(MUYU_FP_SERIAL)) {
+                root->setProperty(serialSym, propData);
             }
         }
         serialSym->release();

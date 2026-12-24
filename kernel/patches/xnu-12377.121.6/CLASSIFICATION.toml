@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 133
+local = 137
 platform = 3
 
 [categories]
@@ -1217,3 +1217,27 @@ classification = "sm8635_cliffs"
 summary = "[PATCH] sched_amp: opt-in idle Prime-core bias for RT and critical thread groups"
 risk = "洁净室新增（APSL-2.0）；保持 MAX_CPU_CLUSTERS=2 与 sched_amp 不变，新增默认关闭启动参数/sysctl muyu-amp-prime-bias（machdep.muyu_amp_prime_bias=0）与 muyu-amp-prime-mask（machdep.muyu_amp_prime_mask=0 时由 topology_info.cpus[i].die_cluster_id 最大值自动检测，SM8635 上选中 cpu7 Prime X4）；仅在 bias!=0 时于 sched_prim.c idle-hint/idle fallback 与 sched_rt.c RT picker 三处 pset_lock 持锁点为 RT 和 THREAD_GROUP_FLAGS_CRITICAL 线程优先选择空闲 prime 核（无新锁，bias==0 时仅单次预测未命中分支）；待 colima XNU 树 --fuzz=0 编译验证与实机 A/B 复测"
 duplicate_check = "与 #157/#201 互补（#201 将关键线程组隔离出 E 核，本补丁在 pcore_set 内按需将其偏好调度到空闲 Prime X4）"
+
+[patches."local/muyu-sm8635-s2idle-wdt-suspend.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: opt-in Gunyah WDT suspend during llcc-off s2idle"
+risk = "洁净室新增（APSL-2.0，参考 MIT BootReset.c:171-190）；默认 piano-sleep-wdt-suspend=0；仅在 level 5 llcc-off 且具备 PDC 唤醒源时禁用 Gunyah WDT（0x86000005），醒后立即 re-enable + ping"
+duplicate_check = "与 #192/#203/#206 互补（独立新增，未修改 #192）"
+
+[patches."local/macos-materialize-library-apple.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd: materialize /Library/Apple inside native_owner_data_prepare"
+risk = "APSL-2.0 适配；修复 PackageKit/CLT 安装 PKInstallErrorDomain 100，失败非致命"
+duplicate_check = "与 #169 互补（锚点位于 native_owner_gpu_shader_cache_prepare 之后）"
+
+[patches."local/native-text-fixup.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm/cs: atomic native text fixup with dual-container App Store defaults"
+risk = "APSL-2.0 适配；仅内置 appstoreagent 与 dyld_shared_cache_arm64e.11（不含 QuartzCore .03 vmm 补丁）；opt-out appstore-fixups=0"
+duplicate_check = "与 #177 互补（作为 #212 的原子前置）"
+
+[patches."local/timebase-user-scaled-read.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: opt-in timebase-user scaled read support"
+risk = "APSL-2.0 适配；默认 timebase-user=0，仅 opt-in 启用"
+duplicate_check = "与 #165-#167 互补（保留默认 fasttrap 路径）"
