@@ -87,6 +87,10 @@ static uint64_t gZeroCopyBaseVa = 0;
 static uint64_t gZeroCopyBasePa = 0x900000000ULL;
 static bool gForceBusyOnce = false;
 static unsigned gBusyInjected = 0;
+static bool gMockIrqMode = false;
+static unsigned gAsyncSubmitCalls = 0;
+static unsigned gAsyncSubmitDirectCalls = 0;
+static void (*gOnSlotSleepHook) (void) = nullptr;
 
 static void resetModel (Fault f = Fault::None);
 static void rootStage (const char *) {}
@@ -99,9 +103,12 @@ static void IODelay (unsigned us) { gNow += us; }
 static void IOLockLock (IOLock *) {}
 static void IOLockUnlock (IOLock *) {}
 static bool IOLockTryLock (IOLock *) { return true; }
-static void IOLockSleep (IOLock *, void *, int) {}
+static void IOLockSleep (IOLock *, void *, int)
+{
+  if (gOnSlotSleepHook) gOnSlotSleepHook ();
+}
 static void IOLockWakeup (IOLock *, void *, bool) {}
-static bool hostInterruptMode () { return false; }
+static bool hostInterruptMode () { return gMockIrqMode; }
 static unsigned gWaitPolledCalls = 0;
 static void hostWaitPolled (unsigned, uint64_t) { ++gWaitPolledCalls; gNow += 2; }
 static bool hostRecoverEnabled () { return false; }
@@ -109,8 +116,16 @@ static bool hostRecoverOwner () { return false; }
 static bool hostRecoverFault (const char *) { return false; }
 static bool hostAsyncRecovering () { return false; }
 static bool hostAsyncPoisoned () { return false; }
-static bool hostAsyncSubmit (const UfsSlot &, uint64_t, UfsAsyncCallback, void *) { return false; }
-static bool hostAsyncSubmitDirect (const UfsSlot &, uint64_t) { return false; }
+static bool hostAsyncSubmit (const UfsSlot &, uint64_t, UfsAsyncCallback, void *)
+{
+  ++gAsyncSubmitCalls;
+  return false;
+}
+static bool hostAsyncSubmitDirect (const UfsSlot &, uint64_t)
+{
+  ++gAsyncSubmitDirectCalls;
+  return false;
+}
 static bool hostAsyncSubmitBatch (const UfsAsyncBatchItem *, unsigned) { return false; }
 static void hostAsyncWaitDirect (unsigned, int *, uint32_t *, bool *) {}
 static uint32_t hostFatalStatusMask () { return kUfsFatalStatus; }
@@ -446,6 +461,56 @@ static void testLiveSlotQuarantine ()
   assert (gSlotPool.isIdle ());
 }
 
+static void testPostSlotTakePolledFallbackAndFailClosedAsync ()
+{
+  resetModel ();
+  gSnoops = true;
+  hostSlotsInit (4, &gLockStorage);
+  gAllowedData = { 0, 1024 };
+
+  // 1. Fail-closed async submission helpers when !hostInterruptMode(): zero calls to hostAsyncSubmit*.
+  gMockIrqMode = false;
+  gAsyncSubmitCalls = 0;
+  gAsyncSubmitDirectCalls = 0;
+  uint64_t deadline = 0;
+  uint32_t ocs = 15;
+  assert (hostIssueAsync (ufsSlot (0), 2, 4096, 1000, &deadline, &ocs,
+                          [] (void *, int, uint32_t, bool) {}, nullptr) == kIOReturnNotReady);
+  assert (hostIssueAsyncDirect (ufsSlot (0), 2, 4096, 1000, &deadline, &ocs) == kIOReturnNotReady);
+  assert (gAsyncSubmitCalls == 0 && gAsyncSubmitDirectCalls == 0);
+
+  // 2. Thread enters hostStoreSubmitAsync() while hostInterruptMode() == true, parks inside
+  //    hostSlotTake() because gHostHeld == true (s2idle suspend), and wakes AFTER
+  //    hostPowerFallbackToPolled() cleared gIrqMode and released gHostHeld.
+  //    Must release its slot, fall back to polled read/write + cb, and NEVER ring gAsyncEngine!
+  gMockIrqMode = true;
+  gHostHeld = true;
+  gAsyncSubmitCalls = 0;
+  gDoorbellCount = 0;
+  gOnSlotSleepHook = [] () {
+    // Simulates s2idle resume falling back to polled mode and releasing gHostHeld.
+    gMockIrqMode = false;
+    gHostHeld = false;
+  };
+  struct CbRec { unsigned calls = 0; int ok = 0; bool live = true; } cbRec;
+  alignas (4096) uint8_t buf[4096] = {};
+  const IOReturn rc = hostStoreSubmitAsync (
+    false, false, 16, 1, buf,
+    [] (void *ctx, int ok, bool live) {
+      auto *r = static_cast<CbRec *> (ctx);
+      ++r->calls;
+      r->ok = ok;
+      r->live = live;
+    },
+    &cbRec);
+  gOnSlotSleepHook = nullptr;
+  assert (rc == kIOReturnSuccess);
+  assert (gAsyncSubmitCalls == 0);  // NEVER submitted to gAsyncEngine after IRQ fallback!
+  assert (gDoorbellCount == 1);     // Completed via polled hostRead4k!
+  assert (cbRec.calls == 1 && cbRec.ok == 1 && !cbRec.live);
+  assert (gSlotPool.isIdle ());     // Pooled slot cleanly returned before polled fallback!
+}
+
 }  // namespace
 
 int main ()
@@ -453,6 +518,7 @@ int main ()
   testSnoopProbeAndRestartQueue ();
   testDirectPrdtStreamingAndRetry ();
   testLiveSlotQuarantine ();
+  testPostSlotTakePolledFallbackAndFailClosedAsync ();
   std::puts ("root-commands: all host tests passed");
   return 0;
 }

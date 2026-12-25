@@ -9,11 +9,23 @@ enum : uint32_t {
   kUfsIrqUtrcs = 0x1U,             // IS/IE bit 0: UTP Transfer Request Completion Status
   kUfsIrqHibern8 = 0x60U,          // UFSHCD_UIC_HIBERN8_MASK: UHXS (bit 5) | UHES (bit 6) (Linux include/ufs/ufshci.h)
   kUfsIrqFatal = 0x71880U,         // INT_FATAL_ERRORS (Linux include/ufs/ufshci.h)
+  kUfsIrqRequiredBase = kUfsIrqUtrcs | 0x1880U,  // JESD223E SDB required bits: UTRCS | DFEE | HCFEE | SBFEE (bits 16..18 may be RO-0)
   kUfsIrqEnableMask = kUfsIrqUtrcs | kUfsIrqFatal,
   kUfsScsiTimeoutUs = 30000000U,   // 30 s, matching Linux SD_TIMEOUT
   kUfsOcsInvalid = 0x0FU,          // OCS_INVALID_COMMAND_STATUS (Linux include/ufs/ufshci.h)
   kUfsMaxSlots = 32U,
 };
+
+static inline uint32_t ufsIrqRequiredMask (bool ah8Active)
+{
+  return kUfsIrqRequiredBase | (ah8Active ? kUfsIrqHibern8 : 0U);
+}
+
+static inline bool ufsIrqReadbackValid (uint32_t readback, bool ah8Active)
+{
+  const uint32_t required = ufsIrqRequiredMask (ah8Active);
+  return readback != 0xffffffffU && (readback & required) == required;
+}
 
 // Linux drivers/ufs/core/ufshcd.c (ufshcd_is_auto_hibern8_error): unexpected UHES/UHXS with AH8 active
 // and no manual DME_HIBERNATE_ENTER/EXIT UIC command running indicates an Auto-Hibern8 error.

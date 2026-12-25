@@ -595,6 +595,8 @@ extern "C" IOReturn armcpu_spi_set_enabled (uint32_t, bool);
 constexpr uint32_t kUfsIrq = kUfsSpi + 32;
 static volatile uint32_t gIrqCount = 0;
 static bool gIrqMode = false;
+static inline bool hostIrqModeRaw (void) { return __atomic_load_n (&gIrqMode, __ATOMIC_ACQUIRE); }
+static inline void hostSetIrqModeRaw (bool on) { __atomic_store_n (&gIrqMode, on, __ATOMIC_RELEASE); }
 extern "C" volatile uint64_t native_ufs_irq_sleeps = 0, native_ufs_irqs = 0;
 extern "C" volatile uint32_t native_ufs_irq_mode = 0;
 
@@ -742,27 +744,29 @@ static bool hostRecoverEnabled (void) { return gRecoverEnabled && gRecoverCall !
 static bool hostAh8MonitorEnabled (void) { return gAh8Enabled && hostRecoverEnabled (); }
 static bool hostRecoverOwner (void) { return gRecoverOwner && gRecoverOwner == current_thread (); }
 static bool hostAsyncRecovering (void) { return gAsyncEngine.isRecovering (); }
-static bool hostInterruptMode (void) { return gIrqMode && !gHostPanic && !hostRecoverOwner () && !hostPowerIrqMasked (); }
+static bool hostInterruptMode (void) { return hostIrqModeRaw () && !gHostPanic && !hostRecoverOwner () && !hostPowerIrqMasked (); }
 static uint32_t hostFatalStatusMask (void)
 {
   return ufsFatalStatusMask (gAsyncEngine.isAutoHibern8 (), gAsyncEngine.isManualHibern8 ());
 }
 static void hostAutoHibern8Notify (bool on)
 {
-  if (gIrqLock) gAsyncEngine.setAutoHibern8 (on, gIrqMode);
+  if (gIrqLock) gAsyncEngine.setAutoHibern8 (on, hostIrqModeRaw ());
   else gAsyncEngine.setAutoHibern8Unlocked (on);
 }
 static void hostManualHibern8Notify (bool on)
 {
-  if (gIrqLock) gAsyncEngine.setManualHibern8 (on, gIrqMode);
+  if (gIrqLock) gAsyncEngine.setManualHibern8 (on, hostIrqModeRaw ());
   else gAsyncEngine.setManualHibern8Unlocked (on);
 }
 static bool hostAsyncSubmit (const UfsSlot &slot, uint64_t deadline, UfsAsyncCallback cb, void *ctx)
 {
+  if (!hostInterruptMode ()) return false;
   return gAsyncEngine.submit (slot.index, slot.entry, deadline, cb, ctx);
 }
 static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline)
 {
+  if (!hostInterruptMode ()) return false;
   UfsDirectWait &w = gDirectWait[slot.index];
   w.status = kUfsAsyncIoError;
   w.ocs = kUfsOcsInvalid;
@@ -772,6 +776,7 @@ static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline)
 }
 static bool hostAsyncSubmitBatch (const UfsAsyncBatchItem *items, unsigned count)
 {
+  if (!hostInterruptMode ()) return false;
   for (unsigned i = 0; i < count; ++i) {
     if (items[i].directWait && items[i].slot < kSlots) {
       UfsDirectWait &w = gDirectWait[items[i].slot];
@@ -1079,7 +1084,7 @@ static bool hostRecoverRun (const char *reason, bool coldPhy, bool startedEngine
 static bool hostColdRebuild (const char *reason, bool coldPhy, unsigned *attempts)
 {
   bool startedEngine = false;
-  if (gIrqMode) {
+  if (hostIrqModeRaw ()) {
     startedEngine = gAsyncEngine.startRecovery (true);
     if (!startedEngine) {
       if (attempts) *attempts = 0;
@@ -1185,7 +1190,7 @@ static void hostInterrupt (void *)
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
 static bool hostPowerSetIrqEnabled (bool on)
 {
-  if (!gIrqMode) return true;
+  if (!hostIrqModeRaw ()) return true;
   const IOReturn r = armcpu_spi_set_enabled (kUfsIrq, on);
   __asm__ volatile ("dsb sy" ::: "memory");
   if (r != kIOReturnSuccess) {
@@ -1207,28 +1212,28 @@ static bool hostPowerSetIrqEnabled (bool on)
 
 static bool hostPowerIrqModeActive (void)
 {
-  return gIrqMode;
+  return hostIrqModeRaw ();
 }
 
 static bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut)
 {
   if (expectedOut) *expectedOut = 0;
   if (readbackOut) *readbackOut = 0;
-  if (!gIrqMode) return true;
+  if (!hostIrqModeRaw ()) return true;
   if (!gHost.hc) {
     if (expectedOut) *expectedOut = kUfsIrqEnableMask;
     return false;
   }
   if (gIrqLock) gUfsAsyncPort.lockIrq ();
-  const uint32_t expected = kUfsIrqEnableMask |
-    ((gAsyncEngine.isAutoHibern8 () && !gAsyncEngine.isManualHibern8 ()) ? kUfsIrqHibern8 : 0U);
+  const bool ah8Active = gAsyncEngine.isAutoHibern8 () && !gAsyncEngine.isManualHibern8 ();
+  const uint32_t expected = kUfsIrqEnableMask | (ah8Active ? kUfsIrqHibern8 : 0U);
   hostWrite (0x20, kUfsIrqUtrcs);
   gUfsQueue.enableInterrupts (expected);
   const uint32_t back = read32 (gHost.hc, 0x24);
   if (gIrqLock) gUfsAsyncPort.unlockIrq ();
   if (expectedOut) *expectedOut = expected;
   if (readbackOut) *readbackOut = back;
-  return back == expected;
+  return ufsIrqReadbackValid (back, ah8Active);
 }
 
 static void hostPowerClearProbeQuarantine (void)
@@ -1241,8 +1246,8 @@ static void hostPowerClearProbeQuarantine (void)
 static void hostPowerFallbackToPolled (const char *why)
 {
   (void) hostPowerSetIrqEnabled (false);
-  gIrqMode = false;
-  native_ufs_irq_mode = 0;
+  hostSetIrqModeRaw (false);
+  __atomic_store_n (&native_ufs_irq_mode, 0U, __ATOMIC_RELEASE);
   if (gIrqLock && gTimeoutLock) gAsyncEngine.clearProbeQuarantine ();
   if (gHost.hc) {
     hostWrite (0x24, 0);
@@ -1312,7 +1317,7 @@ extern "C" void native_ufs_set_spin (uint32_t) {}
 
 static void hostEnableInterrupt (void)
 {
-  if (gIrqMode) return;
+  if (hostIrqModeRaw ()) return;
   if (!gIrqLock) gIrqLock = IOSimpleLockAlloc ();
   if (!gRetryLock) gRetryLock = IOSimpleLockAlloc ();
   if (!gCpuQosLock) gCpuQosLock = IOSimpleLockAlloc ();
@@ -1346,8 +1351,8 @@ static void hostEnableInterrupt (void)
     gUfsQueue.maskInterrupts ();
     return;
   }
-  gIrqMode = true;
-  native_ufs_irq_mode = 1;
+  hostSetIrqModeRaw (true);
+  __atomic_store_n (&native_ufs_irq_mode, 1U, __ATOMIC_RELEASE);
   IOLog ("NativeUfs: interrupt mode enabled (INTID %u, IE %08x, %u data slots + 1 panic slot, %u delivery workers, cpu qos %u us)\n",
          kUfsIrq, kUfsIrqEnableMask, gSlotPool.poolCount (), kDeliveryWorkers, kUfsCpuQosLimitUs);
 }

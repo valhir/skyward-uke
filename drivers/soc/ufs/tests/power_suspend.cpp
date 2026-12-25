@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "UfsAsyncQueue.h"
 #include "UfsReset.h"
 
 namespace {
@@ -17,10 +18,8 @@ using IOReturn = int;
 using IOLock = int;
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnError = -1;
-constexpr uint32_t kUfsIrqUtrcs = 0x1U;
-constexpr uint32_t kUfsHibern8Status = 0x60U;
-constexpr uint32_t kUfsFatalStatus = 0x71880U;
-constexpr uint32_t kUfsIrqEnableMask = kUfsIrqUtrcs | kUfsFatalStatus;
+constexpr uint32_t kUfsHibern8Status = kUfsIrqHibern8;
+constexpr uint32_t kUfsFatalStatus = kUfsIrqFatal;
 
 enum class Event : uint8_t {
   IrqDisable,
@@ -72,6 +71,7 @@ struct MockState {
   uint32_t txFsm = 2;  // 2 = active, 1 = HIBERN8
   uint32_t ahitReadbackOverride = 0xffffffffU;
   uint32_t ieReadbackOverride = 0xffffffffU;
+  uint32_t ieHwWriteMask = 0xffffffffU;  // simulates RO-0 optional bits (e.g. bits 16..18 on legacy SDB)
   unsigned mmioReadsWhileUnclocked = 0;
   unsigned mmioWritesWhileUnclocked = 0;
   std::string lastPanic;
@@ -137,8 +137,12 @@ void hostWrite (unsigned offset, uint32_t value)
     gMock.regs[offset >> 2] = gMock.ahitReadbackOverride;
     return;
   }
-  if (offset == 0x24 && gMock.ieReadbackOverride != 0xffffffffU) {
-    gMock.regs[offset >> 2] = gMock.ieReadbackOverride;
+  if (offset == 0x24) {
+    if (gMock.ieReadbackOverride != 0xffffffffU) {
+      gMock.regs[offset >> 2] = gMock.ieReadbackOverride;
+      return;
+    }
+    gMock.regs[offset >> 2] = value & gMock.ieHwWriteMask;
     return;
   }
   gMock.regs[offset >> 2] = value;
@@ -191,8 +195,8 @@ IOReturn hostNop ()
   gMock.events.push_back (Event::Nop);
   gMock.nopWasIrq.push_back (inIrqMode);
   if (inIrqMode) {
-    if (gMock.regs[0x24 >> 2] != kUfsIrqEnableMask) {
-      // Missing IE would hang IRQ delivery!
+    if (!ufsIrqReadbackValid (gMock.regs[0x24 >> 2], gMock.ah8Enabled)) {
+      // Missing required IE bits would hang IRQ delivery!
       gHost.poisoned = true;
       gHost.ready = false;
       return kIOReturnError;
@@ -226,7 +230,8 @@ bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut)
   if (readbackOut) *readbackOut = 0;
   if (!gMock.irqModeActive) return true;
   gMock.events.push_back (Event::IeEnable);
-  const uint32_t expected = kUfsIrqEnableMask;
+  const bool ah8Active = gMock.ah8Enabled;
+  const uint32_t expected = kUfsIrqEnableMask | (ah8Active ? kUfsIrqHibern8 : 0U);
   hostWrite (0x20, kUfsIrqUtrcs);
   if (gMock.failIeReadbackOnce) {
     gMock.failIeReadbackOnce = false;
@@ -237,7 +242,7 @@ bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut)
   const uint32_t back = read32 (gHost.hc, 0x24);
   if (expectedOut) *expectedOut = expected;
   if (readbackOut) *readbackOut = back;
-  return back == expected;
+  return ufsIrqReadbackValid (back, ah8Active);
 }
 
 void hostPowerClearProbeQuarantine ()
@@ -664,6 +669,46 @@ void testResumeIrqNopStuckDoorbellEscalatesAndRecovers ()
   assert (!gMock.nopWasIrq[0] && gMock.nopWasIrq[1] && gMock.nopWasIrq[2]);
 }
 
+// 13. UFSHCI 2.1/4.0 legacy SDB controllers may mask bits 16..18 (CEFEE/SQEE/CQEE) as RO-0
+//     (reading back 0x01881 or 0x11881 for 0x71881): resume MUST pass without triggering cold rebuild
+//     or polled fallback, while still rejecting 0xffffffff (bus abort) or missing UTRCS/fatal bits.
+void testResumeMaskedOptionalIeBitsPassesWithoutColdRebuild ()
+{
+  // Predicate edge cases.
+  assert (ufsIrqReadbackValid (0x71881U, false));
+  assert (ufsIrqReadbackValid (0x11881U, false));
+  assert (ufsIrqReadbackValid (0x01881U, false));
+  assert (!ufsIrqReadbackValid (0x01880U, false));     // missing UTRCS bit 0
+  assert (!ufsIrqReadbackValid (0x00001U, false));     // missing DFEE/HCFEE/SBFEE
+  assert (!ufsIrqReadbackValid (0x00000U, false));     // wiped IE
+  assert (!ufsIrqReadbackValid (0xffffffffU, false));  // unclocked all-1s
+  assert (!ufsIrqReadbackValid (0x01881U, true));      // AH8 active requires 0x60
+  assert (ufsIrqReadbackValid (0x018e1U, true));       // AH8 active with RO-0 bits 16..18
+
+  // End-to-end resume with bits 16..18 RO-0 (readback 0x01881) and 17..18 RO-0 (readback 0x11881).
+  for (uint32_t hwMask : { 0x0000ffffU, 0x0001ffffU }) {
+    initHealthyController ();
+    gMock.wipeIeOnResume = true;
+    gMock.ieHwWriteMask = hwMask;
+    assert (hostSuspend ());
+    gMock.events.clear ();
+    gMock.nopWasIrq.clear ();
+
+    assert (hostResume ());
+    assert (gPower.state == UfsPower::On);
+    assert (!gPower.irqDisabled);
+    assert (gMock.irqModeActive);
+    assert (gPower.lastIeExpected == kUfsIrqEnableMask);
+    assert (gPower.lastIeReadback == (kUfsIrqEnableMask & hwMask));
+    assert (gPower.coldRebuilds == 0);
+    assert (gPower.irqVerifyFailures == 0);
+    assert (gPower.irqPolledFallbacks == 0);
+    assert (indexOf (Event::ColdRebuild) < 0);
+    assert (indexOf (Event::PolledFallback) < 0);
+    assert (gMock.nopWasIrq.size () == 2 && !gMock.nopWasIrq[0] && gMock.nopWasIrq[1]);
+  }
+}
+
 }  // namespace
 
 int main ()
@@ -680,6 +725,7 @@ int main ()
   testResumeIeReadbackMismatchEscalatesToColdRebuild ();
   testResumeIrqNopFailureFallsBackToPolled ();
   testResumeIrqNopStuckDoorbellEscalatesAndRecovers ();
-  std::puts ("power_suspend: PASS (12 tests)");
+  testResumeMaskedOptionalIeBitsPassesWithoutColdRebuild ();
+  std::puts ("power_suspend: PASS (13 tests)");
   return 0;
 }
