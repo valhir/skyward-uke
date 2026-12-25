@@ -92,8 +92,14 @@ public:
         low_waited_since_ = 0;
         nudges_ = 0;
         switch_contested_ = false;
+        switch_timed_out_ = false;
         stats_ = {};
-        active_ = true;
+        __atomic_store_n(&current_atomic_, High, __ATOMIC_RELEASE);
+        __atomic_store_n(&in_flight_, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&switches_atomic_, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&completed_atomic_, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&timeouts_atomic_, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&active_, true, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
 
@@ -108,10 +114,14 @@ public:
                 arrived(now, high_busy, low_busy);
             } else {
                 if (preempt_.timedOut(SwitchTimeoutUs)) {
-                    uint32_t progress[6] = {};
-                    (void)cfg_.ring[High]->progressState(progress);
-                    preempt_.noteTimeout(progress);
-                    ++stats_.timeouts;
+                    if (!switch_timed_out_) {
+                        uint32_t progress[6] = {};
+                        (void)cfg_.ring[High]->progressState(progress);
+                        preempt_.noteTimeout(progress);
+                        ++stats_.timeouts;
+                        __atomic_store_n(&timeouts_atomic_, stats_.timeouts, __ATOMIC_RELEASE);
+                        switch_timed_out_ = true;
+                    }
                     return kIOReturnTimeout;
                 }
                 /* A7XX SQE quirk: STOP written right as the loaded ring parks at RPTR == WPTR
@@ -214,6 +224,9 @@ public:
         low_waited_since_ = 0;
         nudges_ = 0;
         switch_contested_ = false;
+        switch_timed_out_ = false;
+        __atomic_store_n(&current_atomic_, High, __ATOMIC_RELEASE);
+        __atomic_store_n(&in_flight_, 0u, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
 
@@ -345,9 +358,19 @@ public:
         return {this, turnThunk, completeThunk, currentLaneThunk};
     }
 
-    bool active() const { return active_; }
-    bool inFlight() const { return active_ && preempt_.inFlight(); }
+    bool active() const { return __atomic_load_n(&active_, __ATOMIC_ACQUIRE); }
+    bool inFlight() const { return active() && __atomic_load_n(&in_flight_, __ATOMIC_ACQUIRE) != 0u; }
     unsigned current() const { return current_; }
+    unsigned currentAtomic() const { return __atomic_load_n(&current_atomic_, __ATOMIC_ACQUIRE); }
+    void faultSnapshot(uint32_t *ring_out, uint32_t *in_flight_out,
+                       uint32_t *sw_out, uint32_t *ok_out, uint32_t *to_out) const
+    {
+        if (ring_out) *ring_out = __atomic_load_n(&current_atomic_, __ATOMIC_ACQUIRE);
+        if (in_flight_out) *in_flight_out = __atomic_load_n(&in_flight_, __ATOMIC_ACQUIRE);
+        if (sw_out) *sw_out = __atomic_load_n(&switches_atomic_, __ATOMIC_ACQUIRE);
+        if (ok_out) *ok_out = __atomic_load_n(&completed_atomic_, __ATOMIC_ACQUIRE);
+        if (to_out) *to_out = __atomic_load_n(&timeouts_atomic_, __ATOMIC_ACQUIRE);
+    }
     uint64_t lowUntilNs() const { return low_until_; }
     uint64_t lowWaitedSinceNs() const { return low_waited_since_; }
     MuyuGpuTurnipRingsStats stats() const { return stats_; }
@@ -362,7 +385,13 @@ private:
     uint64_t low_waited_since_ = 0;
     uint32_t nudges_ = 0;
     bool switch_contested_ = false;
+    bool switch_timed_out_ = false;
     bool active_ = false;
+    volatile uint32_t current_atomic_ = High;
+    volatile uint32_t in_flight_ = 0u;
+    volatile uint32_t switches_atomic_ = 0u;
+    volatile uint32_t completed_atomic_ = 0u;
+    volatile uint32_t timeouts_atomic_ = 0u;
 
     uint64_t nowNs() const
     {
@@ -384,7 +413,10 @@ private:
         cfg_.ring[Low]->setCurrent(false);
         nudges_ = 0;
         switch_contested_ = (target == Low) && contested;
+        switch_timed_out_ = false;
         ++stats_.switches;
+        __atomic_store_n(&switches_atomic_, stats_.switches, __ATOMIC_RELEASE);
+        __atomic_store_n(&in_flight_, 1u, __ATOMIC_RELEASE);
         /* Arm a 1 ms poll immediately so A7XX idle-stuck switches nudge at 1 ms instead of
          * waiting up to 16 ms for the DCVS service thread tick. */
         if (cfg_.schedule_poll)
@@ -398,7 +430,11 @@ private:
         cfg_.ring[High]->setCurrent(current_ == High);
         cfg_.ring[Low]->setCurrent(current_ == Low);
         nudges_ = 0;
+        switch_timed_out_ = false;
         ++stats_.completed;
+        __atomic_store_n(&current_atomic_, current_, __ATOMIC_RELEASE);
+        __atomic_store_n(&completed_atomic_, stats_.completed, __ATOMIC_RELEASE);
+        __atomic_store_n(&in_flight_, 0u, __ATOMIC_RELEASE);
         NativeAdrenoRing *const loaded = cfg_.ring[current_];
         const bool restored = loaded->restorePending();
         if (loaded->restoreWptr() == kIOReturnSuccess && restored)

@@ -116,15 +116,15 @@ IOReturn GpuScheduler::emit(GpuJob *job,uint8_t lane)
     NativeAdrenoRing *const ring=lanes_[lane].ring;
     if(!ring)return kIOReturnNotReady;
     size_t count=0;
-    const bool between_yield=(dual_ && lane==Low);
+    /* Emit all IBs of a submission contiguously without injecting CP_THREAD_CONTROL(BOTH) or
+     * CP_CONTEXT_SWITCH_YIELD between Turnip tu_cs chunks. Turnip splits a single command buffer
+     * across multiple GpuIb entries while holding BR-only/BV thread state and live GMEM/register
+     * state inside RM6_IB1LIST_START..END: injecting CP_THREAD_CONTROL(BOTH) turns BV on mid-BR
+     * chunk (causing BV/BR deadlocks and 0x880 null-base faults), and mid-job yielding under
+     * SKIP_SAVE_RESTORE=1 discards register state across Ring 0 switches. Hardware L1 preemption
+     * handles safe bin boundaries and NativeAdrenoRing::emitFramedFence() emits the single
+     * submission-boundary CP_CONTEXT_SWITCH_YIELD after RM6_IB1LIST_END (0x100). */
     for(unsigned i=0;!job->skipped && i<job->ibs;++i) {
-        if(between_yield && i>0) {
-            /* Yield marker between consecutive IBs on Low ring so High can preempt mid-submission. */
-            AdrenoPM4Type7(GPU_PM4_CP_THREAD_CONTROL,1,&words_[count++]);
-            words_[count++]=GPU_PM4_CP_THREAD_BOTH;
-            AdrenoPM4Type7(GPU_PM4_CP_CONTEXT_SWITCH_YIELD,4,&words_[count++]);
-            words_[count++]=0u;words_[count++]=0u;words_[count++]=1u;words_[count++]=0u;
-        }
         const GpuIb &ib=job->ib()[i];
         AdrenoPM4Type7(GPU_PM4_CP_INDIRECT_BUFFER,3,&words_[count++]);
         words_[count++]=uint32_t(ib.iova);words_[count++]=uint32_t(ib.iova>>32);words_[count++]=ib.dwords;

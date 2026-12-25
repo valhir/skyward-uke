@@ -240,8 +240,26 @@ IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops);
 /* Called from gpuIrq() top-half when IRQ 300 fires (lock-free, no-op in legacy mode). */
 void muyu_gpu_turnip_irq(void);
 
+/* Lock-free snapshot of Turnip preemption/ring/SMMU state for fault-irq and CB0 fault forensics. */
+struct MuyuGpuTurnipFaultDiag {
+    uint32_t preempt_active;
+    uint32_t ring;
+    uint32_t in_flight;
+    uint32_t preempt_sw;
+    uint32_t preempt_ok;
+    uint32_t preempt_to;
+    uint32_t ctx;
+    uint32_t r1_rptr;
+    uint32_t r1_wptr;
+    uint32_t r1_fence;
+    uint64_t ttbr0;
+};
+
 /* Called from deferred CP_SW thread_call when preemption context switch finishes (outside hardirq). */
 void muyu_gpu_turnip_preempt_irq(void);
+
+/* Lock-free Turnip fault diagnostic snapshot (safe from thread_call/recovery contexts). */
+void muyu_gpu_turnip_fault_diag(MuyuGpuTurnipFaultDiag *out);
 
 /* Highest monotonic fence issued across active Turnip rings (for cold restart preservation). */
 uint32_t muyu_gpu_turnip_last_submitted(void);

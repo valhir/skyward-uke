@@ -601,7 +601,9 @@ static void testPrioritySchedulerDualRing()
     CHECK(env.device.createQueue(app2, &q2) == kIOReturnSuccess);
     CHECK(env.device.createQueue(ws, &qw) == kIOReturnSuccess);
 
-    /* 1. Multi-IB Rest job goes to Low ring WITH between-IB yield markers; Desktop goes to High WITHOUT! */
+    /* 1. Multi-IB Rest job goes to Low ring with ALL IBs contiguous (NO mid-IB CP_THREAD_CONTROL
+     *    or CP_CONTEXT_SWITCH_YIELD that would corrupt Turnip tu_cs chunk state) and 1 trailing
+     *    submission-boundary yield from emitFramedFence(); Desktop goes to High similarly. */
     struct Submit3Ib { GpuSubmit h; GpuIb ib[3]; };
     Submit3Ib low3{{q1.handle, 3, 0, 0, 0}, {{ib1.iova, 4, 0}, {ib1.iova, 4, 0}, {ib1.iova, 4, 0}}};
     const uint32_t r1_before = env.r1.writePointer();
@@ -610,8 +612,9 @@ static void testPrioritySchedulerDualRing()
     CHECK(env.device.submit(app1, &low3, sizeof(low3), &val) == kIOReturnSuccess && val == 1);
     CHECK(env.r1.submissions() == 1u);
     CHECK(env.r0.submissions() == r0_subs_before);
-    /* Low submission has 2 between-IB yields + 1 trailing framed yield = 3 CP_CONTEXT_SWITCH_YIELD packets! */
-    CHECK(countOpcodeInRing(env.r1, r1_before, env.r1.writePointer(), 0x6bu) == 3u);
+    /* Exactly 1 submission-boundary CP_CONTEXT_SWITCH_YIELD (zero mid-IB yields) and 3 contiguous IBs. */
+    CHECK(countOpcodeInRing(env.r1, r1_before, env.r1.writePointer(), 0x6bu) == 1u);
+    CHECK(countOpcodeInRing(env.r1, r1_before, env.r1.writePointer(), 0x3fu) == 3u);
     /* Complete switch to Low and finish job 1. */
     CHECK(env.rings.inFlight());
     env.hw.finishSwitch(1);

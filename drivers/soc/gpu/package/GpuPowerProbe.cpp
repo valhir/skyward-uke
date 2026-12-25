@@ -2107,6 +2107,7 @@ static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
     const uint32_t rp = native_gpu_fault_irq[6];
     const uint32_t fn = native_gpu_fault_irq[7];
     uint32_t rbbm = 0xdeadbeefu, cpInt = 0xdeadbeefu, cpFault = 0xdeadbeefu, cpProt = 0xdeadbeefu;
+    uint32_t hwRptr = 0xdeadbeefu, hwWptr = 0xdeadbeefu, swCntl = 0xdeadbeefu;
     GpuAuxReadGuard aux;
     if (aux.active) {
         // Mask local interrupts while holding KeepaliveRef so gpuIrq() can never preempt
@@ -2119,11 +2120,26 @@ static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
             cpInt = gpuRd(0x0823);
             cpFault = gpuRd(A740_CP_HW_FAULT);
             cpProt = gpuRd(0x0824);
+            hwRptr = gpuRd(A740_CP_RB_RPTR);
+            hwWptr = gpuRd(A740_CP_RB_WPTR);
+            swCntl = gpuRd(0x08a0);
         }
         gxGuard.exit();
     }
-    IOLog("MuyuGpu: fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x\n",
-          cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn, rbbm, cpInt, cpFault, cpProt);
+    if (muyu_gpu_turnip_enabled()) {
+        MuyuGpuTurnipFaultDiag td{};
+        muyu_gpu_turnip_fault_diag(&td);
+        IOLog("MuyuGpu: fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x "
+              "hw=%x/%x swc=%x ring=%u/%u preempt_sw=%u/%u/%u ctx=%u r1=%x/%x f1=%x ttbr0=%#llx\n",
+              cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn, rbbm, cpInt, cpFault, cpProt,
+              hwRptr, hwWptr, swCntl, td.ring, td.in_flight,
+              td.preempt_sw, td.preempt_ok, td.preempt_to,
+              td.ctx, td.r1_rptr, td.r1_wptr, td.r1_fence,
+              static_cast<unsigned long long>(td.ttbr0));
+    } else {
+        IOLog("MuyuGpu: fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x\n",
+              cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn, rbbm, cpInt, cpFault, cpProt);
+    }
 }
 IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     struct RestartGuard {
