@@ -72,10 +72,17 @@ class ProjectLinksTests(unittest.TestCase):
         *,
         gui_uids: str = "501",
     ) -> subprocess.CompletedProcess[str]:
+        sandbox_root = state_dir.parent / "_sandbox"
+        ssh_marker = sandbox_root / ".muyu-ssh-bootstrapped"
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        ssh_marker.write_text("")
         env = dict(os.environ)
         env["MUYU_DISABLED_JOBS_STATE_DIR"] = str(state_dir)
         env["MUYU_LAUNCHCTL"] = str(launchctl)
         env["MUYU_GUI_UIDS"] = gui_uids
+        env["MUYU_SYS_ROOT"] = str(sandbox_root / "sys")
+        env["MUYU_DATA_ROOT"] = str(sandbox_root / "data")
+        env["MUYU_SSH_MARKER"] = str(ssh_marker)
         return subprocess.run(
             ["/bin/sh", str(SCRIPT), str(src)],
             env=env,
