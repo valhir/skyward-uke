@@ -408,18 +408,19 @@ struct SessionScheduler {
 
   bool findEvictPlan(const SessionBudgetReq &req, uint64_t nowUs,
                      uint32_t outSids[kMaxDecoderSlots], unsigned outSlots[kMaxDecoderSlots],
-                     unsigned *outCount) const {
+                     unsigned *outCount, uint32_t skipMask = 0u) const {
     if (outCount) *outCount = 0;
     if (quarantined) return false;
     unsigned order[kMaxDecoderSlots] = {};
     unsigned n = 0;
     for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
+      if (skipMask & (1u << i)) continue;
       const SlotState &s = slots[i];
       if (s.phase != Owner::Running || !s.idleDrained) continue;
       if (nowUs < s.lastActivityUs || (nowUs - s.lastActivityUs) < kEvictIdleUs) continue;
       order[n++] = i;
     }
-    // Sort oldest idle-drained first (insertion sort, at most 4 elements).
+    // Sort oldest idle-drained first (insertion sort, at most kMaxDecoderSlots elements).
     for (unsigned i = 1; i < n; ++i) {
       const unsigned key = order[i];
       unsigned j = i;
@@ -462,16 +463,21 @@ struct SessionScheduler {
     return activeCount >= softCap;
   }
 
-  bool findSoftEvictVictim(const SessionBudgetReq &req, uint64_t nowUs, uint32_t *outVictimSid, unsigned *outVictimSlot) const {
+  bool findSoftEvictVictim(const SessionBudgetReq &req, uint64_t nowUs,
+                           uint32_t *outVictimSid, unsigned *outVictimSlot,
+                           uint32_t skipMask = 0u) const {
     if (!needsSoftEviction(req)) return false;
-    return findEvictVictim(req, nowUs, outVictimSid, outVictimSlot);
+    return findEvictVictim(req, nowUs, outVictimSid, outVictimSlot, skipMask);
   }
 
-  bool findEvictVictim(const SessionBudgetReq &req, uint64_t nowUs, uint32_t *outVictimSid, unsigned *outVictimSlot) const {
+  bool findEvictVictim(const SessionBudgetReq &req, uint64_t nowUs,
+                       uint32_t *outVictimSid, unsigned *outVictimSlot,
+                       uint32_t skipMask = 0u) const {
     if (quarantined) return false;
     int best = -1;
     uint64_t oldest = UINT64_MAX;
     for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
+      if (skipMask & (1u << i)) continue;
       const SlotState &s = slots[i];
       if (s.phase != Owner::Running || !s.idleDrained) continue;
       if (nowUs < s.lastActivityUs || (nowUs - s.lastActivityUs) < kEvictIdleUs) continue;

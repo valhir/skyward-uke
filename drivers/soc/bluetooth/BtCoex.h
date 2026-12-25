@@ -141,15 +141,21 @@ struct BtCoexState {
     return coexClampLeScanCmd(tmp + 1, savedLen - 1u, true);
   }
 
-  void setWifiCoex(bool active)
+  // Self-heal if the caller cleared swallowOpcode externally (e.g., UART TX error in
+  // Sm8750Bluetooth.cpp) while COEX_FSM was parked waiting on a synthetic CC/CS.
+  void healAbandonedWait()
   {
-    if (wifiCoex == active) return;
-    wifiCoex = active;
-    if (savedLen < 4u) return;
-    if (fsm != kCoexFsmIdle || swallowOpcode != 0u) {
-      reconfigWanted = true;
-      return;
+    if (swallowOpcode != 0u) return;
+    if (fsm == kCoexFsmWaitDisableCc || fsm == kCoexFsmWaitParamsCc || fsm == kCoexFsmWaitEnableCc) {
+      fsm = kCoexFsmIdle;
+      resumeScanAfterParams = false;
+      updatePending = false;
     }
+  }
+
+  void armUpdateForCurrentState()
+  {
+    if (savedLen < 4u) return;
     if (scanActive) {
       // Avoid interrupting an active LE scan if enabling coex on already-compliant parameters.
       if (wifiCoex && !needsClampOnSaved()) return;
@@ -161,10 +167,31 @@ struct BtCoexState {
     }
   }
 
+  void setWifiCoex(bool active)
+  {
+    healAbandonedWait();
+    if (wifiCoex == active) {
+      if (reconfigWanted && fsm == kCoexFsmIdle && swallowOpcode == 0u && savedLen >= 4u) {
+        reconfigWanted = false;
+        armUpdateForCurrentState();
+      }
+      return;
+    }
+    wifiCoex = active;
+    if (savedLen < 4u) return;
+    if (fsm != kCoexFsmIdle || swallowOpcode != 0u) {
+      reconfigWanted = true;
+      return;
+    }
+    reconfigWanted = false;
+    armUpdateForCurrentState();
+  }
+
   // Filter one complete outgoing H4 packet [type, payload...] in place before UART TX.
   // Returns true iff a scan-params command was clamped.
   bool filterHostTx(uint8_t *h4, size_t len)
   {
+    healAbandonedWait();
     if (!h4 || len < 4u || h4[0] != 0x01u) return false;
     const uint16_t op = uint16_t(h4[1] | (uint16_t(h4[2]) << 8));
     if (op == kHciOpLeSetScanEnable && h4[3] == 2u && len == 6u) {
@@ -174,8 +201,9 @@ struct BtCoexState {
         memcpy(lastLegacyEnableCmd, h4, sizeof(lastLegacyEnableCmd));
         haveLegacyEnable = true;
       } else {
+        resumeScanAfterParams = false;
         reconfigWanted = false;
-        if (fsm == kCoexFsmSendDisable) {
+        if (fsm == kCoexFsmSendDisable || fsm == kCoexFsmSendEnable) {
           fsm = kCoexFsmIdle;
           updatePending = false;
         }
@@ -189,8 +217,9 @@ struct BtCoexState {
         memcpy(lastExtEnableCmd, h4, sizeof(lastExtEnableCmd));
         haveExtEnable = true;
       } else {
+        resumeScanAfterParams = false;
         reconfigWanted = false;
-        if (fsm == kCoexFsmSendDisable) {
+        if (fsm == kCoexFsmSendDisable || fsm == kCoexFsmSendEnable) {
           fsm = kCoexFsmIdle;
           updatePending = false;
         }
@@ -221,6 +250,7 @@ struct BtCoexState {
   // Returns bytes written to out (0 if no update needed or waiting for a Command Complete).
   size_t buildPendingUpdate(uint8_t *out, size_t cap)
   {
+    healAbandonedWait();
     if (!updatePending || !out || swallowOpcode != 0u) return 0u;
 
     if (fsm == kCoexFsmSendDisable) {
@@ -253,6 +283,10 @@ struct BtCoexState {
     if (fsm == kCoexFsmSendEnable) {
       updatePending = false;
       resumeScanAfterParams = false;
+      if (!scanActive) {
+        fsm = kCoexFsmIdle;
+        return 0u;
+      }
       const bool ext = isExtScan();
       if (ext) {
         if (cap < sizeof(lastExtEnableCmd)) {
@@ -305,6 +339,7 @@ struct BtCoexState {
   // Advances the 3-step COEX_FSM and re-arms updatePending for the next step.
   bool shouldSwallowEvent(const uint8_t *ev, size_t len)
   {
+    healAbandonedWait();
     if (swallowOpcode == 0u || !ev || len < 5u) return false;
     if (ev[0] != 0x0eu && !(ev[0] == 0x0fu && len >= 6u)) return false;
     const size_t at = (ev[0] == 0x0eu) ? 3u : 4u;
@@ -324,27 +359,27 @@ struct BtCoexState {
         updatePending = true;
       }
     } else if (fsm == kCoexFsmWaitParamsCc) {
-      fsm = kCoexFsmSendEnable;
-      updatePending = true;
+      if (scanActive && resumeScanAfterParams) {
+        fsm = kCoexFsmSendEnable;
+        updatePending = true;
+      } else {
+        fsm = kCoexFsmIdle;
+        resumeScanAfterParams = false;
+        if (reconfigWanted && savedLen >= 4u) {
+          reconfigWanted = false;
+          armUpdateForCurrentState();
+        }
+      }
     } else if (fsm == kCoexFsmWaitEnableCc) {
       fsm = kCoexFsmIdle;
       ++reconfigs;
       if (reconfigWanted && savedLen >= 4u) {
         reconfigWanted = false;
-        if (scanActive) {
-          if (!wifiCoex || needsClampOnSaved()) {
-            fsm = kCoexFsmSendDisable;
-            updatePending = true;
-          }
-        } else {
-          fsm = kCoexFsmSendParams;
-          updatePending = true;
-        }
+        armUpdateForCurrentState();
       }
     } else if (reconfigWanted && savedLen >= 4u) {
       reconfigWanted = false;
-      fsm = scanActive ? kCoexFsmSendDisable : kCoexFsmSendParams;
-      updatePending = true;
+      armUpdateForCurrentState();
     }
     return true;
   }

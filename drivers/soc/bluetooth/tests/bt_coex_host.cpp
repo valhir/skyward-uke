@@ -3,6 +3,7 @@
 #include "BtCoex.h"
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 using namespace sm8750bt;
 
@@ -207,12 +208,194 @@ static void testThreeStepCoexFsm()
   }
 }
 
+static void testMidFsmHostDisableAndTxErrorRecovery()
+{
+  // 1. Host sends enable=0 (both legacy 0x200C and ext 0x2042) during EVERY mid-FSM state:
+  //    WaitDisableCc, SendParams, WaitParamsCc, and SendEnable.
+  //    Step 3 MUST NEVER emit enable=1 behind the host's back.
+  enum CancelStage { kAtWaitDisableCc, kAtSendParams, kAtWaitParamsCc, kAtSendEnable };
+  for (bool ext : {false, true}) {
+    for (CancelStage stage : {kAtWaitDisableCc, kAtSendParams, kAtWaitParamsCc, kAtSendEnable}) {
+      BtCoexState s;
+      uint8_t params[12] = {};
+      size_t paramsLen = 0;
+      uint8_t enOn[10] = {};
+      uint8_t enOff[10] = {};
+      size_t enLen = 0;
+      uint8_t ccEn[6] = {0x0e, 0x04, 0x01, 0x00, 0x20, 0x00};
+      uint8_t ccPar[6] = {0x0e, 0x04, 0x01, 0x00, 0x20, 0x00};
+      if (!ext) {
+        const uint8_t p[11] = {0x01, 0x0b, 0x20, 0x07, 0x01, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00};
+        const uint8_t on[6] = {0x01, 0x0c, 0x20, 0x02, 0x01, 0x01};
+        const uint8_t off[6] = {0x01, 0x0c, 0x20, 0x02, 0x00, 0x00};
+        std::memcpy(params, p, sizeof(p)); paramsLen = sizeof(p);
+        std::memcpy(enOn, on, sizeof(on)); std::memcpy(enOff, off, sizeof(off)); enLen = sizeof(on);
+        ccEn[3] = 0x0cu; ccPar[3] = 0x0bu;
+      } else {
+        const uint8_t p[12] = {0x01, 0x41, 0x20, 0x08, 0x01, 0x00, 0x01, 0x01, 0x30, 0x00, 0x30, 0x00};
+        const uint8_t on[10] = {0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x10, 0x00, 0x20, 0x00};
+        const uint8_t off[10] = {0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        std::memcpy(params, p, sizeof(p)); paramsLen = sizeof(p);
+        std::memcpy(enOn, on, sizeof(on)); std::memcpy(enOff, off, sizeof(off)); enLen = sizeof(on);
+        ccEn[3] = 0x42u; ccPar[3] = 0x41u;
+      }
+      CHECK(!s.filterHostTx(params, paramsLen));
+      CHECK(!s.filterHostTx(enOn, enLen));
+      s.setWifiCoex(true);
+
+      uint8_t out[kCoexSavedCmdMax] = {};
+      // Step 1: disable emitted -> WaitDisableCc
+      CHECK(s.buildPendingUpdate(out, sizeof(out)) == enLen && out[4] == 0x00u);
+      CHECK(s.fsm == kCoexFsmWaitDisableCc);
+      if (stage == kAtWaitDisableCc) {
+        CHECK(!s.filterHostTx(enOff, enLen));
+        CHECK(!s.scanActive && !s.resumeScanAfterParams);
+      }
+      CHECK(s.shouldSwallowEvent(ccEn, sizeof(ccEn)));
+      CHECK(s.fsm == kCoexFsmSendParams && s.updatePending);
+      if (stage == kAtSendParams) {
+        CHECK(!s.filterHostTx(enOff, enLen));
+        CHECK(!s.scanActive && !s.resumeScanAfterParams);
+      }
+
+      // Step 2: clamped params emitted
+      CHECK(s.buildPendingUpdate(out, sizeof(out)) == paramsLen);
+      if (stage == kAtWaitDisableCc || stage == kAtSendParams) {
+        CHECK(s.fsm == kCoexFsmIdle);
+      } else {
+        CHECK(s.fsm == kCoexFsmWaitParamsCc);
+      }
+      if (stage == kAtWaitParamsCc) {
+        CHECK(!s.filterHostTx(enOff, enLen));
+        CHECK(!s.scanActive && !s.resumeScanAfterParams);
+      }
+      CHECK(s.shouldSwallowEvent(ccPar, sizeof(ccPar)));
+
+      if (stage == kAtSendEnable) {
+        CHECK(s.fsm == kCoexFsmSendEnable && s.updatePending);
+        CHECK(!s.filterHostTx(enOff, enLen));
+      }
+
+      // In ALL 4 cases, FSM is Idle with no pending Step 3 enable=1.
+      CHECK(s.fsm == kCoexFsmIdle && !s.updatePending && s.swallowOpcode == 0u);
+      CHECK(s.buildPendingUpdate(out, sizeof(out)) == 0u);
+    }
+  }
+
+  // Defense-in-depth: buildPendingUpdate at kCoexFsmSendEnable with !scanActive refuses to emit enable=1.
+  {
+    BtCoexState s;
+    s.fsm = kCoexFsmSendEnable;
+    s.updatePending = true;
+    s.scanActive = false;
+    uint8_t out[kCoexSavedCmdMax] = {};
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 0u);
+    CHECK(s.fsm == kCoexFsmIdle && !s.updatePending && s.swallowOpcode == 0u);
+  }
+
+  // 2. UART TX failure recovery: Sm8750Bluetooth.cpp clears swallowOpcode=0u externally mid-wait.
+  //    Verify COEX_FSM self-heals from every kCoexFsmWait*Cc state and subsequent setWifiCoex() works.
+  for (CoexFsmState waitState : {kCoexFsmWaitDisableCc, kCoexFsmWaitParamsCc, kCoexFsmWaitEnableCc}) {
+    BtCoexState s;
+    uint8_t params[11] = {0x01, 0x0b, 0x20, 0x07, 0x01, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00};
+    uint8_t enable[6] = {0x01, 0x0c, 0x20, 0x02, 0x01, 0x01};
+    CHECK(!s.filterHostTx(params, sizeof(params)));
+    CHECK(!s.filterHostTx(enable, sizeof(enable)));
+    s.setWifiCoex(true);
+
+    uint8_t out[kCoexSavedCmdMax] = {};
+    const uint8_t ccEn[6] = {0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00};
+    const uint8_t ccPar[6] = {0x0e, 0x04, 0x01, 0x0b, 0x20, 0x00};
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u);
+    if (waitState != kCoexFsmWaitDisableCc) {
+      CHECK(s.shouldSwallowEvent(ccEn, sizeof(ccEn)));
+      CHECK(s.buildPendingUpdate(out, sizeof(out)) == 11u);
+    }
+    if (waitState == kCoexFsmWaitEnableCc) {
+      CHECK(s.shouldSwallowEvent(ccPar, sizeof(ccPar)));
+      CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u);
+    }
+    CHECK(s.fsm == waitState && s.swallowOpcode != 0u);
+
+    // Simulate Sm8750Bluetooth.cpp:1530 portSend failure clearing swallowOpcode directly.
+    s.swallowOpcode = 0u;
+
+    // Next tick calls setWifiCoex(true) with unchanged state: must self-heal to Idle without spinning.
+    s.setWifiCoex(true);
+    CHECK(s.fsm == kCoexFsmIdle && !s.updatePending && !s.resumeScanAfterParams);
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 0u);
+
+    // Subsequent coex toggle MUST NOT be wedged and cleanly starts a fresh 3-step FSM.
+    s.setWifiCoex(false);
+    CHECK(s.fsm == kCoexFsmSendDisable && s.updatePending);
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u && out[4] == 0x00u);
+    CHECK(s.shouldSwallowEvent(ccEn, sizeof(ccEn)));
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 11u && rd16(out + 5) == 0x30u);
+    CHECK(s.shouldSwallowEvent(ccPar, sizeof(ccPar)));
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u && std::memcmp(out, enable, sizeof(enable)) == 0);
+    CHECK(s.shouldSwallowEvent(ccEn, sizeof(ccEn)));
+    CHECK(s.fsm == kCoexFsmIdle && !s.updatePending && s.swallowOpcode == 0u);
+  }
+
+  // 3. Self-heal via buildPendingUpdate() and filterHostTx() when swallowOpcode cleared mid-wait.
+  {
+    BtCoexState s;
+    uint8_t params[11] = {0x01, 0x0b, 0x20, 0x07, 0x01, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00};
+    uint8_t enable[6] = {0x01, 0x0c, 0x20, 0x02, 0x01, 0x01};
+    uint8_t acl[9] = {0x02, 0x01, 0x20, 0x04, 0x00, 0xde, 0xad, 0xbe, 0xef};
+    uint8_t out[kCoexSavedCmdMax] = {};
+    CHECK(!s.filterHostTx(params, sizeof(params)));
+    CHECK(!s.filterHostTx(enable, sizeof(enable)));
+    s.setWifiCoex(true);
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u);
+    s.swallowOpcode = 0u;
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 0u);
+    CHECK(s.fsm == kCoexFsmIdle && !s.updatePending && !s.resumeScanAfterParams);
+
+    s.setWifiCoex(false);
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u);
+    s.swallowOpcode = 0u;
+    CHECK(!s.filterHostTx(acl, sizeof(acl)));
+    CHECK(s.fsm == kCoexFsmIdle && !s.updatePending && !s.resumeScanAfterParams);
+  }
+
+  // 4. Host enable=0 + coex toggle during WaitParamsCc finishes at Idle and arms 1-step SendParams (never SendEnable).
+  {
+    BtCoexState s;
+    uint8_t params[11] = {0x01, 0x0b, 0x20, 0x07, 0x01, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00};
+    uint8_t enOn[6] = {0x01, 0x0c, 0x20, 0x02, 0x01, 0x01};
+    uint8_t enOff[6] = {0x01, 0x0c, 0x20, 0x02, 0x00, 0x00};
+    const uint8_t ccEn[6] = {0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00};
+    const uint8_t ccPar[6] = {0x0e, 0x04, 0x01, 0x0b, 0x20, 0x00};
+    uint8_t out[kCoexSavedCmdMax] = {};
+    CHECK(!s.filterHostTx(params, sizeof(params)));
+    CHECK(!s.filterHostTx(enOn, sizeof(enOn)));
+    s.setWifiCoex(true);
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u);
+    CHECK(s.shouldSwallowEvent(ccEn, sizeof(ccEn)));
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 11u);
+    CHECK(s.fsm == kCoexFsmWaitParamsCc);
+    // Host stops scanning, then Wi-Fi coex drops while still waiting for params CC.
+    CHECK(!s.filterHostTx(enOff, sizeof(enOff)));
+    s.setWifiCoex(false);
+    CHECK(s.reconfigWanted && !s.scanActive && !s.resumeScanAfterParams);
+    CHECK(s.shouldSwallowEvent(ccPar, sizeof(ccPar)));
+    // Must advance to 1-step SendParams (restore unclamped), NEVER SendEnable!
+    CHECK(s.fsm == kCoexFsmSendParams && s.updatePending && !s.reconfigWanted);
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 11u && rd16(out + 5) == 0x30u);
+    CHECK(s.fsm == kCoexFsmIdle);
+    CHECK(s.shouldSwallowEvent(ccPar, sizeof(ccPar)));
+    CHECK(s.fsm == kCoexFsmIdle && !s.updatePending && s.swallowOpcode == 0u);
+  }
+}
+
 int main()
 {
   testLegacy200b();
   testExtended2041();
   testStateCacheRestoreAndSwallow();
   testThreeStepCoexFsm();
+  testMidFsmHostDisableAndTxErrorRecovery();
   if (gFailures) {
     std::fprintf(stderr, "FAIL: bt_coex_host (%u/%u failed)\n", gFailures, gChecks);
     return 1;

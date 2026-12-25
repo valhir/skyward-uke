@@ -171,6 +171,88 @@ void testSchedulerAdmissionAndEviction()
     CHECK(tenBitSched.needsSoftEviction(req720)); // Soft=2 reached because slot 0 is 10-bit
     CHECK(tenBitSched.admit(req720, 1000000ull, &tb[2]) == stream::AdmitError::Ok && tenBitSched.start(tb[2]));
     CHECK(tenBitSched.admit(req720, 1000000ull, &tb[3]) == stream::AdmitError::OverBudget); // Hard=3 cap enforced
+
+    // Soft-evict at Hard=6 where oldest idle-drained victim has held loans/zcSlots (busy):
+    // must fall back to findEvictPlan(..., skipMask) to evict an alternate idle-drained victim
+    // instead of falsely declining with -12910. Also verify multi-victim fallback skips busy slots.
+    {
+      stream::SessionScheduler fbSched;
+      uint32_t sids[6] = {};
+      unsigned slts[6] = {};
+      for (unsigned i = 0; i < 6u; ++i) {
+        CHECK(fbSched.admit(req720, 1000000ull + i * 1000ull, &sids[i], &slts[i]) == stream::AdmitError::Ok &&
+              fbSched.start(sids[i]));
+      }
+      // Mark slots 0 (oldest), 1 (2nd oldest), 2 (3rd oldest) idle-drained >= 500ms;
+      // simulate slot 0 & slot 1 holding external loans/zcSlots so only slot 2 is truly evictable.
+      fbSched.touch(sids[0], 1000000ull, true);
+      fbSched.touch(sids[1], 1001000ull, true);
+      fbSched.touch(sids[2], 1002000ull, true);
+      const uint64_t now = 2000000ull;
+      const uint32_t extBusyMask = (1u << slts[0]) | (1u << slts[1]);
+
+      uint32_t softSid = 0, admittedSid = 0;
+      unsigned softSlot = 0, admittedSlot = 0;
+      CHECK(fbSched.findSoftEvictVictim(req720, now, &softSid, &softSlot));
+      CHECK(softSid == sids[0] && softSlot == slts[0]);
+
+      // Mirror PianoVideo.cpp soft-evict -> direct admit -> findEvictPlan(skipMask) fallback loop.
+      uint32_t skipMask = 0u;
+      stream::AdmitError err = stream::AdmitError::OverBudget;
+      auto runPlan = [&](const uint32_t *vSids, const unsigned *vSlots, unsigned count) {
+        bool evicted = false;
+        for (unsigned vi = 0; vi < count && err != stream::AdmitError::Ok; ++vi) {
+          if (extBusyMask & (1u << vSlots[vi])) {
+            skipMask |= (1u << vSlots[vi]);
+            continue;
+          }
+          unsigned closedSlot = 0;
+          CHECK(fbSched.closing(vSids[vi], false, &closedSlot) == 0);
+          fbSched.closed(closedSlot, false);
+          evicted = true;
+          err = fbSched.admit(req720, now, &admittedSid, &admittedSlot);
+        }
+        return evicted;
+      };
+      runPlan(&softSid, &softSlot, 1u);
+      CHECK(err == stream::AdmitError::OverBudget && skipMask == (1u << slts[0]));
+      // Direct retry at Hard=6 still OverBudget; fallback findEvictPlan(..., skipMask) finds slot 1 (busy) then slot 2 (evicted)!
+      err = fbSched.admit(req720, now, &admittedSid, &admittedSlot);
+      CHECK(err == stream::AdmitError::OverBudget);
+      for (unsigned round = 0; round < stream::kMaxDecoderSlots && err == stream::AdmitError::OverBudget; ++round) {
+        uint32_t vSids[stream::kMaxDecoderSlots] = {};
+        unsigned vSlots[stream::kMaxDecoderSlots] = {};
+        unsigned fbCount = 0;
+        if (!fbSched.findEvictPlan(req720, now, vSids, vSlots, &fbCount, skipMask) || fbCount == 0u) break;
+        const uint32_t prevSkip = skipMask;
+        const bool evicted = runPlan(vSids, vSlots, fbCount);
+        if (err == stream::AdmitError::Ok || (skipMask == prevSkip && !evicted)) break;
+      }
+      CHECK(err == stream::AdmitError::Ok && fbSched.start(admittedSid));
+      CHECK(admittedSlot == slts[2] && fbSched.activeDecoderCount() == 6u);
+      CHECK(fbSched.owns(sids[0]) && fbSched.owns(sids[1]) && !fbSched.owns(sids[2]));
+
+      // Multi-victim fallback with skipMask: 4 idle-drained 720p slots where oldest (slot 0) is busy;
+      // admitting a 10-bit session (Hard=3) must skip slot 0 and evict 3 truly idle slots.
+      fbSched.touch(sids[3], 1003000ull, true);
+      fbSched.touch(sids[4], 1004000ull, true);
+      fbSched.touch(sids[5], 1005000ull, true);
+      fbSched.touch(admittedSid, 1006000ull, true);
+      uint32_t mvSids[stream::kMaxDecoderSlots] = {};
+      unsigned mvSlots[stream::kMaxDecoderSlots] = {};
+      unsigned mvCount = 0;
+      CHECK(fbSched.findEvictPlan(req720_10, 3000000ull, mvSids, mvSlots, &mvCount, extBusyMask));
+      CHECK(mvCount == 4u); // 6 active -> must free 4 to leave 2 + 1 new = Hard=3
+      for (unsigned i = 0; i < mvCount; ++i) {
+        CHECK((extBusyMask & (1u << mvSlots[i])) == 0u);
+        unsigned cs = 0;
+        CHECK(fbSched.closing(mvSids[i], false, &cs) == 0);
+        fbSched.closed(cs, false);
+      }
+      uint32_t tenBitSid = 0;
+      CHECK(fbSched.admit(req720_10, 3000000ull, &tenBitSid) == stream::AdmitError::Ok);
+      CHECK(fbSched.activeDecoderCount() == 3u);
+    }
   }
 
   // 3. Dual 4K explicitly rejected with -12910 (pad8pro 874365c1 rule).
