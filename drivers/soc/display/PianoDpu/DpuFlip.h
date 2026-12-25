@@ -1513,7 +1513,7 @@ class Flipper {
     const int prevCursorSlotShown = cursorSlots.shown;
     const bool prevUbwcCursorOnlyReuse = ubwcCursorOnlyReuse;
     slots.pending = s;
-    cursorSlots.pending = cs;
+    if (cs >= 0) cursorSlots.pending = cs;
     const uint64_t p0 = hw.nowUs();
     const bool wasCursorActive = currentCursor.active;
     const bool cursorInvolved = cursorStageWanted || wasCursorActive;
@@ -1755,19 +1755,18 @@ class Flipper {
       invalidateCleanEpochs();
       return r.result = kPianoDpuFlipOff;
     }
-    slots.pending = -1;
-    cursorSlots.pending = -1;
     const bool wasCursorActive = currentCursor.active;
     const Latch l = flushTo(Target{}, CursorTarget{});
     r.latchUs = l.us;
     if (!l.ok) {
-      // Non-fatal: the copied frame is not on the panel yet; the next request calls settle() to check what latched.
+      // Non-fatal: keep slots.pending / cursorSlots.pending pinned in case an earlier unlatched flip
+      // latched right before this flush; settle() clears both shown and pending once boot-back latches.
       noteLatchTimeout(l, "the flip back to the boot framebuffer");
       r.result = kPianoDpuFlipLatch;
       return r.result;
     }
-    slots.shown = -1;
-    cursorSlots.shown = -1;
+    slots.shown = slots.pending = -1;
+    cursorSlots.shown = cursorSlots.pending = -1;
     invalidateCleanEpochs();
     cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
     if (wasCursorActive) ++st.cursorHides;

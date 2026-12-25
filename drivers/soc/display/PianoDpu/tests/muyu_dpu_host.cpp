@@ -3482,7 +3482,47 @@ static void testTurnipDpuSmmuCursor16HupcfAndSettleRecovery() {
     m.stuckFlush = false;
     m.ctl0Flush = 0;
     CHECK(f.request(bootReq, true) == kPianoDpuFlipShown);
-    CHECK(!f.unlatched && f.slots.shown == -1 && f.st.lateLatches == 2u);
+    CHECK(!f.unlatched && f.slots.shown == -1 && f.slots.pending == -1 && f.st.lateLatches == 2u);
+
+    // 5. Chained timeout SMMU slot-pinning safety:
+    //    (a) Flip A times out (slots.pending >= 0) -> toBoot() times out while CTL_FLUSH stays stuck:
+    //        slots.pending MUST remain pinned until CTL_FLUSH clears and settle() releases both shown & pending.
+    m.stuckFlush = true;
+    auto reqChainedA = makeLinear(&surfA, &memA);
+    CHECK(f.request(reqChainedA, true) == kPianoDpuFlipLatch);
+    CHECK(f.state == flip::State::ready && f.unlatched && f.slots.pending >= 0);
+    const int chainedPendingSlot = f.slots.pending;
+    CHECK(f.request(bootReq, true) == kPianoDpuFlipLatch);
+    CHECK(f.state == flip::State::ready && f.unlatched && f.slots.pending == chainedPendingSlot);
+    m.stuckFlush = false;
+    m.ctl0Flush = 0;
+    CHECK(f.request(bootReq, true) == kPianoDpuFlipShown);
+    CHECK(!f.unlatched && f.slots.shown == -1 && f.slots.pending == -1 && f.st.lateLatches == 3u);
+
+    //    (b) Cursor flip times out (cursorSlots.pending >= 0) -> base-only flip (cs < 0) times out while stuck:
+    //        cursorSlots.pending MUST remain pinned until CTL_FLUSH clears and settle() releases it.
+    m.stuckFlush = true;
+    auto reqCurTimeout = makeLinear(&surfA, &memA);
+    reqCurTimeout.flags = kPianoDpuFlipFlagCursorPresent;
+    reqCurTimeout.cursorSurface = &curSurfs[1];
+    reqCurTimeout.cursorMemory = &curMems[1];
+    reqCurTimeout.cursorRowBytes = 256;
+    reqCurTimeout.cursorWidth = reqCurTimeout.cursorHeight = 64;
+    reqCurTimeout.cursorSrcW = reqCurTimeout.cursorSrcH = 64;
+    reqCurTimeout.cursorDstX = 120;
+    reqCurTimeout.cursorDstY = 120;
+    const uint32_t curTimeoutRes = f.request(reqCurTimeout, true);
+    CHECK(curTimeoutRes == kPianoDpuFlipCursorTransient || curTimeoutRes == kPianoDpuFlipLatch);
+    CHECK(f.state == flip::State::ready && f.unlatched && f.cursorSlots.pending >= 0);
+    const int pinnedCursorSlot = f.cursorSlots.pending;
+    auto reqNoCurTimeout = makeLinear(&surfB, &memB);
+    CHECK(f.request(reqNoCurTimeout, true) == kPianoDpuFlipLatch);
+    CHECK(f.state == flip::State::ready && f.unlatched && f.cursorSlots.pending == pinnedCursorSlot);
+    m.stuckFlush = false;
+    m.ctl0Flush = 0;
+    auto reqCleanAfter = makeLinear(&surfB, &memB);
+    CHECK(f.request(reqCleanAfter, true) == kPianoDpuFlipShown);
+    CHECK(!f.unlatched && f.cursorSlots.shown == -1 && f.cursorSlots.pending == -1 && f.st.lateLatches == 4u);
   }
 }
 
