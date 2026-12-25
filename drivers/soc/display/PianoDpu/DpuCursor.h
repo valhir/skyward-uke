@@ -50,19 +50,22 @@ constexpr uint32_t kSwPixExtUnscaledZero[3] = {0u, 0u, 0u};
 
 // Live LM0 stages 0..3 & LM1 stages 0..1 read BLEND_OP=0x00000400 (opaque replace) and
 // CONST_ALPHA=0x00ff0000 (8-bit FG=0xff at [23:16], BG=0x00 at [7:0]).
-// Keep kBlendModeVerified=false until premul vs coverage alpha bits are confirmed on an active cursor stage.
+// macOS WindowServer Layer 1 cursor IOSurfaces store premultiplied 'BGRA' (see
+// NativeGopDisplay/GopCompose.h blendOver()), so SM8635 DPU 10.0.1 with verified 8-bit
+// CONST_ALPHA=0x00ff0000 (FG=1.0) defaults to kBlendOpPremulAlpha (0x00000600u):
+// FG * 1.0 + BG * (1 - FG_A), avoiding double-multiplied dark halos on anti-aliased edges.
+// Keep kBlendModeVerified=false until visually confirmed on live SM8635 HW cursor A/B.
 constexpr bool kBlendModeVerified = false;
 constexpr uint32_t kBlendOpOpaque = 0x00000400u;
 constexpr uint32_t kConstAlpha8BitFgFull = 0x00ff0000u;
-// DRM_MODE_BLEND_COVERAGE (straight alpha) bits from dpu_hw_mdss.h (ref: yzddmr6/onepluspad-2pro-macos
-// Sm8750Dpu/DpuCursor.h:18-21, c5dee36, BSD-2-Clause-Patent):
+// DRM_MODE_BLEND_COVERAGE (straight alpha) bits from dpu_hw_mdss.h (kept for optional A/B):
 // FG_ALPHA=FG_PIXEL(2<<0) | BG_ALPHA=FG_PIXEL(2<<8) | BG_INV_ALPHA(1<<10) = 0x00000602u.
 constexpr uint32_t kBlendOpStraightAlpha = 0x00000602u;
 // DRM_MODE_BLEND_PREMULTI bits from dpu_hw_mdss.h (paired with kConstAlpha8BitFgFull = 0x00ff0000u):
 // FG_ALPHA=FG_CONST(0<<0) | BG_ALPHA=FG_PIXEL(2<<8) | BG_INV_ALPHA(1<<10) = 0x00000600u
 // (deliberately omitting DPU 12.0 COLOR_OUT3 bit 30 until verified on SM8635 DPU 10.0.1).
 constexpr uint32_t kBlendOpPremulAlpha = 0x00000600u;
-constexpr uint32_t kBlendOpPlaceholder = kBlendOpStraightAlpha;
+constexpr uint32_t kBlendOpPlaceholder = kBlendOpPremulAlpha;
 constexpr uint32_t kConstAlphaPlaceholder = kConstAlpha8BitFgFull;
 
 constexpr bool kQosLutVerified = true;
@@ -387,7 +390,10 @@ inline Target plan(const Plan &p, const RequestTarget &ct)
 {
   Target out{};
   if (!p.capable || !ct.active || !ct.base || !ct.stride || ct.srcW <= 0 || ct.srcH <= 0 ||
+      ct.srcW > int32_t(kMaxDim) || ct.srcH > int32_t(kMaxDim) ||
       ct.srcX < 0 || ct.srcY < 0 || ct.dstX < 0 || ct.dstY < 0 ||
+      uint64_t(ct.srcX) + uint64_t(ct.srcW) > UINT16_MAX ||
+      uint64_t(ct.srcY) + uint64_t(ct.srcH) > UINT16_MAX ||
       uint64_t(ct.dstX) + uint64_t(ct.srcW) > kPanelWidth ||
       uint64_t(ct.dstY) + uint64_t(ct.srcH) > kPanelHeight)
     return out;
@@ -436,7 +442,7 @@ inline uint32_t flushMask(const Plan &p, const bool (&wasActive)[2], const Targe
         ctlDirty = true;
         fetchDirty = true;
       }
-      if (copyQos && !pipe.vig && pipe.id < 2 && !prevOn) mask |= 1u << pipe.flushBit;
+      if (copyQos && !pipe.vig && pipe.id < 2 && (!prevOn || rewriteCtl)) mask |= 1u << pipe.flushBit;
     } else if (prevOn || rewriteCtl) {
       mask |= 1u << pipe.flushBit;
       lmDirty = true;
@@ -458,7 +464,7 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
                     uint32_t (&ctlLayerExt2)[2], uint32_t (&ctlLayerExt4)[2],
                     uint32_t &ctlFetchActive, bool (&sliceActive)[2],
                     const Target &next, bool rewriteCtl, bool copyQos, bool forceRestore,
-                    uint32_t &flushMaskOut)
+                    uint32_t &flushMaskOut, uint32_t blendOp = kBlendOpPlaceholder)
 {
   if (!p.capable) return;
   bool fetchDirty = false;
@@ -487,7 +493,7 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
       ctlDirty = true;
       fetchDirty = true;
     } else if (nowActive) {
-      if (!pipe.vig && pipe.id < 2 && !wasActive) {
+      if (!pipe.vig && pipe.id < 2 && (!wasActive || rewriteCtl)) {
         if (copyQos) {
           // Propagate live VIG0 DANGER/SAFE/CREQ/CDP QoS LUTs to DMA0/DMA1 cursor pipes.
           // Never clobber DANGER/SAFE/CREQ (indices 0..3) with 0; fall back to verified DMA LUTs.
@@ -529,7 +535,7 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
       lmDirty = true;
       if (!wasActive || rewriteCtl) {
         hw.wr(lmBase + stOff + kLmConstAlpha, kConstAlphaPlaceholder);
-        hw.wr(lmBase + stOff + kLmBlendOp, kBlendOpPlaceholder);
+        hw.wr(lmBase + stOff + kLmBlendOp, blendOp);
         setCtlDmaStage(ctlLayer[idx], ctlLayerExt[idx], ctlLayerExt2[idx], ctlLayerExt4[idx], pipe.id, cp.ctlStage);
         ctlDirty = true;
         ctlFetchActive |= 1u << pipe.activeBit;
@@ -570,8 +576,9 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
 // --------------------------------------------------------------------------------- UBWC primary warmup gate
 // Gate HW cursor staging on UBWC4 primary paths until N consecutive clean,
 // non-reuse UBWC4 primary flips have latched (resets on boot-back, non-UBWC,
-// transient fault, or power/timing discontinuity).
-constexpr uint32_t kDefaultUbwcWarmupFlips = 64u;
+// missed latch, or UBWC/SMMU fault; preserved across VFP refresh/mode switches and
+// clean s2idle park/wake so the cursor never vanishes on an idle desktop).
+constexpr uint32_t kDefaultUbwcWarmupFlips = 2u;
 
 struct WarmupGate {
   uint32_t required = kDefaultUbwcWarmupFlips;  // 0 disables gating

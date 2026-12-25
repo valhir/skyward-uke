@@ -1071,8 +1071,8 @@ static void testDpuCursorModuleAndFaultGrading() {
   CHECK(cursor::kBlendOpOpaque == 0x00000400u);
   CHECK(cursor::kBlendOpStraightAlpha == 0x00000602u);
   CHECK(cursor::kBlendOpPremulAlpha == 0x00000600u);
-  CHECK(cursor::kBlendOpPlaceholder == cursor::kBlendOpStraightAlpha);
-  CHECK(cursor::kBlendOpPlaceholder == 0x00000602u);
+  CHECK(cursor::kBlendOpPlaceholder == cursor::kBlendOpPremulAlpha);
+  CHECK(cursor::kBlendOpPlaceholder == 0x00000600u);
   CHECK(cursor::kConstAlpha8BitFgFull == 0x00ff0000u);
   CHECK(cursor::kConstAlphaPlaceholder == 0x00ff0000u);
   CHECK(cursor::kQosLutVerified);
@@ -1271,14 +1271,18 @@ static void testDpuCursorModuleAndFaultGrading() {
       return req;
     };
 
-    // Single transient underrun -> cursor-transient, stays ready, slot ownership matches latched scanout.
+    // Single transient cursor underrun (already latched) -> completes as kPianoDpuFlipShown with
+    // kPianoDpuFlipOutTransientUnderrun | kPianoDpuFlipOutCursorShown so NativeGopDisplay stays aligned
+    // with live scanout (no -v console flash via bootBackAndSkip), while still counting toward the 3-hit cap.
     // Also confirms default copyQos=false programs live SM8635 DMA QoS LUTs, PE_OVERRIDE=bit 31,
     // and SW_PIX_EXT REQ_PIXELS (+8) == sl.srcSize() (LR=0, TB=0).
     m.topIntrStatus |= 1u << 26;
     auto r = makeReq(1580);
-    CHECK(f.request(r, true) == kPianoDpuFlipCursorTransient);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(r.latched == 1 && (r.outFlags & kPianoDpuFlipOutTransientUnderrun) != 0u &&
+          (r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
     CHECK(f.state == flip::State::ready && f.cursorSlots.shown == 0 && f.cursorSlots.pending == -1);
-    CHECK(f.cursorFaults.stats.nonFatalUnderruns == 1);
+    CHECK(f.cursorFaults.stats.nonFatalUnderruns == 1 && f.cursorFaults.stats.consecutiveUnderruns == 1);
     const uint32_t expectedReq[2] = {(64u << 16) | 20u, (64u << 16) | 44u};
     for (unsigned idx = 0; idx < 2; ++idx) {
       const uint64_t pb = idx == 0 ? dma0 : dma1;
@@ -1297,6 +1301,7 @@ static void testDpuCursorModuleAndFaultGrading() {
     // Healthy flip resets consecutive error count.
     r = makeReq(120);
     CHECK(f.request(r, true) == kPianoDpuFlipShown && f.cursorState == cursor::State::active);
+    CHECK((r.outFlags & kPianoDpuFlipOutTransientUnderrun) == 0u);
     CHECK(f.cursorFaults.stats.consecutiveUnderruns == 0);
 
     // Single missed latch -> cursor-transient, stays ready, pending stays pinned.
@@ -1308,11 +1313,12 @@ static void testDpuCursorModuleAndFaultGrading() {
     r = makeReq(160);
     CHECK(f.request(r, true) == kPianoDpuFlipShown && f.cursorSlots.pending == -1);
 
-    // 3 consecutive underruns -> 2 transient refusals, 3rd reverts to failed & restores CTL_LAYER*/blend/QoS.
+    // 3 consecutive underruns -> 2 transient shown completions, 3rd reverts to failed & restores CTL_LAYER*/blend/QoS.
     for (int i = 0; i < 2; ++i) {
       m.topIntrStatus |= 1u << 26;
       r = makeReq(180 + i * 10);
-      CHECK(f.request(r, true) == kPianoDpuFlipCursorTransient && f.state == flip::State::ready);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown && r.latched == 1 &&
+            (r.outFlags & kPianoDpuFlipOutTransientUnderrun) != 0u && f.state == flip::State::ready);
     }
     m.topIntrStatus |= 1u << 28;
     r = makeReq(220);
@@ -2357,18 +2363,18 @@ static void testCursorWarmupAndReuseSafety() {
 
   // 1. Unit tests for cursor::WarmupGate and Config defaults.
   {
-    CHECK(cursor::kDefaultUbwcWarmupFlips == 64u);
+    CHECK(cursor::kDefaultUbwcWarmupFlips == 2u);
     cursor::WarmupGate wg{};
-    CHECK(wg.required == 64u && !wg.ready());
+    CHECK(wg.required == 2u && !wg.ready());
     CHECK(!wg.allowForBase(true, true));
     CHECK(wg.allowForBase(false, true));   // UBWC disabled -> gate inactive
     CHECK(wg.allowForBase(true, false));   // linear base -> gate inactive
-    for (uint32_t i = 0; i < 63u; ++i) wg.onCleanFlip(true, false);
-    CHECK(wg.cleanUbwcStreak == 63u && !wg.ready());
-    wg.onCleanFlip(true, true);            // cursor-only reuse must NOT advance warmup
-    CHECK(wg.cleanUbwcStreak == 63u && !wg.ready());
     wg.onCleanFlip(true, false);
-    CHECK(wg.cleanUbwcStreak == 64u && wg.ready() && wg.allowForBase(true, true));
+    CHECK(wg.cleanUbwcStreak == 1u && !wg.ready());
+    wg.onCleanFlip(true, true);            // cursor-only reuse must NOT advance warmup
+    CHECK(wg.cleanUbwcStreak == 1u && !wg.ready());
+    wg.onCleanFlip(true, false);
+    CHECK(wg.cleanUbwcStreak == 2u && wg.ready() && wg.allowForBase(true, true));
     wg.onCleanFlip(false, false);          // non-UBWC primary flip resets warmup
     CHECK(wg.cleanUbwcStreak == 0u && !wg.ready());
     wg.required = 0u;
@@ -2460,6 +2466,7 @@ static void testCursorWarmupAndReuseSafety() {
     f.cfg.level = 4;
     f.cfg.cursorEnabled = true;
     f.cfg.ubwcEnabled = true;
+    f.cfg.cursorWarmupUbwcFlips = 64u;  // exercise explicit multi-frame warmup behavior
     CHECK(f.ladder(s, sm, false));
 
     int base0 = 1, baseMem0 = 11, base1 = 2, baseMem1 = 12, lin0 = 3, linMem0 = 13;
@@ -2645,6 +2652,7 @@ static void testCursorWarmupAndReuseSafety() {
     f.cfg.level = 4;
     f.cfg.cursorEnabled = true;
     f.cfg.ubwcEnabled = true;
+    CHECK(f.cfg.cursorWarmupUbwcFlips == 2u);
     CHECK(f.ladder(s, sm, false));
 
     int base0 = 1, base1 = 2, base2 = 3, baseMem0 = 11, cur0 = 100, curMem0 = 110;
@@ -3673,6 +3681,230 @@ static void testZ47WatchUnderrunToleranceAndUbwcBounds() {
   }
 }
 
+static void testZ49CursorSleepWakeBlendEdgeAndWatch() {
+  const uint64_t dma0 = kMdp + kPipes[2].base;
+  const uint64_t dma1 = kMdp + kPipes[3].base;
+  const uint64_t ctl0 = kMdp + kCtlBase;
+  const uint32_t vigFlushMask = (1u << kPipes[0].flushBit) | (1u << kPipes[1].flushBit);
+
+  auto makeUbwcCursorReq = [](void *surf, void *mem, bool cursor, void *cs, void *cm,
+                              int srcX, int srcY, int srcW, int srcH, int dstX, int dstY, bool reuse) {
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    req.surface = surf;
+    req.memory = mem;
+    req.format = flip::kFourccBgra;
+    req.planes = 2;
+    req.width = kPanelWidth;
+    req.height = kPanelHeight;
+    req.offset = 0x24000u;
+    req.rowBytes = 12800u;
+    req.metaOffset = 0u;
+    req.metaRowBytes = 256u;
+    req.flags = kPianoDpuFlipFlagUbwc4;
+    if (cursor) {
+      req.flags |= kPianoDpuFlipFlagCursorPresent;
+      req.cursorSurface = cs;
+      req.cursorMemory = cm;
+      req.cursorOffset = 0;
+      req.cursorRowBytes = 256;
+      req.cursorWidth = 64;
+      req.cursorHeight = 64;
+      req.cursorSrcX = srcX;
+      req.cursorSrcY = srcY;
+      req.cursorSrcW = srcW;
+      req.cursorSrcH = srcH;
+      req.cursorDstX = dstX;
+      req.cursorDstY = dstY;
+    }
+    if (reuse) req.flags |= kPianoDpuFlipFlagCursorOnlyReuse;
+    return req;
+  };
+
+  // 1. Premul alpha default (0x600) vs opt-in straight alpha (0x602), plus edge clipping & seam 1px split.
+  {
+    Sm8635Model m;
+    m.useVigSplash();
+    m.framePeriodUs = 8333;
+    for (uint64_t pb : {dma0, dma1}) {
+      m.mmio[pb + kFetchConfig] = cursor::kDmaFetchConfig;
+      m.mmio[pb + kQosCtrl] = cursor::kDmaQosCtrl;
+      for (unsigned j = 0; j < 5; ++j) m.mmio[pb + cursor::kQosOffsets[j]] = cursor::kDmaQosLut[j];
+    }
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+
+    flip::Flipper<Sm8635Model> f(m);
+    CHECK(!f.cfg.cursorEnabled);          // default stays 0 (opt-in until Z49 live A/B passes)
+    CHECK(!f.cfg.cursorStraightAlpha);    // default premul 0x600
+    CHECK(f.cfg.cursorWarmupUbwcFlips == 2u);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    f.cfg.cursorEnabled = true;
+    f.cfg.ubwcEnabled = true;
+    CHECK(f.ladder(s, sm, false));
+
+    int base0 = 1, baseMem0 = 11, base1 = 2, baseMem1 = 12, cur0 = 100, curMem0 = 110;
+    // Complete 2-flip UBWC4 warmup cleanly (cursor arms immediately after 2 flips!).
+    for (int i = 0; i < 2; ++i) {
+      auto r = makeUbwcCursorReq(i ? &base1 : &base0, i ? &baseMem1 : &baseMem0, false, nullptr, nullptr,
+                                 0, 0, 0, 0, 0, 0, false);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    }
+    CHECK(f.cursorWarmup.ready());
+
+    // Top-left clipped cursor (e.g. negative panel origin -> srcX=12, srcY=8, srcW=52, srcH=56, dst=(0,0)).
+    {
+      auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 12, 8, 52, 56, 0, 0, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+      CHECK(m.mmio[dma0 + kSrcXy] == ((8u << 16) | 12u));
+      CHECK(m.mmio[dma0 + kSrcSize] == ((56u << 16) | 52u));
+      CHECK(m.mmio[dma0 + kOutXy] == 0u);
+      CHECK(m.mmio[dma0 + kOutSize] == ((56u << 16) | 52u));
+      CHECK(m.mmio[dma0 + cursor::kPixExtOffsets[0] + 8u] == ((56u << 16) | 52u));
+      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.pipe[0].ctlStage - 2u);
+      CHECK(m.mmio[lm0St + kLmBlendOp] == cursor::kBlendOpPremulAlpha);
+      CHECK(m.mmio[lm0St + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
+    }
+
+    // 1 px LM0/LM1 seam straddle (dstX=1599, srcW=64 -> left 1px on DMA0, right 63px on DMA1).
+    {
+      auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 0, 0, 64, 64, 1599, 200, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+      CHECK(m.mmio[dma0 + kSrcSize] == ((64u << 16) | 1u));
+      CHECK(m.mmio[dma0 + kOutXy] == ((200u << 16) | 1599u));
+      CHECK(m.mmio[dma0 + cursor::kPixExtOffsets[0] + 8u] == ((64u << 16) | 1u));
+      CHECK(m.mmio[dma1 + kSrcXy] == 1u);
+      CHECK(m.mmio[dma1 + kSrcSize] == ((64u << 16) | 63u));
+      CHECK(m.mmio[dma1 + kOutXy] == ((200u << 16) | 0u));
+      CHECK(m.mmio[dma1 + cursor::kPixExtOffsets[0] + 8u] == ((64u << 16) | 63u));
+      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x3u);
+    }
+
+    // Bottom-right 1x1 sliver at (3199, 2135).
+    {
+      auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 63, 63, 1, 1,
+                                 int(kPanelWidth - 1u), int(kPanelHeight - 1u), true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x2u);
+      CHECK(m.mmio[dma1 + kSrcSize] == ((1u << 16) | 1u));
+      CHECK(m.mmio[dma1 + kOutXy] == ((2135u << 16) | 1599u));
+    }
+
+    // Opt-in straight-alpha A/B override (0x602) takes effect on new cursor activation.
+    f.cfg.cursorStraightAlpha = true;
+    {
+      auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 0, 0, 64, 64, 100, 100, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.pipe[0].ctlStage - 2u);
+      CHECK(m.mmio[lm0St + kLmBlendOp] == cursor::kBlendOpStraightAlpha);
+    }
+
+    // Defensive cursor::plan() bounds: > kMaxDim and uint16 overflow rejected.
+    {
+      cursor::RequestTarget bad{true, 0x20000000u, 256u, 0, 0, int32_t(cursor::kMaxDim) + 1, 64, 0, 0};
+      CHECK(!cursor::plan(f.path.cursorPlan, bad).visible());
+      cursor::RequestTarget ovf{true, 0x20000000u, 256u, 65530, 0, 16, 16, 0, 0};
+      CHECK(!cursor::plan(f.path.cursorPlan, ovf).visible());
+    }
+
+    // 2. s2idle / panelSleep() cursor park + cold wake restore without invisible cursor or stale DMA fetch.
+    f.cfg.cursorStraightAlpha = false;
+    {
+      // Stage split cursor on DMA0+DMA1.
+      auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 0, 0, 64, 64, 1580, 120, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x3u);
+      CHECK(f.cursorSlots.shown == 0 && f.currentCursor.active);
+
+      // parkCursorForSleep() unstages DMA0+DMA1 cleanly without touching VIG0/VIG1!
+      m.vigWrites = 0;
+      CHECK(f.parkCursorForSleep());
+      CHECK(m.vigWrites == 0u);
+      CHECK((f.lastFlushMask & vigFlushMask) == 0u);
+      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0u);
+      CHECK(!f.currentCursor.active && !f.programmedCursor.active);
+      CHECK(!f.programmedCursorSlice[0] && !f.programmedCursorSlice[1]);
+      CHECK(f.cursorSlots.shown == -1 && f.cursorSlots.pending == -1);
+      CHECK(f.cursorState == cursor::State::idle);
+      CHECK(m.mmio[ctl0 + kCtlLayerBase] == f.path.cursorPlan.savedLayer[0]);
+      CHECK(m.mmio[ctl0 + kCtlLayerBase + 4u] == f.path.cursorPlan.savedLayer[1]);
+
+      // Simulate cold wake: invalidateCleanEpochs(false) + notePanelWake() must NOT drop cursorWarmup!
+      f.invalidateCleanEpochs();
+      f.notePanelWake();
+      CHECK(f.cursorWarmup.ready());
+
+      // First post-wake frame immediately re-stages HW cursor (zero invisible cursor gap!).
+      auto w = makeUbwcCursorReq(&base0, &baseMem0, true, &cur0, &curMem0, 0, 0, 64, 64, 240, 140, false);
+      CHECK(f.request(w, true) == kPianoDpuFlipShown);
+      CHECK((w.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x1u);
+      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.pipe[0].ctlStage - 2u);
+      CHECK(m.mmio[lm0St + kLmBlendOp] == cursor::kBlendOpPremulAlpha);
+      CHECK(m.mmio[lm0St + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
+    }
+
+    // 3. Forced cursor rewrite after invalidateCleanEpochs() when cursor remained active (e.g. refresh switch
+    //    or CTL_SW_RESET light sleep fallback): must rewrite QoS/LM/CTL even on same-slice same-rect reshow!
+    {
+      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.pipe[0].ctlStage - 2u);
+      m.mmio[lm0St + kLmBlendOp] = 0xdeadbeefu;
+      m.mmio[dma0 + cursor::kQosOffsets[0]] = 0x1234u;
+      m.mmio[ctl0 + kCtlFetchActive] &= ~0x1u;
+      f.invalidateCleanEpochs();  // preserves cursorWarmup, arms cursorForceRewrite!
+      CHECK(f.cursorForceRewrite && f.cursorWarmup.ready());
+
+      // Same base + same cursor coords must NOT hit reshow fast-path and MUST rewrite LM/QoS/CTL!
+      auto r = makeUbwcCursorReq(&base0, &baseMem0, true, &cur0, &curMem0, 0, 0, 64, 64, 240, 140, false);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK(r.latched == 1 && (r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+      CHECK(!f.cursorForceRewrite);
+      CHECK(m.mmio[lm0St + kLmBlendOp] == cursor::kBlendOpPremulAlpha);
+      CHECK(m.mmio[dma0 + cursor::kQosOffsets[0]] == cursor::kDmaDangerLut);
+      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x1u) == 0x1u);
+      CHECK((f.lastFlushMask & cursor::kCtlFlushSelfBit) != 0u);
+    }
+
+    // 4. Clean watch() tick resets cursor consecutive underrun counter (matching Z47 non-cursor watch tolerance),
+    //    and transient cursor underruns preserve cursorWarmup instead of hiding the cursor!
+    {
+      m.topIntrStatus |= 1u << 26;
+      f.watch();
+      CHECK(f.state == flip::State::ready && f.cursorFaults.stats.consecutiveUnderruns == 1u);
+      CHECK(f.cursorWarmup.ready());
+
+      // Clean watch tick resets consecutive cursor underruns to 0!
+      f.watch();
+      CHECK(f.state == flip::State::ready && f.cursorFaults.stats.consecutiveUnderruns == 0u);
+
+      // Two isolated transient cursor underruns separated by clean watch ticks must NOT revert B1b.
+      for (int i = 0; i < 3; ++i) {
+        m.topIntrStatus |= 1u << 26;
+        f.watch();
+        CHECK(f.state == flip::State::ready && f.cursorFaults.stats.consecutiveUnderruns == 1u);
+        f.watch();  // clean tick
+        CHECK(f.state == flip::State::ready && f.cursorFaults.stats.consecutiveUnderruns == 0u);
+      }
+
+      // Transient cursor underrun on a flip completes as latched shown (no -v flash) and preserves warmup.
+      m.topIntrStatus |= 1u << 26;
+      auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 0, 0, 64, 64, 300, 140, false);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK(r.latched == 1 && (r.outFlags & kPianoDpuFlipOutCursorShown) != 0u &&
+            (r.outFlags & kPianoDpuFlipOutTransientUnderrun) != 0u);
+      CHECK(f.cursorWarmup.ready() && f.cursorFaults.stats.consecutiveUnderruns == 1u);
+    }
+  }
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -3697,6 +3929,7 @@ int main() {
   testTurnipDpuSmmuCursor16HupcfAndSettleRecovery();
   testZ45VsyncSliceAndTopIntrStatusRace();
   testZ47WatchUnderrunToleranceAndUbwcBounds();
+  testZ49CursorSleepWakeBlendEdgeAndWatch();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

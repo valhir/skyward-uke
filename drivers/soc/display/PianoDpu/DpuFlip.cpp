@@ -1100,6 +1100,12 @@ void flipPanelBegin()
 {
   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     IOLockLock(lock);
+    const bool wasPaused = __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE);
+    if (!wasPaused && gFlipper.state == flip::State::ready) {
+      // Unstage DMA0/DMA1 cleanly while INTF1/2 and VSync IRQ are still active so
+      // VBIF AXI halt, cold::capture(), and cold::powerOn() never see live cursor IOVAs.
+      (void)gFlipper.parkCursorForSleep();
+    }
     __atomic_store_n(&gPanelPaused, true, __ATOMIC_RELEASE);   // drain the current flip, then reject new ones while the panel worker runs
     gHw.withIntrLock([] {
       if (gFlipper.vblank.disable() && gHw.mdss && gFlipper.state == flip::State::ready) {
@@ -1397,6 +1403,9 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   cfg.cursorRewriteCtl = bootArg("piano-dpu-cursor-rewrite-ctl", 0) != 0;
   cfg.cursorCopyQos = bootArg("piano-dpu-cursor-copy-qos", cfg.cursorEnabled ? 1 : 0) != 0;
   cfg.cursorFullClean = bootArg("piano-dpu-cursor-full-clean", 0) != 0;
+  cfg.cursorStraightAlpha = bootArg("piano-dpu-cursor-straight-alpha", 0) != 0;
+  cfg.cursorWarmupUbwcFlips = bootArg("piano-dpu-cursor-warmup", cursor::kDefaultUbwcWarmupFlips);
+  if (cfg.cursorWarmupUbwcFlips > 256u) cfg.cursorWarmupUbwcFlips = 256u;
   cfg.cursorLab = bootArg("piano-dpu-cursor-lab", 0) != 0;
   cfg.directScanout.enabled = bootArg("piano-dpu-direct-scanout", 0) != 0;
   cfg.yuvQseed.yuvEnabled = bootArg("piano-dpu-yuv", 0) != 0;
@@ -1420,9 +1429,10 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.level == 4) registerV3GateSysctls(&cfg);
   if (cfg.level == 4 && (cfg.cursorEnabled || cfg.cursorLab)) registerCursorControlSysctls(&cfg);
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
-  note("B1b: piano-dpu-flip=%u irq=%u clean=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u clean-threads=%u cadence=%u s cursor=%u ubwc=%u cursor-diag=%u cursor-rewrite-ctl=%u cursor-copy-qos=%u cursor-full-clean=%u cursor-lab=%u",
+  note("B1b: piano-dpu-flip=%u irq=%u clean=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u clean-threads=%u cadence=%u s cursor=%u ubwc=%u cursor-diag=%u cursor-rewrite-ctl=%u cursor-copy-qos=%u cursor-full-clean=%u cursor-blend=%s cursor-warmup=%u cursor-lab=%u",
        cfg.level, cfg.irq, cfg.clean, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cleanThreads, cfg.cadenceS,
-       cfg.cursorEnabled, cfg.ubwcEnabled, cfg.cursorDiagnostics, cfg.cursorRewriteCtl, cfg.cursorCopyQos, cfg.cursorFullClean, cfg.cursorLab);
+       cfg.cursorEnabled, cfg.ubwcEnabled, cfg.cursorDiagnostics, cfg.cursorRewriteCtl, cfg.cursorCopyQos, cfg.cursorFullClean,
+       cfg.cursorStraightAlpha ? "straight(0x602)" : "premul(0x600)", cfg.cursorWarmupUbwcFlips, cfg.cursorLab);
   IOMemoryMap *mdss = mapIo(kMdss, kMdp + kMdpBytes - kMdss);
   if (!mdss) {
     stage(-6, "B1b: the MDSS/DPU block does not map");
