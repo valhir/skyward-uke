@@ -161,10 +161,16 @@ void wakeServiceThread()
     }
 }
 
+void gatePauseUs(void *)
+{
+    IODelay(1);
+}
+
 IOReturn svcAcquire(void *)
 {
     const bool ifpc = gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie);
-    return gTurnip.power_gate.acquire(gTurnip.device.lost(), ifpc, gTurnip.hw.ifpc_hold_gx, gTurnip.hw.cookie);
+    return gTurnip.power_gate.acquire(gTurnip.device.lost(), ifpc, gTurnip.hw.ifpc_hold_gx, gTurnip.hw.cookie,
+                                      gatePauseUs, nullptr);
 }
 
 void svcRelease(void *)
@@ -438,9 +444,8 @@ void runHangRecovery(bool blame)
 {
     if (gTurnip.device.lost() || gTurnip.power_gate.suspended())
         return;
-    if (gTurnip.power_gate.recovering())
+    if (!gTurnip.power_gate.tryBeginRecovery())
         return;
-    gTurnip.power_gate.setRecovering(true);
 
     /* Wait for any in-flight ring submission or SMMU TLBI to exit. */
     for (unsigned i = 0; i < 5000u &&
@@ -468,7 +473,7 @@ void runHangRecovery(bool blame)
     }
 
     const bool ifpc = gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie);
-    gTurnip.power_gate.ensureUp(ifpc, gTurnip.hw.ifpc_hold_gx, gTurnip.hw.cookie);
+    (void)gTurnip.power_gate.ensureUp(ifpc, gTurnip.hw.ifpc_hold_gx, gTurnip.hw.cookie, gatePauseUs, nullptr);
 
     if (gTurnip.hw.arm_busy_counter)
         gTurnip.hw.arm_busy_counter(gTurnip.hw.cookie);
@@ -609,7 +614,7 @@ void turnipServiceThread(void *, wait_result_t)
             const bool ifpc = gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie);
             if (ifpc) {
                 if (dec.inputWake || !dec.idle || in_flight) {
-                    gTurnip.power_gate.ensureUp(true, gTurnip.hw.ifpc_hold_gx, gTurnip.hw.cookie);
+                    (void)gTurnip.power_gate.ensureUp(true, gTurnip.hw.ifpc_hold_gx, gTurnip.hw.cookie, gatePauseUs, nullptr);
                 } else if (muyuGpuTurnipShouldAllowCollapse(dec, in_flight)) {
                     (void)gTurnip.power_gate.tryCollapse(true, gTurnip.hw.ifpc_allow_collapse, gTurnip.hw.cookie);
                 }

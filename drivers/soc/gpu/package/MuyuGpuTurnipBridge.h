@@ -70,6 +70,7 @@ inline bool muyuGpuTurnipShouldAllowCollapse(const MuyuGpuTurnipDcvsDecision &de
 class MuyuGpuTurnipPowerGate {
 public:
     enum : uint32_t {GxUp=0u,GxCollapsing=1u,GxCollapsed=2u,GxWaking=3u};
+    static constexpr unsigned kMaxTransitionWaits=200000u;
 
     void init(bool ifpc_enabled)
     {
@@ -80,15 +81,19 @@ public:
     }
 
     void setSuspended(bool v) {__atomic_store_n(&suspended_,v?1u:0u,__ATOMIC_SEQ_CST);}
+    bool tryBeginRecovery() {return __atomic_exchange_n(&recovering_,1u,__ATOMIC_SEQ_CST)==0u;}
     void setRecovering(bool v) {__atomic_store_n(&recovering_,v?1u:0u,__ATOMIC_SEQ_CST);}
     bool suspended() const {return __atomic_load_n(&suspended_,__ATOMIC_ACQUIRE)!=0u;}
     bool recovering() const {return __atomic_load_n(&recovering_,__ATOMIC_ACQUIRE)!=0u;}
     uint32_t ringUsers() const {return __atomic_load_n(&ring_users_,__ATOMIC_ACQUIRE);}
     uint32_t gxState() const {return __atomic_load_n(&gx_state_,__ATOMIC_ACQUIRE);}
+    /* Test/bringup helper to inspect or simulate in-flight transition state. */
+    void setGxStateForTest(uint32_t state) {__atomic_store_n(&gx_state_,state,__ATOMIC_SEQ_CST);}
 
-    IOReturn acquire(bool lost,bool ifpc_enabled,void (*hold_gx)(void *),void *cookie)
+    IOReturn acquire(bool lost,bool ifpc_enabled,void (*hold_gx)(void *),void *cookie,
+                     void (*pause_fn)(void *)=nullptr,void *pause_cookie=nullptr)
     {
-        for(unsigned spin=0;spin<1024u;++spin) {
+        for(unsigned spin=0;spin<kMaxTransitionWaits;++spin) {
             if(lost)return kIOReturnNotResponding;
             if(__atomic_load_n(&suspended_,__ATOMIC_ACQUIRE) ||
                __atomic_load_n(&recovering_,__ATOMIC_ACQUIRE))
@@ -109,8 +114,9 @@ public:
                 __atomic_store_n(&gx_state_,GxUp,__ATOMIC_SEQ_CST);
                 continue;
             }
+            if(pause_fn)pause_fn(pause_cookie);
 #if defined(__aarch64__)
-            __asm__ volatile("yield" ::: "memory");
+            else __asm__ volatile("yield" ::: "memory");
 #endif
         }
         return kIOReturnNotReady;
@@ -121,16 +127,30 @@ public:
         __atomic_fetch_sub(&ring_users_,1u,__ATOMIC_RELEASE);
     }
 
-    void ensureUp(bool ifpc_enabled,void (*hold_gx)(void *),void *cookie)
+    bool ensureUp(bool ifpc_enabled,void (*hold_gx)(void *),void *cookie,
+                  void (*pause_fn)(void *)=nullptr,void *pause_cookie=nullptr)
     {
-        if(!ifpc_enabled || !hold_gx)return;
-        if(__atomic_load_n(&gx_state_,__ATOMIC_ACQUIRE)==GxUp)return;
-        uint32_t expected=GxCollapsed;
-        if(__atomic_compare_exchange_n(&gx_state_,&expected,GxWaking,false,
-                                       __ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)) {
-            hold_gx(cookie);
-            __atomic_store_n(&gx_state_,GxUp,__ATOMIC_SEQ_CST);
+        if(!ifpc_enabled || !hold_gx)return true;
+        for(unsigned spin=0;spin<kMaxTransitionWaits;++spin) {
+            const uint32_t cur=__atomic_load_n(&gx_state_,__ATOMIC_ACQUIRE);
+            if(cur==GxUp)return true;
+            if(cur==GxCollapsed) {
+                uint32_t expected=GxCollapsed;
+                if(__atomic_compare_exchange_n(&gx_state_,&expected,GxWaking,false,
+                                               __ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)) {
+                    hold_gx(cookie);
+                    __atomic_store_n(&gx_state_,GxUp,__ATOMIC_SEQ_CST);
+                    return true;
+                }
+                continue;
+            }
+            /* GxWaking or GxCollapsing: wait until the transition finishes, then re-check. */
+            if(pause_fn)pause_fn(pause_cookie);
+#if defined(__aarch64__)
+            else __asm__ volatile("yield" ::: "memory");
+#endif
         }
+        return __atomic_load_n(&gx_state_,__ATOMIC_ACQUIRE)==GxUp;
     }
 
     bool tryCollapse(bool ifpc_enabled,void (*allow_collapse)(void *),void *cookie)

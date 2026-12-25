@@ -192,6 +192,46 @@ static void testLockFreePowerGate()
     CHECK(fx.holdCalls.load() == 2u);
     gate.release();
 
+    /* tryBeginRecovery() mutual exclusion: exactly ONE of 4 concurrent callers wins. */
+    CHECK(gate.tryBeginRecovery());
+    CHECK(!gate.tryBeginRecovery());
+    gate.setRecovering(false);
+    std::atomic<uint32_t> recoveryWinners{0};
+    std::vector<std::thread> racers;
+    for (int t = 0; t < 4; ++t) {
+        racers.emplace_back([&]() {
+            if (gate.tryBeginRecovery())
+                recoveryWinners.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    for (auto &r : racers) r.join();
+    CHECK(recoveryWinners.load() == 1u);
+    CHECK(gate.recovering());
+    gate.setRecovering(false);
+
+    /* ensureUp() waits through GxWaking until GxUp. */
+    gate.init(true);
+    gate.setGxStateForTest(MuyuGpuTurnipPowerGate::GxWaking);
+    std::thread waker([&]() {
+        std::this_thread::yield();
+        gate.setGxStateForTest(MuyuGpuTurnipPowerGate::GxUp);
+    });
+    CHECK(gate.ensureUp(true, FakeIfpc::hold, &fx));
+    waker.join();
+    CHECK(gate.gxState() == MuyuGpuTurnipPowerGate::GxUp);
+
+    /* ensureUp() waits through GxCollapsing -> GxCollapsed, then wakes via hold_gx to GxUp. */
+    const uint32_t holdsBefore = fx.holdCalls.load();
+    gate.setGxStateForTest(MuyuGpuTurnipPowerGate::GxCollapsing);
+    std::thread collapser([&]() {
+        std::this_thread::yield();
+        gate.setGxStateForTest(MuyuGpuTurnipPowerGate::GxCollapsed);
+    });
+    CHECK(gate.ensureUp(true, FakeIfpc::hold, &fx));
+    collapser.join();
+    CHECK(gate.gxState() == MuyuGpuTurnipPowerGate::GxUp);
+    CHECK(fx.holdCalls.load() == holdsBefore + 1u);
+
     /* Multi-threaded stress under ASan/UBSan. */
     std::atomic<bool> stop{false};
     std::vector<std::thread> workers;

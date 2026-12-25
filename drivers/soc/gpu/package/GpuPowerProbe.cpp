@@ -2238,6 +2238,7 @@ extern uint64_t gPhysSize;
 void armGmuBusyCounter();
 uint64_t gpuBusyTicks();
 bool gpuVote(unsigned level, uint32_t busyPermille = 1000u);
+static void probeGmuAbVote();
 static bool gAbVoteSupported = false;
 static bool gAbVoteProbed = false;
 
