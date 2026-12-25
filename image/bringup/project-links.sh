@@ -15,7 +15,12 @@
 #      generate missing host keys via /usr/bin/ssh-keygen -A, enable
 #      system/com.openssh.sshd, and bootstrap /System/Library/LaunchDaemons/ssh.plist
 #      (never kickstart an inetd-style socket-activated daemon).
-#   3. Incremental launchd disabled-jobs sync from image/disabled-jobs staged into
+#   3. Optional lab SSH public-key setup (NOT gated by .muyu-ssh-bootstrapped):
+#      when /Library/Application Support/Muyu/share/lab_authorized_keys exists,
+#      ensure ssh.plist is enabled/bootstrapped, merge unique keys into root and
+#      local user authorized_keys (StrictModes-safe), write sshd_config.d drop-in
+#      verified by sshd -t, and best-effort add users to com.apple.access_ssh.
+#   4. Incremental launchd disabled-jobs sync from image/disabled-jobs staged into
 #      the overlay (default: /Library/Application Support/Muyu/share/disabled-jobs),
 #      compared by SHA-256 against /private/var/db/muyu-disabled-jobs.sha256.
 #
@@ -58,6 +63,13 @@ SSH_DIR="${MUYU_SSH_DIR:-${DATA_ROOT}/private/etc/ssh}"
 SSH_ED25519_KEY="${SSH_DIR}/ssh_host_ed25519_key"
 SSH_KEYGEN="${MUYU_SSH_KEYGEN:-/usr/bin/ssh-keygen}"
 SSH_PLIST="${MUYU_SSH_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/ssh.plist}"
+SSHD_BIN="${MUYU_SSHD:-/usr/sbin/sshd}"
+DSEDITGROUP="${MUYU_DSEDITGROUP:-/usr/sbin/dseditgroup}"
+ID_CMD="${MUYU_ID_CMD:-/usr/bin/id}"
+USERS_DIR_NAME="Users"
+USERS_ROOT="${MUYU_USERS_DIR:-${DATA_ROOT}/${USERS_DIR_NAME}}"
+LAB_KEYS_SRC="${MUYU_LAB_AUTHORIZED_KEYS:-${SYS_ROOT}/Library/Application Support/Muyu/share/lab_authorized_keys}"
+VAR_RUN_DIR="${MUYU_VAR_RUN_DIR:-${DATA_ROOT}/private/var/run}"
 
 # Step A: Auto-retire stale seed /Library/GPUBundles/NativeAdrenoMetalV2.{bundle,publish}
 # that would shadow /System/Library/Extensions/NativeAdrenoMetalV2.bundle.
@@ -112,6 +124,30 @@ retire_legacy_gpubundles() {
     fi
 }
 
+# Ensure host keys exist (best-effort) without touching already-generated keys.
+ensure_ssh_host_keys() {
+    if [ -f "$SSH_ED25519_KEY" ]; then
+        return 0
+    fi
+    if ! mkdir -p "$SSH_DIR" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$SSH_DIR" >&2
+        return 1
+    fi
+    if [ -x "$SSH_KEYGEN" ]; then
+        if [ -n "$DATA_ROOT" ]; then
+            if ! "$SSH_KEYGEN" -A -f "$DATA_ROOT" >/dev/null 2>&1; then
+                printf 'muyu-project-links: ssh-keygen -A failed\n' >&2
+            fi
+        else
+            if ! "$SSH_KEYGEN" -A >/dev/null 2>&1; then
+                printf 'muyu-project-links: ssh-keygen -A failed\n' >&2
+            fi
+        fi
+    else
+        printf 'muyu-project-links: ssh-keygen not executable (%s)\n' "$SSH_KEYGEN" >&2
+    fi
+}
+
 # Step B: One-shot fresh-Data SSH bootstrap.
 # Guarded by SSH_MARKER so user changes to Remote Login are respected afterwards.
 # ssh.plist is socket-activated (inetdCompatibility Wait=false): enable + bootstrap
@@ -121,21 +157,7 @@ bootstrap_ssh() {
         return 0
     fi
 
-    if [ ! -f "$SSH_ED25519_KEY" ]; then
-        if [ -x "$SSH_KEYGEN" ]; then
-            if [ -n "$DATA_ROOT" ]; then
-                if ! "$SSH_KEYGEN" -A -f "$DATA_ROOT" >/dev/null 2>&1; then
-                    printf 'muyu-project-links: ssh-keygen -A failed\n' >&2
-                fi
-            else
-                if ! "$SSH_KEYGEN" -A >/dev/null 2>&1; then
-                    printf 'muyu-project-links: ssh-keygen -A failed\n' >&2
-                fi
-            fi
-        else
-            printf 'muyu-project-links: ssh-keygen not executable (%s)\n' "$SSH_KEYGEN" >&2
-        fi
-    fi
+    ensure_ssh_host_keys || true
 
     ssh_enable_ok=0
     if "$LAUNCHCTL" enable system/com.openssh.sshd >/dev/null 2>&1; then
@@ -168,8 +190,226 @@ bootstrap_ssh() {
     fi
 }
 
+# Helper: merge unique non-empty non-comment lines into authorized_keys atomically.
+# Only chowns when running as root so unprivileged host tests work cleanly.
+install_authorized_keys_for_home() {
+    home_dir="$1"
+    owner_spec="$2"
+    label="$3"
+
+    if [ ! -d "$home_dir" ] || [ -L "$home_dir" ]; then
+        return 0
+    fi
+
+    # StrictModes requires home dir not writable by group/other.
+    chmod go-w "$home_dir" 2>/dev/null || true
+
+    ssh_user_dir="${home_dir}/.ssh"
+    if [ -L "$ssh_user_dir" ] || { [ -e "$ssh_user_dir" ] && [ ! -d "$ssh_user_dir" ]; }; then
+        printf 'muyu-project-links: %s is not a directory; skipping lab SSH keys for %s\n' "$ssh_user_dir" "$label" >&2
+        return 0
+    fi
+    if ! mkdir -p "$ssh_user_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$ssh_user_dir" >&2
+        return 0
+    fi
+    chmod 0700 "$ssh_user_dir" 2>/dev/null || true
+
+    auth_file="${ssh_user_dir}/authorized_keys"
+    auth_tmp="${auth_file}.tmp.$$"
+    if ! (
+        if [ -f "$auth_file" ] && [ ! -L "$auth_file" ]; then
+            tr -d '\r' < "$auth_file"
+        fi
+        tr -d '\r' < "$LAB_KEYS_SRC"
+    ) | awk '
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || line ~ /^#/) next
+            if (!seen[line]++) print line
+        }
+    ' > "$auth_tmp" 2>/dev/null; then
+        rm -f "$auth_tmp" 2>/dev/null || true
+        printf 'muyu-project-links: failed to stage %s\n' "$auth_file" >&2
+        return 0
+    fi
+
+    if [ ! -s "$auth_tmp" ]; then
+        rm -f "$auth_tmp" 2>/dev/null || true
+        printf 'muyu-project-links: lab_authorized_keys has no usable lines; skipping %s\n' "$label" >&2
+        return 0
+    fi
+
+    chmod 0600 "$auth_tmp" 2>/dev/null || true
+    if [ "$(id -u)" -eq 0 ] && [ -n "$owner_spec" ]; then
+        chown "$owner_spec" "$ssh_user_dir" 2>/dev/null || true
+        chown "$owner_spec" "$auth_tmp" 2>/dev/null || true
+    fi
+    if mv -f "$auth_tmp" "$auth_file" 2>/dev/null; then
+        printf 'muyu-project-links: installed lab SSH keys for %s (%s)\n' "$label" "$auth_file" >&2
+    else
+        rm -f "$auth_tmp" 2>/dev/null || true
+        printf 'muyu-project-links: failed to install %s\n' "$auth_file" >&2
+    fi
+}
+
+# Helper: best-effort numeric uid:gid lookup for a home dir (macOS stat or GNU fallback).
+stat_uid_gid() {
+    target_path="$1"
+    if stat -f '%u:%g' "$target_path" >/dev/null 2>&1; then
+        stat -f '%u:%g' "$target_path"
+    elif stat -c '%u:%g' "$target_path" >/dev/null 2>&1; then
+        stat -c '%u:%g' "$target_path"
+    else
+        printf '\n'
+    fi
+}
+
+# Step C: Unconditional per-boot lab SSH key & sshd drop-in installer.
+# Triggered strictly by presence of LAB_KEYS_SRC (NEVER gated by SSH_MARKER).
+install_lab_ssh_keys() {
+    if [ ! -f "$LAB_KEYS_SRC" ]; then
+        return 0
+    fi
+
+    # Ensure /private/var/run and host keys exist before enabling sshd.
+    mkdir -p "$VAR_RUN_DIR" 2>/dev/null || true
+    ensure_ssh_host_keys || true
+
+    # Always keep ssh.plist enabled & bootstrapped if not loaded (never kickstart inetd job).
+    if [ -x "$LAUNCHCTL" ]; then
+        "$LAUNCHCTL" enable system/com.openssh.sshd >/dev/null 2>&1 || true
+        if ! "$LAUNCHCTL" print system/com.openssh.sshd >/dev/null 2>&1; then
+            if [ -f "$SSH_PLIST" ]; then
+                "$LAUNCHCTL" bootstrap system "$SSH_PLIST" >/dev/null 2>&1 || true
+                printf 'muyu-project-links: bootstrapped system/com.openssh.sshd for lab keys\n' >&2
+            else
+                printf 'muyu-project-links: ssh plist missing (%s); cannot bootstrap\n' "$SSH_PLIST" >&2
+            fi
+        fi
+    fi
+
+    # 1. root (/private/var/root preferred on macOS, fallback /var/root).
+    root_home="${DATA_ROOT}/private/var/root"
+    if [ ! -d "$root_home" ] && [ -d "${DATA_ROOT}/var/root" ] && [ ! -L "${DATA_ROOT}/var/root" ]; then
+        root_home="${DATA_ROOT}/var/root"
+    fi
+    if [ ! -d "$root_home" ]; then
+        mkdir -p "$root_home" 2>/dev/null || true
+        chmod 0750 "$root_home" 2>/dev/null || true
+    fi
+    install_authorized_keys_for_home "$root_home" "0:0" "root"
+
+    # 2. Local users: muyu explicitly, plus any real UID>=500 home dir under Users.
+    ssh_users="root"
+    muyu_home="${USERS_ROOT}/muyu"
+    if [ -d "$muyu_home" ] && [ ! -L "$muyu_home" ]; then
+        muyu_owner=""
+        if [ -x "$ID_CMD" ] && muyu_uid="$("$ID_CMD" -u muyu 2>/dev/null)" && muyu_gid="$("$ID_CMD" -g muyu 2>/dev/null)"; then
+            muyu_owner="${muyu_uid}:${muyu_gid}"
+        else
+            muyu_owner="$(stat_uid_gid "$muyu_home")"
+        fi
+        install_authorized_keys_for_home "$muyu_home" "$muyu_owner" "muyu"
+        ssh_users="${ssh_users} muyu"
+    fi
+
+    if [ -d "$USERS_ROOT" ]; then
+        for udir in "$USERS_ROOT"/*; do
+            [ -d "$udir" ] && [ ! -L "$udir" ] || continue
+            uname="$(basename "$udir")"
+            case "$uname" in
+                muyu|Shared|"Deleted Users"|.*) continue ;;
+            esac
+            owner_spec="$(stat_uid_gid "$udir")"
+            u_uid="${owner_spec%%:*}"
+            case "$u_uid" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            if [ "$u_uid" -ge 500 ] 2>/dev/null; then
+                install_authorized_keys_for_home "$udir" "$owner_spec" "$uname"
+                ssh_users="${ssh_users} ${uname}"
+            fi
+        done
+    fi
+
+    # 3. Write sshd_config.d/99-muyu-lab.conf and validate with sshd -t.
+    sshd_cfg="${SSH_DIR}/sshd_config"
+    sshd_d="${SSH_DIR}/sshd_config.d"
+    dropin="${sshd_d}/99-muyu-lab.conf"
+
+    include_ok=0
+    for _attempt in 1 2 3 4 5; do
+        if [ -f "$sshd_cfg" ] && grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$sshd_cfg"; then
+            include_ok=1
+            break
+        fi
+        if [ -f "$sshd_cfg" ]; then
+            # File exists and does not include sshd_config.d; don't sleep needlessly.
+            break
+        fi
+        sleep 1
+    done
+    if [ "$include_ok" -ne 1 ]; then
+        printf 'muyu-project-links: warning: %s missing or lacks Include /etc/ssh/sshd_config.d/*\n' "$sshd_cfg" >&2
+    fi
+
+    if mkdir -p "$sshd_d" 2>/dev/null; then
+        dropin_tmp="${dropin}.tmp.$$"
+        if cat > "$dropin_tmp" <<'EOF'
+PubkeyAuthentication yes
+PermitRootLogin prohibit-password
+PasswordAuthentication yes
+KbdInteractiveAuthentication yes
+EOF
+        then
+            chmod 0644 "$dropin_tmp" 2>/dev/null || true
+            if [ "$(id -u)" -eq 0 ]; then
+                chown 0:0 "$dropin_tmp" 2>/dev/null || true
+            fi
+            if mv -f "$dropin_tmp" "$dropin" 2>/dev/null; then
+                if [ -x "$SSHD_BIN" ]; then
+                    if [ -n "$DATA_ROOT" ] && [ -f "$sshd_cfg" ]; then
+                        sshd_out="$("$SSHD_BIN" -t -f "$sshd_cfg" 2>&1)" && sshd_rc=0 || sshd_rc=$?
+                    else
+                        sshd_out="$("$SSHD_BIN" -t 2>&1)" && sshd_rc=0 || sshd_rc=$?
+                    fi
+                    if [ "$sshd_rc" -ne 0 ]; then
+                        rm -f "$dropin" 2>/dev/null || true
+                        printf 'muyu-project-links: sshd -t failed (rc=%d), removed %s: %s\n' "$sshd_rc" "$dropin" "$sshd_out" >&2
+                    else
+                        printf 'muyu-project-links: installed and verified %s\n' "$dropin" >&2
+                    fi
+                else
+                    printf 'muyu-project-links: installed %s (sshd not executable at %s; skipped -t)\n' "$dropin" "$SSHD_BIN" >&2
+                fi
+            else
+                rm -f "$dropin_tmp" 2>/dev/null || true
+                printf 'muyu-project-links: failed to move %s\n' "$dropin" >&2
+            fi
+        else
+            rm -f "$dropin_tmp" 2>/dev/null || true
+            printf 'muyu-project-links: failed to write %s\n' "$dropin_tmp" >&2
+        fi
+    else
+        printf 'muyu-project-links: failed to create %s\n' "$sshd_d" >&2
+    fi
+
+    # 4. Best-effort add SSH users to com.apple.access_ssh (ignore if group missing).
+    if [ -x "$DSEDITGROUP" ]; then
+        if "$DSEDITGROUP" -o read com.apple.access_ssh >/dev/null 2>&1; then
+            for ssh_user in $ssh_users; do
+                "$DSEDITGROUP" -o edit -a "$ssh_user" -t user com.apple.access_ssh >/dev/null 2>&1 || true
+            done
+        fi
+    fi
+}
+
 retire_legacy_gpubundles
 bootstrap_ssh
+install_lab_ssh_keys
 
 if [ ! -f "$SRC" ]; then
     printf 'muyu-project-links: source missing (%s); skipping\n' "$SRC" >&2
