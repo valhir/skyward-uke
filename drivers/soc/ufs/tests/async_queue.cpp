@@ -923,6 +923,48 @@ void testForcedStartRecoveryWithRecoveryDisabled ()
   assert (mmio.ie.load () == kUfsIrqEnableMask);
 }
 
+void testTimeoutSkippedSpuriousIrqAndMaskedFinishRecovery ()
+{
+  FakeMmio mmio;
+  FakePort port (mmio);
+  UfsSdbQueue<FakeMmio> queue { mmio };
+  UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+  engine.reset (31);
+  mmio.ie.store (kUfsIrqEnableMask);
+
+  // 1. onTimeoutSkipped() clears a stale armedDeadline so a later command with deadline > T1
+  //    still arms the timeout watchdog (preventing infinite hostAsyncWaitDirect() hangs).
+  assert (engine.submitDirect (0, 0, 500));
+  assert (port.armCalls.load () == 1 && port.armedDeadline.load () == 500);
+  mmio.db.store (0U);
+  mmio.is.store (kUfsIrqUtrcs);
+  assert (engine.handleInterrupt () == 1);
+  // Watchdog fires during clock-blocked window and skips checkTimeouts(); armedDeadline must clear.
+  engine.onTimeoutSkipped ();
+  port.directWakes[0] = {};
+  port.clockTick = 600;
+  assert (engine.submitDirect (0, 0, 900));
+  assert (port.armCalls.load () == 2 && port.armedDeadline.load () == 900);
+  mmio.db.store (0U);
+  mmio.is.store (kUfsIrqUtrcs);
+  assert (engine.handleInterrupt () == 1);
+
+  // 2. Spurious IRQ with unexpected extra hardware IE bit (e.g. UCCS 0x400) immediately re-syncs
+  //    IE to activeIrqMaskLocked() so the level line cannot storm.
+  mmio.ie.store (kUfsIrqEnableMask | 0x400U);
+  mmio.is.store (0x400U);
+  assert (engine.handleInterrupt () == 0);
+  assert (engine.spuriousIrqs == 1);
+  assert (mmio.ie.load () == kUfsIrqEnableMask);
+
+  // 3. finishRecovery(true, true, false) keeps IE masked (0) during suspend/resume cold rebuild.
+  assert (engine.startRecovery (true));
+  assert (mmio.ie.load () == 0U);
+  assert (engine.finishRecovery (true, true, false) == 0);
+  assert (!engine.isRecovering () && !engine.isPoisoned () && !engine.isDown ());
+  assert (mmio.ie.load () == 0U);
+}
+
 } // namespace
 
 int main ()
@@ -941,6 +983,7 @@ int main ()
   testCpuQosLifecycle ();
   testSubmitBatchAtomicAndSingleDoorbell ();
   testForcedStartRecoveryWithRecoveryDisabled ();
+  testTimeoutSkippedSpuriousIrqAndMaskedFinishRecovery ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;
 }

@@ -63,6 +63,7 @@ struct UfsPowerStatus {
   uint32_t lastIeReadback = 0;       // actual UFSHCI IE (0x24) readback on last resume IRQ verify
   uint32_t irqVerifyFailures = 0;    // resumes where IE readback, SPI enable, or IRQ-mode NOP failed
   uint32_t irqPolledFallbacks = 0;   // resumes that fell back from IRQ mode to polled mode
+  uint32_t spuriousBlockedIrqs = 0;  // SPI deliveries masked in hostInterrupt() while clocks/MMIO blocked
 };
 static UfsPowerStatus gPower;
 static bool gPanicClockBlocked;
@@ -385,18 +386,20 @@ static bool hostSuspend (void)
   gPower.hceSaved = read32 (gHost.hc, 0x34); gPower.utrlbaSaved = read32 (gHost.hc, 0x50);
   gPower.utrlbauSaved = read32 (gHost.hc, 0x54); gPower.utrlrsrSaved = read32 (gHost.hc, 0x60);
   step = "clock gate";
-  __atomic_store_n (&gPanicClockBlocked, true, __ATOMIC_SEQ_CST);
+  // Mask controller IE FIRST (while clocks are still up and before disabling GIC SPI), then
+  // disable the GIC SPI and drain any in-flight ISR, and ONLY THEN arm gPanicClockBlocked and
+  // gate GCC clocks. This eliminates the level-triggered SPI storm window during suspend/wake.
+  __atomic_store_n (&gPower.irqDisabled, true, __ATOMIC_RELEASE);
+  hostPowerMaskIrqController ();
   if (!hostPowerSetIrqEnabled (false)) {
     why = "failed to disable UFS IRQ before clock gate";
-    __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
-    (void) hostPowerSetIrqEnabled (true);
-    __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
     linkTouched = true;
     goto relink;
   }
-  __atomic_store_n (&gPower.irqDisabled, true, __ATOMIC_RELEASE);
+  __atomic_store_n (&gPanicClockBlocked, true, __ATOMIC_SEQ_CST);
   if (!hostPowerGateClocks (&why, &gPower.clocksGated)) {
     if (!hostPowerClocksUp ()) { gPower.lastStep = step; gPower.lastWhy = why; hostLinkLost (number, "suspend clock rollback"); return false; }
+    __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
     gPower.clocksGated = 0;
     linkTouched = true;
     goto relink;
@@ -457,8 +460,10 @@ release:
   hostHoldSet (false);
 aborted:
   if (__atomic_load_n (&gPower.irqDisabled, __ATOMIC_ACQUIRE)) {
+    uint32_t ieExpected = 0, ieReadback = 0;
+    const bool ieOk = hostPowerClocksUp () && hostPowerEnableIrqController (&ieExpected, &ieReadback);
     __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
-    if (hostPowerSetIrqEnabled (true)) __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+    if (ieOk && hostPowerSetIrqEnabled (true)) __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
   }
   ++gPower.aborts;
   gPower.abortKind = kind;
@@ -492,6 +497,9 @@ static bool hostResume (void)
     return false;
   }
   gPower.clocksGated = 0;
+  // Ensure controller IE is masked (0) before any link exit / polled NOP / cold rebuild so
+  // no level-triggered SPI can assert while gPanicClockBlocked and gPower.irqDisabled are active.
+  hostPowerMaskIrqController ();
   const uint32_t hce = read32 (gHost.hc, 0x34), utrlba = read32 (gHost.hc, 0x50),
                  utrlbau = read32 (gHost.hc, 0x54), utrlrsr = read32 (gHost.hc, 0x60);
   const bool retained = (hce & 1U) != 0 && hce == gPower.hceSaved && utrlba == gPower.utrlbaSaved &&
@@ -508,14 +516,16 @@ static bool hostResume (void)
     return false;
   }
   const bool wasGdscCollapsed = gPower.gdscCollapsed;
-  __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
   if (__atomic_load_n (&gPower.irqDisabled, __ATOMIC_ACQUIRE)) {
-    // Unconditionally re-enable UFSHCI IE (0x24) and verify readback before unmasking GIC SPI:
-    // s2idle / CX collapse can wipe IE while HCE/UTRLBA look retained, and hostLinkUp() ran NOP polled.
+    // Disarm any stale watchdog deadline, then unconditionally re-enable UFSHCI IE (0x24)
+    // (clearing stale non-fatal IS bits and UTRIACR, verifying zero fatal IS and IE readback)
+    // BEFORE clearing gPanicClockBlocked and unmasking GIC SPI.
+    hostAsyncDisarmTimeout ();
     uint32_t ieExpected = 0, ieReadback = 0;
     const bool ieOk = hostPowerEnableIrqController (&ieExpected, &ieReadback);
     gPower.lastIeExpected = ieExpected;
     gPower.lastIeReadback = ieReadback;
+    __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
     const bool spiOk = ieOk && hostPowerSetIrqEnabled (true);
     bool irqNopOk = false;
     IOReturn irqNopRes = kIOReturnError;
@@ -533,8 +543,9 @@ static bool hostResume (void)
       }
       if (!spiOk || !irqNopOk) {
         ++gPower.irqVerifyFailures;
-        (void) hostPowerSetIrqEnabled (false);
         __atomic_store_n (&gPower.irqDisabled, true, __ATOMIC_RELEASE);
+        hostPowerMaskIrqController ();
+        (void) hostPowerSetIrqEnabled (false);
         const uint32_t db = read32 (gHost.hc, 0x58);
         const uint32_t is = read32 (gHost.hc, 0x20);
         const bool controllerHealthy = ieOk && db == 0 && !(is & hostFatalStatusMask ());
@@ -554,6 +565,7 @@ static bool hostResume (void)
           }
           if (coldPhy) hostPowerClearPhyReset ();
           hostRestoreAhit (number, "resume");
+          hostAsyncDisarmTimeout ();
           ieExpected = ieReadback = 0;
           const bool ieRetryOk = hostPowerEnableIrqController (&ieExpected, &ieReadback);
           gPower.lastIeExpected = ieExpected;
@@ -570,8 +582,9 @@ static bool hostResume (void)
                           number, ieRetryOk ? 1U : 0U, spiRetryOk ? 1U : 0U, ieExpected, ieReadback);
           }
           if (!spiRetryOk || !irqNopOk) {
-            (void) hostPowerSetIrqEnabled (false);
             __atomic_store_n (&gPower.irqDisabled, true, __ATOMIC_RELEASE);
+            hostPowerMaskIrqController ();
+            (void) hostPowerSetIrqEnabled (false);
           }
         }
         if (!irqNopOk) {
@@ -599,6 +612,8 @@ static bool hostResume (void)
     } else {
       __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
     }
+  } else {
+    __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
   }
   gPower.gdscCollapsed = false;
   ++gPower.resumes;
@@ -606,8 +621,9 @@ static bool hostResume (void)
   hostCpuQosResume ();
   hostHoldSet (false);
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, IE %08x/%08x, auto-hibernate %s, queue released (%llu "
-                "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter,
+                "commands had waited, %u blocked IRQs) in %llu us", number, gPower.txBefore, gPower.txAfter,
                 gPower.lastIeExpected, gPower.lastIeReadback, gPower.ahitSaved ? "on again" : "off",
-                (unsigned long long) (gHoldWaits - gPower.held), (unsigned long long) hostPowerMicros (mach_absolute_time () - t0));
+                (unsigned long long) (gHoldWaits - gPower.held), gPower.spuriousBlockedIrqs,
+                (unsigned long long) hostPowerMicros (mach_absolute_time () - t0));
   return true;
 }

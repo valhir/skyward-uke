@@ -24,6 +24,7 @@ constexpr uint32_t kUfsFatalStatus = kUfsIrqFatal;
 enum class Event : uint8_t {
   IrqDisable,
   IrqEnable,
+  IeMask,
   IeEnable,
   GateClocks,
   RestoreClocks,
@@ -74,6 +75,13 @@ struct MockState {
   uint32_t ieHwWriteMask = 0xffffffffU;  // simulates RO-0 optional bits (e.g. bits 16..18 on legacy SDB)
   unsigned mmioReadsWhileUnclocked = 0;
   unsigned mmioWritesWhileUnclocked = 0;
+  unsigned gicSpiDisablesFromIsr = 0;
+  bool gicSpiEnabled = true;
+  bool observedClockBlockedAtIrqDisable = false;
+  uint32_t observedIeAtIrqDisable = 0xffffffffU;
+  uint32_t observedIeAtGateClocks = 0xffffffffU;
+  uint32_t observedIeAtDmeExit = 0xffffffffU;
+  bool observedClockBlockedAtIrqEnable = false;
   std::string lastPanic;
 
   void reset () { *this = MockState {}; }
@@ -178,6 +186,7 @@ bool hostLinkCommand (uint32_t cmd, uint32_t arg1, const char **why)
     return true;
   }
   if (cmd == 0x18) {
+    gMock.observedIeAtDmeExit = gMock.regs[0x24 >> 2];
     gMock.events.push_back (Event::DmeHibern8Exit);
     gMock.txFsm = 2;
     return true;
@@ -187,6 +196,8 @@ bool hostLinkCommand (uint32_t cmd, uint32_t arg1, const char **why)
 }
 
 bool hostPowerIrqMasked (void);
+bool hostPowerClocksUp (void);
+extern bool gPanicClockBlocked;
 
 IOReturn hostNop ()
 {
@@ -217,12 +228,30 @@ IOReturn hostNop ()
 bool hostPowerSetIrqEnabled (bool on)
 {
   gMock.events.push_back (on ? Event::IrqEnable : Event::IrqDisable);
-  if (!on && gMock.failIrqDisable) return false;
-  if (on && gMock.failIrqEnable) return false;
+  if (!on) {
+    gMock.observedClockBlockedAtIrqDisable = gPanicClockBlocked;
+    gMock.observedIeAtIrqDisable = gMock.regs[0x24 >> 2];
+    if (gMock.failIrqDisable) return false;
+    gMock.gicSpiEnabled = false;
+    return true;
+  }
+  gMock.observedClockBlockedAtIrqEnable = gPanicClockBlocked;
+  if (gMock.failIrqEnable) return false;
+  gMock.gicSpiEnabled = true;
   return true;
 }
 
 bool hostPowerIrqModeActive () { return gMock.irqModeActive; }
+
+void hostPowerMaskIrqController ()
+{
+  if (!gMock.clocksUp) return;
+  gMock.events.push_back (Event::IeMask);
+  hostWrite (0x24, 0);
+  const uint32_t stale = read32 (gHost.hc, 0x20) & kUfsIrqNonFatalMask;
+  if (stale) hostWrite (0x20, stale);
+  (void) read32 (gHost.hc, 0x24);
+}
 
 bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut)
 {
@@ -232,7 +261,16 @@ bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut)
   gMock.events.push_back (Event::IeEnable);
   const bool ah8Active = gMock.ah8Enabled;
   const uint32_t expected = kUfsIrqEnableMask | (ah8Active ? kUfsIrqHibern8 : 0U);
-  hostWrite (0x20, kUfsIrqUtrcs);
+  const uint32_t isRaw = read32 (gHost.hc, 0x20);
+  if (isRaw & kUfsIrqFatal) {
+    hostWrite (0x24, 0);
+    if (expectedOut) *expectedOut = expected;
+    if (readbackOut) *readbackOut = 0U;
+    return false;
+  }
+  hostWrite (0x4c, 0);
+  const uint32_t stale = isRaw & kUfsIrqNonFatalMask;
+  if (stale) hostWrite (0x20, stale);
   if (gMock.failIeReadbackOnce) {
     gMock.failIeReadbackOnce = false;
     gMock.regs[0x24 >> 2] = 0;
@@ -256,14 +294,17 @@ void hostPowerFallbackToPolled (const char *)
 {
   gMock.events.push_back (Event::PolledFallback);
   gMock.irqModeActive = false;
+  gMock.gicSpiEnabled = false;
   hostWrite (0x24, 0);
-  hostWrite (0x20, kUfsIrqUtrcs);
+  const uint32_t stale = read32 (gHost.hc, 0x20) & kUfsIrqNonFatalMask;
+  if (stale) hostWrite (0x20, stale);
   gHost.poisoned = false;
   gHost.ready = true;
 }
 
 bool hostPowerGateClocks (const char **why, uint32_t *gatedCount)
 {
+  gMock.observedIeAtGateClocks = gMock.regs[0x24 >> 2];
   gMock.events.push_back (Event::GateClocks);
   if (gMock.failGateClocks) {
     if (why) *why = "simulated clock gate failure";
@@ -304,9 +345,10 @@ bool hostColdRebuild (const char *, bool coldPhy, unsigned *attempts)
   gMock.lastColdPhy = coldPhy;
   gMock.events.push_back (Event::ColdRebuild);
   gMock.txFsm = 2;
+  gMock.regs[0x20 >> 2] = 0;
   gMock.regs[0x34 >> 2] = 1;
   gMock.regs[0x58 >> 2] = 0;
-  gMock.regs[0x24 >> 2] = gMock.irqModeActive ? kUfsIrqEnableMask : 0U;
+  gMock.regs[0x24 >> 2] = (gMock.irqModeActive && !hostPowerIrqMasked ()) ? kUfsIrqEnableMask : 0U;
   gHost.poisoned = false;
   gHost.ready = true;
   if (attempts) *attempts = 1;
@@ -355,9 +397,13 @@ void testSuspendResumeIrqOrdering ()
   assert (gMock.mmioWritesWhileUnclocked == 0);
 
   const int idxEnter = indexOf (Event::DmeHibern8Enter);
+  const int idxMask = indexOf (Event::IeMask);
   const int idxDis = indexOf (Event::IrqDisable);
   const int idxGate = indexOf (Event::GateClocks);
-  assert (idxEnter >= 0 && idxDis > idxEnter && idxGate > idxDis);
+  assert (idxEnter >= 0 && idxMask > idxEnter && idxDis > idxMask && idxGate > idxDis);
+  assert (!gMock.observedClockBlockedAtIrqDisable);
+  assert (gMock.observedIeAtIrqDisable == 0U);
+  assert (gMock.observedIeAtGateClocks == 0U);
 
   // While suspended, interrupt entry guard and MMIO guard must both reject access.
   assert (!hostPowerClocksUp ());
@@ -376,10 +422,15 @@ void testSuspendResumeIrqOrdering ()
   assert (gMock.mmioWritesWhileUnclocked == 0);
 
   const int idxRestore = indexOf (Event::RestoreClocks);
+  const int idxResumeMask = indexOf (Event::IeMask);
   const int idxExit = indexOf (Event::DmeHibern8Exit);
   const int idxNop = indexOf (Event::Nop);
+  const int idxIe = indexOf (Event::IeEnable);
   const int idxEn = indexOf (Event::IrqEnable);
-  assert (idxRestore >= 0 && idxExit > idxRestore && idxNop > idxExit && idxEn > idxNop);
+  assert (idxRestore >= 0 && idxResumeMask > idxRestore && idxExit > idxResumeMask && idxNop > idxExit &&
+          idxIe > idxNop && idxEn > idxIe);
+  assert (gMock.observedIeAtDmeExit == 0U);
+  assert (!gMock.observedClockBlockedAtIrqEnable);
 }
 
 // 2. Cold rebuild resume path (lost HC sentinel) still keeps IRQ masked through rebuild, then enables after.
@@ -487,8 +538,18 @@ void testEarlyAbortsNeverMaskIrq ()
 static unsigned gMockIrqDispatches = 0;
 void mockHostInterrupt ()
 {
-  if (!hostPowerClocksUp ()) return;
-  if (!hostPowerInterruptEnter ()) return;
+  if (!hostPowerClocksUp ()) {
+    __atomic_fetch_add (&gPower.spuriousBlockedIrqs, 1U, __ATOMIC_RELAXED);
+    gMock.gicSpiEnabled = false;
+    ++gMock.gicSpiDisablesFromIsr;
+    return;
+  }
+  if (!hostPowerInterruptEnter ()) {
+    __atomic_fetch_add (&gPower.spuriousBlockedIrqs, 1U, __ATOMIC_RELAXED);
+    gMock.gicSpiEnabled = false;
+    ++gMock.gicSpiDisablesFromIsr;
+    return;
+  }
   ++gMockIrqDispatches;
   hostPowerInterruptLeave ();
 }
@@ -709,6 +770,93 @@ void testResumeMaskedOptionalIeBitsPassesWithoutColdRebuild ()
   }
 }
 
+// 14. Suspend masks controller IE=0 and clears stale non-fatal IS BEFORE disabling GIC SPI
+//     and before setting gPanicClockBlocked, preserving fatal IS evidence.
+void testSuspendMasksIeBeforeGicDisableAndClockGate ()
+{
+  initHealthyController ();
+  gMock.regs[0x20 >> 2] = kUfsIrqUtrcs | 0x400U | 0x40U | 0x04U;  // UTRCS | UCCS | UHES | UE
+  assert (hostSuspend ());
+  assert (gMock.regs[0x24 >> 2] == 0U);
+  assert (gMock.regs[0x20 >> 2] == 0U);
+  assert (gMock.observedIeAtIrqDisable == 0U);
+  assert (!gMock.observedClockBlockedAtIrqDisable);
+  assert (gMock.observedIeAtGateClocks == 0U);
+  assert (!gMock.gicSpiEnabled);
+}
+
+// 15. Spurious SPI delivery while clocks are gated or gPanicClockBlocked is armed (e.g. GIC
+//     secondary-CPU wake re-enabling SPI 297 before NativeUfs::setPowerState(kOn)) immediately
+//     disables the GIC SPI in ISR with zero UFSHCI MMIO and counts spuriousBlockedIrqs.
+void testSpuriousBlockedIrqMasksGicSpiWithoutMmio ()
+{
+  initHealthyController ();
+  gMockIrqDispatches = 0;
+  assert (hostSuspend ());
+  assert (!gMock.clocksUp && gPanicClockBlocked && !gMock.gicSpiEnabled);
+
+  // Case A: GIC re-enabled SPI while clocks are still gated.
+  gMock.gicSpiEnabled = true;
+  mockHostInterrupt ();
+  assert (!gMock.gicSpiEnabled);
+  assert (gMock.gicSpiDisablesFromIsr == 1);
+  assert (gPower.spuriousBlockedIrqs == 1);
+  assert (gMockIrqDispatches == 0);
+  assert (gMock.mmioReadsWhileUnclocked == 0 && gMock.mmioWritesWhileUnclocked == 0);
+
+  // Case B: clocks back up, but gPanicClockBlocked still armed (mid-resume before IeEnable).
+  gMock.clocksUp = true;
+  gMock.gicSpiEnabled = true;
+  mockHostInterrupt ();
+  assert (!gMock.gicSpiEnabled);
+  assert (gMock.gicSpiDisablesFromIsr == 2);
+  assert (gPower.spuriousBlockedIrqs == 2);
+  assert (gMockIrqDispatches == 0);
+}
+
+// 16. Stale non-fatal IS bits and UTRIACR (0x4c) left across s2idle are cleared before unmasking
+//     IE and GIC SPI on resume, preventing post-wake level-IRQ storms and aggregation delays.
+void testResumeClearsStaleNonFatalIsAndUtriacrBeforeUnmask ()
+{
+  initHealthyController ();
+  assert (hostSuspend ());
+  gMock.events.clear ();
+  gMock.nopWasIrq.clear ();
+  gMock.regs[0x20 >> 2] = kUfsIrqUtrcs | kUfsIrqHibern8 | 0x400U | 0x10U | 0x04U;
+  gMock.regs[0x4c >> 2] = 0x80001010U;  // stale interrupt aggregation enabled
+
+  assert (hostResume ());
+  assert (gPower.state == UfsPower::On);
+  assert (gMock.regs[0x4c >> 2] == 0U);
+  assert ((gMock.regs[0x20 >> 2] & kUfsIrqNonFatalMask) == 0U);
+  assert (gMock.regs[0x24 >> 2] == kUfsIrqEnableMask);
+  assert (gMock.gicSpiEnabled);
+  assert (gPower.irqVerifyFailures == 0);
+  assert (gPower.coldRebuilds == 0);
+}
+
+// 17. Latched fatal IS bit on resume refuses to unmask IE/SPI (prevents instant fatal storm)
+//     and escalates cleanly to hostColdRebuild() -> IRQ verify -> PASS.
+void testResumeLatchedFatalIsEscalatesToColdRebuild ()
+{
+  initHealthyController ();
+  assert (hostSuspend ());
+  gMock.events.clear ();
+  gMock.nopWasIrq.clear ();
+  gMock.regs[0x20 >> 2] = 0x00001000U;  // SBFES latched
+
+  assert (hostResume ());
+  assert (gPower.state == UfsPower::On);
+  assert (!gPower.irqDisabled);
+  assert (gMock.irqModeActive);
+  assert (gPower.irqVerifyFailures == 1);
+  assert (gPower.coldRebuilds == 1);
+  assert (gPower.irqPolledFallbacks == 0);
+  assert (gMock.regs[0x24 >> 2] == kUfsIrqEnableMask);
+  assert (gMock.gicSpiEnabled);
+  assert (indexOf (Event::ColdRebuild) >= 0);
+}
+
 }  // namespace
 
 int main ()
@@ -726,6 +874,10 @@ int main ()
   testResumeIrqNopFailureFallsBackToPolled ();
   testResumeIrqNopStuckDoorbellEscalatesAndRecovers ();
   testResumeMaskedOptionalIeBitsPassesWithoutColdRebuild ();
-  std::puts ("power_suspend: PASS (13 tests)");
+  testSuspendMasksIeBeforeGicDisableAndClockGate ();
+  testSpuriousBlockedIrqMasksGicSpiWithoutMmio ();
+  testResumeClearsStaleNonFatalIsAndUtriacrBeforeUnmask ();
+  testResumeLatchedFatalIsEscalatesToColdRebuild ();
+  std::puts ("power_suspend: PASS (17 tests)");
   return 0;
 }
