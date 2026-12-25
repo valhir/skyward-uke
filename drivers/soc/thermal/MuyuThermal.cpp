@@ -72,13 +72,20 @@ public:
     IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
 };
 
-// Opt-in native macOS thermal pressure dispatcher state (muyu-thermal-level=1, default 0).
+// Opt-in native macOS thermal pressure dispatcher state (muyu-thermal-level=1, default 0)
+// and IOPMrootDomain dual publish (Thermal_Level_Warning + CPU_Power_Limits).
 namespace {
 uint32_t gThermalLevelEnabled = 0;
+uint32_t gThermalIopmEnabled = 1;
 uint32_t gThermalPressureLevel = muyu_thermal::pressure::kNominal;
 IOLock *gPressureLock = nullptr;
+const OSSymbol *gSymThermalWarning = nullptr;
+const OSSymbol *gSymCpuPowerLimits = nullptr;
 muyu_thermal::pressure::CritOverTempGuard gCritOverTemp;
 muyu_thermal::pressure::IopmWarningGate gIopmWarningGate;
+muyu_thermal::pressure::IopmPassiveWarningGate gIopmPassiveWarnGate;
+muyu_thermal::pressure::IopmCpuLimitsGate gIopmCpuLimitsGate;
+muyu_thermal::pressure::BgOffPrimePolicy gBgOffPrimePolicy;
 muyu_thermal::pressure::DispatcherUse gDispatcherUse;
 IOService *gSensorDispatcher = nullptr;
 }  // namespace
@@ -252,6 +259,7 @@ static int gCpuDeadlineDvfs = 0; // 0 = telemetry only (default OFF), 1 = frame-
 static int gEdgeFrameRole = 0;   // 0 = off (default), 1 = work-interval thread-role floor & uclamp hint
 static int gEdgeThreePset = 0;   // 0 = off (default), 1 = diagnostic-only selectCluster() telemetry (csw cannot migrate threads)
 static int gBgQosEcorePin = 0;   // 0 = off (default), 1 = diagnostic-only BG/Util E-core pin telemetry (csw cannot migrate threads)
+static int gBgOffPrime = 0;      // 0 = off (default), 1 = sched_perfcontrol_inherit_recommendation_from_tg(UTILITY/BACKGROUND, false)
 static int gCpuidleGovEnable = 0;    // A4: 0 = legacy/disabled (default), 1 = predictive mode in gCpuidleGov (boot-arg piano-cpuidle-gov)
 static int gTimerRegistryEnable = 1; // A3: 1 = record periodic timer fires in gTimerRegistry by default (boot-arg muyu-timer-registry=0 disables)
 static int gTimerGovLoopSlot = -1;
@@ -276,6 +284,7 @@ static struct sysctl_oid gDeadlineDvfsOid;
 static struct sysctl_oid gEdgeFrameRoleOid;
 static struct sysctl_oid gEdgeThreePsetOid;
 static struct sysctl_oid gBgQosEcorePinOid;
+static struct sysctl_oid gBgOffPrimeOid;
 static struct sysctl_oid gCpuidleGovOid;
 static struct sysctl_oid gCpuidleGovStatsOid;
 static struct sysctl_oid gTimerRegistryOid;
@@ -287,37 +296,127 @@ static IOLock *gGovSwitchLock = nullptr;
 static IOService *gThermalService = nullptr;
 static IOMemoryMap *gEpssMaps[3] = {};
 
-static void notifyThermalRootDomain(uint32_t level, uint64_t nowMs)
+// Confines UTILITY and BACKGROUND thread groups off Prime-X4 via XNU's real
+// sched_perfcontrol_inherit_recommendation_from_tg(UTILITY/BACKGROUND, false) API
+// (ref: yzddmr6/onepluspad-2pro-macos Sm8750Thermal.cpp:376-377). Opt-in via boot-arg
+// muyu-bg-off-prime=1 or runtime sysctl machdep.muyu_bg_off_prime=1.
+static void applyBgOffPrimePolicy(IOService *svc)
 {
-    if (!gThermalLevelEnabled || !gPressureLock) return;
+    if (!gPressureLock) return;
+    const int desired = __atomic_load_n(&gBgOffPrime, __ATOMIC_ACQUIRE);
+    bool inherit = true;
+    bool apply = false;
+    IOLockLock(gPressureLock);
+    apply = gBgOffPrimePolicy.evaluate(desired, &inherit);
+    IOLockUnlock(gPressureLock);
+    if (!apply) return;
+    sched_perfcontrol_inherit_recommendation_from_tg(PERFCONTROL_CLASS_UTILITY, inherit);
+    sched_perfcontrol_inherit_recommendation_from_tg(PERFCONTROL_CLASS_BACKGROUND, inherit);
+    if (svc) svc->setProperty("BgOffPrime", !inherit);
+    IOLog("MuyuThermal: bg-off-prime=%u (UTILITY/BACKGROUND inherit_from_tg=%u)\n",
+          !inherit ? 1u : 0u, inherit ? 1u : 0u);
+}
+
+static uint32_t computeActiveCpuSpeedLimitPct(const muyu_thermal::CpuEpssTargets &caps,
+                                              bool missingHot, bool emergency);
+
+// Dual-publishes Thermal_Level_Warning and CPU_Power_Limits to IOPMrootDomain
+// (ref: yzddmr6/onepluspad-2pro-macos Sm8750Thermal.cpp:381-419).
+// - When muyu-thermal-level=1: Thermal_Level_Warning uses IopmWarningGate (0/100/110 + kIOPMOverTemp).
+// - When muyu-thermal-level=0: Thermal_Level_Warning uses non-trapping 0/5/10 levels.
+// - In both modes: CPU_Power_Limits publishes CPU_Speed_Limit / CPU_Available_CPUs / CPU_Scheduler_Limit=100.
+static void publishIopmThermalDual(IOService *svc, uint32_t thermalState, uint32_t pLevel,
+                                   uint32_t speedLimitPct, uint64_t nowMs)
+{
+    if (svc) svc->setProperty("cpu-speed-limit", uint64_t(speedLimitPct), 32);
+    if (!gThermalIopmEnabled || !gPressureLock) return;
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (!root) return;
-    IOLockLock(gPressureLock);
-    const int32_t prevVal = gIopmWarningGate.notifiedVal;
-    const auto d = gIopmWarningGate.step(level, nowMs);
-    IOLockUnlock(gPressureLock);
-    if (d.emitWarning) {
-        const OSSymbol *ev = OSSymbol::withCString(kIOPMThermalLevelWarningKey);
-        if (ev) {
-            root->systemPowerEventOccurred(ev, d.warningValue);
-            ev->release();
-            IOLog("MuyuThermal: pressure=%u (%s) -> iopm=%u\n",
-                  level, muyu_thermal::pressure::levelName(level), d.warningValue);
-        } else {
+
+    if (gThermalLevelEnabled) {
+        IOLockLock(gPressureLock);
+        const int32_t prevVal = gIopmWarningGate.notifiedVal;
+        const auto d = gIopmWarningGate.step(pLevel, nowMs);
+        IOLockUnlock(gPressureLock);
+        if (d.emitWarning && gSymThermalWarning) {
+            if (root->systemPowerEventOccurred(gSymThermalWarning, d.warningValue) == kIOReturnSuccess) {
+                if (svc) svc->setProperty("thermal-warning-level", uint64_t(d.warningValue), 32);
+                IOLog("MuyuThermal: pressure=%u (%s) -> iopm=%u\n",
+                      pLevel, muyu_thermal::pressure::levelName(pLevel), d.warningValue);
+            } else {
+                IOLockLock(gPressureLock);
+                if (gIopmWarningGate.notifiedVal == static_cast<int32_t>(d.warningValue))
+                    gIopmWarningGate.rollbackWarning(prevVal);
+                IOLockUnlock(gPressureLock);
+            }
+        }
+        if (d.emitOverTemp) {
+            IOLog("MuyuThermal: sustained critical overtemp, emitting kIOPMOverTemp\n");
+            root->receivePowerNotification(kIOPMOverTemp);
+        }
+    } else if (gSymThermalWarning) {
+        uint32_t warnVal = 0u;
+        bool emit = false;
+        IOLockLock(gPressureLock);
+        emit = gIopmPassiveWarnGate.shouldEmit(thermalState, &warnVal);
+        IOLockUnlock(gPressureLock);
+        if (emit && root->systemPowerEventOccurred(gSymThermalWarning, warnVal) == kIOReturnSuccess) {
             IOLockLock(gPressureLock);
-            if (gIopmWarningGate.notifiedVal == static_cast<int32_t>(d.warningValue))
-                gIopmWarningGate.rollbackWarning(prevVal);
+            gIopmPassiveWarnGate.commit(warnVal);
             IOLockUnlock(gPressureLock);
+            if (svc) svc->setProperty("thermal-warning-level", uint64_t(warnVal), 32);
         }
     }
-    if (d.emitOverTemp) {
-        IOLog("MuyuThermal: sustained critical overtemp, emitting kIOPMOverTemp\n");
-        root->receivePowerNotification(kIOPMOverTemp);
+
+    if (gSymCpuPowerLimits) {
+        const uint32_t onlineCpus = processor_avail_count ? uint32_t(processor_avail_count) : 8u;
+        bool emitLimits = false;
+        IOLockLock(gPressureLock);
+        emitLimits = gIopmCpuLimitsGate.shouldEmit(speedLimitPct, onlineCpus, thermalState);
+        IOLockUnlock(gPressureLock);
+        if (emitLimits) {
+            OSDictionary *limits = OSDictionary::withCapacity(3);
+            OSNumber *speedNum = OSNumber::withNumber(uint64_t(speedLimitPct), 32);
+            OSNumber *cpusNum = OSNumber::withNumber(uint64_t(onlineCpus), 32);
+            OSNumber *schedNum = OSNumber::withNumber(100ULL, 32);
+            if (limits && speedNum && cpusNum && schedNum) {
+                limits->setObject(kIOPMCPUPowerLimitProcessorSpeedKey, speedNum);
+                limits->setObject(kIOPMCPUPowerLimitProcessorCountKey, cpusNum);
+                limits->setObject(kIOPMCPUPowerLimitSchedulerTimeKey, schedNum);
+                if (root->systemPowerEventOccurred(gSymCpuPowerLimits, limits) == kIOReturnSuccess) {
+                    IOLockLock(gPressureLock);
+                    gIopmCpuLimitsGate.commit(speedLimitPct, onlineCpus, thermalState);
+                    IOLockUnlock(gPressureLock);
+                }
+            }
+            OSSafeReleaseNULL(schedNum);
+            OSSafeReleaseNULL(cpusNum);
+            OSSafeReleaseNULL(speedNum);
+            OSSafeReleaseNULL(limits);
+        }
     }
 }
 
 using namespace muyu_thermal;
 #include "SchedulerCallbacks.inc"
+
+static uint32_t computeActiveCpuSpeedLimitPct(const muyu_thermal::CpuEpssTargets &caps,
+                                              bool missingHot, bool emergency)
+{
+    uint32_t minPct = 100u;
+    bool haveDom = false;
+    for (unsigned d = 0; d < 3u; ++d) {
+        const uint32_t cnt = __atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE);
+        if (!cnt) continue;
+        haveDom = true;
+        const uint32_t rawPct = (missingHot || emergency) ? muyu_thermal::kEmergCpuPct : caps.pct[d];
+        const unsigned idx = (rawPct == 0u) ? (cnt - 1u) : muyu_thermal::targetLutIndex(cnt, rawPct);
+        const uint32_t pct = muyu_thermal::pressure::cpuSpeedLimitPercent(
+            schedState.domains[d].levels[idx].khz, schedState.domains[d].levels[cnt - 1u].khz);
+        if (pct < minPct) minPct = pct;
+    }
+    return haveDom ? minPct : muyu_thermal::pressure::domainSpeedLimitFromPct(caps.pct, missingHot, emergency);
+}
 
 static IOMemoryMap *mapMmioWindow(uint64_t phys, uint32_t bytes)
 {
@@ -1139,6 +1238,7 @@ static void publish(IOService *svc, const Snapshot &s)
     number("EdgeFrameRole", uint32_t(__atomic_load_n(&gEdgeFrameRole, __ATOMIC_RELAXED)));
     number("EdgeThreePset", uint32_t(__atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED)));
     number("BgQosEcorePin", uint32_t(__atomic_load_n(&gBgQosEcorePin, __ATOMIC_RELAXED)));
+    svc->setProperty("BgOffPrime", __atomic_load_n(&gBgOffPrime, __ATOMIC_RELAXED) != 0);
     svc->setProperty("FrameRoleLeases", __atomic_load_n(&frameRoleTracker.leaseGrants, __ATOMIC_RELAXED), 64);
     svc->setProperty("FrameRoleFloorHits", __atomic_load_n(&frameRoleTracker.floorHits, __ATOMIC_RELAXED), 64);
     svc->setProperty("ClusterBgEcorePins", __atomic_load_n(&clusterPlacementStats.bgEcorePins, __ATOMIC_RELAXED), 64);
@@ -1481,6 +1581,7 @@ static void governorThread(void *context, wait_result_t)
         const unsigned runningCpu = unsigned(cpu_number());
         const uint64_t began = thread_get_runtime_self();
         const uint32_t generation = __atomic_load_n(&gGeneration, __ATOMIC_ACQUIRE);
+        applyBgOffPrimePolicy(service);
         const uint64_t nowMs = uptimeMs();
         const uint64_t elapsedMs = nowMs - startMs;
         const bool wasDark = dark;
@@ -1575,17 +1676,20 @@ static void governorThread(void *context, wait_result_t)
                       prevState, nextThermalState, decision.stage, smoothThermal.band,
                       protection.missingHot ? 1u : 0u);
             }
+            uint32_t pLevel = muyu_thermal::pressure::kNominal;
             if (gThermalLevelEnabled) {
                 const int32_t battDeci = status.power.valid ? status.power.battery : muyu_thermal::pressure::kInvalidDeci;
                 const bool critSleep = gCritOverTemp.step(sample.socMaxDeci, battDeci, nowMs);
-                const uint32_t pLevel = muyu_thermal::pressure::levelFromThermal(
+                pLevel = muyu_thermal::pressure::levelFromThermal(
                     decision.stage, smoothThermal.band, protection.missingHot != 0, critSleep);
                 const uint32_t prevPLevel = __atomic_exchange_n(&gThermalPressureLevel, pLevel, __ATOMIC_ACQ_REL);
                 if (pLevel != prevPLevel) {
                     service->setProperty("thermal-pressure-level", uint64_t(pLevel), 32);
                 }
-                notifyThermalRootDomain(pLevel, nowMs);
             }
+            const uint32_t cpuSpeedPct = computeActiveCpuSpeedLimitPct(
+                thermalDomainCaps, protection.missingHot != 0, decision.stage >= 3u);
+            publishIopmThermalDual(service, status.thermalState, pLevel, cpuSpeedPct, nowMs);
         }
         if (nowMs >= nextPower && !protection.missingHot) {
             status.power = readPower(performance);
@@ -1931,17 +2035,31 @@ bool MuyuThermal::start(IOService *provider)
     IOLock *wake = IOLockAlloc();
     gStatusLock = IOLockAlloc();
     IOLock *swLock = IOLockAlloc();
-    if (!wake || !gStatusLock || !swLock) {
+    gPressureLock = IOLockAlloc();
+    if (!wake || !gStatusLock || !swLock || !gPressureLock) {
         if (wake) IOLockFree(wake);
         if (gStatusLock) IOLockFree(gStatusLock);
         if (swLock) IOLockFree(swLock);
+        if (gPressureLock) { IOLockFree(gPressureLock); gPressureLock = nullptr; }
         return false;
     }
+    gThermalService = this;
+    gSymThermalWarning = OSSymbol::withCStringNoCopy(kIOPMThermalLevelWarningKey);
+    gSymCpuPowerLimits = OSSymbol::withCStringNoCopy(kIOPMCPUPowerLimitsKey);
+    gThermalLevelEnabled = bootArg("muyu-thermal-level", 0u) == 1u ? 1u : 0u;
+    gThermalIopmEnabled = MuyuConfig::get("muyu-thermal-iopm", uint32_t(1)) != 0u ? 1u : 0u;
+    gCritOverTemp.reset();
+    gIopmWarningGate.reset();
+    gIopmPassiveWarnGate.reset();
+    gIopmCpuLimitsGate.reset();
+    gBgOffPrimePolicy.reset();
+    __atomic_store_n(&gThermalPressureLevel, muyu_thermal::pressure::kNominal, __ATOMIC_RELEASE);
     __atomic_store_n(&gCpuWakeLock, wake, __ATOMIC_RELEASE);
     __atomic_store_n(&gGovSwitchLock, swLock, __ATOMIC_RELEASE);
     __atomic_store_n(&gCpuDeadlineDvfs, MuyuConfig::get("muyu-cpu-deadline-dvfs", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gEdgeFrameRole, MuyuConfig::get("muyu-edge-frame-role", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gEdgeThreePset, MuyuConfig::get("muyu-edge-three-pset", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBgOffPrime, MuyuConfig::get("muyu-bg-off-prime", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gCpuGovernorBootPending, MuyuConfig::get("muyu-cpu-governor", uint32_t(1)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     muyu_cpuidle_gov_init(&gCpuidleGov);
     const int cpuidleGovBoot = MuyuConfig::get("piano-cpuidle-gov", uint32_t(0)) != 0u ? 1 : 0;
@@ -1954,13 +2072,18 @@ bool MuyuThermal::start(IOService *provider)
     if (__atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED) ||
         __atomic_load_n(&gEdgeFrameRole, __ATOMIC_RELAXED) ||
-        __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED)) {
-        IOLog("MuyuThermal: boot toggles gov=%d deadline_dvfs=%d edge_frame_role=%d edge_three_pset=%d\n",
+        __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&gBgOffPrime, __ATOMIC_RELAXED)) {
+        IOLog("MuyuThermal: boot toggles gov=%d deadline_dvfs=%d edge_frame_role=%d edge_three_pset=%d bg_off_prime=%d iopm=%u\n",
               __atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_RELAXED),
               __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED),
               __atomic_load_n(&gEdgeFrameRole, __ATOMIC_RELAXED),
-              __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED));
+              __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED),
+              __atomic_load_n(&gBgOffPrime, __ATOMIC_RELAXED),
+              gThermalIopmEnabled);
     }
+    setProperty("BgOffPrime", __atomic_load_n(&gBgOffPrime, __ATOMIC_RELAXED) != 0);
+    applyBgOffPrimePolicy(this);
     setProperty("thermal-state", uint64_t(0), 32);
     thread_t thread = nullptr;
     retain();
@@ -1970,6 +2093,11 @@ bool MuyuThermal::start(IOService *provider)
         IOLockFree(wake);
         IOLockFree(gStatusLock);
         IOLockFree(swLock);
+        IOLockFree(gPressureLock);
+        gPressureLock = nullptr;
+        OSSafeReleaseNULL(gSymThermalWarning);
+        OSSafeReleaseNULL(gSymCpuPowerLimits);
+        gThermalService = nullptr;
         release();
         IOLog("MuyuThermal: governor thread start failed\n");
         return false;
@@ -2121,6 +2249,31 @@ bool MuyuThermal::start(IOService *provider)
     gBgQosEcorePinOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gBgQosEcorePinOid);
 
+    auto bgOffPrimeCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
+        auto *slot = static_cast<int *>(arg1);
+        int value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        const int error = sysctl_handle_int(oidp, &value, 0, req);
+        if (error || !req->newptr)
+            return error;
+        if (value < 0 || value > 1)
+            return EINVAL;
+        __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+        applyBgOffPrimePolicy(gThermalService);
+        signalChange();
+        return 0;
+    };
+    gBgOffPrimeOid.oid_parent = &sysctl__machdep_children;
+    gBgOffPrimeOid.oid_number = OID_AUTO;
+    gBgOffPrimeOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gBgOffPrimeOid.oid_name = "muyu_bg_off_prime";
+    gBgOffPrimeOid.oid_arg1 = &gBgOffPrime;
+    gBgOffPrimeOid.oid_arg2 = 0;
+    gBgOffPrimeOid.oid_handler = bgOffPrimeCtl;
+    gBgOffPrimeOid.oid_fmt = "I";
+    gBgOffPrimeOid.oid_descr = "Confine UTILITY/BACKGROUND QoS off Prime-X4 via sched_perfcontrol_inherit_recommendation_from_tg (0=off, 1=on)";
+    gBgOffPrimeOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gBgOffPrimeOid);
+
     auto cpuidleGovCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
         auto *slot = static_cast<int *>(arg1);
         int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
@@ -2271,37 +2424,31 @@ bool MuyuThermal::start(IOService *provider)
 
     registerService();
     // Opt-in AppleSMCSensorDispatcher (mTPL -> macOS thermalmonitord). Default 0.
-    gThermalLevelEnabled = bootArg("muyu-thermal-level", 0u) == 1u ? 1u : 0u;
     setProperty("muyu-thermal-level", uint64_t(gThermalLevelEnabled), 32);
-    if (gThermalLevelEnabled && !gSensorDispatcher) {
-        gPressureLock = IOLockAlloc();
-        gCritOverTemp.reset();
-        gIopmWarningGate.reset();
-        __atomic_store_n(&gThermalPressureLevel, muyu_thermal::pressure::kNominal, __ATOMIC_RELEASE);
-        if (gPressureLock) {
-            const OSSymbol *dispSym = OSSymbol::withCString(muyu_thermal::pressure::kDispatcherClass);
-            const bool taken = dispSym && OSMetaClass::getMetaClassWithName(dispSym) != AppleSMCSensorDispatcher::metaClass;
-            OSSafeReleaseNULL(dispSym);
-            if (!taken) {
-                IOService *disp = OSTypeAlloc(AppleSMCSensorDispatcher);
-                if (disp && disp->init() && disp->attach(IOService::getPlatform())) {
-                    disp->setProperty("IOUserClientClass", muyu_thermal::pressure::kUserClientClass);
-                    if (disp->start(IOService::getPlatform())) {
-                        disp->registerService();
-                        gSensorDispatcher = disp;
-                        IOLog("MuyuThermal: published %s (mTPL -> thermalmonitord)\n",
-                              muyu_thermal::pressure::kDispatcherClass);
-                    } else {
-                        disp->detach(IOService::getPlatform());
-                        disp->release();
-                    }
+    setProperty("muyu-thermal-iopm", uint64_t(gThermalIopmEnabled), 32);
+    if (gThermalLevelEnabled && !gSensorDispatcher && gPressureLock) {
+        const OSSymbol *dispSym = OSSymbol::withCString(muyu_thermal::pressure::kDispatcherClass);
+        const bool taken = dispSym && OSMetaClass::getMetaClassWithName(dispSym) != AppleSMCSensorDispatcher::metaClass;
+        OSSafeReleaseNULL(dispSym);
+        if (!taken) {
+            IOService *disp = OSTypeAlloc(AppleSMCSensorDispatcher);
+            if (disp && disp->init() && disp->attach(IOService::getPlatform())) {
+                disp->setProperty("IOUserClientClass", muyu_thermal::pressure::kUserClientClass);
+                if (disp->start(IOService::getPlatform())) {
+                    disp->registerService();
+                    gSensorDispatcher = disp;
+                    IOLog("MuyuThermal: published %s (mTPL -> thermalmonitord)\n",
+                          muyu_thermal::pressure::kDispatcherClass);
                 } else {
-                    OSSafeReleaseNULL(disp);
+                    disp->detach(IOService::getPlatform());
+                    disp->release();
                 }
             } else {
-                IOLog("MuyuThermal: %s already registered by another kext, skipping\n",
-                      muyu_thermal::pressure::kDispatcherClass);
+                OSSafeReleaseNULL(disp);
             }
+        } else {
+            IOLog("MuyuThermal: %s already registered by another kext, skipping\n",
+                  muyu_thermal::pressure::kDispatcherClass);
         }
     }
     const IOReturn pmRc = sm8750power::join(this);

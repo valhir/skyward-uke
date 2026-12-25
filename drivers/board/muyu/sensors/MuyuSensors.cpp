@@ -4,11 +4,10 @@
 // MuyuSensors: opt-in native IOKit driver for Xiaomi Pad 7 Pro (muyu, SM8635)
 // ADSP/SLPI sensor subsystem:
 //   - QSH ALS ("ambient_light") auto-brightness feeding native AppleVendor
-//     0xFF00 / 0x04 IOHIDEventService for macOS CoreBrightness
-//     (Note: MacOSX26.5.sdk ships only a forward-declaration stub for IOHIDEvent;
-//     real IOHIDEvent dispatch compiles automatically when full IOKit/hid/IOHIDEvent.h
-//     defining kIOHIDEventTypeAmbientLightSensor is supplied, and otherwise stays
-//     honestly in stub-no-event mode without inflating events_dispatched.)
+//     0xFF00 / 0x04 IOHIDEventService for macOS CoreBrightness with full
+//     IOHIDEvent::ambientLightSensorEvent dispatch (ALSSensorType=8,
+//     SensorLocation=0x0101, ch0=raw_adc, 100/99/250 ms integration times,
+//     32-bit HBM lux, and wake replay).
 //   - QSH IMU accelerometer ("accel") orientation reporting reusing SensorsCore.c
 //     integer hysteresis filtering (ready for auto-rotation consumers)
 //   - Clean s2idle pause/resume (disables streams & suppresses QRTR TX while sleeping
@@ -32,12 +31,17 @@
 #include "SensorsBoardMuyu.h"
 #include "SensorsCore.h"
 
+#ifdef MUYU_ALS_STUB_NO_EVENT
+#error "MUYU_ALS_STUB_NO_EVENT is forbidden; MuyuAlsHidService requires real IOHIDEvent dispatch"
+#endif
+
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/hid/IOHIDEvent.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #include <IOKit/hidevent/IOHIDEventService.h>
@@ -47,8 +51,13 @@
 #include <kern/thread.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+
+#ifndef _IOKIT_HID_IOHIDEVENT_H
+#error "drivers/board/muyu/sensors/IOKit/hid/IOHIDEvent.h must supply real IOHIDEvent"
+#endif
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -97,8 +106,8 @@ volatile int32_t native_qrtr_stats[16] = {};
 char native_qrtr_text[96] = {};
 volatile int32_t native_tftp_stats[8] = {};
 volatile int32_t native_fastrpc_stats[16] = {};
-// [0] stage, [1] reports_in, [2] events_dispatched (live IOHIDEvent only), [3] copy_events,
-// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] stub_no_event_updates
+// [0] stage, [1] reports_in, [2] events_dispatched (live IOHIDEvent), [3] copy_events,
+// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] wake_replays
 volatile int32_t native_als_hid_stats[8] = {};
 }
 
@@ -123,12 +132,11 @@ class MuyuAlsHidService : public IOHIDEventService {
   UInt32 getReportInterval() override;
   IOReturn setSystemProperties(OSDictionary *properties) override;
 
-#ifdef kIOHIDEventTypeAmbientLightSensor
   IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) override;
   IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override;
-#endif
 
-  void onLuxSample(uint32_t mlux);
+  void onAlsSample(uint32_t lux, uint32_t rawAdc, bool forceReplay = false);
+  void replayOnWake();
   void setSuspended(bool suspended);
 
  private:
@@ -144,10 +152,19 @@ class MuyuAlsHidService : public IOHIDEventService {
   OSString *fManufacturer = nullptr;
   OSString *fProduct = nullptr;
   MuyuAlsHidFilter fFilter{};
-  uint32_t fPendingMlux = 0u;
+  uint32_t fPendingLux = 0u;
+  uint32_t fPendingRawAdc = 0u;
   uint32_t fLastLux = 0u;
+  uint32_t fLastRawAdc = 0u;
+  MuyuAlsChannels fLastCh{};
   bool fPendingValid = false;
+  bool fPendingForceReplay = false;
   bool fHasSample = false;
+  uint32_t fEventsDispatched = 0u;
+  uint32_t fCopyEventCount = 0u;
+  uint32_t fCopyMatchingEventCount = 0u;
+  uint32_t fReportIntervalSetCount = 0u;
+  uint32_t fWakeReplayCount = 0u;
 };
 
 OSDefineMetaClassAndStructors(MuyuAlsHidService, IOHIDEventService)
@@ -159,6 +176,33 @@ uint64_t MuyuAlsHidService::nowMs() {
 }
 
 void MuyuAlsHidService::publishContainerID() {
+  // Prefer pairing with the built-in NativeGopDisplay IOMFBUUID (skipping fake external displays).
+  bool paired = false;
+  if (OSDictionary *match = IOService::serviceMatching("NativeGopDisplay")) {
+    if (OSIterator *it = IOService::getMatchingServices(match)) {
+      while (OSObject *obj = it->getNextObject()) {
+        IOService *disp = OSDynamicCast(IOService, obj);
+        if (!disp) continue;
+        OSObject *fake = disp->copyProperty("piano-dp-fake");
+        const bool isFake = (fake == kOSBooleanTrue);
+        OSSafeReleaseNULL(fake);
+        if (isFake) continue;
+        OSObject *prop = disp->copyProperty("IOMFBUUID");
+        if (OSString *uuid = OSDynamicCast(OSString, prop)) {
+          if (uuid->getLength() > 0u) {
+            setProperty("kUSBContainerID", uuid);
+            paired = true;
+          }
+        }
+        OSSafeReleaseNULL(prop);
+        if (paired) break;
+      }
+      it->release();
+    }
+    match->release();
+  }
+  if (paired) return;
+
   uint64_t seed = 0;
   if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
     OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
@@ -178,42 +222,55 @@ void MuyuAlsHidService::timerFired(OSObject *owner, IOTimerEventSource *) {
 
 void MuyuAlsHidService::flushPending() {
   if (!fLock) return;
-  uint32_t mlux = 0u;
+  uint32_t lux = 0u;
+  uint32_t rawAdc = 0u;
   bool valid = false;
+  bool forceReplay = false;
   IOLockLock(fLock);
   if (fPendingValid) {
-    mlux = fPendingMlux;
+    lux = fPendingLux;
+    rawAdc = fPendingRawAdc;
+    forceReplay = fPendingForceReplay;
     fPendingValid = false;
+    fPendingForceReplay = false;
     valid = true;
   }
   IOLockUnlock(fLock);
   if (!valid) return;
 
-  const uint32_t lux = muyu_als_mlux_to_lux(mlux);
+  lux = muyu_als_clamp_value(lux);
+  rawAdc = muyu_als_clamp_value(rawAdc);
+  MuyuAlsChannels ch{};
+  muyu_als_derive_channels(lux, rawAdc, &ch);
   const uint64_t ms = nowMs();
   IOLockLock(fLock);
   fLastLux = lux;
+  fLastRawAdc = rawAdc;
+  fLastCh = ch;
   fHasSample = true;
-  const bool emit = (muyu_als_hid_filter_accept(&fFilter, lux, ms) != 0);
+  const bool emit = (muyu_als_hid_filter_accept_ex(&fFilter, lux, ms, forceReplay ? 1 : 0) != 0);
   IOLockUnlock(fLock);
 
   __atomic_store_n(&native_als_hid_stats[5], static_cast<int32_t>(lux), __ATOMIC_RELAXED);
   if (!emit) return;
 
   setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
-#ifdef kIOHIDEventTypeAmbientLightSensor
+  setProperty("CurrentLuxValue", static_cast<unsigned long long>(lux), 32);
+  setProperty("RawAdc", static_cast<unsigned long long>(rawAdc), 32);
   IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
-      mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
+      mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
   if (event) {
     dispatchEvent(event, 0u);
     event->release();
+    const uint32_t dispatched = __atomic_add_fetch(&fEventsDispatched, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_als_hid_stats[2], 1, __ATOMIC_RELAXED);
+    setProperty("EventsDispatched", static_cast<unsigned long long>(dispatched), 32);
+    if (forceReplay) {
+      const uint32_t replays = __atomic_add_fetch(&fWakeReplayCount, 1u, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&native_als_hid_stats[7], 1, __ATOMIC_RELAXED);
+      setProperty("WakeReplayCount", static_cast<unsigned long long>(replays), 32);
+    }
   }
-#else
-  // MacOSX26.5.sdk supplies only a forward-declaration stub for IOHIDEvent.
-  // Do NOT inflate events_dispatched ([2]); track property-only updates in [7].
-  __atomic_fetch_add(&native_als_hid_stats[7], 1, __ATOMIC_RELAXED);
-#endif
 }
 
 bool MuyuAlsHidService::handleStart(IOService *provider) {
@@ -240,16 +297,21 @@ bool MuyuAlsHidService::handleStart(IOService *provider) {
   setProperty("HIDServiceSupport", true);
   setProperty("PrimaryUsagePage", static_cast<unsigned long long>(MUYU_ALS_HID_USAGE_PAGE_APPLE_VENDOR), 32);
   setProperty("PrimaryUsage", static_cast<unsigned long long>(MUYU_ALS_HID_USAGE_ALS), 32);
-  setProperty("Orientation", 1ULL, 32);
-  setProperty("Placement", 1ULL, 32);
-  setProperty("ALSSensorType", 0ULL, 32);
+  setProperty("Orientation", static_cast<unsigned long long>(MUYU_ALS_HID_ORIENTATION_NORTH), 32);
+  setProperty("Placement", static_cast<unsigned long long>(MUYU_ALS_HID_PLACEMENT_FRONT), 32);
+  setProperty("SensorLocation", static_cast<unsigned long long>(MUYU_ALS_HID_LOCATION_FRONT), 32);
+  setProperty("ALSSensorType", static_cast<unsigned long long>(MUYU_ALS_HID_SENSOR_TYPE), 32);
+  setProperty("ALSFastIntegrationTime", static_cast<unsigned long long>(MUYU_ALS_HID_FAST_INTEGRATION_US), 32);
+  setProperty("ALSSuperFastIntegrationTime", static_cast<unsigned long long>(MUYU_ALS_HID_SUPER_FAST_INTEGRATION_US), 32);
+  setProperty("ALSSlowIntegrationTime", static_cast<unsigned long long>(MUYU_ALS_HID_SLOW_INTEGRATION_US), 32);
   setProperty("ReportInterval", static_cast<unsigned long long>(fFilter.report_interval_us), 32);
-#ifdef kIOHIDEventTypeAmbientLightSensor
+  setProperty("SensorPropertySupported", static_cast<unsigned long long>(MUYU_ALS_HID_SENSOR_PROP_REPORT_INT), 32);
   setProperty("HIDEventDispatchMode", "live-iohidevent");
-#else
-  // Honest stub reporting until full IOKit/hid/IOHIDEvent.h / ABI bridge is present.
-  setProperty("HIDEventDispatchMode", "stub-no-event");
-#endif
+  setProperty("EventsDispatched", 0ULL, 32);
+  setProperty("CopyEventCount", 0ULL, 32);
+  setProperty("CopyMatchingEventCount", 0ULL, 32);
+  setProperty("ReportIntervalSetCount", 0ULL, 32);
+  setProperty("WakeReplayCount", 0ULL, 32);
   publishContainerID();
 
   __atomic_store_n(&native_als_hid_stats[6], static_cast<int32_t>(fFilter.report_interval_us), __ATOMIC_RELAXED);
@@ -300,6 +362,8 @@ IOReturn MuyuAlsHidService::setSystemProperties(OSDictionary *properties) {
       muyu_als_hid_filter_set_interval(&fFilter, clamped);
       IOLockUnlock(fLock);
       setProperty("ReportInterval", static_cast<unsigned long long>(clamped), 32);
+      const uint32_t sets = __atomic_add_fetch(&fReportIntervalSetCount, 1u, __ATOMIC_RELAXED);
+      setProperty("ReportIntervalSetCount", static_cast<unsigned long long>(sets), 32);
       __atomic_fetch_add(&native_als_hid_stats[4], 1, __ATOMIC_RELAXED);
       __atomic_store_n(&native_als_hid_stats[6], static_cast<int32_t>(clamped), __ATOMIC_RELAXED);
     }
@@ -307,47 +371,75 @@ IOReturn MuyuAlsHidService::setSystemProperties(OSDictionary *properties) {
   return IOHIDEventService::setSystemProperties(properties);
 }
 
-#ifdef kIOHIDEventTypeAmbientLightSensor
 IOHIDEvent *MuyuAlsHidService::copyEvent(IOHIDEventType type, IOHIDEvent *, IOOptionBits) {
   if (type != kIOHIDEventTypeAmbientLightSensor || !fLock) return nullptr;
   IOLockLock(fLock);
   const bool ok = fHasSample;
   const uint32_t lux = fLastLux;
+  const MuyuAlsChannels ch = fLastCh;
   IOLockUnlock(fLock);
   if (!ok) return nullptr;
+  const uint32_t copies = __atomic_add_fetch(&fCopyEventCount, 1u, __ATOMIC_RELAXED);
+  setProperty("CopyEventCount", static_cast<unsigned long long>(copies), 32);
   __atomic_fetch_add(&native_als_hid_stats[3], 1, __ATOMIC_RELAXED);
-  return IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
+  return IOHIDEvent::ambientLightSensorEvent(
+      mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
 }
 
 IOHIDEvent *MuyuAlsHidService::copyMatchingEvent(OSDictionary *matching) {
+  int hasType = 0;
+  uint32_t evType = 0u;
   if (matching) {
     if (OSNumber *typeNum = OSDynamicCast(OSNumber, matching->getObject("EventType"))) {
-      if (typeNum->unsigned32BitValue() != kIOHIDEventTypeAmbientLightSensor) return nullptr;
+      hasType = 1;
+      evType = typeNum->unsigned32BitValue();
     }
   }
+  if (!muyu_als_matching_accepts(hasType, evType)) return nullptr;
+  const uint32_t matches = __atomic_add_fetch(&fCopyMatchingEventCount, 1u, __ATOMIC_RELAXED);
+  setProperty("CopyMatchingEventCount", static_cast<unsigned long long>(matches), 32);
   return copyEvent(kIOHIDEventTypeAmbientLightSensor, nullptr, 0u);
 }
-#endif
 
-void MuyuAlsHidService::onLuxSample(uint32_t mlux) {
+void MuyuAlsHidService::onAlsSample(uint32_t lux, uint32_t rawAdc, bool forceReplay) {
   if (!fLock || !fTimer) return;
   IOLockLock(fLock);
   if (fFilter.suspended) {
     IOLockUnlock(fLock);
     return;
   }
-  fPendingMlux = mlux;
+  fPendingLux = lux;
+  fPendingRawAdc = rawAdc;
   fPendingValid = true;
+  if (forceReplay) fPendingForceReplay = true;
   IOLockUnlock(fLock);
   __atomic_fetch_add(&native_als_hid_stats[1], 1, __ATOMIC_RELAXED);
   fTimer->setTimeoutUS(1);
+}
+
+void MuyuAlsHidService::replayOnWake() {
+  if (!fLock || !fTimer) return;
+  bool fire = false;
+  IOLockLock(fLock);
+  if (!fFilter.suspended && fHasSample) {
+    fPendingLux = fLastLux;
+    fPendingRawAdc = fLastRawAdc;
+    fPendingValid = true;
+    fPendingForceReplay = true;
+    fire = true;
+  }
+  IOLockUnlock(fLock);
+  if (fire) fTimer->setTimeoutUS(1);
 }
 
 void MuyuAlsHidService::setSuspended(bool suspended) {
   if (!fLock) return;
   IOLockLock(fLock);
   muyu_als_hid_filter_set_suspended(&fFilter, suspended ? 1 : 0);
-  if (suspended) fPendingValid = false;
+  if (suspended) {
+    fPendingValid = false;
+    fPendingForceReplay = false;
+  }
   IOLockUnlock(fLock);
   if (suspended && fTimer) fTimer->cancelTimeout();
 }
@@ -478,6 +570,7 @@ class MuyuSensors : public IOService {
   MuyuSensorGuard fGuard{};
   MuyuOrientFilter fOrient{};
   MuyuAlsFilter fAls{};
+  uint32_t fOrientSeq = 0u;
 #ifdef KERNEL
   struct sysctl_oid fOidAlsDiag{};
   bool fSysctlRegistered = false;
@@ -716,10 +809,18 @@ void MuyuSensors::handleAlsRx(const uint8_t *data, uint32_t length) {
 
   if (!ev.has_sensor_data || ev.data_count < 1u) return;
 
-  uint32_t mlux = 0u;
-  if (!qsh_f32_bits_to_millilux(ev.data_bits[0], &mlux)) {
+  uint32_t lux = 0u;
+  if (!qsh_f32_bits_to_u32(ev.data_bits[0], &lux)) {
     __atomic_fetch_add(&native_als_stats[5], 1, __ATOMIC_RELAXED);
     return;
+  }
+  uint32_t rawAdc = 0u;
+  if (ev.data_count >= 2u) {
+    (void)qsh_f32_bits_to_u32(ev.data_bits[1], &rawAdc);
+  }
+  uint32_t mlux = 0u;
+  if (!qsh_f32_bits_to_millilux(ev.data_bits[0], &mlux)) {
+    mlux = muyu_als_lux_to_mlux(lux);
   }
 
   bool match = false;
@@ -729,7 +830,7 @@ void MuyuSensors::handleAlsRx(const uint8_t *data, uint32_t length) {
   IOLockLock(fLock);
   match = fAlsHasSuid && qsh_suid_eq(ev.src_suid, fAlsSuid);
   if (match && __atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE) == 0u) {
-    if (muyu_als_update(&fAls, muyu_als_mlux_to_lux(mlux))) {
+    if (muyu_als_update(&fAls, lux)) {
       targetChanged = true;
       target = fAls.last_target;
     }
@@ -756,7 +857,7 @@ void MuyuSensors::handleAlsRx(const uint8_t *data, uint32_t length) {
     __atomic_store_n(&native_als_stats[10], target, __ATOMIC_RELAXED);
   }
   if (hid) {
-    hid->onLuxSample(mlux);
+    hid->onAlsSample(lux, rawAdc, false);
     hid->release();
   }
   setProperty("muyu-sensors-state", "streaming");
@@ -796,12 +897,14 @@ void MuyuSensors::handleAccelRx(const uint8_t *data, uint32_t length) {
   bool match = false;
   bool orientChanged = false;
   MuyuOrient orient = MUYU_ORIENT_NONE;
+  uint32_t orientSeq = 0u;
   const uint64_t now = nowMsSys();
   IOLockLock(fLock);
   match = fAccelHasSuid && qsh_suid_eq(ev.src_suid, fAccelSuid);
   if (match) {
     orientChanged = (muyu_orient_update(&fOrient, ax, ay, az, now, 0) != 0);
     orient = fOrient.current;
+    if (orientChanged) orientSeq = ++fOrientSeq;
   }
   IOLockUnlock(fLock);
 
@@ -809,6 +912,7 @@ void MuyuSensors::handleAccelRx(const uint8_t *data, uint32_t length) {
   if (orientChanged) {
     setProperty("muyu-sensors-edge", muyu_orient_name(orient));
     setProperty("muyu-sensors-orient", static_cast<unsigned long long>(orient), 32);
+    setProperty("muyu-sensors-orient-seq", static_cast<unsigned long long>(orientSeq), 32);
   }
   char mgBuf[48];
   snprintf(mgBuf, sizeof(mgBuf), "%d,%d,%d", ax, ay, az);
@@ -925,6 +1029,7 @@ bool MuyuSensors::start(IOService *provider) {
 
   setProperty("muyu-sensors-edge", muyu_orient_name(fOrient.current));
   setProperty("muyu-sensors-orient", static_cast<unsigned long long>(fOrient.current), 32);
+  setProperty("muyu-sensors-orient-seq", 0ULL, 32);
   setProperty("muyu-sensors-light-target", static_cast<int64_t>(fAls.last_target), 32);
 
   if (fMode == 0) {
@@ -1025,7 +1130,10 @@ IOReturn MuyuSensors::setPowerState(unsigned long powerStateOrdinal, IOService *
     setProperty("muyu-sensors-state", "suspended");
   } else {
     muyu_adsp_sensors_set_power_paused(0);
-    if (hid) hid->setSuspended(false);
+    if (hid) {
+      hid->setSuspended(false);
+      hid->replayOnWake();
+    }
     bool svcUp = false, alsHas = false, accHas = false;
     IOLockLock(fLock);
     svcUp = fSvcUp;

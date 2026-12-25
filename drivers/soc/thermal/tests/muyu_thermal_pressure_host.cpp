@@ -152,6 +152,89 @@ void testDispatcherUse()
     CHECK(u.writeKeys == 3u && u.written[2] == 0u);
 }
 
+void testBgOffPrimePolicy()
+{
+    BgOffPrimePolicy pol;
+    bool inherit = true;
+    // Default opt-in disabled (0) leaves XNU scheduler untouched (no call issued).
+    CHECK(!pol.evaluate(0, &inherit));
+    CHECK(pol.applied == 0);
+    // Repeated 0 stays quiet.
+    CHECK(!pol.evaluate(0, &inherit));
+    // Opt-in 1 issues UTILITY/BACKGROUND inherit=false (off Prime-X4).
+    CHECK(pol.evaluate(1, &inherit) && !inherit);
+    CHECK(pol.applied == 1);
+    // Idempotent repeat 1 (or any non-zero) does not re-issue.
+    CHECK(!pol.evaluate(1, &inherit));
+    CHECK(!pol.evaluate(7, &inherit));
+    // Disabling restores inherit=true.
+    CHECK(pol.evaluate(0, &inherit) && inherit);
+    CHECK(pol.applied == 0);
+    // Re-enabling issues inherit=false again.
+    CHECK(pol.evaluate(1, &inherit) && !inherit);
+
+    // Boot-time opt-in (1 directly from unapplied state) issues inherit=false immediately.
+    pol.reset();
+    CHECK(pol.evaluate(1, &inherit) && !inherit);
+}
+
+void testIopmDualPublishGates()
+{
+    // Non-trapping passive warning levels (0/5/10).
+    CHECK(iopmPassiveWarningLevel(0u) == 0u);
+    CHECK(iopmPassiveWarningLevel(1u) == 5u);
+    CHECK(iopmPassiveWarningLevel(2u) == 5u);
+    CHECK(iopmPassiveWarningLevel(3u) == 10u);
+
+    IopmPassiveWarningGate pgate;
+    uint32_t w = 99u;
+    CHECK(pgate.shouldEmit(0u, &w) && w == 0u);
+    // Failed publish does not commit -> still emits.
+    CHECK(pgate.shouldEmit(0u, &w) && w == 0u);
+    pgate.commit(w);
+    CHECK(!pgate.shouldEmit(0u, &w));
+    // Fair -> 5 emits, Serious -> 5 stays deduplicated, Critical -> 10 emits.
+    CHECK(pgate.shouldEmit(1u, &w) && w == 5u);
+    pgate.commit(w);
+    CHECK(!pgate.shouldEmit(2u, &w));
+    CHECK(pgate.shouldEmit(3u, &w) && w == 10u);
+    pgate.commit(w);
+    CHECK(!pgate.shouldEmit(3u, &w));
+
+    // CPU speed limit percent calculation.
+    CHECK(cpuSpeedLimitPercent(3000000u, 3000000u) == 100u);
+    CHECK(cpuSpeedLimitPercent(3200000u, 3000000u) == 100u);
+    CHECK(cpuSpeedLimitPercent(1500000u, 3000000u) == 50u);
+    CHECK(cpuSpeedLimitPercent(1000u, 3000000u) == 1u);
+    CHECK(cpuSpeedLimitPercent(1000000u, 0u) == 100u);
+
+    const uint32_t unc[3] = {0u, 0u, 0u};
+    const uint32_t capped[3] = {100u, 75u, 60u};
+    CHECK(domainSpeedLimitFromPct(unc, false, false) == 100u);
+    CHECK(domainSpeedLimitFromPct(capped, false, false) == 60u);
+    CHECK(domainSpeedLimitFromPct(unc, true, false) == 15u);
+    CHECK(domainSpeedLimitFromPct(capped, false, true) == 15u);
+
+    // CPU_Power_Limits transition gate.
+    IopmCpuLimitsGate lgate;
+    CHECK(lgate.shouldEmit(100u, 8u, 0u));
+    // Uncommitted publish retries.
+    CHECK(lgate.shouldEmit(100u, 8u, 0u));
+    lgate.commit(100u, 8u, 0u);
+    CHECK(!lgate.shouldEmit(100u, 8u, 0u));
+    // Speed drop emits.
+    CHECK(lgate.shouldEmit(75u, 8u, 0u));
+    lgate.commit(75u, 8u, 0u);
+    CHECK(!lgate.shouldEmit(75u, 8u, 0u));
+    // Thermal state change emits even at same speed.
+    CHECK(lgate.shouldEmit(75u, 8u, 1u));
+    lgate.commit(75u, 8u, 1u);
+    // Online CPU count change emits.
+    CHECK(lgate.shouldEmit(75u, 7u, 1u));
+    lgate.commit(75u, 7u, 1u);
+    CHECK(!lgate.shouldEmit(75u, 7u, 1u));
+}
+
 }  // namespace
 
 int main()
@@ -161,6 +244,8 @@ int main()
     testCritOverTempGuard();
     testIopmWarningGate();
     testDispatcherUse();
+    testBgOffPrimePolicy();
+    testIopmDualPublishGates();
     if (failures) {
         std::printf("muyu_thermal_pressure_host: %d FAILURE(S)\n", failures);
         return 1;
