@@ -62,3 +62,13 @@ UniXNU-piano (2026-12-22): protection_bits() override returning 0 (GopCompose.h 
 GopFramebuffer PR #18 (53f49cd506aa8e07adcfda22a620a2c70671e5b6, BSD-2-Clause-Patent). Upstream overrides
 uint64_t protectionBits() in its wrapper ABI; NativeGopDisplay binds generated IOMobileFramebufferABI.h slot 367 directly as
 uint32_t protection_bits() override.
+
+UniXNU-muyu (2026-12-25): per-surface scanout sync + 120 Hz anti-60Hz-latchup / pre-row-0 late GPU fence relatch:
+- 64-frame elastic PeriodEstimator (`observe`), Darwin 26/27 2-frame 60 Hz latch-up breaker (`EscapeLatchup`), and `lagBin()` in
+  GopRefresh.h / NativeGopDisplay.cpp, adapted from UniXNU/GopFramebuffer (`379eaa8`, BSD-2-Clause-Patent, NativeTimedPresent.h)
+  with boot-arg escape hatches (`native-gop-display-period-est`, `native-gop-display-timed-present`, `native-gop-display-anti-latchup`).
+- Pre-row-0 late GPU fence relatch state machine in GopRelatch.h / NativeGopDisplay.cpp, adapted from Snapintosh/SnapAdreno
+  (`a2d43d0`, MIT, `src/AdrenoDisplayRelatch.h`) with boot-arg escape hatches (`native-gop-display-relatch`,
+  `native-gop-display-relatch-poll-us`, `native-gop-display-relatch-guard-us`).
+- Per-surface scanout sync via MuyuGpu `"native-adreno-surface-fences"` platform function (`native-gop-display-surface-sync`),
+  replacing coarse client-wide DisplayHold fence waits when per-surface manifest proof succeeds.

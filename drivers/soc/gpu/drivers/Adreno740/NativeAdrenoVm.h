@@ -43,6 +43,14 @@ struct NativeAdrenoVmManifestAccess {
     uint32_t pages_and_flags;
     uint64_t cpu_tag;
 };
+/* Per-surface physical page identity of a GPU-written mapping captured at submit time (UniXNU/Adreno740 29ae992). */
+struct NativeAdrenoWriteTarget {
+    uint64_t first_pa;
+    uint64_t mid_pa;
+    uint64_t last_pa;
+    uint64_t byte_len;
+};
+class NativeAdrenoGlobalImportIndex;
 extern "C" volatile uint64_t native_adreno_manifest_stats[8];
 class NativeAdrenoVm final {
     enum : uint8_t { AliasSelf = 1, AliasOwned = 2 };
@@ -70,6 +78,7 @@ class NativeAdrenoVm final {
     uint32_t imported_count_=0,imported_aliases_owned_=0;
     bool alias_degraded_=false;
     uint32_t vm_maint_pins_=0;
+    NativeAdrenoGlobalImportIndex *global_imports_=nullptr;
     bool addAliasEdge(uint32_t s1,uint32_t s2);
     void removeAliasEdgesFor(uint32_t slot);
     void trackImportedMap(Mapping *record,uint32_t my_slot);
@@ -172,6 +181,11 @@ public:
     IOReturn publishMapped();
     IOReturn publishManifest(const NativeAdrenoVmManifestAccess *accesses,size_t count,bool complete,bool has_cpu_tags);
     IOReturn surfaceGen(uint64_t handle,uint64_t *out_gen) const;
+    void setGlobalImportIndex(NativeAdrenoGlobalImportIndex *idx) {global_imports_=idx;}
+    static bool extractSurfaceTarget(const NativeAdrenoMemory *memory,NativeAdrenoWriteTarget *out);
+    bool describeSurfaceTarget(uint64_t handle,NativeAdrenoWriteTarget *out) const;
+    bool collectWriteTargets(const NativeAdrenoVmManifestAccess *accesses,size_t count,bool complete,
+                             NativeAdrenoWriteTarget *out,uint8_t max_out,uint8_t *out_count) const;
     /* The submit path saw a CPU-cached word that DRAM did not hold yet in a client's BO: from now on write-combined BOs are maintained
      * like any other (sticky; the safe behaviour of int-070..097). */
     void distrustWriteCombined() {distrust_write_combined_=true;}
