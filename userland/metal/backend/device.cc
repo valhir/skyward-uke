@@ -64,6 +64,7 @@ static bool makeLayout(Device *d) {
 
 State::~State() {
     if (handle) {
+        drainBoCache(this);
         drainCommandPools(this);
         if (commands) vkDestroyCommandPool(handle, commands, nullptr);
     }
@@ -81,6 +82,10 @@ static State *make(io_service_t accelerator) {
     if (vkCreateCommandPool(d->handle, &pool, nullptr, &d->commands) != VK_SUCCESS || !makeHeap(d))
         return nullptr;
     const GpuInfo &info = kernel::info();
+    if (info.budget_bytes >= BoCache<Allocation, VkDeviceMemory>::minBytes * 64) {
+        d->boCache.setMaxBytes(
+            std::min<uint64_t>(BoCache<Allocation, VkDeviceMemory>::defaultMaxBytes, info.budget_bytes / 64));
+    }
     d->limits = {
         .workingSetBytes = info.budget_bytes,
         .maxBufferBytes = std::min(info.max_bo_bytes, uint64_t(1) << 32),   // shaders add 32-bit offsets

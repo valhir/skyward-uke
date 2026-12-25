@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <algorithm>
+#include <chrono>
 #include "device.h"
 #include "util/u_math.h"
 
@@ -9,18 +10,22 @@ namespace adreno {
 constexpr VkDeviceSize blockBytes = 256 << 10, largestShared = 32 << 10;
 constexpr VkDeviceSize cacheLine = 64;                 // of the GPU: neighbours in a block must not share one
 
-static bool allocateWhole(Device *d, VkDeviceSize bytes, VkMemoryPropertyFlags wanted, Allocation *out) {
-    const auto &types = state(d).tu->physical_device->memory;
-    const uint32_t type = std::find(types.types, types.types + types.type_count, wanted) - types.types;
-    if (type == types.type_count)
-        return false;
-    const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bytes, .memoryTypeIndex = type};
-    VkDeviceMemory handle;
-    if (vkAllocateMemory(d->handle, &info, nullptr, &handle) != VK_SUCCESS)
-        return false;
-    const tu_device_memory *memory = tu_device_memory_from_handle(handle);
-    *out = {.memory = handle, .bytes = bytes, .address = memory->iova, .contents = memory->bo ? memory->bo->map : nullptr};
-    return true;
+using Cache = BoCache<Allocation, VkDeviceMemory>;
+
+static uint64_t monotonicNs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+}
+
+static unsigned cacheStorageClass(Storage storage) {
+    switch (storage) {
+    case Storage::Private: return 0;
+    case Storage::Shared: return 1;
+    case Storage::Cached: return 2;
+    case Storage::Memoryless: return Cache::storageClasses; // never cache
+    }
+    return Cache::storageClasses;
 }
 
 static VkMemoryPropertyFlags properties(Storage storage) {
@@ -33,6 +38,56 @@ static VkMemoryPropertyFlags properties(Storage storage) {
     case Storage::Memoryless: return device | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
     }
     UNREACHABLE("a storage");
+}
+
+size_t drainBoCache(Device *d) {
+    return state(d).boCache.drain([d](const Allocation &a) {
+        if (a.memory) vkFreeMemory(d->handle, a.memory, nullptr);
+    });
+}
+
+static bool allocateWhole(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out) {
+    const unsigned sc = cacheStorageClass(storage);
+    const int bucket = sc < Cache::storageClasses ? Cache::bucketIndex(bytes) : -1;
+    const bool cacheable = bucket >= 0 && alignment <= Cache::bucketBytes(unsigned(bucket));
+    const VkDeviceSize allocBytes = cacheable ? Cache::bucketBytes(unsigned(bucket)) : bytes;
+    const uint8_t tag = cacheable ? Cache::encodeTag(sc, unsigned(bucket)) : 0;
+
+    if (cacheable) {
+        auto done = [d](uint64_t job) { return state(d).jobs.done(job); };
+        auto destroy = [d](const Allocation &a) {
+            if (a.memory) vkFreeMemory(d->handle, a.memory, nullptr);
+        };
+        if (state(d).boCache.acquire(sc, bytes, monotonicNs(), done, destroy, out)) {
+            const tu_device_memory *memory = tu_device_memory_from_handle(out->memory);
+            void *map = memory->bo ? memory->bo->map : nullptr;
+            if (map)
+                memset(map, 0, bytes);
+            out->bytes = bytes;
+            out->contents = storage == Storage::Private ? nullptr : map;
+            return true;
+        }
+    }
+
+    // Cacheable Private BOs use Shared (WC) backing so acquire() can zero-init them while keeping contents == nullptr,
+    // matching allocateRange(). Uncached Private BOs (> 2 MiB) stay GpuBoNoCpu and are zeroed by the kernel.
+    const VkMemoryPropertyFlags wanted =
+        properties(cacheable && storage == Storage::Private ? Storage::Shared : storage);
+    const auto &types = state(d).tu->physical_device->memory;
+    const uint32_t type = std::find(types.types, types.types + types.type_count, wanted) - types.types;
+    if (type == types.type_count)
+        return false;
+    const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = allocBytes, .memoryTypeIndex = type};
+    VkDeviceMemory handle;
+    if (vkAllocateMemory(d->handle, &info, nullptr, &handle) != VK_SUCCESS) {
+        if (drainBoCache(d) == 0 || vkAllocateMemory(d->handle, &info, nullptr, &handle) != VK_SUCCESS)
+            return false;
+    }
+    const tu_device_memory *memory = tu_device_memory_from_handle(handle);
+    void *map = memory->bo ? memory->bo->map : nullptr;
+    *out = {.memory = handle, .offset = 0, .bytes = bytes, .address = memory->iova,
+            .contents = storage == Storage::Private ? nullptr : map, .block = nullptr, .cacheTag = tag};
+    return true;
 }
 
 static void reuse(Device *d, Pool &pool) {
@@ -63,7 +118,8 @@ static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
     }
     if (!address) {
         Allocation whole;
-        if (!allocateWhole(d, blockBytes, properties(storage == Storage::Cached ? storage : Storage::Shared), &whole))
+        const Storage blockStorage = storage == Storage::Cached ? Storage::Cached : Storage::Shared;
+        if (!allocateWhole(d, blockBytes, cacheLine, blockStorage, &whole))
             return false;
         block = new Block{.whole = whole, .cached = storage == Storage::Cached};
         util_vma_heap_init(&block->ranges, whole.address, blockBytes);
@@ -81,8 +137,8 @@ static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
 }
 
 bool allocate(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out) {
-    if (bytes > largestShared || storage == Storage::Memoryless)
-        return allocateWhole(d, bytes, properties(storage), out);
+    if (bytes >= largestShared || storage == Storage::Memoryless)
+        return allocateWhole(d, bytes, alignment, storage, out);
     return allocateRange(d, bytes, alignment, storage, out);
 }
 
@@ -114,6 +170,16 @@ kern_return_t importPages(Device *d, void *pages, VkDeviceSize bytes, Allocation
 
 void free(Device *d, const Allocation &allocation) {
     if (!allocation.block) {
+        if (!allocation.memory)
+            return;
+        const bool uncacheable = state(d).boCache.takeUncacheable(allocation.memory);
+        if (!uncacheable && allocation.cacheTag) {
+            auto destroy = [d](const Allocation &a) {
+                if (a.memory) vkFreeMemory(d->handle, a.memory, nullptr);
+            };
+            state(d).boCache.release(allocation.cacheTag, allocation, state(d).jobs.newest(), monotonicNs(), destroy);
+            return;
+        }
         vkFreeMemory(d->handle, allocation.memory, nullptr);
         return;
     }
@@ -122,14 +188,18 @@ void free(Device *d, const Allocation &allocation) {
     pool.freed.push_back({state(d).jobs.newest(), allocation.block, allocation.address, align64(allocation.bytes, cacheLine)});
 }
 
-Purgeable setPurgeable(Device *, const Allocation &allocation, Purgeable wanted) {
+Purgeable setPurgeable(Device *d, const Allocation &allocation, Purgeable wanted) {
     static_assert(int(Purgeable::Keep) == GpuBoKeep && int(Purgeable::Volatile) == GpuBoVolatile && int(Purgeable::Empty) == GpuBoEmpty);
     if (allocation.block)
         return Purgeable::Keep;
     const tu_device_memory *memory = tu_device_memory_from_handle(allocation.memory);
     const tu_bo *bo = memory->lazy ? memory->lazy_vma.kgsl.virtual_bo : memory->bo;
-    GpuBoState state = {.handle = tu_darwin_handle(bo), .state = uint32_t(wanted)};
-    return kernel::call(GpuMethodBoState, state, &state) == KERN_SUCCESS ? Purgeable(state.state) : Purgeable::Empty;
+    GpuBoState boState = {.handle = tu_darwin_handle(bo), .state = uint32_t(wanted)};
+    const Purgeable before =
+        kernel::call(GpuMethodBoState, boState, &boState) == KERN_SUCCESS ? Purgeable(boState.state) : Purgeable::Empty;
+    if (wanted != Purgeable::Keep || before != Purgeable::Keep)
+        state(d).boCache.markUncacheable(allocation.memory);
+    return before;
 }
 
 }  // namespace adreno
