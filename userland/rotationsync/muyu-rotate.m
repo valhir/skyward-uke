@@ -105,8 +105,7 @@ static int set_display_rotation(uint32_t deg, const RuntimeConfig *cfg) {
     @autoreleasepool {
         Class mgrCls = NSClassFromString(@"MPDisplayMgr");
         if (!mgrCls) return -2;
-        id mgr = ((id (*)(id, SEL))objc_msgSend)((id)mgrCls, sel_registerName("alloc"));
-        mgr = ((id (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("init"));
+        id mgr = [[mgrCls alloc] init];
         if (!mgr) return -3;
         CGDirectDisplayID did = CGMainDisplayID();
         id disp = ((id (*)(id, SEL, int))objc_msgSend)(mgr, sel_registerName("displayWithID:"), (int)did);

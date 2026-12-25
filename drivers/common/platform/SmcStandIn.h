@@ -12,7 +12,7 @@
 //   - 0x50-byte (v1) and 0xa8-byte (v2) selector-2 SMCKeyData calls
 //   - Finite key table (#KEY, B0AV, CHCE, BSEC, CHLS, MSHP) with cmd 8 -> 0xb8 termination
 //     fixing PerfPowerServices (PLSMCMetricsAgent::getAllKeys) 100% CPU spin
-//   - Privilege-checked CHLS writes hooked cleanly to MuyuChargePolicy via weak/extern C symbols
+//   - Privilege-checked CHLS writes hooked cleanly to MuyuChargePolicy via exported extern "C" hooks
 //   - MSHP=1 read-only key for macOS High Power Mode support
 //   - Backward-compatible handleSmcKeyCall() + shouldSkipSmcStandIn() helpers.
 #pragma once

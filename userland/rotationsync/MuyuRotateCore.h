@@ -64,7 +64,8 @@ static inline int muyu_rotate_valid_deg(int deg)
 
 static inline uint32_t muyu_rotate_normalize_deg(double raw_deg)
 {
-    if (!(raw_deg == raw_deg)) return 0u; /* NaN guard */
+    /* Reject NaN, +/-Inf, and out-of-range values before casting to int. */
+    if (!(raw_deg >= -1e6 && raw_deg <= 1e6)) return 0u;
     int rounded = (raw_deg >= 0.0) ? (int)(raw_deg + 0.5) : (int)(raw_deg - 0.5);
     int d = rounded % 360;
     if (d < 0) d += 360;

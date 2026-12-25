@@ -63,6 +63,10 @@ static void test_degree_normalization(void)
     CHECK(muyu_rotate_normalize_deg(-90.0) == 270u);
     CHECK(muyu_rotate_normalize_deg(45.0) == 0u);
     CHECK(muyu_rotate_normalize_deg((double)NAN) == 0u);
+    CHECK(muyu_rotate_normalize_deg((double)INFINITY) == 0u);
+    CHECK(muyu_rotate_normalize_deg(-(double)INFINITY) == 0u);
+    CHECK(muyu_rotate_normalize_deg(1e12) == 0u);
+    CHECK(muyu_rotate_normalize_deg(-1e12) == 0u);
 }
 
 static void test_debounce_cooldown_and_lock(void)

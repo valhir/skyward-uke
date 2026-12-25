@@ -38,12 +38,6 @@
 
 extern "C" {
 void proc_selfname(char *buf, int size);
-
-// Optional weak C hooks that MuyuPower (MuyuChargePolicy + Battmgr gauge) can define
-// without introducing a link-time dependency from ARMPlatformStandIn onto MuyuPower.
-uint64_t muyu_power_smc_charge_state(void) __attribute__((weak));
-bool muyu_power_smc_set_charge_limit(uint32_t policy_percent, uint8_t flags) __attribute__((weak));
-uint32_t muyu_power_smc_gauge_snapshot(void) __attribute__((weak));
 }
 
 namespace {
@@ -115,8 +109,6 @@ muyu_smc::SmcRuntimeState readRuntimeState(bool mshpEnabled)
     uint64_t chargePacked = 0ull;
     if (hooks.read_charge_state) {
         chargePacked = hooks.read_charge_state();
-    } else if (&muyu_power_smc_charge_state != nullptr) {
-        chargePacked = muyu_power_smc_charge_state();
     } else {
         chargePacked = __atomic_load_n(&gFallbackChargeState, __ATOMIC_ACQUIRE);
     }
@@ -134,12 +126,14 @@ muyu_smc::SmcRuntimeState readRuntimeState(bool mshpEnabled)
     uint32_t gaugePacked = 0u;
     if (hooks.read_gauge_snapshot) {
         gaugePacked = hooks.read_gauge_snapshot();
-    } else if (&muyu_power_smc_gauge_snapshot != nullptr) {
-        gaugePacked = muyu_power_smc_gauge_snapshot();
     } else {
         gaugePacked = __atomic_load_n(&gFallbackGaugeSnapshot, __ATOMIC_ACQUIRE);
     }
-    const muyu_smc::SmcGaugeSnapshot gauge = muyu_smc::unpackSmcGaugeSnapshot(gaugePacked);
+    muyu_smc::SmcGaugeSnapshot gauge = muyu_smc::unpackSmcGaugeSnapshot(gaugePacked);
+    if (!gauge.valid) {
+        gauge = muyu_smc::unpackSmcGaugeSnapshot(
+            __atomic_load_n(&gFallbackGaugeSnapshot, __ATOMIC_ACQUIRE));
+    }
     st.gaugeValid = gauge.valid;
     st.externalCharger = gauge.externalCharger;
     st.voltageMv = gauge.voltageMv;
@@ -153,8 +147,6 @@ bool applyChargeLimit(const muyu_smc::SmcChargeLimit &next)
     bool accepted = true;
     if (hooks.set_charge_limit) {
         accepted = hooks.set_charge_limit(policyPct, next.flags);
-    } else if (&muyu_power_smc_set_charge_limit != nullptr) {
-        accepted = muyu_power_smc_set_charge_limit(policyPct, next.flags);
     }
     if (accepted) {
         __atomic_store_n(&gFallbackChargeState,

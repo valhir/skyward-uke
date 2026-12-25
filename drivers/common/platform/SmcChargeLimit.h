@@ -227,9 +227,9 @@ inline void formatSmcFourCC(uint32_t fourcc, char out[5])
 
 }  // namespace muyu_smc
 
-// Clean C bridge allowing MuyuPower (MuyuChargePolicy + Battmgr gauge) to hook into
-// AppleSMC either via strong link-time symbols or runtime registration without creating
-// a circular kext dependency on ARMPlatformStandIn.
+// Clean extern "C" bridge exported by ARMPlatformStandIn (which links first in
+// collection.py MODULES), allowing MuyuPower (MuyuChargePolicy + Battmgr gauge) to
+// register hooks or push gauge updates without any circular or unresolved weak symbols.
 struct MuyuSmcPowerHooks {
     uint64_t (*read_charge_state)(void);
     bool     (*set_charge_limit)(uint32_t policy_percent, uint8_t flags);
