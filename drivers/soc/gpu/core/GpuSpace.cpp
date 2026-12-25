@@ -151,11 +151,19 @@ IOReturn GpuSpace::reserve(GpuRange *range,uint64_t bytes,uint64_t kept)
     const uint64_t align=want_block?BlockAlign:PoolAlign;
     uint64_t iova=alignUp(hint_,align);
     if(want_block && block_hint_>iova)iova=block_hint_;
+    uint64_t first_gap=UINT64_MAX;
     size_t at=after(iova);
     for(;;) {
-        if((iova^(iova+bytes-1))>=Line) {iova=alignUp(iova+1,Line);at=after(iova);}
+        if((iova^(iova+bytes-1))>=Line) {
+            if(first_gap==UINT64_MAX && (iova^(iova+align-1))<Line &&
+                iova<config_.pool_end && align<=config_.pool_end-iova &&
+                (at==count_ || ranges_[at]->iova>=iova+align))
+                first_gap=iova;
+            iova=alignUp(iova+1,Line);at=after(iova);
+        }
         if(iova>=config_.pool_end || bytes>config_.pool_end-iova)return kIOReturnNoResources;
         if(at==count_ || ranges_[at]->iova>=iova+bytes)break;
+        if(first_gap==UINT64_MAX && ranges_[at]->iova>=iova+align)first_gap=iova;
         const uint64_t end=alignUp(ranges_[at]->iova+ranges_[at]->bytes,align);
         if(end>iova)iova=end;
         ++at;
@@ -163,8 +171,12 @@ IOReturn GpuSpace::reserve(GpuRange *range,uint64_t bytes,uint64_t kept)
     const IOReturn status=insert(range,at);
     if(status)return status;
     range->iova=iova;range->bytes=bytes;taken_+=bytes;
-    if(iova==hint_)hint_=alignUp(iova+bytes,PoolAlign);
-    if(want_block && iova==block_hint_)block_hint_=alignUp(iova+bytes,BlockAlign);
+    const uint64_t next_aligned=alignUp(iova+bytes,align);
+    if(!want_block)hint_=first_gap!=UINT64_MAX?first_gap:next_aligned;
+    else {
+        if(iova==hint_)hint_=alignUp(iova+bytes,PoolAlign);
+        block_hint_=first_gap!=UINT64_MAX?first_gap:next_aligned;
+    }
     return kIOReturnSuccess;
 }
 IOReturn GpuSpace::reserveAt(GpuRange *range,uint64_t iova,uint64_t bytes)

@@ -5,21 +5,24 @@
 
 namespace {
 /* Bounded surface residency windows (1 tick ~= 1 s):
- * - IdleTicksHot (8 s): outlives userland SurfaceLruCache (4 s) and Safari 5 s stages while
+ * - IdleTicksHot (8 s): outlives userland SurfaceLruCache (4-6 s) and Safari 5 s stages while
  *   surface_bytes_ <= softSurfaceCap() and total wired memory is below pressure.
  * - IdleTicksPressure (2 s): tightens back to 2 ticks whenever surface_bytes_ exceeds the soft cap
  *   or total wired memory approaches budget_bytes.
  * - OrphanTicks (2 s): short bounded grace window for recently-used wired surfaces whose handle
  *   count briefly hits 0 (WebKit.GPU -> WindowServer handoff or IOSurfacePool reuse), capped by
- *   OrphanMaxCount / orphanSurfaceCap() and evicted first on memory pressure or final close. */
+ *   OrphanMaxCount / orphanSurfaceCap() and evicted first on memory pressure or final close.
+ * Caps scale proportionally with budget_bytes / non-reserved usable budget so 8 GB & 12 GB tablets
+ * fit full Retina working sets (~94 WebKit IOSurfaces ~= 1.7 GiB on 12 GB) while strictly respecting
+ * render_reserve and underPressureLocked(). */
 enum : uint32_t {
     IdleTicksHot=8,
     IdleTicksPressure=2,
     OrphanTicks=2,
-    OrphanMaxCount=32,
+    OrphanMaxCount=128,
 };
-constexpr uint64_t SoftSurfaceCapBytes=UINT64_C(512)<<20;
-constexpr uint64_t OrphanSurfaceCapBytes=UINT64_C(128)<<20;
+constexpr uint64_t SoftSurfaceCapBytes=UINT64_C(2560)<<20;
+constexpr uint64_t OrphanSurfaceCapBytes=UINT64_C(1024)<<20;
 constexpr uint64_t pageUp(uint64_t bytes) {return (bytes+GpuPageSize-1)&~uint64_t(GpuPageSize-1);}
 }
 
@@ -27,8 +30,11 @@ constexpr uint64_t pageUp(uint64_t bytes) {return (bytes+GpuPageSize-1)&~uint64_
 
 uint64_t GpuDevice::softSurfaceCap() const
 {
-    const uint64_t quarter=config_.info.budget_bytes/4;
-    return quarter<SoftSurfaceCapBytes?quarter:SoftSurfaceCapBytes;
+    const uint64_t limit=config_.info.budget_bytes;
+    const uint64_t usable=limit>config_.render_reserve?limit-config_.render_reserve:0;
+    /* 3/8 of usable non-reserved budget (= half of the 3/4 pressure threshold), clamped to 2.5 GiB. */
+    const uint64_t scaled=usable?(usable/8)*3:(limit/4);
+    return scaled<SoftSurfaceCapBytes?scaled:SoftSurfaceCapBytes;
 }
 uint64_t GpuDevice::orphanSurfaceCap() const
 {
@@ -227,6 +233,7 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
             hit=true;
             ++s->handles;
             s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+            s->last_use_seq=++surface_use_seq_;
             askLocked(s,c->render_server,false);
             out->handle=c->closed?0:addHandleLocked(c,GpuHandleEntry::Surface,s);
             out->iova=s->range.iova+into;out->bytes=bytes;
@@ -258,6 +265,7 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
         if(!status) {
             ++s->handles;
             s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+            s->last_use_seq=++surface_use_seq_;
             askLocked(s,c->render_server,false);       /* it is about to be used */
             out->handle=c->closed?0:addHandleLocked(c,GpuHandleEntry::Surface,s);
             out->iova=s->range.iova+into;out->bytes=bytes;
@@ -358,12 +366,14 @@ void GpuDevice::work(unsigned slot)
             s->for_render_server=false;
             if(!status)surface_bytes_+=s->memory.bytes();
             unsigned lost=0;
-            scheduler_.eachPending([&](GpuJob *job) {
-                for(unsigned i=0;i<job->surfaces;++i)if(job->surface()[i]==s) {
-                    if(!--job->cold)unblocked=true;
-                    if(status) {lost+=!job->skipped;job->skipped=true;unblocked=true;}
-                }
-            });
+            if(s->jobs>1) {
+                scheduler_.eachPending([&](GpuJob *job) {
+                    for(unsigned i=0;i<job->surfaces;++i)if(job->surface()[i]==s) {
+                        if(!--job->cold)unblocked=true;
+                        if(status) {lost+=!job->skipped;job->skipped=true;unblocked=true;}
+                    }
+                });
+            }
             if(lost) {
                 char line[96];
                 snprintf(line,sizeof line,"a surface's pages cannot be the GPU's (%#x): skipped %u jobs",unsigned(status),lost);
@@ -373,6 +383,7 @@ void GpuDevice::work(unsigned slot)
             if(arrivals_.add(took) && took>arrivals_.longest)arrivals_.longest=took;
             if(!--s->jobs) {
                 s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+                s->last_use_seq=++surface_use_seq_;
                 if(!s->handles)need_sweep=true;
             }
         }
@@ -448,7 +459,10 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
             (void)GpuCacheMaintainPhysical(held_surface->memory.spans(),held_surface->memory.spanCount(),GpuCacheInvalidate);
         }
         GpuHeld held(lock_);
-        if(!--held_surface->jobs)held_surface->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+        if(!--held_surface->jobs) {
+            held_surface->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+            held_surface->last_use_seq=++surface_use_seq_;
+        }
     }
     return status;
 }
@@ -478,8 +492,10 @@ bool GpuDevice::giveBack(bool reclaim)
             uint64_t wired_orphan_bytes=0;
             GpuSurface **oldest_orphan_at=nullptr;
             uint32_t oldest_orphan_age=0;
+            uint64_t oldest_orphan_seq=UINT64_MAX;
             GpuSurface *oldest_wired=nullptr;
             uint32_t oldest_wired_age=0;
+            uint64_t oldest_wired_seq=UINT64_MAX;
 
             for(GpuSurface **at=&surfaces_;*at;at=&(*at)->next) {
                 GpuSurface *s=*at;
@@ -491,16 +507,18 @@ bool GpuDevice::giveBack(bool reclaim)
                     }
                     ++wired_orphans;
                     wired_orphan_bytes+=s->memory.bytes();
-                    if(!oldest_orphan_at || age>=oldest_orphan_age) {
+                    if(!oldest_orphan_at || age>oldest_orphan_age || (age==oldest_orphan_age && s->last_use_seq<=oldest_orphan_seq)) {
                         oldest_orphan_at=at;
                         oldest_orphan_age=age;
+                        oldest_orphan_seq=s->last_use_seq;
                     }
                     continue;
                 }
                 if(s->pages==GpuSurfacePages::Wired) {
-                    if(!oldest_wired || age>=oldest_wired_age) {
+                    if(!oldest_wired || age>oldest_wired_age || (age==oldest_wired_age && s->last_use_seq<=oldest_wired_seq)) {
                         oldest_wired=s;
                         oldest_wired_age=age;
+                        oldest_wired_seq=s->last_use_seq;
                     }
                 }
             }

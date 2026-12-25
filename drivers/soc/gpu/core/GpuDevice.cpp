@@ -391,6 +391,7 @@ bool GpuDevice::letGoLocked(GpuJob *job)
     for(unsigned i=0;i<job->surfaces;++i)if(GpuSurface *s=job->surface()[i]) {
         if(!--s->jobs) {
             s->idle_since=now_ticks;
+            s->last_use_seq=++surface_use_seq_;
             if(!s->handles)surface_orphan=true;
         }
     }
