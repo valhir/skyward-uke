@@ -76,6 +76,57 @@ static BOOLEAN reclaimable(CONST EFI_MEMORY_DESCRIPTOR *entry)
     }
 }
 
+// Computes the contiguous mapped RAM byte span starting at fdt_addr in the
+// live UEFI memory map (clamped to max_cap), admitting only non-runtime
+// mapped system memory descriptors (same set as reclaimable()). Returns 0 if
+// fdt_addr lies in an unmapped gap (such as adsp_mhi_region 0x81F00000), a
+// reserved/MMIO range, is misaligned, or has fewer than 40 contiguous bytes.
+static UINTN mapped_fdt_cap_from_efi_map(
+    UINT64 fdt_addr,
+    CONST EFI_MEMORY_DESCRIPTOR *map,
+    UINTN bytes,
+    UINTN stride,
+    UINTN max_cap)
+{
+    if (fdt_addr == 0ULL || (fdt_addr & 3ULL) != 0ULL || !map || bytes == 0 || max_cap < 40U) {
+        return 0U;
+    }
+    if (stride < sizeof(*map) || (bytes % stride) != 0) {
+        return 0U;
+    }
+    UINT64 cursor = fdt_addr;
+    UINT64 limit = (fdt_addr <= MAX_UINT64 - (UINT64)max_cap)
+        ? (fdt_addr + (UINT64)max_cap)
+        : MAX_UINT64;
+    for (;;) {
+        UINT64 best_end = cursor;
+        for (UINTN off = 0; off < bytes; off += stride) {
+            CONST EFI_MEMORY_DESCRIPTOR *d = (CONST VOID *)((CONST UINT8 *)map + off);
+            if (!d->NumberOfPages || !reclaimable(d)) {
+                continue;
+            }
+            UINT64 start = d->PhysicalStart;
+            if (d->NumberOfPages > ((MAX_UINT64 - start) >> EFI_PAGE_SHIFT)) {
+                return 0U;
+            }
+            UINT64 end = start + (d->NumberOfPages << EFI_PAGE_SHIFT);
+            if (start <= cursor && end > best_end) {
+                best_end = end;
+            }
+        }
+        if (best_end == cursor) {
+            break;
+        }
+        cursor = best_end;
+        if (cursor >= limit) {
+            cursor = limit;
+            break;
+        }
+    }
+    UINT64 span = cursor - fdt_addr;
+    return (span >= 40ULL) ? (UINTN)span : 0U;
+}
+
 static BOOLEAN in_reclaim_ranges(
     UINT64 start,
     CONST struct mm_range *reclaim,

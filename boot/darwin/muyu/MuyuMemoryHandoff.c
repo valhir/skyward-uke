@@ -308,6 +308,14 @@ static void mh_format_span_mismatch(
     mh_append_hex_u64(diag->reason, sizeof(diag->reason), &pos, adt_span);
 }
 
+static void mh_format_fdt_unmapped(struct muyu_mem_diag *diag, mm_u64 fdt_addr)
+{
+    mm_size pos = 0U;
+    diag->reason[0] = '\0';
+    mh_append_cstr(diag->reason, sizeof(diag->reason), &pos, "fdt-unmapped addr=");
+    mh_append_hex_u64(diag->reason, sizeof(diag->reason), &pos, fdt_addr);
+}
+
 const char *muyu_mem_decision_string(enum muyu_mem_decision decision)
 {
     switch (decision) {
@@ -324,8 +332,51 @@ const char *muyu_mem_decision_string(enum muyu_mem_decision decision)
     case MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH: return "fail-closed-span-mismatch";
     case MUYU_MEM_DECISION_FAIL_ADT_INVALID: return "fail-closed-adt-invalid";
     case MUYU_MEM_DECISION_FAIL_ADT_SPACE: return "fail-closed-adt-space";
+    case MUYU_MEM_DECISION_FAIL_FDT_UNMAPPED: return "fail-closed-fdt-unmapped";
     default: return "fail-closed-unknown";
     }
+}
+
+mm_size muyu_mem_mapped_fdt_cap(
+    mm_u64 fdt_addr,
+    const struct mm_range *mapped,
+    mm_u32 mapped_count,
+    mm_size max_cap)
+{
+    if (fdt_addr == 0ULL || (fdt_addr & 3ULL) != 0ULL ||
+        mapped == NULL || mapped_count == 0U || max_cap < 40U) {
+        return 0U;
+    }
+    mm_u64 cursor = fdt_addr;
+    mm_u64 limit = (fdt_addr <= MH_U64_MAX - (mm_u64)max_cap)
+        ? (fdt_addr + (mm_u64)max_cap)
+        : MH_U64_MAX;
+    for (;;) {
+        mm_u64 best_end = cursor;
+        for (mm_u32 i = 0U; i < mapped_count; ++i) {
+            mm_u64 a = mapped[i].start;
+            mm_u64 b = mapped[i].end;
+            if (a >= b) {
+                continue;
+            }
+            if (a <= cursor && b > best_end) {
+                best_end = b;
+            }
+        }
+        if (best_end == cursor) {
+            break;
+        }
+        cursor = best_end;
+        if (cursor >= limit) {
+            cursor = limit;
+            break;
+        }
+    }
+    mm_u64 span = cursor - fdt_addr;
+    if (span < 40ULL) {
+        return 0U;
+    }
+    return (mm_size)span;
 }
 
 int muyu_mem_is_pre_injected_error(enum mm_status status)
@@ -576,10 +627,25 @@ int muyu_mem_select(
         return 0;
     }
 
+    mm_size effective_fdt_cap = cfg->fdt_cap;
+    if (cfg->mapped_ranges != NULL || cfg->mapped_range_count > 0U) {
+        mm_u64 fdt_addr = (mm_u64)(mm_size)cfg->fdt;
+        mm_size mapped_cap = muyu_mem_mapped_fdt_cap(
+            fdt_addr, cfg->mapped_ranges, cfg->mapped_range_count, cfg->fdt_cap);
+        if (mapped_cap == 0U) {
+            out->diag.decision = MUYU_MEM_DECISION_FAIL_FDT_UNMAPPED;
+            out->diag.parse_status = MM_ERR_BOUNDS;
+            out->diag.fail_closed = 1U;
+            mh_format_fdt_unmapped(&out->diag, fdt_addr);
+            return 0;
+        }
+        effective_fdt_cap = mapped_cap;
+    }
+
     enum mm_status parse_err = MM_OK;
     int parsed = mm_parse_fdt_ex(
         cfg->fdt,
-        cfg->fdt_cap,
+        effective_fdt_cap,
         cfg->board_reserved,
         cfg->board_reserved_count,
         cfg->parse_flags,

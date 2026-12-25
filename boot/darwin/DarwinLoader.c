@@ -491,6 +491,29 @@ TryBundle:
     }
 
     BOOLEAN haveFdt = HANDOFF_HAS(mHandoff, fdt) && mHandoff->fdt != NULL;
+    struct mm_range fdtMappedRange;
+    fdtMappedRange.start = 0ULL;
+    fdtMappedRange.end = 0ULL;
+    UINTN mappedFdtCap = 0;
+    if (haveFdt) {
+        EFI_MEMORY_DESCRIPTOR *fdtMap = NULL;
+        UINTN fdtMapCap = 0, fdtMapSize = 0, fdtMapKey = 0, fdtMapStride = 0;
+        if (!EFI_ERROR(GetMap(&fdtMap, &fdtMapCap, &fdtMapSize, &fdtMapKey, &fdtMapStride))) {
+            mappedFdtCap = mapped_fdt_cap_from_efi_map(
+                (UINT64)(UINTN)mHandoff->fdt,
+                fdtMap,
+                fdtMapSize,
+                fdtMapStride,
+                MM_MAX_FDT_SIZE);
+        }
+        if (fdtMap != NULL) {
+            FreePool(fdtMap);
+        }
+        if (mappedFdtCap > 0) {
+            fdtMappedRange.start = (mm_u64)(UINTN)mHandoff->fdt;
+            fdtMappedRange.end = fdtMappedRange.start + (mm_u64)mappedFdtCap;
+        }
+    }
     struct muyu_mem_config memCfg;
     ZeroMem(&memCfg, sizeof(memCfg));
     memCfg.dynamic_enabled = MUYU_DYNAMIC_MEMORY_ENABLED;
@@ -499,7 +522,11 @@ TryBundle:
         : MUYU_MEM_FALLBACK_NONE;
     memCfg.has_fdt = haveFdt ? 1 : 0;
     memCfg.fdt = haveFdt ? mHandoff->fdt : NULL;
-    memCfg.fdt_cap = MM_MAX_FDT_SIZE;
+    memCfg.fdt_cap = (haveFdt && mappedFdtCap > 0) ? (mm_size)mappedFdtCap : MM_MAX_FDT_SIZE;
+    if (haveFdt) {
+        memCfg.mapped_ranges = &fdtMappedRange;
+        memCfg.mapped_range_count = 1U;
+    }
     memCfg.board_reserved = kMuyuBoardReserved;
     memCfg.board_reserved_count = MUYU_BOARD_RESERVED_COUNT;
     memCfg.ramoops_start = MUYU_RAMOOPS_BASE;
