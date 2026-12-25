@@ -19,6 +19,7 @@
 #include "DpuPcc.h"
 #include "DpuRefresh.h"
 #include "DpuSurvey.h"
+#include "SurfacePixels.h"
 
 using namespace pianodpu;
 
@@ -637,7 +638,15 @@ static void testUnderrunAndDeadIrqFallback() {
     CHECK(f.request(req, true) == (mode == 2 ? kPianoDpuFlipLatch : kPianoDpuFlipShown));
     CHECK(m.faultHeaders == 1);
     CHECK(strstr(m.faultHeader, mode == 2 ? "timeout" : mode ? "intf1=0 intf2=1" : "intf1=1 intf2=0"));
-    if (mode == 2) { CHECK(f.state == flip::State::failed); continue; }
+    if (mode == 2) {
+      // Non-fatal per-frame latch timeout keeps B1b ready and recovers via settle() once flush clears.
+      CHECK(f.state == flip::State::ready && f.smmuOn && f.unlatched && f.st.latchTimeouts == 1 && f.slots.pending == 0);
+      m.stuckFlush = false;
+      m.ctl0Flush = 0;
+      req.surface = &s1;
+      CHECK(f.request(req, true) == kPianoDpuFlipShown && !f.unlatched && f.st.lateLatches == 1 && f.slots.shown == 1);
+      continue;
+    }
     CHECK(req.latched == 1 && (req.outFlags & kPianoDpuFlipOutTransientUnderrun));
     CHECK(f.state == flip::State::ready && f.smmuOn && f.slots.shown == 0 && f.slots.pending == -1);
     CHECK(f.st.transientUnderruns == 1 && f.consecutiveNonCursorUnderruns == 1);
@@ -820,11 +829,11 @@ static void testHwCursorAndUbwc4() {
   CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x1u);
 
   for (auto off : f.qosOffsets) CHECK(m.mmio[dma1 + off] == 0);
-  // 3rd cursor glyph evicts LRU slot 0 -> slot 0 becomes shown.
+  // 3rd cursor glyph takes slot 2 cleanly without evicting earlier cursor slots (kCursorSlots == 16).
   req.cursorSurface = &cur2;
   req.cursorMemory = &curMem2;
-  CHECK(f.request(req, true) == kPianoDpuFlipShown && f.cursorSlots.shown == 0);
-  CHECK(f.cursorSlots.used() == 2);
+  CHECK(f.request(req, true) == kPianoDpuFlipShown && f.cursorSlots.shown == 2);
+  CHECK(f.cursorSlots.used() == 3);
 
   // Move fully onto the right LM, then hide and re-show at the 1 px panel corners.
   req.cursorDstX = 2000;
@@ -1372,14 +1381,14 @@ static void testDpuCursorModuleAndFaultGrading() {
     for (int i = 0; i < 2; ++i) {
       auto r = makeReq(1580 + i);
       CHECK(f.request(r, true) == kPianoDpuFlipCursorTransient && f.state == flip::State::ready);
-      // Pending slots stay pinned for late HW latch, while shadow programmed state is invalidated
-      // so the next flip cannot tear against slots.shown/current or skip SSPP/UBWC/CTL reprogramming.
-      CHECK(!f.programmedValid && !f.programmedCursorValid && !f.ubwcCursorOnlyReuse);
+      // Pending slots and programmed shadow state stay pinned so settle() promotes ownership on late HW latch.
+      CHECK(f.unlatched && !f.ubwcCursorOnlyReuse);
       CHECK(f.slots.pending >= 0 && f.cursorSlots.pending >= 0);
     }
     auto r = makeReq(1582);
-    CHECK(f.request(r, true) == kPianoDpuFlipLatch && f.state == flip::State::failed &&
-          f.cursorState == cursor::State::failed);
+    // 3rd missed latch refuses the frame with kPianoDpuFlipLatch while keeping B1b ready (non-fatal recovery).
+    CHECK(f.request(r, true) == kPianoDpuFlipLatch && f.state == flip::State::ready &&
+          f.unlatched && f.st.latchTimeouts == 3);
     // Once flush unsticks on revert, verify full restore of CTL_LAYER*/blend/QoS/SW_PIX_EXT.
     m.stuckFlush = false;
     f.revert("post-latch-timeout restore");
@@ -3297,6 +3306,186 @@ static void testZ40CursorQosLayerActiveAnd7Modes() {
   }
 }
 
+static void testTurnipDpuSmmuCursor16HupcfAndSettleRecovery() {
+  // 1. kCursorSlots == 16 and kTablePages == 146 (584 KiB), plus kSctlrHupcf in wantRegs() for Stage 1 & Stage 2.
+  CHECK(smmu::kCursorSlots == 16u);
+  CHECK(smmu::kTablePages == 146u);
+  CHECK(smmu::kTableBytes == 146ull * 4096ull);
+  CHECK(smmu::kSctlrHupcf == (1u << 8));
+  CHECK(smmu::cursorSlotIova(0) == 0x20000000u);
+  CHECK(smmu::cursorSlotIova(15) == 0x21e00000u);
+  {
+    smmu::BankPlan p1{};
+    p1.stage = smmu::Stage::s1;
+    p1.pasize = 2;
+    smmu::BankRegs found{};
+    found.sctlr = 0xe0u;
+    const smmu::BankRegs w1 = smmu::wantRegs(p1, found, 0x100000000ull);
+    CHECK((w1.sctlr & smmu::kSctlrHupcf) != 0u);
+    CHECK((w1.sctlr & smmu::kSctlrCfcfg) == 0u);
+    CHECK((w1.sctlr & (smmu::kSctlrM | smmu::kSctlrCfre | smmu::kSctlrCfie)) ==
+          (smmu::kSctlrM | smmu::kSctlrCfre | smmu::kSctlrCfie));
+
+    smmu::BankPlan p2 = p1;
+    p2.stage = smmu::Stage::s2;
+    const smmu::BankRegs w2 = smmu::wantRegs(p2, found, 0x100000000ull);
+    CHECK((w2.sctlr & smmu::kSctlrHupcf) != 0u);
+    CHECK((w2.sctlr & smmu::kSctlrCfcfg) == 0u);
+  }
+
+  // 2. Live ladder verifies default latchMs == 84, HUPCF written to bank SCTLR, and 16 distinct cursor shapes
+  //    mapped simultaneously with zero SMMU evictions (no TLBIALL thrash during window resize).
+  {
+    Sm8635Model m;
+    m.useVigSplash();
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+    flip::Flipper<Sm8635Model> f(m);
+    CHECK(f.cfg.latchMs == 84u);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    f.cfg.cursorEnabled = true;
+    f.cfg.ubwcEnabled = true;
+    f.cfg.cursorWarmupUbwcFlips = 0;
+    CHECK(f.ladder(s, sm, false));
+    CHECK((m.smmuRd(Sm8635Model::kCbOff + smmu::kSctlr) & smmu::kSctlrHupcf) != 0u);
+
+    int base0 = 1, baseMem0 = 11;
+    int curSurfs[16] = {}, curMems[16] = {};
+    for (int i = 0; i < 16; ++i) {
+      curSurfs[i] = 200 + i;
+      curMems[i] = 300 + i;
+      PianoDpuFlipRequest req{};
+      req.size = sizeof(req);
+      req.version = kPianoDpuFlipVersion;
+      req.surface = &base0;
+      req.memory = &baseMem0;
+      req.rowBytes = kSplashStride;
+      req.width = kPanelWidth;
+      req.height = kPanelHeight;
+      req.format = flip::kFourccBgra;
+      req.planes = 1;
+      req.flags = kPianoDpuFlipFlagCursorPresent;
+      req.cursorSurface = &curSurfs[i];
+      req.cursorMemory = &curMems[i];
+      req.cursorRowBytes = 256;
+      req.cursorWidth = req.cursorHeight = 64;
+      req.cursorSrcW = req.cursorSrcH = 64;
+      req.cursorDstX = 100 + i * 16;
+      req.cursorDstY = 100;
+      CHECK(f.request(req, true) == kPianoDpuFlipShown);
+      CHECK((req.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+    }
+    CHECK(f.cursorSlots.used() == 16u);
+    CHECK(f.st.evictions == 0u);
+    CHECK(smmu::lookup(f.tables, smmu::cursorSlotIova(0)).ok);
+    CHECK(smmu::lookup(f.tables, smmu::cursorSlotIova(15)).ok);
+    // 17th cursor glyph evicts LRU cursor slot 0 cleanly.
+    {
+      int cur16 = 216, curMem16 = 316;
+      PianoDpuFlipRequest req{};
+      req.size = sizeof(req);
+      req.version = kPianoDpuFlipVersion;
+      req.surface = &base0;
+      req.memory = &baseMem0;
+      req.rowBytes = kSplashStride;
+      req.width = kPanelWidth;
+      req.height = kPanelHeight;
+      req.format = flip::kFourccBgra;
+      req.planes = 1;
+      req.flags = kPianoDpuFlipFlagCursorPresent;
+      req.cursorSurface = &cur16;
+      req.cursorMemory = &curMem16;
+      req.cursorRowBytes = 256;
+      req.cursorWidth = req.cursorHeight = 64;
+      req.cursorSrcW = req.cursorSrcH = 64;
+      req.cursorDstX = 400;
+      req.cursorDstY = 100;
+      CHECK(f.request(req, true) == kPianoDpuFlipShown);
+      CHECK(f.cursorSlots.shown == 0 && f.cursorSlots.used() == 16u && f.st.evictions == 1u);
+    }
+
+    // 3. SurfacePixels UBWC 4.0 plane-0 layout accepted end-to-end by PianoDpu Flipper.
+    SurfacePlane sp{0, kPanelWidth, kPanelHeight, kSplashStride, 4, 1, SurfaceCompressionAgx, 1,
+                    32ull * 1024ull * 1024ull};
+    const SurfacePixels px = surfacePixels(sp);
+    CHECK(px.flagsBytesPerRow == 256u && px.flagsBytes == 139264ull && px.offset == 139264ull);
+    int ubwcSurf = 500, ubwcMem = 501;
+    PianoDpuFlipRequest ureq{};
+    ureq.size = sizeof(ureq);
+    ureq.version = kPianoDpuFlipVersion;
+    ureq.surface = &ubwcSurf;
+    ureq.memory = &ubwcMem;
+    ureq.offset = px.offset;
+    ureq.rowBytes = px.bytesPerRow;
+    ureq.metaOffset = px.offset - px.flagsBytes;
+    ureq.metaRowBytes = px.flagsBytesPerRow;
+    ureq.width = kPanelWidth;
+    ureq.height = kPanelHeight;
+    ureq.format = flip::kFourccBgra;
+    ureq.planes = 2;
+    ureq.flags = kPianoDpuFlipFlagUbwc4;
+    CHECK(f.request(ureq, true) == kPianoDpuFlipShown);
+    CHECK(f.current.ubwc && f.st.ubwcFlips == 1u);
+
+    // 4. Non-fatal unlatched + settle() recovery on both base flip and toBoot().
+    int surfA = 600, surfB = 601, memA = 610, memB = 611;
+    auto makeLinear = [&](void *surf, void *mem) {
+      PianoDpuFlipRequest req{};
+      req.size = sizeof(req);
+      req.version = kPianoDpuFlipVersion;
+      req.surface = surf;
+      req.memory = mem;
+      req.rowBytes = kSplashStride;
+      req.width = kPanelWidth;
+      req.height = kPanelHeight;
+      req.format = flip::kFourccBgra;
+      req.planes = 1;
+      return req;
+    };
+
+    // Stall CTL_FLUSH during flip to surfA: returns kPianoDpuFlipLatch but stays ready!
+    m.stuckFlush = true;
+    auto reqA = makeLinear(&surfA, &memA);
+    CHECK(f.request(reqA, true) == kPianoDpuFlipLatch);
+    CHECK(f.state == flip::State::ready && f.smmuOn && f.unlatched);
+    CHECK(f.slots.pending >= 0 && f.st.latchTimeouts == 1u && f.st.lateLatches == 0u);
+    const int pendingSlotA = f.slots.pending;
+
+    // Retrying surfA while CTL_FLUSH is STILL stuck must NOT take the reshow shortcut.
+    auto reqARetry = makeLinear(&surfA, &memA);
+    CHECK(f.request(reqARetry, true) == kPianoDpuFlipLatch);
+    CHECK(f.state == flip::State::ready && f.unlatched && f.st.latchTimeouts == 2u);
+
+    // Hardware finally latches surfA asynchronously (CTL_FLUSH clears): next request calls settle()!
+    m.stuckFlush = false;
+    m.ctl0Flush = 0;
+    auto reqB = makeLinear(&surfB, &memB);
+    CHECK(f.request(reqB, true) == kPianoDpuFlipShown);
+    CHECK(!f.unlatched && f.st.lateLatches == 1u && f.slots.pending == -1 && f.slots.shown != pendingSlotA);
+
+    // Stall CTL_FLUSH during toBoot(): stays ready, keeps current shown slot pinned until late latch settles!
+    const int shownBeforeBoot = f.slots.shown;
+    CHECK(shownBeforeBoot >= 0);
+    m.stuckFlush = true;
+    PianoDpuFlipRequest bootReq{};
+    bootReq.size = sizeof(bootReq);
+    bootReq.version = kPianoDpuFlipVersion;
+    CHECK(f.request(bootReq, true) == kPianoDpuFlipLatch);
+    CHECK(f.state == flip::State::ready && f.smmuOn && f.unlatched);
+    CHECK(f.slots.shown == shownBeforeBoot && f.st.latchTimeouts == 3u);
+
+    // Once boot-back latches late, settle() releases slots.shown back to -1 and next toBoot() succeeds immediately.
+    m.stuckFlush = false;
+    m.ctl0Flush = 0;
+    CHECK(f.request(bootReq, true) == kPianoDpuFlipShown);
+    CHECK(!f.unlatched && f.slots.shown == -1 && f.st.lateLatches == 2u);
+  }
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -3318,6 +3507,7 @@ int main() {
   testCabcDcsTransmitAndFailClosed();
   testRefresh30HzAndPccUbwcCoexistence();
   testZ40CursorQosLayerActiveAnd7Modes();
+  testTurnipDpuSmmuCursor16HupcfAndSettleRecovery();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

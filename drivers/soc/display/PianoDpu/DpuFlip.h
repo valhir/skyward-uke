@@ -355,7 +355,7 @@ struct Config {
   bool forceFullClean = false;  // same-boot control for the conditional policy
   uint32_t flush = 0;         // piano-dpu-flush: a CTL_FLUSH mask instead of the pipes' bits (0)
   bool underrun = true;       // piano-dpu-underrun: an underrun reverts
-  uint32_t latchMs = 60;      // piano-dpu-latch: the latch timeout (>3 frames at 60 Hz)
+  uint32_t latchMs = 84;      // piano-dpu-latch: the latch timeout (84 ms, Linux kickoff timeout)
   uint32_t watchS = 10;       // piano-dpu-watch: the fault/underrun check while a surface is shown (0 off)
   uint32_t reflushes = 3;     // level 1
   uint32_t holdMs = 2000;     // levels 2 and 3: how long the shifted picture / the pattern stays
@@ -486,6 +486,7 @@ struct Stats {
   uint64_t ubwcTransientRefusals = 0;
   uint64_t transientUnderruns = 0;
   uint64_t panelWakes = 0;
+  uint64_t latchTimeouts = 0, lateLatches = 0;
   uint64_t revertReadbackMismatches = 0, revertMismatchEvents = 0;
 
   void recordCleanShown(CleanEpoch::Action action)
@@ -543,6 +544,8 @@ class Flipper {
   uint32_t ctlLayer[2] = {}, ctlLayerExt[2] = {}, ctlLayerExt2[2] = {}, ctlLayerExt4[2] = {};
   uint32_t ctlFetchActive = 0;
   uint32_t lastFlushMask = 0;
+  bool unlatched = false;     // programmed was flushed but has not been seen to latch (a latch timeout)
+  uint32_t pendingFlushMask = 0;
   uint32_t intrEn = 0;        // TOP INTR_EN as this driver keeps it
   uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
   VblankGate vblank;
@@ -702,6 +705,8 @@ class Flipper {
     resetCleanEpochs();
     programmedValid = false;  // timing/power discontinuities also invalidate register assumptions
     programmedCursorValid = false;
+    unlatched = false;
+    pendingFlushMask = 0;
     cursorWarmup.reset();
   }
 
@@ -910,8 +915,42 @@ class Flipper {
     if (l.ok) {
       current = t;
       currentCursor = forceRestore ? CursorTarget{} : ct;
+      unlatched = false;
+      pendingFlushMask = 0;
+    } else {
+      unlatched = true;
+      pendingFlushMask |= mask;
     }
     return l;
+  }
+  // A flush that timed out may have latched since: read back CTL_FLUSH before picking a window.
+  void settle()
+  {
+    const uint32_t mask = pendingFlushMask ? pendingFlushMask : path.flushMask;
+    if (!unlatched || (hw.rd(path.flushPa()) & mask)) return;
+    unlatched = false;
+    pendingFlushMask = 0;
+    if (programmedValid) current = programmed;
+    if (slots.pending >= 0) {
+      slots.shown = programmed.surface ? slots.pending : -1;
+      slots.pending = -1;
+    } else if (programmedValid && !programmed.surface) {
+      slots.shown = -1;
+    }
+    if (programmedCursorValid) currentCursor = programmedCursor;
+    if (cursorSlots.pending >= 0) {
+      cursorSlots.shown = programmedCursor.active ? cursorSlots.pending : -1;
+      cursorSlots.pending = -1;
+    } else if (programmedCursorValid && !programmedCursor.active) {
+      cursorSlots.shown = -1;
+    }
+    ++st.lateLatches;
+  }
+  void noteLatchTimeout(const Latch &l, const char *what)
+  {
+    if (++st.latchTimeouts <= 8 || st.latchTimeouts % 1000 == 0)
+      hw.note("%s did not latch in %u ms (ctl%d flush %08x, %u vsync interrupts): that frame refused, left programmed (%llu so far)",
+              what, cfg.latchMs, path.ctl, l.flush, l.irqs, (unsigned long long)st.latchTimeouts);
   }
 
   // ------------------------------------------------------------------------------------------------------------ setup
@@ -922,6 +961,8 @@ class Flipper {
   {
     programmedValid = false;
     programmedCursorValid = false;
+    unlatched = false;
+    pendingFlushMask = 0;
     currentCursor = CursorTarget{};
     programmedCursor = CursorTarget{};
     programmedCursorSlice[0] = programmedCursorSlice[1] = false;
@@ -1451,7 +1492,9 @@ class Flipper {
                    need.ubwc ? r.metaRowBytes : 0u};
     const bool cursorSame = (currentCursor == ct) && programmedCursorValid && (programmedCursor == ct) &&
                             (!ct.active || cs == cursorSlots.shown);
-    if (!(cfg.cursorRewriteCtl && ct.active) && s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t) && cursorSame) {
+    if (!unlatched && slots.pending < 0 && cursorSlots.pending < 0 &&
+        !(cfg.cursorRewriteCtl && ct.active) && s == slots.shown && sameTarget(current, t) &&
+        programmedValid && sameTarget(programmed, t) && cursorSame) {
       ++st.reshows;
       if (cfg.cleanSkip) st.recordCleanShown(action);
       if (cfg.cadenceS) ++cad.reshows;
@@ -1491,22 +1534,21 @@ class Flipper {
     r.latchUs = l.us;
     if (!l.ok) {
       cursorWarmup.reset();
+      ubwcCursorOnlyReuse = false;
       const auto act = cursorFaults.record(cursor::FaultKind::missedLatch, cursorInvolved);
       if (act == cursor::FaultAction::rejectFrame) {
-        // Keep slots.pending and cursorSlots.pending pinned in case hardware latches late,
-        // but invalidate shadow programmed state and disable cursor-only reuse so the next flip
-        // cannot tear against current/slots.shown or skip reprogramming SSPP/UBWC/CTL registers.
-        programmedValid = false;
-        programmedCursorValid = false;
-        ubwcCursorOnlyReuse = false;
+        // Keep slots.pending, cursorSlots.pending, and unlatched/programmed state pinned so
+        // settle() promotes ownership if hardware latches late.
         ++st.cursorTransientRefusals;
+        noteLatchTimeout(l, "a cursor flip");
         hw.note("flip: transient cursor missed latch (%u/%u, total %llu): frame refused, staying ready",
                 cursorFaults.stats.consecutiveMissedLatch, cfg.cursorFaultPolicy.maxConsecutiveMissedLatch,
                 (unsigned long long)cursorFaults.stats.missedLatchFrames);
         return refuse(r, kPianoDpuFlipCursorTransient);
       }
-      cursorState = cursor::State::failed;
-      revert("a flip did not latch");
+      // Non-fatal per-frame latch timeout: keep B1b ready, keep pending window pinned, and let
+      // settle() reconcile late latches on the next request instead of killing zero-copy for the boot.
+      noteLatchTimeout(l, "a flip");
       return refuse(r, kPianoDpuFlipLatch);
     }
     const uint32_t f = fsr(), u = underruns(), postUe = t.ubwc ? ubwcErrors() : 0u;
@@ -1704,7 +1746,7 @@ class Flipper {
   {
     r.result = kPianoDpuFlipShown;
     r.latchUs = r.workUs = r.outFlags = 0;
-    if (sameTarget(current, Target{}) && programmedValid && sameTarget(programmed, Target{}) && slots.pending < 0 &&
+    if (!unlatched && sameTarget(current, Target{}) && programmedValid && sameTarget(programmed, Target{}) && slots.pending < 0 &&
         currentCursor == CursorTarget{} && programmedCursorValid && programmedCursor == CursorTarget{} && cursorSlots.pending < 0) {
       resetCleanEpochs();  // CPU composition / boot fallback invalidates pinned cache-attribute assumptions
       return r.result;
@@ -1713,13 +1755,14 @@ class Flipper {
       invalidateCleanEpochs();
       return r.result = kPianoDpuFlipOff;
     }
+    slots.pending = -1;
     cursorSlots.pending = -1;
     const bool wasCursorActive = currentCursor.active;
     const Latch l = flushTo(Target{}, CursorTarget{});
     r.latchUs = l.us;
     if (!l.ok) {
-      revert("the flip back to the boot framebuffer did not latch");
-      invalidateCleanEpochs();
+      // Non-fatal: the copied frame is not on the panel yet; the next request calls settle() to check what latched.
+      noteLatchTimeout(l, "the flip back to the boot framebuffer");
       r.result = kPianoDpuFlipLatch;
       return r.result;
     }
@@ -1744,12 +1787,14 @@ class Flipper {
     r.outFlags = 0;
     r.latchTimeAbs = 0;
     r.latchSeq = 0;
+    if (state == State::ready) settle();
     return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
   }
 
   // The watch while a surface is shown (the caller's thread, every cfg.watchS): a fault, UBWC error, or underrun reverts.
   void watch()
   {
+    if (state == State::ready) settle();
     if (state == State::ready && (slots.shown >= 0 || cursorSlots.shown >= 0)) {
       const uint32_t f = fsr(), u = underruns(), ue = current.ubwc ? ubwcErrors() : 0u;
       if ((f & smmu::kFsrFaults) || (cfg.underrun && u))
@@ -1891,7 +1936,7 @@ class Flipper {
     hw.note("flips: %llu in the last %llu s (%llu in all: latch mean %llu us max %llu us; %llu shown again; %llu maps mean %llu us; "
             "%llu cleans mean %llu us, %llu without; %llu back to the boot framebuffer); refused: format %llu planes %llu size %llu stride %llu "
             "align %llu memory %llu slots %llu clean %llu off %llu cursor-off %llu cursor-transient %llu; "
-            "revert-mismatch %llu missed-latch %llu nonfatal-underrun %llu underrun-transient %llu; copies avoided %llu, CPU time saved ~%llu ms (copies at %llu us mean "
+            "latch-timeouts %llu (%llu late), revert-mismatch %llu missed-latch %llu nonfatal-underrun %llu underrun-transient %llu; copies avoided %llu, CPU time saved ~%llu ms (copies at %llu us mean "
             "minus %llu ms of flip work); vsync interrupts %llu (%s); state %s",
             (unsigned long long)st.windowFlips, (unsigned long long)((now - st.windowStartUs) / 1000000), (unsigned long long)st.flips,
             (unsigned long long)(st.flips ? st.latchUs / st.flips : 0), (unsigned long long)st.latchMaxUs, (unsigned long long)st.reshows,
@@ -1903,6 +1948,7 @@ class Flipper {
             (unsigned long long)st.refused[kPianoDpuFlipSlots], (unsigned long long)st.refused[kPianoDpuFlipClean],
             (unsigned long long)st.refused[kPianoDpuFlipOff], (unsigned long long)st.refused[kPianoDpuFlipCursorOff],
             (unsigned long long)st.refused[kPianoDpuFlipCursorTransient],
+            (unsigned long long)st.latchTimeouts, (unsigned long long)st.lateLatches,
             (unsigned long long)st.revertReadbackMismatches,
             (unsigned long long)cursorFaults.stats.missedLatchFrames, (unsigned long long)cursorFaults.stats.nonFatalUnderruns,
             (unsigned long long)st.transientUnderruns,

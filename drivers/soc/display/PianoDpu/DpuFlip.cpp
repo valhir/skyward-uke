@@ -243,13 +243,17 @@ int irqAffinitySummarySysctl(struct sysctl_oid *, void *, int, struct sysctl_req
   if (gIrqSpreadLine && gIrqSpreadLine->up) {
     pianoirq::affinity::tracker().updateCount(gIrqSpreadLine->id, gIrqSpreadLine->count());
   }
-  char buf[2048];
+  constexpr size_t kBufSize = 2048;
+  char *buf = static_cast<char *>(IOMalloc(kBufSize));
+  if (!buf) return ENOMEM;
   const bool spread = __atomic_load_n(&gIrqSpreadLive, __ATOMIC_ACQUIRE) != 0;
-  size_t len = pianoirq::affinity::formatSummary(buf, sizeof buf, spread);
-  if (len + 1u < sizeof buf) len += pianoirq::affinity::formatTable(buf + len, sizeof buf - len);
-  if (len >= sizeof buf) len = sizeof buf - 1u;
+  size_t len = pianoirq::affinity::formatSummary(buf, kBufSize, spread);
+  if (len + 1u < kBufSize) len += pianoirq::affinity::formatTable(buf + len, kBufSize - len);
+  if (len >= kBufSize) len = kBufSize - 1u;
   buf[len] = '\0';
-  return SYSCTL_OUT(req, buf, len + 1u);
+  const int err = SYSCTL_OUT(req, buf, len + 1u);
+  IOFree(buf, kBufSize);
+  return err;
 }
 
 void registerIrqAffinitySysctls(pianoirq::SpiLine *line)
@@ -671,13 +675,24 @@ class KernelHw {
          attached ? "INTF1's vsync wakes a latch wait, enabled only while a flush is pending"
                   : "CTL_FLUSH polled instead");
   }
-  bool irqLive() const { return attached && line.live() && !miss.dead; }
+  uint64_t deadCount = 0;   // the SPI's entries when it was declared lost: any entry since is a delivered interrupt again
+  bool irqLive()
+  {
+    if (miss.dead && attached && line.live() && line.count() != deadCount) {
+      miss.dead = false;
+      miss.run = 0;
+      note("vsync: SPI 83 delivers again (count %llu): interrupt-driven waits again", (unsigned long long)deadCount);
+    }
+    return attached && line.live() && !miss.dead;
+  }
   void irqMiss()
   {
     if (miss.dead) return;
-    if (miss.miss())
-      note("vsync: %u waits of 25 ms in a row with no interrupt (SPI 83 count %llu, %llu strays): polled from now on", miss.run,
-           (unsigned long long)line.count(), (unsigned long long)line.strays);
+    if (miss.miss()) {
+      deadCount = line.count();
+      note("vsync: %u waits of 25 ms in a row with no interrupt (SPI 83 count %llu, %llu strays): polled until it delivers again", miss.run,
+           (unsigned long long)deadCount, (unsigned long long)line.strays);
+    }
   }
   void irqDelivered() { miss.delivered(); }
   uint64_t irqCount() const { return attached ? line.count() : 0; }
@@ -1225,7 +1240,8 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
         }
         break;
       case kPianoDpuVsyncActivity: {
-        const uint32_t frames = r->idleFrames ? r->idleFrames : kPianoDpuVsyncDefaultIdleFrames;
+        const uint32_t defaultFrames = kPianoDpuVsyncOffDelayMs * (kModes[0].hz ? kModes[0].hz : 120u) / 1000u;
+        const uint32_t frames = r->idleFrames ? r->idleFrames : defaultFrames;
         gFlipper.vblankKeepFrames = frames;
         if (live && gFlipper.vblank.activity(frames)) {
           wr32(gHw.mdss + uintptr_t(kMdp + flip::kTopIntrClear - kMdss), flip::kVsyncIntf1);
@@ -1329,7 +1345,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   cfg.cleanSkip = flip::readCleanSkip(cfg.level, bootArg);
   cfg.flush = bootArg("piano-dpu-flush", 0);
   cfg.underrun = bootArg("piano-dpu-underrun", 1) != 0;
-  cfg.latchMs = bootArg("piano-dpu-latch", 60);
+  cfg.latchMs = bootArg("piano-dpu-latch", 84);
   if (cfg.latchMs < 10) cfg.latchMs = 10;
   if (cfg.latchMs > 500) cfg.latchMs = 500;
   cfg.summaryS = bootArg("piano-dpu-status", 0) ? 60 : 0;

@@ -25,6 +25,22 @@ enum class Mode : uint8_t {
     MeasureOnly = 2, /* record release-time histogram without relatching */
 };
 
+/* Resolve effective relatch mode from boot-arg and display pipeline mode.
+ *   bootArg 0 -> Off
+ *   bootArg 1 (default) -> Active in CPU-copy mode only; Off in B1b flip mode
+ *                          (double-buffered CTL_FLUSH never races beam row 0)
+ *   bootArg 2 -> explicit opt-in: Active in legacy B1b flip mode (Off when gpuFrameActive),
+ *                MeasureOnly in CPU-copy mode.
+ * External displays, disabled surface-sync, and TurnipMetal GpuFrame mode always force Off. */
+constexpr Mode resolveMode(uint32_t bootArg, bool flipMode, bool external, bool surfaceSync,
+                           bool gpuFrameActive = false) {
+    if (external || !surfaceSync || gpuFrameActive || bootArg == 0u || bootArg > 2u)
+        return Mode::Off;
+    if (flipMode)
+        return bootArg == 2u ? Mode::Active : Mode::Off;
+    return bootArg == 2u ? Mode::MeasureOnly : Mode::Active;
+}
+
 enum class Outcome : uint8_t {
     Wait = 0, /* still busy; re-arm timer */
     Go = 1,   /* GPU released before deadline and mode == Active; present now */

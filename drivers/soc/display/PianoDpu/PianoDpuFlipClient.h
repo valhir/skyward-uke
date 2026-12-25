@@ -38,7 +38,9 @@ constexpr uint32_t kPianoDpuFlipOutTransientUnderrun = 1u << 1;  // latched with
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with PianoDpu's IRQ lock held.
 #define kPianoDpuVsyncFunction "PianoDpuVsync"
 #define kPianoDpuVsyncVersion 1u
-constexpr uint32_t kPianoDpuVsyncDefaultIdleFrames = 60;  // ~500 ms at 120 Hz (DRM vblank off delay)
+// Linux drm_vblank.c drm_vblank_offdelay: keep INTF1 vsync IRQ on this long after last activity.
+constexpr uint32_t kPianoDpuVsyncOffDelayMs = 5000;
+constexpr uint32_t kPianoDpuVsyncDefaultIdleFrames = 600;  // 5000 ms at 120 Hz (DRM vblank off delay)
 
 enum PianoDpuVsyncOp : uint32_t {
   kPianoDpuVsyncRegister = 0,   // set/clear primary-IRQ callback and query state
@@ -103,7 +105,7 @@ enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipMemory,        // the memory could not be prepared, listed (4 KiB pages inside XNU's RAM) or mapped
   kPianoDpuFlipSlots,         // no window free (all are on screen or pending)
   kPianoDpuFlipClean,         // required pixel clean failed
-  kPianoDpuFlipLatch,         // the hardware did not latch: reverted, off for the boot
+  kPianoDpuFlipLatch,         // the hardware did not latch in time: that frame refused only (recovers via settle())
   kPianoDpuFlipFault,         // an SMMU fault: reverted, off for the boot
   kPianoDpuFlipUnderrun,      // an underrun: reverted, off for the boot
   kPianoDpuFlipVersionMismatch,
@@ -168,14 +170,13 @@ inline const char *pianoDpuFlipResultName(uint32_t r)
 }
 
 // True only when a flip failure indicates a DPU/hardware revert or service-level shutdown
-// that must disable UBWC zero-copy scanout. Non-fatal refusals (cursor-off, cursor-transient,
-// ubwc-transient) keep State::ready and never disable base UBWC scanout.
+// that must disable UBWC zero-copy scanout. Non-fatal per-frame refusals (latch timeout,
+// cursor-off, cursor-transient, ubwc-transient) keep State::ready and never disable base UBWC scanout.
 inline bool pianoDpuFlipIsFatalForUbwc(uint32_t result, bool ubwc)
 {
   return result == kPianoDpuFlipUbwc ||
          result == kPianoDpuFlipFault ||
          result == kPianoDpuFlipUnderrun ||
-         result == kPianoDpuFlipLatch ||
          (ubwc && result == kPianoDpuFlipOff);
 }
 
