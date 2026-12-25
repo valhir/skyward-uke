@@ -56,9 +56,14 @@ struct GpuSpacePower {
 class GpuSpace final {
 public:
     GpuSpace()=default;
-    ~GpuSpace();
+#if defined(ADRENO830_HOST_TEST) || defined(MUYU_GPU_CORE_HOST_TEST)
+    ~GpuSpace() {release();}
+#else
+    ~GpuSpace()=default;
+#endif
     GpuSpace(const GpuSpace &)=delete;
     GpuSpace &operator=(const GpuSpace &)=delete;
+    void release();
     IOReturn prepare(const GpuSpaceConfig &,uint64_t *root);
     IOReturn attach(const GpuSmmuBinding &);
     void setPower(const GpuSpacePower &power) {power_=power;}

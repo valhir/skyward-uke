@@ -23,14 +23,21 @@ int samePage(void *physical,uint64_t,uint64_t *run,uint64_t *bytes) {*run=*stati
 
 /* ---- table pages */
 
-GpuSpace::~GpuSpace()
+#if !defined(ADRENO830_HOST_TEST) && !defined(MUYU_GPU_CORE_HOST_TEST)
+static_assert(__is_trivially_destructible(GpuSpace),"GpuSpace must stay trivially destructible under -mkernel");
+#endif
+
+void GpuSpace::release()
 {
     if(table_spans_)IODelete(table_spans_,TableSpan,table_span_count_);
+    table_spans_=nullptr;table_span_count_=0;
     if(chunks_) {
         for(size_t i=0;i<chunk_count_;++i)chunks_[i].memory.release();
         delete[] chunks_;
     }
+    chunks_=nullptr;chunk_count_=0;free_pages_=0;free_head_=0;
     if(ranges_)IODelete(ranges_,GpuRange *,capacity_);
+    ranges_=nullptr;count_=0;capacity_=0;taken_=0;
 }
 
 volatile uint64_t *GpuSpace::tableCpu(void *cookie,uint64_t physical)
