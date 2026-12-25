@@ -134,14 +134,20 @@ IOReturn GpuMemory::import(IOMemoryDescriptor *descriptor,size_t offset,size_t b
     return kIOReturnSuccess;
 }
 
-IOReturn GpuMemory::wire()
+IOReturn GpuMemory::wire(GpuWireTiming *timing)
 {
     if(!shared_ || wired_)return kIOReturnNotReady;
+    const auto now=(timing && timing->now)?timing->now:nullptr;
+    const uint64_t t0=now?now():0ull;
     /* Direction None is the descriptor's own. Memory another holder prepared for reading only refuses a prepare that may write. */
     IOReturn status=read_only_?kIOReturnNotWritable:shared_->prepare(kIODirectionNone);
     if(status && shared_->prepare(kIODirectionOut)==kIOReturnSuccess) {read_only_=true;status=kIOReturnSuccess;}
+    const uint64_t t1=now?now():0ull;
+    if(timing)timing->prepare_abs=t1-t0;
     if(status)return status;
     status=lookUp(shared_,false);
+    const uint64_t t2=now?now():0ull;
+    if(timing)timing->segments_abs=t2-t1;
     if(status) {shared_->complete(kIODirectionNone);return status;}
     if(pageable_wc_) {
         /* Guard against XNU leaving stale zero-fill cache lines or default pmap attributes

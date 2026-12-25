@@ -51,6 +51,7 @@ static struct sysctl_oid gMuyuGpuFrameDcvsHitsOid;
 static struct sysctl_oid gMuyuGpuTurnipFrameDcvsHitsOid;
 static struct sysctl_oid gMuyuGpuTurnipDescribeOid;
 static struct sysctl_oid gMuyuGpuTurnipPreemptStatsOid;
+static struct sysctl_oid gMuyuGpuTurnipPinStatsOid;
 static struct sysctl_oid gMuyuGpuRingBudgetOid;
 static struct sysctl_oid gMuyuGpuRingBudgetSliceOid;
 static struct sysctl_oid gMuyuGpuRingBudgetDeferOid;
@@ -555,6 +556,30 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuTurnipPreemptStatsOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuTurnipPreemptStatsOid);
 
+        bzero(&gMuyuGpuTurnipPinStatsOid, sizeof gMuyuGpuTurnipPinStatsOid);
+        gMuyuGpuTurnipPinStatsOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuTurnipPinStatsOid.oid_number = OID_AUTO;
+        gMuyuGpuTurnipPinStatsOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuTurnipPinStatsOid.oid_name = "muyu_gpu_turnip_pin_stats";
+        gMuyuGpuTurnipPinStatsOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr)
+                return EPERM;
+            constexpr size_t kPinStatsBytes = 1024u;
+            char *buf = static_cast<char *>(IOMallocData(kPinStatsBytes));
+            if (!buf)
+                return ENOMEM;
+            buf[0] = '\0';
+            const int n = muyu_gpu_turnip_pin_stats_string(buf, kPinStatsBytes);
+            const size_t len = (n > 0 && static_cast<size_t>(n) < kPinStatsBytes) ? static_cast<size_t>(n) + 1u : 1u;
+            const int err = SYSCTL_OUT(req, buf, len);
+            IOFreeData(buf, kPinStatsBytes);
+            return err;
+        };
+        gMuyuGpuTurnipPinStatsOid.oid_fmt = "A";
+        gMuyuGpuTurnipPinStatsOid.oid_descr = "Lock-free Turnip IOSurface pin identity, phase latency, and SMMU granularity counters";
+        gMuyuGpuTurnipPinStatsOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuTurnipPinStatsOid);
+
         bzero(&gMuyuGpuRingBudgetOid, sizeof gMuyuGpuRingBudgetOid);
         gMuyuGpuRingBudgetOid.oid_parent = &sysctl__machdep_children;
         gMuyuGpuRingBudgetOid.oid_number = OID_AUTO;
@@ -805,6 +830,7 @@ void MuyuGpu::stop(IOService *provider)
         sysctl_unregister_oid(&gMuyuGpuRingBudgetDeferOid);
         sysctl_unregister_oid(&gMuyuGpuRingBudgetSliceOid);
         sysctl_unregister_oid(&gMuyuGpuRingBudgetOid);
+        sysctl_unregister_oid(&gMuyuGpuTurnipPinStatsOid);
         sysctl_unregister_oid(&gMuyuGpuTurnipPreemptStatsOid);
         sysctl_unregister_oid(&gMuyuGpuTurnipDescribeOid);
         sysctl_unregister_oid(&gMuyuGpuTurnipFrameDcvsHitsOid);

@@ -271,6 +271,38 @@ struct MuyuGpuTurnipPreemptStats {
     uint32_t fail;
 };
 
+/* Lock-free Turnip surface-pin observability snapshot (safe for sysctl). */
+struct MuyuGpuTurnipPinStats {
+    uint32_t turnip_active;
+    uint64_t new_surface_id;
+    uint64_t repin_same_id;
+    uint64_t repin_same_ptr;
+    uint64_t pin_failures;
+    uint64_t lock_wait_us;
+    uint64_t lock_wait_count;
+    uint64_t lock_wait_1_5ms;
+    uint64_t lock_wait_5ms;
+    uint32_t lock_wait_max_us;
+    uint64_t prepare_us;
+    uint64_t prepare_count;
+    uint64_t prepare_1_5ms;
+    uint64_t prepare_5ms;
+    uint32_t prepare_max_us;
+    uint64_t segments_us;
+    uint64_t segments_count;
+    uint64_t segments_1_5ms;
+    uint64_t segments_5ms;
+    uint32_t segments_max_us;
+    uint64_t map_us;
+    uint64_t map_count;
+    uint64_t map_1_5ms;
+    uint64_t map_5ms;
+    uint32_t map_max_us;
+    uint64_t pages_4k;
+    uint64_t blocks_64k;
+    uint64_t blocks_2m;
+};
+
 /* Called from deferred CP_SW thread_call when preemption context switch finishes (outside hardirq). */
 void muyu_gpu_turnip_preempt_irq(void);
 
@@ -281,6 +313,10 @@ void muyu_gpu_turnip_fault_diag(MuyuGpuTurnipFaultDiag *out);
 void muyu_gpu_turnip_preempt_stats(MuyuGpuTurnipPreemptStats *out);
 int muyu_gpu_turnip_preempt_stats_string(char *buf,size_t size);
 size_t muyu_gpu_turnip_describe_append_preempt(char *buf,size_t used,size_t capacity);
+
+/* Lock-free Turnip surface-pin stats snapshot & formatting (safe from sysctl). */
+void muyu_gpu_turnip_pin_stats(MuyuGpuTurnipPinStats *out);
+int muyu_gpu_turnip_pin_stats_string(char *buf,size_t size);
 
 /* Highest monotonic fence issued across active Turnip rings (for cold restart preservation). */
 uint32_t muyu_gpu_turnip_last_submitted(void);
@@ -327,12 +363,36 @@ inline void appendU32(char *buf,size_t size,size_t &pos,uint32_t v)
     while(n && pos+1u<size)buf[pos++]=tmp[--n];
 }
 
+inline void appendU64(char *buf,size_t size,size_t &pos,uint64_t v)
+{
+    if(!buf || !size)return;
+    char tmp[20];
+    unsigned n=0u;
+    if(!v) {
+        tmp[n++]='0';
+    } else {
+        while(v) {
+            tmp[n++]=char('0'+(v%10ull));
+            v/=10ull;
+        }
+    }
+    while(n && pos+1u<size)buf[pos++]=tmp[--n];
+}
+
 inline void appendKv(char *buf,size_t size,size_t &pos,const char *key,uint32_t v,bool leadingSpace)
 {
     if(leadingSpace)appendStr(buf,size,pos," ");
     appendStr(buf,size,pos,key);
     appendStr(buf,size,pos,"=");
     appendU32(buf,size,pos,v);
+}
+
+inline void appendKv64(char *buf,size_t size,size_t &pos,const char *key,uint64_t v,bool leadingSpace)
+{
+    if(leadingSpace)appendStr(buf,size,pos," ");
+    appendStr(buf,size,pos,key);
+    appendStr(buf,size,pos,"=");
+    appendU64(buf,size,pos,v);
 }
 
 } // namespace muyu_gpu_turnip_fmt
@@ -378,6 +438,43 @@ inline size_t muyuGpuTurnipAppendDescribePreempt(char *buf,size_t used,size_t ca
     muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"to",s.to,true);
     muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"fail",s.fail,true);
     muyu_gpu_turnip_fmt::appendStr(buf,capacity,pos,"\n");
+    buf[pos]='\0';
+    return pos;
+}
+
+/* Formats machdep.muyu_gpu_turnip_pin_stats line (returns bytes written excluding NUL). */
+inline size_t muyuGpuTurnipFormatPinStats(const MuyuGpuTurnipPinStats &s,char *buf,size_t size)
+{
+    if(!buf || !size)return 0u;
+    size_t pos=0u;
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"turnip",s.turnip_active?1u:0u,false);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"new_surface_id",s.new_surface_id,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"repin_same_id",s.repin_same_id,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"repin_same_ptr",s.repin_same_ptr,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"pin_fail",s.pin_failures,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"lock_wait_us",s.lock_wait_us,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"lock_wait_n",s.lock_wait_count,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"lock_wait_1_5ms",s.lock_wait_1_5ms,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"lock_wait_5ms",s.lock_wait_5ms,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"lock_wait_max_us",s.lock_wait_max_us,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"prepare_us",s.prepare_us,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"prepare_n",s.prepare_count,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"prepare_1_5ms",s.prepare_1_5ms,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"prepare_5ms",s.prepare_5ms,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"prepare_max_us",s.prepare_max_us,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"segments_us",s.segments_us,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"segments_n",s.segments_count,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"segments_1_5ms",s.segments_1_5ms,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"segments_5ms",s.segments_5ms,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"segments_max_us",s.segments_max_us,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"map_us",s.map_us,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"map_n",s.map_count,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"map_1_5ms",s.map_1_5ms,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"map_5ms",s.map_5ms,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"map_max_us",s.map_max_us,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"pages_4k",s.pages_4k,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"blocks_64k",s.blocks_64k,true);
+    muyu_gpu_turnip_fmt::appendKv64(buf,size,pos,"blocks_2m",s.blocks_2m,true);
     buf[pos]='\0';
     return pos;
 }
