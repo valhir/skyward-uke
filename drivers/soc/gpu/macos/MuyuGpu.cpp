@@ -22,6 +22,7 @@
 #include "GpuFrame.h"
 #include "MuyuFrameDeadline.h"
 #include "MuyuGpuTurnipBridge.h"
+#include "../core/GpuUserClient.h"
 #if __has_include("MuyuGpuScanoutSync.h")
 #include "MuyuGpuScanoutSync.h"
 #else
@@ -47,6 +48,8 @@ static struct sysctl_oid gMuyuGpuIdleDdrOid;
 static struct sysctl_oid gMuyuGpuLlccModeOid;
 static struct sysctl_oid gMuyuGpuFrameDcvsOid;
 static struct sysctl_oid gMuyuGpuFrameDcvsHitsOid;
+static struct sysctl_oid gMuyuGpuTurnipFrameDcvsHitsOid;
+static struct sysctl_oid gMuyuGpuTurnipDescribeOid;
 static struct sysctl_oid gMuyuGpuRingBudgetOid;
 static struct sysctl_oid gMuyuGpuRingBudgetSliceOid;
 static struct sysctl_oid gMuyuGpuRingBudgetDeferOid;
@@ -193,7 +196,9 @@ void progressLoggerThread(void *, wait_result_t)
         const uint64_t elapsedMs = uptimeMs() - startMs;
         uint32_t parked = 0;
         if (auto *thermal = thermalService()) {
-            uint64_t submits = native_adreno_compositor_submits ? native_adreno_compositor_submits() : 0ull;
+            uint64_t submits = muyu_gpu_turnip_enabled()
+                ? muyu_gpu_turnip_submits()
+                : (native_adreno_compositor_submits ? native_adreno_compositor_submits() : 0ull);
             uint32_t frames = muyu_gpu_frame_events();
             uint32_t previous = __atomic_load_n(&muyu_gpu_thermal_cap_level, __ATOMIC_ACQUIRE);
             uint32_t cap = 0;
@@ -205,7 +210,10 @@ void progressLoggerThread(void *, wait_result_t)
                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         }
         const unsigned current = __atomic_load_n(&muyu_gpu_thermal_cap_level, __ATOMIC_ACQUIRE);
-        muyu_gpu_limit_fixed_performance(current);
+        if (muyu_gpu_turnip_enabled())
+            muyu_gpu_turnip_set_ceiling_slot(0, current);
+        else
+            muyu_gpu_limit_fixed_performance(current);
         if (muyu_gpu_frame_dcvs()) {
             if (auto *thermal = thermalService()) {
                 MuyuFrameDeadlineSnapshot dlSnap{};
@@ -468,6 +476,48 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuFrameDcvsHitsOid.oid_descr = "Total gpu-frame-dcvs floor activations";
         gMuyuGpuFrameDcvsHitsOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuFrameDcvsHitsOid);
+
+        bzero(&gMuyuGpuTurnipFrameDcvsHitsOid, sizeof gMuyuGpuTurnipFrameDcvsHitsOid);
+        gMuyuGpuTurnipFrameDcvsHitsOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuTurnipFrameDcvsHitsOid.oid_number = OID_AUTO;
+        gMuyuGpuTurnipFrameDcvsHitsOid.oid_kind = int(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuTurnipFrameDcvsHitsOid.oid_name = "muyu_gpu_turnip_frame_dcvs_hits";
+        gMuyuGpuTurnipFrameDcvsHitsOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr) return EPERM;
+            uint64_t value = muyu_gpu_turnip_frame_dcvs_hits();
+            return SYSCTL_OUT(req, &value, sizeof value);
+        };
+        gMuyuGpuTurnipFrameDcvsHitsOid.oid_fmt = "Q";
+        gMuyuGpuTurnipFrameDcvsHitsOid.oid_descr = "Total TurnipMuyuGpuGovernor frame-DCVS upscale/late-frame wake hits";
+        gMuyuGpuTurnipFrameDcvsHitsOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuTurnipFrameDcvsHitsOid);
+
+        bzero(&gMuyuGpuTurnipDescribeOid, sizeof gMuyuGpuTurnipDescribeOid);
+        gMuyuGpuTurnipDescribeOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuTurnipDescribeOid.oid_number = OID_AUTO;
+        gMuyuGpuTurnipDescribeOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuTurnipDescribeOid.oid_name = "muyu_gpu_turnip_describe";
+        gMuyuGpuTurnipDescribeOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr) return EPERM;
+            constexpr size_t kDescBytes = 4096u;
+            GpuDevice *dev = GpuPublished();
+            if (!dev) {
+                static const char kInactive[] = "turnip not active\n";
+                return SYSCTL_OUT(req, kInactive, sizeof kInactive);
+            }
+            char *buf = static_cast<char *>(IOMallocData(kDescBytes));
+            if (!buf) return ENOMEM;
+            const size_t len = dev->describe(buf, kDescBytes);
+            const size_t outLen = len < kDescBytes ? len + 1u : kDescBytes;
+            buf[outLen - 1u] = '\0';
+            const int err = SYSCTL_OUT(req, buf, outLen);
+            IOFreeData(buf, kDescBytes);
+            return err;
+        };
+        gMuyuGpuTurnipDescribeOid.oid_fmt = "A";
+        gMuyuGpuTurnipDescribeOid.oid_descr = "Read-only Turnip GpuDevice::describe() status snapshot";
+        gMuyuGpuTurnipDescribeOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuTurnipDescribeOid);
 
         bzero(&gMuyuGpuRingBudgetOid, sizeof gMuyuGpuRingBudgetOid);
         gMuyuGpuRingBudgetOid.oid_parent = &sysctl__machdep_children;

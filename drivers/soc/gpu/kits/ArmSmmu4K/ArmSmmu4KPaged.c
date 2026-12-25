@@ -228,10 +228,40 @@ static ArmSmmu4KStatus commit_walk(Commit *x,volatile uint64_t *table,unsigned l
     int wrote=0;
     if(level==3) {
         const unsigned first=index_of(s,3,lo),last=index_of(s,3,hi-1);
-        for(unsigned i=first;i<=last;++i) {
+        for(unsigned i=first;i<=last;) {
+            /* Set ARMv8 Contiguous hint (bit 52, 64 KiB) on every aligned 16-page L3 group
+             * with 64 KiB-aligned, physically contiguous PAs and identical attributes. */
+            if((i&15u)==0u && i+ArmSmmu4KContiguousPages-1u<=last) {
+                uint64_t phys[ArmSmmu4KContiguousPages];
+                unsigned fetched=0;
+                for(;fetched<ArmSmmu4KContiguousPages;++fetched) {
+                    if(next_physical(x,&phys[fetched])) {
+                        x->fail=lo+(uint64_t)(i+fetched-first)*PAGE;
+                        status=ArmSmmu4KBadRange;
+                        break;
+                    }
+                }
+                if(status) {
+                    for(unsigned m=0;m<fetched;++m) {
+                        table[i+m]=phys[m]|x->leaf_bits;++s->counters.descriptor_writes;++x->leaves;wrote=1;
+                    }
+                    break;
+                }
+                int contig=(phys[0]&(ArmSmmu4KContiguousBytes-1u))==0u;
+                for(unsigned m=1;contig && m<ArmSmmu4KContiguousPages;++m)
+                    if(phys[m]!=phys[0]+(uint64_t)m*PAGE)contig=0;
+                const uint64_t bits=x->leaf_bits|(contig?ARM_SMMU_4K_PTE_CONTIGUOUS:UINT64_C(0));
+                for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m) {
+                    table[i+m]=phys[m]|bits;++s->counters.descriptor_writes;++x->leaves;
+                }
+                wrote=1;
+                i+=ArmSmmu4KContiguousPages;
+                continue;
+            }
             uint64_t physical;
             if(next_physical(x,&physical)) {x->fail=lo+(uint64_t)(i-first)*PAGE;status=ArmSmmu4KBadRange;break;}
             table[i]=physical|x->leaf_bits;++s->counters.descriptor_writes;++x->leaves;wrote=1;
+            ++i;
         }
     } else {
         const uint64_t span=UINT64_C(1)<<shift_of(level);
@@ -324,7 +354,7 @@ static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsign
     if(level==3) {
         for(unsigned i=index_of(s,3,lo),last=index_of(s,3,hi-1);i<=last;++i) {
             const uint64_t entry=table[i];++s->counters.descriptor_reads;
-            if((entry&3)!=3 || (expect && (entry&~PA_MASK)!=bits))return ArmSmmu4KStateMismatch;
+            if((entry&3)!=3 || (expect && (entry&~(PA_MASK|ARM_SMMU_4K_PTE_CONTIGUOUS))!=bits))return ArmSmmu4KStateMismatch;
         }
         return ArmSmmu4KSuccess;
     }
@@ -340,7 +370,7 @@ static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsign
     }
     return ArmSmmu4KSuccess;
 }
-typedef struct {uint64_t *retired;size_t capacity,count,kept,leaves;} Retire;
+typedef struct {uint64_t *retired;size_t capacity,count,kept,leaves;int partial_contig;} Retire;
 static int table_empty(Space *s,const volatile uint64_t *table)
 {
     for(unsigned i=0;i<512;++i) {++s->counters.descriptor_reads;if(table[i])return 0;}
@@ -359,6 +389,28 @@ static ArmSmmu4KStatus unmap_walk(Space *s,volatile uint64_t *table,unsigned lev
 {
     if(level==3) {
         const unsigned first=index_of(s,3,lo),last=index_of(s,3,hi-1);
+        /* If unmapping splits an aligned 16-entry Contiguous group, clear bit 52 on surviving
+         * peers and force ASID TLB invalidation so no stale 64 KiB entry can survive. */
+        const unsigned b0=first&~(ArmSmmu4KContiguousPages-1u);
+        if(first>b0) {
+            for(unsigned k=b0;k<first;++k) {
+                if(table[k]&ARM_SMMU_4K_PTE_CONTIGUOUS) {
+                    table[k]&=~ARM_SMMU_4K_PTE_CONTIGUOUS;
+                    ++s->counters.descriptor_writes;
+                    x->partial_contig=1;
+                }
+            }
+        }
+        const unsigned b1=last&~(ArmSmmu4KContiguousPages-1u);
+        if(last<b1+ArmSmmu4KContiguousPages-1u) {
+            for(unsigned k=last+1u;k<=b1+ArmSmmu4KContiguousPages-1u;++k) {
+                if(table[k]&ARM_SMMU_4K_PTE_CONTIGUOUS) {
+                    table[k]&=~ARM_SMMU_4K_PTE_CONTIGUOUS;
+                    ++s->counters.descriptor_writes;
+                    x->partial_contig=1;
+                }
+            }
+        }
         for(unsigned i=first;i<=last;++i) {table[i]=0;++s->counters.descriptor_writes;++x->leaves;}
         if(publish(s,table))return ArmSmmu4KIoError;
         *empty=(first==0 && last==511) || table_empty(s,table);
@@ -386,6 +438,7 @@ static void finish_plan(Space *s,ArmSmmu4KPagedPlan *plan,const Retire *x,uint64
 {
     plan->leaves=x->leaves;plan->retired=x->count;plan->kept_empty=x->kept;
     if(x->count) {plan->kind=ArmSmmu4KPagedTlbAsid;plan->walk=1;++s->counters.plans_asid;++s->counters.plans_walk;}
+    else if(x->partial_contig) {plan->kind=ArmSmmu4KPagedTlbAsid;++s->counters.plans_asid;}
     else if(!x->leaves)plan->kind=ArmSmmu4KPagedTlbNone;
     else if(x->leaves<=ArmSmmu4KPagedTlbPageLimit) {
         plan->kind=ArmSmmu4KPagedTlbPages;plan->iova=iova;plan->pages=x->leaves;++s->counters.plans_pages;
@@ -401,7 +454,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedUnmap(Space *s,uint64_t iova,uint64_t bytes,const 
     if(status) {++s->counters.refusals;return status;}
     status=check_walk(s,s->root,s->start_level,iova,iova+bytes,expect,expect?ArmSmmu4KPagedLeaf(expect,0):0);
     if(status) {++s->counters.refusals;return status;}
-    Retire x={retired,capacity,0,0,0};
+    Retire x={retired,capacity,0,0,0,0};
     int empty=0;
     status=unmap_walk(s,s->root,s->start_level,iova,iova+bytes,&x,&empty);
     ++s->generation;
@@ -433,7 +486,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedTrim(Space *s,uint64_t *retired,size_t capacity,Ar
     if(!plan)return ArmSmmu4KArgument;
     *plan=(ArmSmmu4KPagedPlan){0};
     if(!s || !s->prepared || s->poisoned || (capacity && !retired))return ArmSmmu4KArgument;
-    Retire x={retired,capacity,0,0,0};
+    Retire x={retired,capacity,0,0,0,0};
     int empty=0;
     const ArmSmmu4KStatus status=trim_walk(s,s->root,s->start_level,&x,&empty);
     ++s->generation;++s->counters.trims;
@@ -473,7 +526,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedTrimRange(Space *s,uint64_t iova,uint64_t bytes,ui
     *plan=(ArmSmmu4KPagedPlan){0};
     if(!s || !s->prepared || s->poisoned || (capacity && !retired))return ArmSmmu4KArgument;
     if(!bytes || ((iova|bytes)&(PAGE-1)) || iova>=s->config.iova_end || bytes>s->config.iova_end-iova)return ArmSmmu4KBadRange;
-    Retire x={retired,capacity,0,0,0};
+    Retire x={retired,capacity,0,0,0,0};
     int empty=0;
     const ArmSmmu4KStatus status=trim_range_walk(s,s->root,s->start_level,iova,iova+bytes,&x,&empty);
     ++s->generation;++s->counters.trims;
@@ -563,7 +616,27 @@ static int audit_leaf(Audit *a,uint64_t va,uint64_t entry)
     }
     const uint64_t want=ArmSmmu4KPagedLeaf(&record->attrs,a->run_physical);
     a->run_physical+=PAGE;a->run_left-=PAGE;++a->done;
-    return entry!=want?audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,va):0;
+    return (entry&~ARM_SMMU_4K_PTE_CONTIGUOUS)!=want?audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,va):0;
+}
+static int audit_contig_group(Audit *a,const volatile uint64_t *table,unsigned base_idx,uint64_t base_va)
+{
+    int any_contig=0;
+    for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m)
+        if(table[base_idx+m]&ARM_SMMU_4K_PTE_CONTIGUOUS) {any_contig=1;break;}
+    if(!any_contig)return 0;
+    const uint64_t first=table[base_idx];
+    if(!(first&ARM_SMMU_4K_PTE_CONTIGUOUS) || (first&3u)!=3u)
+        return audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,base_va);
+    const uint64_t base_pa=first&PA_MASK;
+    const uint64_t base_attr=first&~PA_MASK;
+    if(base_pa&(ArmSmmu4KContiguousBytes-1u))
+        return audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,base_va);
+    for(unsigned m=1;m<ArmSmmu4KContiguousPages;++m) {
+        const uint64_t cur=table[base_idx+m];
+        if((cur&~PA_MASK)!=base_attr || (cur&PA_MASK)!=base_pa+(uint64_t)m*PAGE)
+            return audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,base_va+(uint64_t)m*PAGE);
+    }
+    return 0;
 }
 static int audit_walk(Audit *a,const volatile uint64_t *table,unsigned level,uint64_t base)
 {
@@ -585,6 +658,10 @@ static int audit_walk(Audit *a,const volatile uint64_t *table,unsigned level,uin
             return audit_bad(a,ArmSmmu4KPagedAuditBadTable,va);
         ++a->tables;
         if(audit_walk(a,child,level+1,va))return 1;
+    }
+    if(level==3) {
+        for(unsigned g=0;g<512;g+=ArmSmmu4KContiguousPages)
+            if(audit_contig_group(a,table,g,base+((uint64_t)g<<shift)))return 1;
     }
     if(!used && level!=s->start_level)++a->r->empty_tables;
     return 0;

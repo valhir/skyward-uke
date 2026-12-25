@@ -1,0 +1,56 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Host unit tests (ASan + UBSan by default) for Wave Z44 GPU KMD + DCVS + Track 3 items.
+set -euo pipefail
+
+TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
+GPU_DIR=$(cd "$TESTS_DIR/.." && pwd)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+SAN_FLAGS=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+if [[ ${1:-} == --no-sanitize ]]; then
+  SAN_FLAGS=(-O2)
+fi
+
+CC=${CC:-clang}
+CXX=${CXX:-clang++}
+WARN_FLAGS=(-Wall -Wextra -Werror)
+
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  -c "$GPU_DIR/kits/ArmSmmu4K/ArmSmmu4KPaged.c" -o "$TMP/ArmSmmu4KPaged.o"
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  -c "$GPU_DIR/kits/ArmSmmu4K/ArmSmmu4KProgram.c" -o "$TMP/ArmSmmu4KProgram.o"
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  -c "$GPU_DIR/kits/ArmSmmu4K/ArmSmmu4KContext.c" -o "$TMP/ArmSmmu4KContext.o"
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/AdrenoPM4" \
+  -c "$GPU_DIR/kits/AdrenoPM4/AdrenoPM4.c" -o "$TMP/AdrenoPM4.o"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
+  -DMUYU_GPU_CORE_HOST_TEST=1 \
+  -I "$GPU_DIR/macos/tests/stubs_turnip" \
+  -I "$GPU_DIR/macos/tests/stubs_mem" \
+  -I "$GPU_DIR" \
+  -I "$GPU_DIR/core" \
+  -I "$GPU_DIR/package" \
+  -I "$GPU_DIR/drivers/Adreno740" \
+  -I "$GPU_DIR/kits/AdrenoPM4" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  "$TESTS_DIR/z44_kmd_dcvs_host.cpp" \
+  "$GPU_DIR/core/GpuDevice.cpp" \
+  "$GPU_DIR/core/GpuResidency.cpp" \
+  "$GPU_DIR/core/GpuScheduler.cpp" \
+  "$GPU_DIR/core/GpuSpace.cpp" \
+  "$GPU_DIR/core/GpuMemory.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoRing.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoPreempt.cpp" \
+  "$TMP/AdrenoPM4.o" \
+  "$TMP/ArmSmmu4KPaged.o" \
+  "$TMP/ArmSmmu4KProgram.o" \
+  "$TMP/ArmSmmu4KContext.o" \
+  -o "$TMP/z44_kmd_dcvs_host"
+"$TMP/z44_kmd_dcvs_host"

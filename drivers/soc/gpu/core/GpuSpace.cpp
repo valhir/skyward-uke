@@ -94,7 +94,7 @@ IOReturn GpuSpace::prepare(const GpuSpaceConfig &config,uint64_t *root)
 {
     if(chunks_)return kIOReturnBusy;
     if(!root)return kIOReturnBadArgument;
-    if(!lock_.init() || !grow_.init() || !(chunks_=new Chunk[MaxChunks]{}))return kIOReturnNoMemory;
+    if(!lock_.init() || !grow_.init() || !tlbi_lock_.init() || !(chunks_=new Chunk[MaxChunks]{}))return kIOReturnNoMemory;
     config_=config;hint_=config.pool_start;
     __atomic_store_n(&walk_coherent_,config.walk_coherent,__ATOMIC_RELEASE);
     IOReturn status=grow(1);
@@ -190,7 +190,7 @@ void GpuSpace::release(GpuRange *range)
 /* The tables or the TLB are in an unknown state: the streams fault from now on, so no page is reached any more. */
 void GpuSpace::fail()
 {
-    dead_=true;
+    __atomic_store_n(&dead_,true,__ATOMIC_RELEASE);
     if(ops_.fault)ops_.fault(ops_.cookie,bank_);
 }
 IOReturn GpuSpace::map(GpuRange *range,const GpuMemory &memory,GpuAccess access)
@@ -214,7 +214,7 @@ IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAcc
         size_t need=0;
         {
             GpuHeld held(lock_);
-            if(!attached_ || dead_)return kIOReturnNotReady;
+            if(!attached_ || dead())return kIOReturnNotReady;
             if(ArmSmmu4KPagedNeed(&space_,range->iova,range->bytes,&need)) {fail();return kIOReturnIOError;}
             ArmSmmu4KPagedReservation tables{};
             if(need<=free_pages_ && !ArmSmmu4KPagedReserve(&space_,need,&tables)) {
@@ -231,12 +231,14 @@ IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAcc
         if(status)return status;
     }
 }
-/* range null: everything of the context. */
-void GpuSpace::invalidate(const GpuRange *range)
+/* range null or full_asid: everything of the context. Called WITHOUT lock_ (serialized by tlbi_lock_). */
+void GpuSpace::invalidate(const GpuRange *range,bool full_asid)
 {
+    GpuHeld tlbi(tlbi_lock_);
+    if(dead())return;
     ArmSmmu4KProgramResult res{};
     ArmSmmu4KStatus status;
-    if(range && range->bytes<=size_t(ArmSmmu4KTlbPageLimitLegacy)*GpuPageSize) {
+    if(!full_asid && range && range->bytes<=size_t(ArmSmmu4KTlbPageLimitLegacy)*GpuPageSize) {
         const ArmSmmu4KRange r={range->iova,0,range->bytes,ArmSmmu4KRead,0,2};
         status=ArmSmmu4KSyncContextTlbPages(ops_.io,context_offset_,asid_,&r,1,SyncBudget,&res);
     } else {
@@ -244,37 +246,53 @@ void GpuSpace::invalidate(const GpuRange *range)
     }
     if(status)fail();
 }
-/* Under lock_. False: left to settle(). */
-bool GpuSpace::flush(const GpuRange *range)
-{
-    if(power_.begin && !power_.begin(power_.context)) {stale_=true;return false;}
-    invalidate(range);
-    if(power_.end)power_.end(power_.context);
-    return true;
-}
 void GpuSpace::unmap(GpuRange *range)
 {
     if(!range->mapped)return;
-    bool flushed;
+    GpuRange copy{};
+    bool full_asid=false;
+    bool flushed=false;
     {
         GpuHeld held(lock_);
+        if(!range->mapped)return;
         range->mapped=false;
-        if(dead_)return;
+        if(dead())return;
+        copy=*range;
         ArmSmmu4KPagedPlan plan;
-        if(ArmSmmu4KPagedUnmap(&space_,range->iova,range->bytes,&range->attrs,nullptr,0,&plan)) {fail();return;}
-        flushed=flush(range);
+        if(ArmSmmu4KPagedUnmap(&space_,copy.iova,copy.bytes,&copy.attrs,nullptr,0,&plan)) {fail();return;}
+        full_asid=(plan.kind==ArmSmmu4KPagedTlbAsid);
+        if(power_.begin && !power_.begin(power_.context)) stale_=true;
+        else flushed=true;
     }
-    while(!flushed && (!power_.still || !power_.still(power_.context))) {
-        GpuHeld held(lock_);
-        flushed=dead_ || flush(range);
+    /* Run synchronous SMMU TLBI after releasing GpuSpace::lock_ so concurrent submit()/readable() never stall. */
+    if(flushed) {
+        invalidate(&copy,full_asid);
+        if(power_.end)power_.end(power_.context);
+        return;
+    }
+    while(!power_.still || !power_.still(power_.context)) {
+        bool retry=false;
+        {
+            GpuHeld held(lock_);
+            if(dead())return;
+            if(power_.begin && !power_.begin(power_.context)) stale_=true;
+            else retry=true;
+        }
+        if(retry) {
+            invalidate(&copy,full_asid);
+            if(power_.end)power_.end(power_.context);
+            return;
+        }
     }
 }
 void GpuSpace::settle()
 {
-    GpuHeld held(lock_);
-    if(!stale_ || dead_)return;
-    stale_=false;
-    invalidate(nullptr);
+    {
+        GpuHeld held(lock_);
+        if(!stale_ || dead())return;
+        stale_=false;
+    }
+    invalidate(nullptr,true);
 }
 
 bool GpuSpace::readable(uint32_t owner,uint64_t iova,uint64_t bytes)

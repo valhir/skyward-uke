@@ -72,12 +72,13 @@ public:
     uint32_t ownerAt(uint64_t iova);
     uint64_t tableBytes() const {return uint64_t(space_.counters.table_pages)*GpuPageSize;}
     size_t rangeCount() const {return count_;}
-    bool dead() const {return dead_;}
+    bool dead() const {return __atomic_load_n(&dead_,__ATOMIC_ACQUIRE);}
+    const ArmSmmu4KPagedSpace &pagedSpace() const {return space_;}
 
 private:
     enum : size_t {MaxChunks=256};
     struct Chunk {uint64_t physical;unsigned char *cpu;size_t bytes;GpuMemory memory;};
-    GpuMutex lock_,grow_;
+    GpuMutex lock_,grow_,tlbi_lock_;
     GpuSpaceConfig config_{};
     ArmSmmu4KPagedSpace space_{};
     GpuRange **ranges_=nullptr;                        /* by address */
@@ -98,8 +99,7 @@ private:
     IOReturn grow(size_t pages);
     IOReturn addChunk(size_t bytes);
     IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess);
-    void invalidate(const GpuRange *);
-    bool flush(const GpuRange *);
+    void invalidate(const GpuRange *,bool full_asid=false);
     void fail();
     static int tableAllocate(void *,uint64_t *,volatile uint64_t **);
     static void tableRelease(void *,uint64_t,volatile uint64_t *);
