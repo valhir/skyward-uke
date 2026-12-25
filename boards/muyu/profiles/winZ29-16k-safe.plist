@@ -86,7 +86,7 @@
 			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
 			<dict>
 				<key>boot-args</key>
-				<string>-v piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 piano-last-reset=1 piano-last-panic=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 pstore-console-size=0x100000 vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices acm_fastsim=1 panic_on_crash_disabled=1 piano-nvram-log=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-sleep=0 muyu-cpu-governor=0 muyu-thermal-performance=0 muyu-cpufreq=0 muyu-bus-dcvs=0 muyu-rpmh-unproxy=0 muyu-gpu-suspend=0 muyu-touch-doze-rearm=0</string>
+				<string>-v piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 piano-last-reset=1 piano-last-panic=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 pstore-console-size=0x100000 kernel_stack_pages=2 vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices acm_fastsim=1 panic_on_crash_disabled=1 piano-nvram-log=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-sleep=0 muyu-cpu-governor=0 muyu-thermal-performance=0 muyu-cpufreq=0 muyu-bus-dcvs=0 muyu-rpmh-unproxy=0 muyu-gpu-suspend=0 muyu-touch-doze-rearm=0</string>
 			</dict>
 		</dict>
 		<key>Delete</key>

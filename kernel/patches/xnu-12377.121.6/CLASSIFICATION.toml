@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 137
+local = 148
 platform = 3
 
 [categories]
@@ -1241,3 +1241,69 @@ classification = "generic_k27"
 summary = "[PATCH] arm64: opt-in timebase-user scaled read support"
 risk = "APSL-2.0 适配；默认 timebase-user=0，仅 opt-in 启用"
 duplicate_check = "与 #165-#167 互补（保留默认 fasttrap 路径）"
+
+[patches."local/darwin27-posix-spawnattr-layout.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd: align _posix_spawnattr to Darwin 27 8-byte ABI and restore kqworkloop limits"
+risk = "洁净室 APSL-2.0；修正 Darwin 27 _posix_spawnattr 8 字节偏移（psa_task_security_policy@0xac、psa_use_sanitizers@0xb0、psa_ports@0xc8），copyin 后清零 psa_sec_flags，并撤回 droidvm/0011 的 proc_set_kqworkloop_limits 绕过"
+duplicate_check = "替代 #11（不修改已导入 droidvm/0011 文件，在 series 尾部洁净撤回其 #ifdef BCM2837 分支）"
+
+[patches."local/pmap-batch-wimg-flush.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm/pmap: flush PoC dcache on cacheable->WCOMB batch attribute transitions"
+risk = "APSL-2.0 适配自 breezeczz/UniXNU-caihong@83d6ea5（BSD-2-Clause-Patent）；!APPLE_ARM64_ARCH_FAMILY 批处理 WIMG 变更对齐 pmap_sync_wimg() 并执行 FlushPoC_DcacheRegion（DC CIVAC），消除非一致 DPU/GPU WCOMB 表面脏缓存回写"
+duplicate_check = "无重复（补充多页 pmap_batch_set_cache_attributes_internal 与单页 pmap_sync_wimg 的一致性）"
+
+[patches."local/ntstat-tcp-v26-abi.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/net: match Darwin 26/27 360-byte nstat_tcp_descriptor ABI"
+risk = "APSL-2.0 适配自 breezeczz/UniXNU-caihong@83d6ea5（BSD-2-Clause-Patent）；插入 16 B reserved_v26_uuid 使 nstat_tcp_descriptor 为 360 B（persona_id 偏移 340）匹配 macOS 27.3"
+duplicate_check = "无重复"
+
+[patches."local/rootvnode-union-refcount.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/vfs: balance rootvnode vnode_ref before union-mounting SystemOS over /"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@4a9aab7（BSD-2-Clause-Patent）；在 union mount(\"/\") 前为 original_os_root 补齐一次 vnode_ref，修复关机卸载 vnode_rele_ext 负引用计数 panic"
+duplicate_check = "与 #135/#198 互补"
+
+[patches."local/native-modload-lock-order.patch"]
+classification = "generic_k27"
+summary = "[PATCH] libkern: enforce sKextLock -> sStalledClassesLock order in OSMetaClass::preModLoad"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@4a9aab7（BSD-2-Clause-Patent）；统一运行期类注册与 kext 加载锁序（sKextLock -> sStalledClassesLock），消除并发加载 AB-BA 死锁"
+duplicate_check = "无重复"
+
+[patches."local/owner-compat-inject.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/mac: allowlisted owner compatibility dylib injection for SEP-less boards"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@4a9aab7（BSD-2-Clause-Patent）；仅在对应兼容 dylib 为常规文件存在时按白名单注入 DYLD_INSERT_LIBRARIES 并对匹配平台签名授予 AMFI call 90 位 0xbf（music-bridge/ids-compat/airdrop-compat=0 可关闭）"
+duplicate_check = "与 #175 互补（锚点位于 locationd-state-fix 之后）"
+
+[patches."local/kperf-static-if-builtin-args.patch"]
+classification = "generic_k27"
+summary = "[PATCH] kern/static_if: read board PE_builtin_boot_args before command-line boot-args"
+risk = "APSL-2.0 移植自 UniXNU/UniXNU@4a9aab7（BSD-2-Clause-Patent）；在 static_if_boot_arg_uint64() 先读弱定义 PE_builtin_boot_args[] 再以命令行启动参数覆盖"
+duplicate_check = "无重复"
+
+[patches."local/droidvm-io-throttle-overflow.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/specfs: avoid 32-bit signed overflow in I/O throttle timer delay past 24.9 days"
+risk = "APSL-2.0 移植自 Droid-VM-UniXNU/UniXNU-droidvm@53e6563（BSD-2-Clause-Patent）；对负 elapsed.tv_sec 钳位 0，防止 24.9 天后 32 位 int 溢出导致节流队列冻结"
+duplicate_check = "无重复"
+
+[patches."local/uke-idle-timer-rearm.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64/cpu: bound proximate-timer WFE wait and rearm timer pop if vGIC delivery missed"
+risk = "APSL-2.0 适配自 TongHuaQWQ/macOS-ForUke@3cbf985（BSD-2-Clause-Patent）；保留 idle_wfe_poll 门控，给近端定时器 WFE 增加 rtcPop + 50 us 期限并在无挂起中断时调用 ClearIdlePop(FALSE)"
+duplicate_check = "与 #20 互补（保留 idle_wfe_poll 守卫）"
+
+[patches."local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: keep a cpuidle level through pending wakeups, drop it only on INVALID_PARAMETERS"
+risk = "APSL-2.0 适配自 yzddmr6/onepluspad-2pro-macos@c5dee36（APSL-2.0）；仅在 PSCI INVALID_PARAMETERS (-2) 时通过 piano_pm_level_off() 禁用 cpuidle 等级（移除 64 次快速返回禁用），保留 PSCI_E_INVALID 供 piano_s2idle_pd_suspend() 使用，并对齐 PIANO_INTID_SPI_IPI=1004/+16 匹配 ArmCpu@3c8744f"
+duplicate_check = "与 #61/#137/#202/#204 互补"
+
+[patches."local/iokit-rootdomain-lowpowermode-setting.patch"]
+classification = "generic_k27"
+summary = "[PATCH] iokit: register LowPowerMode PM setting and feature in IOPMrootDomain::start"
+risk = "洁净室 APSL-2.0；在 IOPMrootDomain::start() 将 LowPowerMode 加入 settingsArr（允许 setProperties/setPMSetting/copyPMSetting）并调用 publishFeature(\"LowPowerMode\")"
+duplicate_check = "无重复"

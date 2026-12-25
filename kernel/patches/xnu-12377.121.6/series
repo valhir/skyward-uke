@@ -211,3 +211,14 @@ local/muyu-sm8635-s2idle-wdt-suspend.patch
 local/macos-materialize-library-apple.patch
 local/native-text-fixup.patch
 local/timebase-user-scaled-read.patch
+local/darwin27-posix-spawnattr-layout.patch
+local/pmap-batch-wimg-flush.patch
+local/ntstat-tcp-v26-abi.patch
+local/rootvnode-union-refcount.patch
+local/native-modload-lock-order.patch
+local/owner-compat-inject.patch
+local/kperf-static-if-builtin-args.patch
+local/droidvm-io-throttle-overflow.patch
+local/uke-idle-timer-rearm.patch
+local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch
+local/iokit-rootdomain-lowpowermode-setting.patch
