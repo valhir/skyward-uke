@@ -56,6 +56,7 @@ struct GpuSpacePower {
 class GpuSpace final {
 public:
     GpuSpace()=default;
+    ~GpuSpace();
     GpuSpace(const GpuSpace &)=delete;
     GpuSpace &operator=(const GpuSpace &)=delete;
     IOReturn prepare(const GpuSpaceConfig &,uint64_t *root);
@@ -87,7 +88,8 @@ public:
 
 private:
     enum : size_t {MaxChunks=256};
-    struct Chunk {uint64_t physical;unsigned char *cpu;size_t bytes;GpuMemory memory;};
+    struct Chunk {GpuMemory memory;};
+    struct TableSpan {uint64_t physical;unsigned char *cpu;size_t bytes;};
     GpuMutex lock_,grow_,tlbi_lock_;
     GpuSpaceConfig config_{};
     ArmSmmu4KPagedSpace space_{};
@@ -97,7 +99,8 @@ private:
     uint64_t hint_=0;                                  /* nothing free in the pool below it */
     uint64_t block_hint_=0;                            /* nothing 2 MiB-aligned free in the pool below it */
     Chunk *chunks_=nullptr;
-    size_t chunk_count_=0,free_pages_=0;
+    TableSpan *table_spans_=nullptr;                   /* sorted by physical PA for O(log N) tableCpu() */
+    size_t chunk_count_=0,table_span_count_=0,free_pages_=0;
     uint64_t free_head_=0;                             /* free table pages, linked through their first word */
     GpuSmmuOps ops_{};
     unsigned bank_=0,asid_=0;

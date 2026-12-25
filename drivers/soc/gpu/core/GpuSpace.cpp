@@ -23,13 +23,27 @@ int samePage(void *physical,uint64_t,uint64_t *run,uint64_t *bytes) {*run=*stati
 
 /* ---- table pages */
 
+GpuSpace::~GpuSpace()
+{
+    if(table_spans_)IODelete(table_spans_,TableSpan,table_span_count_);
+    if(chunks_) {
+        for(size_t i=0;i<chunk_count_;++i)chunks_[i].memory.release();
+        delete[] chunks_;
+    }
+    if(ranges_)IODelete(ranges_,GpuRange *,capacity_);
+}
+
 volatile uint64_t *GpuSpace::tableCpu(void *cookie,uint64_t physical)
 {
     const auto *s=static_cast<const GpuSpace *>(cookie);
-    for(size_t i=0;i<s->chunk_count_;++i) {
-        const Chunk &c=s->chunks_[i];
-        if(physical>=c.physical && physical-c.physical<c.bytes && !(physical%GpuPageSize))
-            return reinterpret_cast<volatile uint64_t *>(c.cpu+(physical-c.physical));
+    if(physical%GpuPageSize)return nullptr;
+    size_t low=0,high=s->table_span_count_;
+    while(low<high) {
+        const size_t mid=low+(high-low)/2;
+        const TableSpan &sp=s->table_spans_[mid];
+        if(physical<sp.physical)high=mid;
+        else if(physical-sp.physical>=sp.bytes)low=mid+1;
+        else return reinterpret_cast<volatile uint64_t *>(sp.cpu+(physical-sp.physical));
     }
     return nullptr;
 }
@@ -69,21 +83,84 @@ IOReturn GpuSpace::addChunk(size_t bytes)
 {
     if(chunk_count_==MaxChunks)return kIOReturnNoResources;
     Chunk &c=chunks_[chunk_count_];                    /* only growers get here, under grow_ */
-    const IOReturn status=c.memory.allocate(bytes,config_.output_bits,true);
+    /* SMMU page tables are independent 4 KiB pages and never require multi-page physical contiguity:
+     * allocating non-contiguously avoids synchronous XNU kmem_alloc_contig / compaction stalls (285 ms). */
+    const IOReturn status=c.memory.allocate(bytes,config_.output_bits,false);
     if(status)return status;
-    c.physical=c.memory.spans()[0].physical;c.cpu=static_cast<unsigned char *>(c.memory.mapping());c.bytes=bytes;
-    GpuHeld held(lock_);
-    ++chunk_count_;
-    for(size_t at=bytes;at;at-=GpuPageSize)tableRelease(this,c.physical+at-GpuPageSize,nullptr);
+    const GpuSpan *src=c.memory.spans();
+    const size_t add_count=c.memory.spanCount();
+    auto *base_cpu=static_cast<unsigned char *>(c.memory.mapping());
+    if(!src || !add_count || !base_cpu) {
+        c.memory.release();
+        return kIOReturnIOError;
+    }
+    TableSpan *added=IONew(TableSpan,add_count);
+    const size_t old_count=table_span_count_;
+    const size_t new_count=old_count+add_count;
+    TableSpan *merged=added?IONew(TableSpan,new_count):nullptr;
+    if(!added || !merged) {
+        if(added)IODelete(added,TableSpan,add_count);
+        if(merged)IODelete(merged,TableSpan,new_count);
+        c.memory.release();
+        return kIOReturnNoMemory;
+    }
+    for(size_t i=0;i<add_count;++i)
+        added[i]={src[i].physical,base_cpu+src[i].offset,src[i].bytes};
+    /* Iterative heapsort of added[0..add_count) by physical address (zero recursion, O(M log M)). */
+    auto siftDown=[&](size_t root,size_t end) {
+        while(root*2+1<end) {
+            size_t child=root*2+1;
+            if(child+1<end && added[child].physical<added[child+1].physical)++child;
+            if(added[root].physical>=added[child].physical)break;
+            const TableSpan tmp=added[root];added[root]=added[child];added[child]=tmp;
+            root=child;
+        }
+    };
+    for(size_t i=add_count/2;i>0;--i)siftDown(i-1,add_count);
+    for(size_t end=add_count;end>1;--end) {
+        const TableSpan tmp=added[0];added[0]=added[end-1];added[end-1]=tmp;
+        siftDown(0,end-1);
+    }
+    /* Merge existing sorted table_spans_ (sole writer under grow_) with added[] and verify disjointness. */
+    size_t i=0,j=0,out=0;
+    bool overlap=false;
+    while(i<old_count || j<add_count) {
+        const TableSpan next=(j==add_count || (i<old_count && table_spans_[i].physical<=added[j].physical))
+            ?table_spans_[i++]:added[j++];
+        if(out && next.physical<merged[out-1].physical+merged[out-1].bytes) {overlap=true;break;}
+        merged[out++]=next;
+    }
+    IODelete(added,TableSpan,add_count);
+    if(overlap) {
+        IODelete(merged,TableSpan,new_count);
+        c.memory.release();
+        return kIOReturnIOError;
+    }
+    TableSpan *old_spans=nullptr;
+    {
+        GpuHeld held(lock_);
+        old_spans=table_spans_;
+        table_spans_=merged;
+        table_span_count_=new_count;
+        ++chunk_count_;
+        for(size_t k=0;k<add_count;++k) {
+            unsigned char *span_cpu=base_cpu+src[k].offset;
+            for(size_t at=src[k].bytes;at;at-=GpuPageSize)
+                tableRelease(this,src[k].physical+at-GpuPageSize,
+                    reinterpret_cast<volatile uint64_t *>(span_cpu+at-GpuPageSize));
+        }
+    }
+    if(old_spans)IODelete(old_spans,TableSpan,old_count);
     return kIOReturnSuccess;
 }
-/* Outside lock_, which every submission takes: contiguous memory can take long to find. */
+/* Outside lock_, which every submission takes: allocates non-contiguous host pages in bounded chunks. */
 IOReturn GpuSpace::grow(size_t pages)
 {
     GpuHeld held(grow_);
     while(__atomic_load_n(&free_pages_,__ATOMIC_RELAXED)<pages) {
         IOReturn status=kIOReturnNoMemory;
-        for(size_t bytes=chunk_count_?size_t(2)<<20:size_t(128)<<10;status && bytes>=size_t(128)<<10;bytes/=4)status=addChunk(bytes);
+        for(size_t bytes=chunk_count_?size_t(1)<<20:size_t(128)<<10;status && bytes>=size_t(16)<<10;bytes/=4)
+            status=addChunk(bytes);
         if(status)return status;
     }
     return kIOReturnSuccess;
