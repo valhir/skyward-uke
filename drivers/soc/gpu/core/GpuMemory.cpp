@@ -28,7 +28,19 @@ void GpuMemory::forgetSpans()
 IOReturn GpuMemory::lookUp(IOMemoryDescriptor *descriptor,bool contiguous)
 {
     const uint64_t limit=UINT64_C(1)<<bits_;
-    span_capacity_=bytes_/GpuPageSize;
+    const size_t max_spans=bytes_/GpuPageSize;
+    const size_t cpu_page=GpuCpuPageBytes();
+    size_t cap=max_spans;
+    if(contiguous) {
+        cap=1;
+    } else if(cpu_page>GpuPageSize && !(cpu_page%GpuPageSize)) {
+        /* On 16 KiB XNU, each host page is a physically contiguous 16 KiB span, so worst-case
+         * span count is ceil(bytes_ / cpu_page) + 2 (head/tail sub-page offset), cutting kalloc
+         * churn 4x per surface pin while still growing on demand if a sub-4K mock splits pages. */
+        const size_t est=(bytes_+cpu_page-1)/cpu_page+2;
+        if(est<cap)cap=est;
+    }
+    span_capacity_=cap;
     spans_=NEW_SPANS(span_capacity_);
     if(!spans_) {span_capacity_=0;return kIOReturnNoMemory;}
     for(size_t offset=0,bytes;offset<bytes_;offset+=bytes) {
@@ -39,7 +51,17 @@ IOReturn GpuMemory::lookUp(IOMemoryDescriptor *descriptor,bool contiguous)
         GpuSpan *last=span_count_?&spans_[span_count_-1]:nullptr;
         if(last && physical==last->physical+last->bytes)last->bytes+=bytes;
         else if(last && contiguous) {forgetSpans();return kIOReturnUnsupported;}
-        else spans_[span_count_++]={offset,physical,bytes};
+        else {
+            if(span_count_==span_capacity_) {
+                const size_t next_cap=span_capacity_*2<max_spans?span_capacity_*2:max_spans;
+                GpuSpan *wider=NEW_SPANS(next_cap);
+                if(!wider) {forgetSpans();return kIOReturnNoMemory;}
+                memcpy(wider,spans_,span_count_*sizeof *spans_);
+                DELETE_SPANS(spans_,span_capacity_);
+                spans_=wider;span_capacity_=next_cap;
+            }
+            spans_[span_count_++]={offset,physical,bytes};
+        }
     }
     return kIOReturnSuccess;
 }
@@ -56,6 +78,32 @@ IOReturn GpuMemory::allocate(size_t bytes,unsigned bits,bool contiguous)
     IOOptionBits options=IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryMapperNone);
     if(contiguous)options|=kIOMemoryPhysicallyContiguous;
     const uint64_t base_mask=(UINT64_C(1)<<bits)-1;
+    if(!contiguous) {
+        /* Non-contiguous kernel buffers (e.g. SMMU page-table chunks) use ordinary kmem_alloc
+         * pages via inTaskWithOptions() so fragmented XNU never stalls in kmem_alloc_contig /
+         * vm_page_find_contiguous. lookUp() strictly enforces every span PA < 2^bits. */
+        IOBufferMemoryDescriptor *fast=IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task,options,whole,cpu_page);
+        if(fast) {
+            buffer_=fast;bytes_=bytes;alloc_bytes_=whole;bits_=bits;spans_unique_cpu_pages_=true;
+            IOReturn status=buffer_->prepare();
+            if(!status) {
+                wired_=true;
+                mapping_=buffer_->getBytesNoCopy();
+                if(mapping_ && !(uintptr_t(mapping_)%cpu_page)) {
+                    status=lookUp(buffer_,false);
+                    if(!status) {
+                        memset(mapping_,0,alloc_bytes_);
+                        status=GpuCacheMaintain(mapping_,alloc_bytes_,GpuCacheClean);
+                        if(!status)return kIOReturnSuccess;
+                        release();
+                        return status;
+                    }
+                }
+            }
+            release();
+        }
+    }
     if(contiguous && whole>=size_t(0x200000)) {
         buffer_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,whole,
             base_mask&~uint64_t(0x1fffff));
