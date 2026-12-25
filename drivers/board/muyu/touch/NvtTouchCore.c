@@ -87,6 +87,72 @@ void nvt_touch_reset(struct nvt_touch_core *core)
 void nvt_touch_clear_slots(struct nvt_touch_core *core)
 {
     memset(core->slots, 0, sizeof(core->slots));
+    memset(core->palm_guards, 0, sizeof(core->palm_guards));
+}
+
+static void record_palm_guard(struct nvt_touch_core *core, int x, int y)
+{
+    const long r2 = (long)TRACK_RADIUS * TRACK_RADIUS;
+    int free_idx = -1;
+    int oldest_idx = 0;
+    for (int i = 0; i < NVT_MAX_PALM_GUARDS; ++i) {
+        struct nvt_palm_guard *g = &core->palm_guards[i];
+        if (!g->active) {
+            if (free_idx < 0) {
+                free_idx = i;
+            }
+            continue;
+        }
+        const long dx = (long)x - g->x;
+        const long dy = (long)y - g->y;
+        if (dx * dx + dy * dy <= r2) {
+            g->x = x;
+            g->y = y;
+            g->frames_left = NVT_PALM_COOLDOWN_FRAMES;
+            return;
+        }
+        if (g->frames_left < core->palm_guards[oldest_idx].frames_left) {
+            oldest_idx = i;
+        }
+    }
+    const int idx = free_idx >= 0 ? free_idx : oldest_idx;
+    core->palm_guards[idx].active = 1;
+    core->palm_guards[idx].x = x;
+    core->palm_guards[idx].y = y;
+    core->palm_guards[idx].frames_left = NVT_PALM_COOLDOWN_FRAMES;
+}
+
+static void tick_palm_guards(struct nvt_touch_core *core)
+{
+    for (int i = 0; i < NVT_MAX_PALM_GUARDS; ++i) {
+        struct nvt_palm_guard *g = &core->palm_guards[i];
+        if (!g->active) {
+            continue;
+        }
+        if (g->frames_left > 0) {
+            --g->frames_left;
+        }
+        if (g->frames_left <= 0) {
+            g->active = 0;
+        }
+    }
+}
+
+static int near_palm_guard(const struct nvt_touch_core *core, int x, int y)
+{
+    const long r2 = (long)TRACK_RADIUS * TRACK_RADIUS;
+    for (int i = 0; i < NVT_MAX_PALM_GUARDS; ++i) {
+        const struct nvt_palm_guard *g = &core->palm_guards[i];
+        if (!g->active || g->frames_left <= 0) {
+            continue;
+        }
+        const long dx = (long)x - g->x;
+        const long dy = (long)y - g->y;
+        if (dx * dx + dy * dy <= r2) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // The lowest identifier no active slot holds, 1..NVT_SLOTS. The identifier is the contact's path index
@@ -575,6 +641,10 @@ static void update_slots(struct nvt_touch_core *core, struct nvt_contact *found,
     int used_contact[MAX_PEAKS] = {0};
     int match[NVT_SLOTS];
     int npalm_events = 0;
+    tick_palm_guards(core);
+    for (int p = 0; p < npalms; ++p) {
+        record_palm_guard(core, palms[p].x, palms[p].y);
+    }
     assign_tracks(core, found, nfound, match);
     for (int s = 0; s < NVT_SLOTS; ++s) {
         if (match[s] >= 0) {
@@ -592,6 +662,7 @@ static void update_slots(struct nvt_touch_core *core, struct nvt_contact *found,
             const int reason = miss_reason(slot, found, used_contact, nfound, palms, npalms, &palm_area);
             if (reason == NVT_MISS_PALM) {
                 ++core->ends[NVT_MISS_PALM];
+                record_palm_guard(core, slot->rx, slot->ry);
                 if (slot->age >= 2 && npalm_events < NVT_SLOTS) {
                     palm_events[npalm_events].slot = s;
                     palm_events[npalm_events].tracking_id = slot->tracking_id;
@@ -659,6 +730,10 @@ static void update_slots(struct nvt_touch_core *core, struct nvt_contact *found,
     }
     for (int c = 0; c < nfound; ++c) {
         if (used_contact[c] || found[c].peak < NVT_DOWN_THRESHOLD) {
+            continue;
+        }
+        if (near_palm_guard(core, found[c].x, found[c].y)) {
+            ++core->palm_suppressed;
             continue;
         }
         for (int s = 0; s < NVT_SLOTS; ++s) {
@@ -754,13 +829,39 @@ int nvt_touch_process_dt(struct nvt_touch_core *core, const int16_t *matrix, uns
         const int d = delta_at(matrix, core->reference, i);
         core->delta[i] = d;
         if (d >= NVT_NOISE_THRESHOLD) {
-            active_nodes = 1;
+            ++active_nodes;
         }
         if (d > max_delta) {
             max_delta = d;
         }
     }
     core->last_max_delta = max_delta;
+    if (active_nodes >= NVT_MAX_ACTIVE_NODES) {
+        ++core->noise_frames;
+        if (++core->noise_spike_frames >= NVT_REBASELINE_FRAMES) {
+            core->have_reference = 0;
+            core->startup_count = 0;
+            core->noise_spike_frames = 0;
+            nvt_touch_clear_slots(core);
+            ++core->rebaselines;
+            return -1;
+        }
+        int any_slot = 0;
+        for (int s = 0; s < NVT_SLOTS; ++s) {
+            if (core->slots[s].active) {
+                any_slot = 1;
+                break;
+            }
+        }
+        if (!any_slot) {
+            return 0;
+        }
+        struct nvt_contact palm_events[NVT_SLOTS];
+        int npalm_events = 0;
+        update_slots(core, NULL, 0, NULL, 0, clamp_dt_us(dt_us), palm_events, &npalm_events);
+        return collect_output(core, NULL, 0, palm_events, npalm_events, out, max);
+    }
+    core->noise_spike_frames = 0;
     update_reference_drift(core);
     if (!active_nodes) {
         int any_slot = 0;
@@ -771,6 +872,7 @@ int nvt_touch_process_dt(struct nvt_touch_core *core, const int16_t *matrix, uns
             }
         }
         if (!any_slot) {
+            tick_palm_guards(core);
             return 0;
         }
         struct nvt_contact palm_events[NVT_SLOTS];
