@@ -242,9 +242,9 @@ struct FakeDualHw {
 /* ---- Group 1: Opt-in default 0 & PR #654 NativeAdrenoRing::yield() ---- */
 static void testPreemptDefaultAndYield()
 {
-    CHECK(!muyuGpuTurnipDefaultPreempt(false, 0u));
+    CHECK(muyuGpuTurnipDefaultPreempt(false, 0u));
     CHECK(!muyuGpuTurnipDefaultPreempt(true, 0u));
-    CHECK(!muyuGpuTurnipDefaultPreempt(true, 2u));
+    CHECK(muyuGpuTurnipDefaultPreempt(true, 2u));
     CHECK(muyuGpuTurnipDefaultPreempt(true, 1u));
     CHECK(muyuGpuTurnipDefaultGl(true) == 0u);
     CHECK(muyuGpuTurnipDefaultGl(false) == 1u);

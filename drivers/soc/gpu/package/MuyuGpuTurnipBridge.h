@@ -55,10 +55,11 @@ inline unsigned muyuGpuTurnipDefaultIfpc(bool turnip_enabled)
     return turnip_enabled ? 0u : 1u;
 }
 
-/* Safe opt-in default 0 until live Z45 A/B verification; flip with muyu-gpu-turnip-preempt=1. */
+/* Graduated default 1 (proven 159K+ submits 0 faults & 2/2 llcc-off s2idle cold resumes);
+ * preserve kill switch with muyu-gpu-turnip-preempt=0. */
 inline bool muyuGpuTurnipDefaultPreempt(bool has_override,unsigned override_val)
 {
-    return has_override && override_val==1u;
+    return !has_override || override_val!=0u;
 }
 
 /* Omit IOGLBundleName=AppleMetalOpenGLRenderer by default in Turnip mode (matching erhai v0.15.0)

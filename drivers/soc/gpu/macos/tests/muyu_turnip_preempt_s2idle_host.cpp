@@ -452,9 +452,9 @@ DualTurnipEnv *DualTurnipEnv::gActive = nullptr;
 static void testPrimingPollAndRearmGuard()
 {
     gNowNs = 1000000000ull;
-    CHECK(!muyuGpuTurnipDefaultPreempt(false, 0u));
+    CHECK(muyuGpuTurnipDefaultPreempt(false, 0u));
     CHECK(!muyuGpuTurnipDefaultPreempt(true, 0u));
-    CHECK(!muyuGpuTurnipDefaultPreempt(true, 2u));
+    CHECK(muyuGpuTurnipDefaultPreempt(true, 2u));
     CHECK(muyuGpuTurnipDefaultPreempt(true, 1u));
 
     DualTurnipEnv env;
