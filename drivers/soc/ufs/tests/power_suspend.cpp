@@ -20,10 +20,12 @@ constexpr IOReturn kIOReturnError = -1;
 constexpr uint32_t kUfsIrqUtrcs = 0x1U;
 constexpr uint32_t kUfsHibern8Status = 0x60U;
 constexpr uint32_t kUfsFatalStatus = 0x71880U;
+constexpr uint32_t kUfsIrqEnableMask = kUfsIrqUtrcs | kUfsFatalStatus;
 
 enum class Event : uint8_t {
   IrqDisable,
   IrqEnable,
+  IeEnable,
   GateClocks,
   RestoreClocks,
   LinkRestore,
@@ -31,17 +33,21 @@ enum class Event : uint8_t {
   DmeHibern8Enter,
   DmeHibern8Exit,
   Nop,
+  ClearProbeQuarantine,
+  PolledFallback,
   Panic,
 };
 
 struct MockState {
   std::vector<Event> events;
+  std::vector<bool> nopWasIrq;
   uint32_t regs[0x100 / 4] = {};
   uint64_t nowUs = 1000;
   bool clocksUp = true;
   bool gdscCollapsed = false;
   bool phyResetPending = false;
   bool lastColdPhy = false;
+  bool irqModeActive = true;
   bool failIrqDisable = false;
   bool failIrqEnable = false;
   bool failGateClocks = false;
@@ -50,6 +56,12 @@ struct MockState {
   bool failHibern8Enter = false;
   bool failSync = false;
   bool failDrain = false;
+  bool wipeIeOnResume = false;
+  bool failIeReadbackOnce = false;
+  bool failIrqNopOnce = false;
+  bool failIrqNopAlways = false;
+  bool failPolledNopAfterFallback = false;
+  bool stuckDbOnIrqNopFail = false;
   bool hcRetained = true;
   bool panicked = false;
   bool held = false;
@@ -59,6 +71,7 @@ struct MockState {
   int storeModeVal = 2;
   uint32_t txFsm = 2;  // 2 = active, 1 = HIBERN8
   uint32_t ahitReadbackOverride = 0xffffffffU;
+  uint32_t ieReadbackOverride = 0xffffffffU;
   unsigned mmioReadsWhileUnclocked = 0;
   unsigned mmioWritesWhileUnclocked = 0;
   std::string lastPanic;
@@ -124,6 +137,10 @@ void hostWrite (unsigned offset, uint32_t value)
     gMock.regs[offset >> 2] = gMock.ahitReadbackOverride;
     return;
   }
+  if (offset == 0x24 && gMock.ieReadbackOverride != 0xffffffffU) {
+    gMock.regs[offset >> 2] = gMock.ieReadbackOverride;
+    return;
+  }
   gMock.regs[offset >> 2] = value;
 }
 
@@ -165,10 +182,31 @@ bool hostLinkCommand (uint32_t cmd, uint32_t arg1, const char **why)
   return false;
 }
 
+bool hostPowerIrqMasked (void);
+
 IOReturn hostNop ()
 {
   assert (gMock.clocksUp);
+  const bool inIrqMode = gMock.irqModeActive && !hostPowerIrqMasked ();
   gMock.events.push_back (Event::Nop);
+  gMock.nopWasIrq.push_back (inIrqMode);
+  if (inIrqMode) {
+    if (gMock.regs[0x24 >> 2] != kUfsIrqEnableMask) {
+      // Missing IE would hang IRQ delivery!
+      gHost.poisoned = true;
+      gHost.ready = false;
+      return kIOReturnError;
+    }
+    if (gMock.failIrqNopOnce || gMock.failIrqNopAlways) {
+      gMock.failIrqNopOnce = false;
+      gHost.poisoned = true;
+      gHost.ready = false;
+      if (gMock.stuckDbOnIrqNopFail) gMock.regs[0x58 >> 2] = 1U;
+      return kIOReturnError;
+    }
+  } else if (gMock.failPolledNopAfterFallback && !gMock.irqModeActive) {
+    return kIOReturnError;
+  }
   return kIOReturnSuccess;
 }
 
@@ -178,6 +216,45 @@ bool hostPowerSetIrqEnabled (bool on)
   if (!on && gMock.failIrqDisable) return false;
   if (on && gMock.failIrqEnable) return false;
   return true;
+}
+
+bool hostPowerIrqModeActive () { return gMock.irqModeActive; }
+
+bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut)
+{
+  if (expectedOut) *expectedOut = 0;
+  if (readbackOut) *readbackOut = 0;
+  if (!gMock.irqModeActive) return true;
+  gMock.events.push_back (Event::IeEnable);
+  const uint32_t expected = kUfsIrqEnableMask;
+  hostWrite (0x20, kUfsIrqUtrcs);
+  if (gMock.failIeReadbackOnce) {
+    gMock.failIeReadbackOnce = false;
+    gMock.regs[0x24 >> 2] = 0;
+  } else {
+    hostWrite (0x24, expected);
+  }
+  const uint32_t back = read32 (gHost.hc, 0x24);
+  if (expectedOut) *expectedOut = expected;
+  if (readbackOut) *readbackOut = back;
+  return back == expected;
+}
+
+void hostPowerClearProbeQuarantine ()
+{
+  gMock.events.push_back (Event::ClearProbeQuarantine);
+  gHost.poisoned = false;
+  gHost.ready = true;
+}
+
+void hostPowerFallbackToPolled (const char *)
+{
+  gMock.events.push_back (Event::PolledFallback);
+  gMock.irqModeActive = false;
+  hostWrite (0x24, 0);
+  hostWrite (0x20, kUfsIrqUtrcs);
+  gHost.poisoned = false;
+  gHost.ready = true;
 }
 
 bool hostPowerGateClocks (const char **why, uint32_t *gatedCount)
@@ -202,6 +279,9 @@ bool hostPowerRestoreClocks (const char **why)
     return false;
   }
   gMock.clocksUp = true;
+  if (gMock.wipeIeOnResume) {
+    gMock.regs[0x24 >> 2] = 0;
+  }
   if (!gMock.hcRetained) {
     gMock.regs[0x34 >> 2] = 0;
   }
@@ -220,6 +300,10 @@ bool hostColdRebuild (const char *, bool coldPhy, unsigned *attempts)
   gMock.events.push_back (Event::ColdRebuild);
   gMock.txFsm = 2;
   gMock.regs[0x34 >> 2] = 1;
+  gMock.regs[0x58 >> 2] = 0;
+  gMock.regs[0x24 >> 2] = gMock.irqModeActive ? kUfsIrqEnableMask : 0U;
+  gHost.poisoned = false;
+  gHost.ready = true;
   if (attempts) *attempts = 1;
   return true;
 }
@@ -238,6 +322,7 @@ void initHealthyController ()
   gPanicClockBlocked = false;
   gPowerIrqActive = 0;
   gPowerVeto = nullptr;
+  gMock.regs[0x24 >> 2] = kUfsIrqEnableMask;  // IE
   gMock.regs[0x34 >> 2] = 1U;           // HCE
   gMock.regs[0x50 >> 2] = 0x10000000U;  // UTRLBA
   gMock.regs[0x54 >> 2] = 0U;           // UTRLBAU
@@ -464,6 +549,121 @@ void testPhyResetPendingSkipsLinkUpAndClearsAfterColdRebuild ()
   assert (idxRestore >= 0 && idxCold > idxRestore && idxEn > idxCold);
 }
 
+// 9. s2idle wipes UFSHCI IE (0x24 -> 0) while HCE/UTRLBA look retained:
+//    hostResume() must unconditionally re-enable IE, verify 0x24 readback BEFORE unmasking GIC SPI,
+//    clear irqDisabled, and run one IRQ-mode hostNop() probe.
+void testResumeReenablesWipedIeAndRunsIrqNop ()
+{
+  initHealthyController ();
+  gMock.wipeIeOnResume = true;
+  assert (hostSuspend ());
+  gMock.events.clear ();
+  gMock.nopWasIrq.clear ();
+
+  assert (hostResume ());
+  assert (gPower.state == UfsPower::On);
+  assert (!gPower.irqDisabled);
+  assert (gMock.irqModeActive);
+  assert (gMock.regs[0x24 >> 2] == kUfsIrqEnableMask);
+  assert (gPower.lastIeExpected == kUfsIrqEnableMask);
+  assert (gPower.lastIeReadback == kUfsIrqEnableMask);
+  assert (gPower.irqVerifyFailures == 0);
+  assert (gPower.irqPolledFallbacks == 0);
+  assert (!gHost.poisoned && gHost.ready);
+
+  // Ordering: RestoreClocks -> DmeHibern8Exit -> polled Nop -> IeEnable -> IrqEnable -> IRQ-mode Nop.
+  const int idxRestore = indexOf (Event::RestoreClocks);
+  const int idxExit = indexOf (Event::DmeHibern8Exit);
+  const int idxPolledNop = indexOf (Event::Nop, static_cast<size_t> (idxExit));
+  const int idxIe = indexOf (Event::IeEnable, static_cast<size_t> (idxPolledNop));
+  const int idxEn = indexOf (Event::IrqEnable, static_cast<size_t> (idxIe));
+  const int idxIrqNop = indexOf (Event::Nop, static_cast<size_t> (idxEn));
+  assert (idxRestore >= 0 && idxExit > idxRestore && idxPolledNop > idxExit &&
+          idxIe > idxPolledNop && idxEn > idxIe && idxIrqNop > idxEn);
+  assert (gMock.nopWasIrq.size () == 2);
+  assert (!gMock.nopWasIrq[0]);  // hostLinkUp NOP ran polled while irqDisabled==true
+  assert (gMock.nopWasIrq[1]);   // post-enable verify NOP ran in IRQ mode!
+}
+
+// 10. UFSHCI IE (0x24) readback mismatch on resume escalates to hostColdRebuild(), retries IE + IRQ-NOP,
+//     and resumes cleanly in IRQ mode.
+void testResumeIeReadbackMismatchEscalatesToColdRebuild ()
+{
+  initHealthyController ();
+  gMock.wipeIeOnResume = true;
+  gMock.failIeReadbackOnce = true;
+  assert (hostSuspend ());
+  gMock.events.clear ();
+  gMock.nopWasIrq.clear ();
+
+  assert (hostResume ());
+  assert (gPower.state == UfsPower::On);
+  assert (!gPower.irqDisabled);
+  assert (gMock.irqModeActive);
+  assert (gPower.irqVerifyFailures == 1);
+  assert (gPower.coldRebuilds == 1);
+  assert (gPower.irqPolledFallbacks == 0);
+  assert (gPower.lastIeExpected == kUfsIrqEnableMask);
+  assert (gPower.lastIeReadback == kUfsIrqEnableMask);
+  assert (indexOf (Event::ColdRebuild) >= 0);
+  assert (indexOf (Event::ClearProbeQuarantine) >= 0);
+  assert (gMock.nopWasIrq.size () == 2 && gMock.nopWasIrq[1]);
+}
+
+// 11. Broken GIC SPI delivery across s2idle (IE readback OK, controller DB==0, IRQ-mode NOP fails):
+//     hostResume() falls back cleanly to polled mode without panicking or leaving transport poisoned.
+void testResumeIrqNopFailureFallsBackToPolled ()
+{
+  initHealthyController ();
+  gMock.wipeIeOnResume = true;
+  gMock.failIrqNopAlways = true;
+  assert (hostSuspend ());
+  gMock.events.clear ();
+  gMock.nopWasIrq.clear ();
+
+  assert (hostResume ());
+  assert (gPower.state == UfsPower::On);
+  assert (!gPower.irqDisabled);
+  assert (!gMock.irqModeActive);
+  assert (gMock.regs[0x24 >> 2] == 0);
+  assert (gPower.irqVerifyFailures == 1);
+  assert (gPower.irqPolledFallbacks == 1);
+  assert (!gHost.poisoned && gHost.ready);
+  assert (!gMock.panicked);
+  assert (indexOf (Event::PolledFallback) >= 0);
+  // 3 NOPs: polled in hostLinkUp, failed IRQ-mode verify, succeeded polled fallback verify.
+  assert (gMock.nopWasIrq.size () == 3);
+  assert (!gMock.nopWasIrq[0] && gMock.nopWasIrq[1] && !gMock.nopWasIrq[2]);
+}
+
+// 12. IRQ-mode NOP failure with stuck controller doorbell (DB!=0): clears probe quarantine,
+//     escalates to hostColdRebuild(), retries IRQ-NOP, and recovers in IRQ mode (no panic).
+void testResumeIrqNopStuckDoorbellEscalatesAndRecovers ()
+{
+  initHealthyController ();
+  gMock.failIrqNopOnce = true;
+  gMock.stuckDbOnIrqNopFail = true;
+  assert (hostSuspend ());
+  gMock.events.clear ();
+  gMock.nopWasIrq.clear ();
+
+  assert (hostResume ());
+  assert (gPower.state == UfsPower::On);
+  assert (!gPower.irqDisabled);
+  assert (gMock.irqModeActive);
+  assert (gMock.regs[0x58 >> 2] == 0);
+  assert (gMock.regs[0x24 >> 2] == kUfsIrqEnableMask);
+  assert (gPower.irqVerifyFailures == 1);
+  assert (gPower.coldRebuilds == 1);
+  assert (gPower.irqPolledFallbacks == 0);
+  assert (!gHost.poisoned && gHost.ready);
+  assert (!gMock.panicked);
+  assert (indexOf (Event::ColdRebuild) >= 0);
+  // 3 NOPs: polled in hostLinkUp, failed IRQ-mode verify, succeeded post-rebuild IRQ-mode verify.
+  assert (gMock.nopWasIrq.size () == 3);
+  assert (!gMock.nopWasIrq[0] && gMock.nopWasIrq[1] && gMock.nopWasIrq[2]);
+}
+
 }  // namespace
 
 int main ()
@@ -476,6 +676,10 @@ int main ()
   testEarlyAbortsNeverMaskIrq ();
   testUnclockedEarlyReturns ();
   testPhyResetPendingSkipsLinkUpAndClearsAfterColdRebuild ();
-  std::puts ("power_suspend: PASS (8 tests)");
+  testResumeReenablesWipedIeAndRunsIrqNop ();
+  testResumeIeReadbackMismatchEscalatesToColdRebuild ();
+  testResumeIrqNopFailureFallsBackToPolled ();
+  testResumeIrqNopStuckDoorbellEscalatesAndRecovers ();
+  std::puts ("power_suspend: PASS (12 tests)");
   return 0;
 }

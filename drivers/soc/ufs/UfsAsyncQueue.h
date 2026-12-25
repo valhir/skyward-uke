@@ -273,7 +273,7 @@ class UfsAsyncEngine {
       return false;
     }
     const uint32_t bit = 1U << entry;
-    const bool hold = recoveryEnabled && recovering;
+    const bool hold = recovering;
     slots[slot] = { true, directWait, hold, false, 0, kUfsAsyncFatal, entry, bit, nowTick, deadline, timeoutTicks, cb, ctx };
     if (hold) {
       port.unlockIrq ();
@@ -288,12 +288,13 @@ class UfsAsyncEngine {
     return true;
   }
 
-  void beginRecoveryLocked (int cause, uint64_t reapTick, DirectWakeItem *wakes, unsigned *wakeCount, unsigned *cbCount)
+  void beginRecoveryLocked (int cause, uint64_t reapTick, DirectWakeItem *wakes, unsigned *wakeCount, unsigned *cbCount,
+                            bool force = false)
   {
     queue.maskInterrupts ();
     if (cause == kUfsAsyncTimeout) ++timeouts;
     else ++fatalCount;
-    if (!recoveryEnabled) {
+    if (!recoveryEnabled && !force) {
       // Default quarantine-only mode: permanently poison and fail all in-flight with live=true.
       __atomic_store_n (&poisoned, true, __ATOMIC_RELEASE);
       uint32_t failMask = outstanding;
@@ -462,7 +463,7 @@ public:
         return false;
       }
     }
-    const bool hold = recoveryEnabled && recovering;
+    const bool hold = recovering;
     for (unsigned i = 0; i < count; ++i) {
       const UfsAsyncBatchItem &it = items[i];
       const uint64_t timeoutTicks = it.deadline > nowTick ? it.deadline - nowTick : 1ULL;
@@ -666,23 +667,45 @@ public:
     return directCount + cbCount;
   }
 
-  // Start recovery for a fault detected outside primary IRQ (only effective when recoveryEnabled).
-  bool startRecovery ()
+  // Start recovery for a fault detected outside primary IRQ (effective when recoveryEnabled or force=true,
+  // e.g. s2idle CX-collapse cold rebuild even when native-ufs-recover=0).
+  bool startRecovery (bool force = false)
   {
     port.lockIrq ();
-    if (!recoveryEnabled || poisoned || down || recovering) {
+    if ((!recoveryEnabled && !force) || poisoned || down || recovering) {
       port.unlockIrq ();
       return false;
     }
     unsigned dummyCb = 0;
     unsigned dummyWake = 0;
     DirectWakeItem dummyWakes[1];
-    beginRecoveryLocked (kUfsAsyncFatal, port.now (), dummyWakes, &dummyWake, &dummyCb);
+    beginRecoveryLocked (kUfsAsyncFatal, port.now (), dummyWakes, &dummyWake, &dummyCb, force);
     port.unlockIrq ();
     port.lockTimeout ();
     port.cancelTimeout ();
     port.unlockTimeout ();
     return true;
+  }
+
+  // Clear quarantine/down state after a bounded resume IRQ-verify probe while the queue is held
+  // (no user I/O admitted), preserving lifetime counters and configuration.
+  void clearProbeQuarantine ()
+  {
+    port.lockIrq ();
+    queue.maskInterrupts ();
+    __atomic_store_n (&outstanding, 0U, __ATOMIC_RELEASE);
+    armedDeadline = 0;
+    __atomic_store_n (&poisoned, false, __ATOMIC_RELEASE);
+    __atomic_store_n (&down, false, __ATOMIC_RELEASE);
+    __atomic_store_n (&recovering, false, __ATOMIC_RELEASE);
+    readyHead = 0;
+    readyTail = 0;
+    for (unsigned i = 0; i < 32; ++i) entryToSlot[i] = -1;
+    for (unsigned s = 0; s < kUfsMaxSlots; ++s) slots[s] = {};
+    port.unlockIrq ();
+    port.lockTimeout ();
+    port.cancelTimeout ();
+    port.unlockTimeout ();
   }
 
   // Finish an active recovery started by handleInterrupt()/checkTimeouts()/startRecovery().

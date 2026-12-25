@@ -569,6 +569,10 @@ static bool hostPowerGdscCollapsed (void);
 static bool hostPowerPhyResetPending (void);
 static void hostPowerClearPhyReset (void);
 static bool hostPowerSetIrqEnabled (bool on);
+static bool hostPowerIrqModeActive (void);
+static bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut);
+static void hostPowerClearProbeQuarantine (void);
+static void hostPowerFallbackToPolled (const char *why);
 static bool hostColdRebuild (const char *reason, bool coldPhy, unsigned *attempts);
 static uint32_t gPowerArg = 0;
 static uint32_t gGdscSleepArg = 0;
@@ -1076,11 +1080,12 @@ static bool hostColdRebuild (const char *reason, bool coldPhy, unsigned *attempt
 {
   bool startedEngine = false;
   if (gIrqMode) {
-    startedEngine = gAsyncEngine.startRecovery ();
+    startedEngine = gAsyncEngine.startRecovery (true);
     if (!startedEngine) {
       if (attempts) *attempts = 0;
-      hostPowerLog ("recover: %s: async engine unavailable (recovering=%u down=%u); failing closed without clearing quarantine",
-                    reason, gAsyncEngine.isRecovering () ? 1U : 0U, gAsyncEngine.isDown () ? 1U : 0U);
+      hostPowerLog ("recover: %s: async engine unavailable (recovering=%u down=%u poisoned=%u); failing closed without clearing quarantine",
+                    reason, gAsyncEngine.isRecovering () ? 1U : 0U, gAsyncEngine.isDown () ? 1U : 0U,
+                    gAsyncEngine.isPoisoned () ? 1U : 0U);
       return false;
     }
   }
@@ -1198,6 +1203,54 @@ static bool hostPowerSetIrqEnabled (bool on)
     return false;
   }
   return true;
+}
+
+static bool hostPowerIrqModeActive (void)
+{
+  return gIrqMode;
+}
+
+static bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut)
+{
+  if (expectedOut) *expectedOut = 0;
+  if (readbackOut) *readbackOut = 0;
+  if (!gIrqMode) return true;
+  if (!gHost.hc) {
+    if (expectedOut) *expectedOut = kUfsIrqEnableMask;
+    return false;
+  }
+  if (gIrqLock) gUfsAsyncPort.lockIrq ();
+  const uint32_t expected = kUfsIrqEnableMask |
+    ((gAsyncEngine.isAutoHibern8 () && !gAsyncEngine.isManualHibern8 ()) ? kUfsIrqHibern8 : 0U);
+  hostWrite (0x20, kUfsIrqUtrcs);
+  gUfsQueue.enableInterrupts (expected);
+  const uint32_t back = read32 (gHost.hc, 0x24);
+  if (gIrqLock) gUfsAsyncPort.unlockIrq ();
+  if (expectedOut) *expectedOut = expected;
+  if (readbackOut) *readbackOut = back;
+  return back == expected;
+}
+
+static void hostPowerClearProbeQuarantine (void)
+{
+  if (gIrqLock && gTimeoutLock) gAsyncEngine.clearProbeQuarantine ();
+  gHost.poisoned = false;
+  gHost.ready = true;
+}
+
+static void hostPowerFallbackToPolled (const char *why)
+{
+  (void) hostPowerSetIrqEnabled (false);
+  gIrqMode = false;
+  native_ufs_irq_mode = 0;
+  if (gIrqLock && gTimeoutLock) gAsyncEngine.clearProbeQuarantine ();
+  if (gHost.hc) {
+    hostWrite (0x24, 0);
+    hostWrite (0x20, kUfsIrqUtrcs);
+  }
+  gHost.poisoned = false;
+  gHost.ready = true;
+  hostPowerLog ("power: disabling UFS IRQ mode -> polled fallback (%s)", why ? why : "IRQ verify failed");
 }
 #endif
 

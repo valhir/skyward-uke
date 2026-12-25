@@ -266,16 +266,32 @@ void progressLoggerThread(void *, wait_result_t)
     }
 }
 
-static void muyuGpuPmWork(thread_call_param_t, thread_call_param_t)
+static void muyuGpuRunPm(unsigned long target)
 {
     char line[220] = {};
-    const unsigned long target = __atomic_load_n(&gMuyuGpuPmTarget, __ATOMIC_ACQUIRE);
-    if (target == sm8750power::kOff)
-        (void)muyu_gpu_pm_suspend(line, sizeof line);
-    else
+    if (target == sm8750power::kOff) {
+        const int rc = muyu_gpu_pm_suspend(line, sizeof line);
+        if (line[0])
+            IOLog("%s", line);
+        if (rc != 0) {
+            // Never let s2idle collapse CX/MX/BCMs while Adreno 735 stayed live after suspend abort.
+            char why[64];
+            snprintf(why, sizeof why, "gpu suspend aborted (rc=%d)", rc);
+            const IOReturn cancelRet = sm8750power::cancelSystemSleep("MuyuGpu", why);
+            IOLog("MuyuGpu: suspend rc=%d -> cancelSystemSleep(%s) = %#x\n",
+                  rc, why, unsigned(cancelRet));
+        }
+    } else {
         (void)muyu_gpu_pm_resume(line, sizeof line);
-    if (line[0])
-        IOLog("%s", line);
+        if (line[0])
+            IOLog("%s", line);
+    }
+}
+
+static void muyuGpuPmWork(thread_call_param_t, thread_call_param_t)
+{
+    const unsigned long target = __atomic_load_n(&gMuyuGpuPmTarget, __ATOMIC_ACQUIRE);
+    muyuGpuRunPm(target);
     if (IOService *svc = __atomic_load_n(&gMuyuGpuPmService, __ATOMIC_ACQUIRE))
         svc->acknowledgeSetPowerState();
 }
@@ -812,13 +828,7 @@ IOReturn MuyuGpu::setPowerState(unsigned long state, IOService *)
         thread_call_enter(gMuyuGpuPmCall);
         return kMuyuGpuPmBudgetUs;
     }
-    char line[220] = {};
-    if (state == sm8750power::kOff)
-        (void)muyu_gpu_pm_suspend(line, sizeof line);
-    else
-        (void)muyu_gpu_pm_resume(line, sizeof line);
-    if (line[0])
-        IOLog("%s", line);
+    muyuGpuRunPm(state);
     return sm8750power::kAckNow;
 }
 

@@ -1246,9 +1246,14 @@ extern "C" int muyu_gpu_turnip_pm_drain(uint32_t timeout_us, bool *poisoned_out)
             if (poisoned_out) *poisoned_out = true;
             return -1;
         }
-        if ((nowNs() - start) >= limit)
+        const uint64_t elapsed = nowNs() - start;
+        if (elapsed >= limit)
             return -2;
-        IODelay(100);
+        /* Brief 1 ms busy-spin for fast frames, then sleep 1 ms (thread context, no spinlocks held). */
+        if (elapsed < 1000000ull)
+            IODelay(100);
+        else
+            IOSleep(1); /* no-poll-exempt: bounded s2idle suspend drain wait after 1 ms spin */
     }
     gTurnip.device.retired();
     return 0;
@@ -1257,6 +1262,14 @@ extern "C" int muyu_gpu_turnip_pm_drain(uint32_t timeout_us, bool *poisoned_out)
 extern "C" bool muyu_gpu_turnip_pm_is_poisoned(void)
 {
     return gTurnip.started && (gTurnip.device.lost() || gTurnip.space.dead());
+}
+
+extern "C" void muyu_gpu_turnip_lose(void)
+{
+    if (!gTurnip.started)
+        return;
+    if (!gTurnip.device.lost())
+        gTurnip.device.lose();
 }
 
 extern "C" uint32_t muyu_gpu_turnip_pm_pending_count(void)
