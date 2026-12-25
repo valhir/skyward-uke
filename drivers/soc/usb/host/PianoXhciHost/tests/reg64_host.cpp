@@ -80,6 +80,66 @@ int main()
     CHECK(pianoxhci::read64(r, 0x08) == 0xfedcba9876543210ull);
     CHECK(r.words.size() == 4);
   }
+  {   // write32 U3 suspend guard: active PORTSC[1] (0x420) and PORTSC[2] (0x430) across both 4K and 16K base alignments
+    for (uint64_t base : {uint64_t(0xfffffe0010000020ull), uint64_t(0xfffffe0010001020ull),
+                          uint64_t(0xfffffe0010004020ull)}) {
+      for (uint32_t off : {0x400u, 0x410u}) {
+        Regs r;
+        r.words[off] = 0x00000e03u;   // CCS=1, PED=1, PP=1, SPD=HS, PLS=U0
+        bool blocked = false;
+        // Request U3 (PP=1, LWS=1, PLS=3) + W1C CSC bit (bit 17): LWS cleared, PP and CSC preserved
+        const uint32_t req = (1u << 17) | (1u << 16) | (1u << 9) | (3u << 5);
+        const uint32_t written = pianoxhci::write32(r, base, off, req, &blocked);
+        CHECK(blocked);
+        CHECK(written == (req & ~(1u << 16)));
+        CHECK(r.words[off] == written);
+        CHECK(r.trace.size() == 3 && r.trace[0].kind == 'r' && r.trace[1].kind == 'w' && r.trace[2].kind == 'b');
+      }
+    }
+    // Disconnected or disabled root port: U3 write passes through untouched
+    for (uint32_t oldVal : {0x000002a0u, 0x000002a1u, 0x000002a2u}) {
+      Regs r;
+      r.words[0x400u] = oldVal;
+      bool blocked = true;
+      const uint32_t req = (1u << 16) | (1u << 9) | (3u << 5);
+      const uint32_t written = pianoxhci::write32(r, 0xfffffe0010000020ull, 0x400u, req, &blocked);
+      CHECK(!blocked && written == req && r.words[0x400u] == req);
+    }
+    // Active root port requesting U0 (PLS=0) or Resume (PLS=15), or without PP: allowed
+    for (uint32_t req : {(1u << 16) | (1u << 9) | (0u << 5), (1u << 16) | (1u << 9) | (15u << 5),
+                         (1u << 16) | (3u << 5), (1u << 9) | (3u << 5)}) {
+      Regs r;
+      r.words[0x410u] = 0x00001203u;   // active SS port
+      bool blocked = true;
+      const uint32_t written = pianoxhci::write32(r, 0xfffffe0010000020ull, 0x410u, req, &blocked);
+      CHECK(!blocked && written == req && r.words[0x410u] == req);
+    }
+    // Non-PORTSC register (USBCMD +0x20, doorbell +0x480): no extra read, write + barrier only
+    {
+      Regs r;
+      bool blocked = true;
+      const uint32_t req = (1u << 16) | (1u << 9) | (3u << 5);
+      const uint32_t written = pianoxhci::write32(r, 0xfffffe0010000020ull, 0x0u, req, &blocked);
+      CHECK(!blocked && written == req && r.trace.size() == 2 && r.trace[0].kind == 'w' && r.trace[1].kind == 'b');
+    }
+  }
+  {   // primaryInterruptDrain executes base primary -> atomic work mark -> isochronousInterrupt in exact order
+    std::vector<int> order;
+    uint32_t workWord = 0;
+    pianoxhci::primaryInterruptDrain(
+        [&]() { order.push_back(1); },
+        [&]() {
+          workWord |= 1u;
+          order.push_back(2);
+        },
+        [&]() {
+          CHECK((workWord & 1u) == 1u);
+          workWord &= ~1u;
+          order.push_back(3);
+        });
+    CHECK((order == std::vector<int>{1, 2, 3}));
+    CHECK(workWord == 0u);
+  }
   std::printf("%s: reg64_host\n", failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }

@@ -63,6 +63,7 @@
 #include "UsbDomain.h"
 #include "UsbHostSurvey.h"
 #include "XhciHost.h"
+#include "HubResume.h"
 #include "StandalonePolicy.h"
 #include "SmmuIdentity.h"
 #include <Sm8750SmmuLock.h>
@@ -104,7 +105,7 @@ namespace {
 struct Args {
   bool train, sinkHost;
   uint32_t level, delay, xhci, qmp, spmi, watch, period;
-  uint32_t diagnosticSeconds, back, csr, utmi, reset, smmu, slots, attach, irq, probe, a2, repeater, qmpMux;   // levels 5 and 6
+  uint32_t diagnosticSeconds, back, csr, utmi, reset, smmu, slots, attach, irq, ir12, probe, a2, repeater, qmpMux;   // levels 5 and 6
   uint32_t handoff, debounce, uor;                                    // levels 3 and 4
   uint32_t adsp, diag, power;
   ncmlab::NcmMode ncmMode;
@@ -151,7 +152,8 @@ void readArgs()
   gArgs.attach = bootArg("piano-usbhost-attach", 1);   // 0 nub only, 1 the personality, 2 an allocation by name, 3 one then the other
   if (gArgs.attach > 3) gArgs.attach = 1;
   gArgs.irq = bootArg("piano-usbhost-irq", 1) != 0;
-  // piano-usbhost-a2=1 (level 6): the controller class is our own PianoXhciHost (path A2: three overrides of the collection's
+  gArgs.ir12 = bootArg("piano-usbhost-ir12", standalone::defaultIr12Poll(true) ? 1u : 0u) != 0;
+  // piano-usbhost-a2=1 (level 6): the controller class is our own PianoXhciHost (path A2: five overrides of the collection's
   // AppleUSBXHCI, docs/drivers/usb-host.md §5.4), linked only into a PIANO_USBHOST_A2=1 collection. 0: Apple's class itself (A1).
   const uint32_t effectiveLevel = (gArgs.level >= 1 && gArgs.level <= 6) ? gArgs.level : 2;
   gArgs.probe = bootArg("piano-usbhost-probe", standalone::defaultHostProbe(true, effectiveLevel) ? 1u : 0u) != 0;
@@ -636,9 +638,12 @@ bool hostSwitchLogged(SwitchResult &sw)
        "QSCRATCH general %08x hs %08x ss %08x; %u stores (%u QSCRATCH, each after the clocks read on): %s",
        n.gctl, prtcap(n.gctl), n.gsts, n.gsts & 3u, sw.curmodUs, n.gusb2, n.gusb3, n.guctl, n.qsGeneral, n.qsHs, n.qsSs, sw.stores,
        sw.glueStores, sw.ok ? "host mode" : sw.why);
-  note("host switch: as Linux's host: GCTL clock gating %s%s, GUCTL1 %08x (RESUME_OPMODE_HS_HOST %u), GUSB2PHYCFG SUSPHY %u ENBLSLPM %u",
+  note("host switch: as Linux's host: GCTL clock gating %s%s, GUCTL1 %08x (RESUME_OPMODE_HS_HOST %u PARKMODE_DISABLE %u), "
+       "GRXTHRCFG %08x (found %08x, PKTCNTSEL cleared %u), GUSB2PHYCFG SUSPHY %u ENBLSLPM %u",
        (n.gctl & kGctlDsblClkGtng) ? "off" : "ON", sw.clockGatingOff ? " (turned off here)" : "", n.guctl1,
-       (n.guctl1 & kGuctl1ResumeOpmodeHsHost) != 0, (n.gusb2 & kGusb2PhySusphy) != 0, (n.gusb2 & kGusb2PhyEnblslpm) != 0);
+       (n.guctl1 & kGuctl1ResumeOpmodeHsHost) != 0, (n.guctl1 & kGuctl1ParkmodeDisable) == kGuctl1ParkmodeDisable,
+       n.grxthrcfg, f.grxthrcfg, unsigned(sw.rxThrCleared), (n.gusb2 & kGusb2PhySusphy) != 0,
+       (n.gusb2 & kGusb2PhyEnblslpm) != 0);
   if (!sw.ok) stage(-10, sw.why);
   return sw.ok;
 }
@@ -831,8 +836,9 @@ bool hostEnd(Probe *pr, const SwitchResult &sw, bool back)
        "override restored %u; %u stores: %s",
        b.now.gctl, prtcap(b.now.gctl), b.now.gusb2, b.now.gusb3, b.now.guctl, b.now.qsHs, b.now.qsSs, b.gctlReset, b.overrideRestored,
        b.stores, b.ok ? "device role (PianoDwc3's takeover programs the rest)" : b.why);
-  note("back: GUCTL1 %08x (found %08x), GCTL clock gating %s (found %s)", b.now.guctl1, sw.found.guctl1,
-       (b.now.gctl & kGctlDsblClkGtng) ? "off" : "on", (sw.found.gctl & kGctlDsblClkGtng) ? "off" : "on");
+  note("back: GUCTL1 %08x (found %08x), GRXTHRCFG %08x (found %08x), GCTL clock gating %s (found %s)", b.now.guctl1,
+       sw.found.guctl1, b.now.grxthrcfg, sw.found.grxthrcfg, (b.now.gctl & kGctlDsblClkGtng) ? "off" : "on",
+       (sw.found.gctl & kGctlDsblClkGtng) ? "off" : "on");
   if (!b.ok) stage(-20, b.why);
   if (gArgs.level <= 4) return b.ok && repeaterSetHost(false, true);
   standaloneRestoreHardware("host-exit", true);
@@ -975,8 +981,7 @@ void nubPrimary(void *)
   if (!irqClocked(q) || !q.src.deliver()) {
     pianoirq::bump(q.strays);
     lineMask();
-  }
-  else if (__atomic_load_n(&q.portActive, __ATOMIC_ACQUIRE) == 0u) {
+  } else if (gArgs.ir12 && __atomic_load_n(&q.portActive, __ATOMIC_ACQUIRE) == 0u) {
     __atomic_store_n(&q.hotBoost, 1u, __ATOMIC_RELEASE);
     q.extraWake.kick();
   }
@@ -1101,7 +1106,8 @@ const char *nubPath()
 
 IOReturn PianoUsbHostNub::getInterruptType(int source, int *interruptType)
 {
-  if (source < 0 || source > 2 || !interruptType) return kIOReturnNoInterrupt;
+  const int maxSource = gArgs.ir12 ? 2 : 0;
+  if (source < 0 || source > maxSource || !interruptType) return kIOReturnNoInterrupt;
   *interruptType = kIOInterruptTypeLevel;
   return kIOReturnSuccess;
 }
@@ -1112,7 +1118,7 @@ IOReturn PianoUsbHostNub::registerInterrupt(int source, OSObject *target, IOInte
 {
   NubIrq &q = gNubIrq;
   if (source == 1 || source == 2) {
-    if (!handler) return kIOReturnNoInterrupt;
+    if (!gArgs.ir12 || !handler) return kIOReturnNoInterrupt;
     auto &s = q.extra[source - 1];
     if (s.registered()) return kIOReturnNoResources;
     startExtraPollThread();
@@ -1660,6 +1666,7 @@ struct AppleWatch {
   bool adspSnapValid = false;
   uint64_t lastDiagErdp = 0;
   unsigned diagDumps = 0;
+  pianohubresume::SweepState hubSweep;
 };
 unsigned gLastQmpOrient = 0;
 
@@ -2027,7 +2034,12 @@ void appleTick(const Xhci &x, AppleWatch &w)
     const uint32_t prev = __atomic_exchange_n(&gNubIrq.portActive, active, __ATOMIC_ACQ_REL);
     if (active && !prev) gNubIrq.extraWake.kick();
   }
-  if (!attached) w.diagDumps = 0;
+  if (!attached) {
+    w.diagDumps = 0;
+    w.hubSweep.reset();
+  } else if (gAppleXhci) {
+    pianohubresume::sweepHostHubs(gAppleXhci, w.hubSweep);
+  }
   const bool stateEvent = s.portsc[0] != last.portsc[0] || s.portsc[1] != last.portsc[1] ||
                           devChanged || (s.power == 3 && last.power != 3);
   if (gArgs.diag) {

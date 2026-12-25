@@ -40,15 +40,19 @@ constexpr uint32_t kXcapLegacy = 1, kXcapProtocol = 2, kXcapPower = 3, kXcapMsi 
 // GUSB2PHYCFG.SUSPHY/ENBLSLPM and GUSB3PIPECTL.SUSPHY off (snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk on piano); then
 // GCTL.PRTCAPDIR = 1. GUCTL.HSTINAUTORETRY (bit 14, a non-terminating retry on IN transaction errors): SUN's host session sets it
 // with the stock UsbConfigDxe values, after mainline dwc3's host/OTG core init; the Ubuntu tree read here has no such write.
-constexpr uint32_t kGsbusCfg0 = 0xc100, kGctl = 0xc110, kGsts = 0xc118, kGsnpsid = 0xc120, kGuctl = 0xc12c, kGversion = 0xc1a0,
-                   kGusb2PhyCfg = 0xc200, kGusb3PipeCtl = 0xc2c0, kGevntSiz = 0xc408, kDctl = 0xc704, kDsts = 0xc70c;
+constexpr uint32_t kGsbusCfg0 = 0xc100, kGrxThrCfg = 0xc10c, kGctl = 0xc110, kGsts = 0xc118, kGsnpsid = 0xc120, kGuctl = 0xc12c,
+                   kGversion = 0xc1a0, kGusb2PhyCfg = 0xc200, kGusb3PipeCtl = 0xc2c0, kGevntSiz = 0xc408, kDctl = 0xc704, kDsts = 0xc70c;
+constexpr uint32_t kGrxThrCfgPktCntSel = 1u << 26;   // DWC_usb31/32 GRXTHRCFG.PKTCNTSEL: clear to unblock 11x SS bulk IN
 constexpr uint32_t kDctlRunStop = 1u << 31, kDctlCsftrst = 1u << 30, kDctlUlstChngReqMask = 0xfu << 5;
 constexpr uint32_t kDstsDevCtrlHlt = 1u << 22;
 constexpr uint32_t kGevntSizIntMask = 1u << 31;
 constexpr uint32_t kGuctlHstInAutoRetry = 1u << 14;
 // GUCTL1.RESUME_OPMODE_HS_HOST (bit 10): the host keeps high-speed terminations through a resume, or the first packets after
 // it can be sent with a bad CRC (LNX dwc3 core.c, snps,resume-hs-terminations, which sm8750.dtsi sets). Host role only.
+// GUCTL1.PARKMODE_DISABLE_{FSLS,HS,SS} (bits 15..17): disable host park mode across speeds to avoid HS hub 0x1b stalls.
 constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10;
+constexpr uint32_t kGuctl1ParkmodeDisableFsls = 1u << 15, kGuctl1ParkmodeDisableHs = 1u << 16, kGuctl1ParkmodeDisableSs = 1u << 17;
+constexpr uint32_t kGuctl1ParkmodeDisable = kGuctl1ParkmodeDisableFsls | kGuctl1ParkmodeDisableHs | kGuctl1ParkmodeDisableSs;
 // GCTL.DSBLCLKGTNG (kGctlDsblClkGtng) in host mode on DWC_usb31 2.00a, this SoC's core: a CSR read that coincides with the core's
 // RAM clock gating entry times out (Synopsys STAR 4846132), so Linux turns the clock gating off on that version for a core that can
 // be a host (LNX dwc3 core.c, dwc3_core_setup_global_control).

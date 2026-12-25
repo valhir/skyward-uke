@@ -32,7 +32,17 @@ template<class H> bool replayHostGlue(H &h)
     h.wr(kQscratch + off, before & ~mask);
     return h.glueClocked() && !(h.rd(kQscratch + off) & mask);
   };
-  return clear(kQsSsPhyCtrl, kQsLane0PwrPresent) && clear(kQsHsPhyCtrl, kQsUtmiOtgVbusValid | kQsSwSessvldSel);
+  if (!clear(kQsSsPhyCtrl, kQsLane0PwrPresent) || !clear(kQsHsPhyCtrl, kQsUtmiOtgVbusValid | kQsSwSessvldSel))
+    return false;
+  const uint32_t g1 = h.rd(kDwc3 + kGuctl1);
+  constexpr uint32_t wantG1 = kGuctl1ResumeOpmodeHsHost | kGuctl1ParkmodeDisable;
+  if (g1 != ~0u && (g1 & wantG1) != wantG1) h.wr(kDwc3 + kGuctl1, g1 | wantG1);
+  const uint32_t ip = h.rd(kDwc3 + kGsnpsid) >> 16;
+  if (ip == kIpDwc31 || ip == kIpDwc32) {
+    const uint32_t rx = h.rd(kDwc3 + kGrxThrCfg);
+    if (rx != ~0u && (rx & kGrxThrCfgPktCntSel)) h.wr(kDwc3 + kGrxThrCfg, rx & ~kGrxThrCfgPktCntSel);
+  }
+  return true;
 }
 
 enum class Training { usb2, usb3, unsafe };

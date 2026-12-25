@@ -2755,9 +2755,9 @@
    "parameters": ""
   },
   "391": {
-   "name": "opaque391_225204",
+   "name": "isochronousInterrupt",
    "returns": "void",
-   "parameters": ""
+   "parameters": "IOInterruptEventSource *,int"
   },
   "392": {
    "name": "opaque392_173046",
@@ -2775,9 +2775,9 @@
    "parameters": ""
   },
   "395": {
-   "name": "opaque395_208540",
+   "name": "primaryInterrupt",
    "returns": "void",
-   "parameters": ""
+   "parameters": "IOInterruptEventSource *,int"
   },
   "396": {
    "name": "opaque396_123417",
@@ -2900,9 +2900,9 @@
    "parameters": "void *,uint32_t"
   },
   "420": {
-   "name": "opaque420_269576",
+   "name": "regWrite32",
    "returns": "void",
-   "parameters": ""
+   "parameters": "uint64_t,uint32_t,uint32_t"
   },
   "421": {
    "name": "opaque421_250860",
@@ -2937,7 +2937,9 @@
  },
  "macros": {
   "292": "XHCI_DESIRED_POWER",
+  "395": "XHCI_PRIMARY_INTERRUPT",
   "419": "XHCI_READ64",
+  "420": "XHCI_WRITE32",
   "421": "XHCI_WRITE64"
  },
  "service_overrides": [
@@ -2971,5 +2973,23 @@
   "__ZN12AppleUSBXHCID2Ev": "0xfffffe000b4549e8",
   "__ZN12AppleUSBXHCI10gMetaClassE": "0xfffffe000cc7c3f8",
   "__ZTV12AppleUSBXHCI": "0xfffffe0008a0dc60"
+ },
+ "isochronous_work": "0xf40",
+ "interrupter_routing": {
+  "sites": {
+   "__ZN19AppleUSBXHCIRequest7prepareEv": {
+    "trb": 6,
+    "addTD": 2
+   },
+   "__ZN30AppleUSBXHCIIsochronousRequest7prepareEv": {
+    "trb": 3,
+    "addTD": 2
+   },
+   "__ZN25AppleUSBXHCISparseRequest7prepareEv": {
+    "trb": 1,
+    "addTD": 1
+   }
+  },
+  "text_sha256": "770a69e50806242f3f162cf66c255ab794fce6f9fd4457a59b01bc9c5119751d"
  }
 }

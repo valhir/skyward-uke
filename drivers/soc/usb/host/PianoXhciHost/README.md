@@ -5,12 +5,14 @@
 ---
 
 Path **A2** of `docs/drivers/usb-host.md` §5: the smallest subclass of the kernel collection's generic Apple xHCI driver that
-piano's Qualcomm DWC3 controller needs. No instance field, and exactly three of the class's 427 virtual slots:
+piano's Qualcomm DWC3 controller needs. No instance field, and five of the class's 427 virtual slots:
 
 | Slot | What | Why |
 |---:|---|---|
 | 292 | the desired/default power state: 3 (on) | without Apple's Type-C transport an idle root port would let the controller fall to a state nothing wakes it from; our role manager creates this controller only while a peripheral is on the cable |
+| 395 | primary interrupt: base `primaryInterrupt`, then `OSBitOrAtomic(1, isochronousWork())` and `isochronousInterrupt(nullptr, 0)` | Qualcomm DWC3 wires only interrupter 0 to SPI 133; with `xhci-abi.py route-ir0`, isochronous events arrive on interrupter 0 and require an explicit drain to complete UAC1/UAC2 requests |
 | 419 | the 64-bit register read: two 32-bit loads, low half first | symmetry with the write; the controller does not promise to answer one 8-byte access |
+| 420 | the 32-bit register write: U3 suspend guard on active root ports (`0x420` / `0x430`) | clears `LWS` when Apple asks an active (`CCS && PED`) root port to enter `PLS=3` (U3 suspend), preventing docks and peripherals from stranding in U3 without Apple Type-C wake plumbing |
 | 421 | the 64-bit register write: the high half first, each store followed by a barrier | Linux's `write-64-hi-lo-quirk`, which every DWC3 host carries. In this collection the base class's 64-bit write reaches a **4-byte** helper, so a ring above 4 GiB would be latched with half an address. `regOr64` / `regAnd64` dispatch through slots 419 and 421, so these two fix them as well |
 
 Everything else stays outside the class, in `package/PianoUsbHost`: the register window, the interrupt, the DWC3 role switch,

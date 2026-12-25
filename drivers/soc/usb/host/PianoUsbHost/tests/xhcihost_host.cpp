@@ -32,7 +32,8 @@ struct Model {
   int dropClockAfterStores = -1;   // the aggre clock goes off after this many stores (-1: never)
   // DWC3
   uint32_t gsnpsid = 0x33310000, gversion = 0x3230302a;   // DWC_usb31 2.00a: no GCTL soft reset by Linux's rule
-  uint32_t gctl = kPrtcapDevice << kGctlPrtcapShift, gsts = 0, guctl = 0x0c808010, guctl1 = 0x00040000, gusb2 = kGusb2PhySusphy | kGusb2PhyEnblslpm | 0x1400,
+  uint32_t gctl = kPrtcapDevice << kGctlPrtcapShift, gsts = 0, guctl = 0x0c808010, guctl1 = 0x00040000,
+           grxthrcfg = 0x04f30000, gusb2 = kGusb2PhySusphy | kGusb2PhyEnblslpm | 0x1400,
            gusb3 = kGusb3PipeSusphy | 0x0100000, gevntsiz = 0x1000, dctl = kDctlRunStop, dsts = 0;
   int csftrstReads = 0, haltReads = 0;
   bool deviceCanHalt = true;
@@ -202,6 +203,7 @@ struct Model {
     if (pa == kDwc3 + kGsts) return gsts;
     if (pa == kDwc3 + kGuctl) return guctl;
     if (pa == kDwc3 + kGuctl1) return guctl1;
+    if (pa == kDwc3 + kGrxThrCfg) return grxthrcfg;
     if (pa == kDwc3 + kGusb2PhyCfg) return gusb2;
     if (pa == kDwc3 + kGusb3PipeCtl) return gusb3;
     if (pa == kDwc3 + kGevntSiz) return gevntsiz;
@@ -273,6 +275,7 @@ struct Model {
     }
     if (pa == kDwc3 + kGuctl) { guctl = v; return; }
     if (pa == kDwc3 + kGuctl1) { guctl1 = v; return; }
+    if (pa == kDwc3 + kGrxThrCfg) { grxthrcfg = v; return; }
     if (pa == kDwc3 + kGusb2PhyCfg) { gusb2 = v; return; }
     if (pa == kDwc3 + kGusb3PipeCtl) { gusb3 = v; return; }
     if (pa == kDwc3 + kGevntSiz) { gevntsiz = v; return; }
@@ -450,7 +453,8 @@ void testSwitch()
   CHECK((m.gctl & kGctlDsblClkGtng) && sw.clockGatingOff && (sw.now.gctl & kGctlDsblClkGtng));   // DWC_usb31 2.00a: STAR 4846132
   CHECK(!(m.gusb2 & (kGusb2PhySusphy | kGusb2PhyEnblslpm)) && (m.gusb2 & 0x1400) && !(m.gusb3 & kGusb3PipeSusphy));
   CHECK(m.guctl & kGuctlHstInAutoRetry);
-  CHECK(m.guctl1 == (0x00040000 | kGuctl1ResumeOpmodeHsHost));
+  CHECK(m.guctl1 == (0x00040000 | kGuctl1ResumeOpmodeHsHost | kGuctl1ParkmodeDisable));
+  CHECK(sw.rxThrCleared && m.grxthrcfg == 0x00f30000u && sw.found.grxthrcfg == 0x04f30000u);
   CHECK(!(m.qsHs & kOverrideHs) && (m.qsHs & 0x10) && !(m.qsSs & kOverrideSs));
   CHECK(utmiAsPipeBits(m.qsGeneral) && !(m.qsGeneral & kQsPipeUtmiClkDis));
   CHECK(m.gevntsiz & kGevntSizIntMask);
@@ -474,6 +478,7 @@ void testSwitch()
   CHECK(b.ok && b.overrideRestored && !b.gctlReset);
   CHECK(prtcap(m.gctl) == kPrtcapDevice && m.gusb2 == sw.found.gusb2 && m.gusb3 == sw.found.gusb3 && m.guctl == sw.found.guctl);
   CHECK(m.guctl1 == sw.found.guctl1 && m.guctl1 == 0x00040000);
+  CHECK(m.grxthrcfg == sw.found.grxthrcfg && m.grxthrcfg == 0x04f30000u);
   CHECK(!(m.gctl & kGctlDsblClkGtng) && !(b.now.gctl & kGctlDsblClkGtng));   // as found
   {   // the clock gating comes back only after PRTCAPDIR reads device
     int device = -1, gating = -1;
@@ -518,6 +523,23 @@ void testSwitch()
   CHECK(hostSwitch(ha, always).gctlReset);
   CHECK(needsGctlSoftReset(0x5533290a, 0) && needsGctlSoftReset(0x33310000, 0x3138302a) && !needsGctlSoftReset(0x33310000, 0x3139302a) &&
         !needsGctlSoftReset(0x33320000, 0));
+  // DWC_usb3 (0x5533): GRXTHRCFG bit 26 is NOT PKTCNTSEL on DWC_usb3, so it stays untouched
+  {
+    Model old3;
+    old3.gsnpsid = 0x5533290au;
+    old3.grxthrcfg = 0x04f30000u;
+    TestHal h3{old3};
+    const SwitchResult s3 = hostSwitch(h3, HostPolicy{});
+    CHECK(s3.ok && !s3.rxThrCleared && old3.grxthrcfg == 0x04f30000u);
+  }
+  // GRXTHRCFG already cleared or policy disabled: no write to GRXTHRCFG
+  {
+    Model cleanRx;
+    cleanRx.grxthrcfg = 0x00f30000u;
+    TestHal hrx{cleanRx};
+    const SwitchResult srx = hostSwitch(hrx, HostPolicy{});
+    CHECK(srx.ok && !srx.rxThrCleared && cleanRx.grxthrcfg == 0x00f30000u);
+  }
   // UTMI-as-PIPE already selected: no glue store for it; policy off: none either.
   Model u;
   u.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw;
