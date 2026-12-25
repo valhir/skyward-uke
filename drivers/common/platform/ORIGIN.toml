@@ -9,7 +9,7 @@ paths = [
     "package/ARMPlatformStandIn/UPSTREAM",
     "package/PianoUsbHostStandIn/UPSTREAM",
 ]
-modifications = "Unmodified file contents. Local paths and license sidecars added."
+modifications = "ARMPlatformStandIn.cpp calls weak-imported muyu_fp_publish_platform_properties() in early static init; UsbCableKeys.cpp and PianoUsbHostStandIn.cpp unmodified. Local paths and license sidecars added."
 
 [files]
 "ARMPlatformStandIn.cpp" = "package/ARMPlatformStandIn/ARMPlatformStandIn.cpp"

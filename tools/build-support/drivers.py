@@ -231,17 +231,59 @@ def display_abi():
 
 
 def platform_standin():
-    compile_driver('ARMPlatformStandIn', [DRIVERS / 'common/platform/ARMPlatformStandIn.cpp',
-                   DRIVERS / 'common/platform/UsbCableKeys.cpp',
-                   DRIVERS / 'common/platform/PianoUsbHostStandIn.cpp',
-                   DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
-                   DRIVERS / 'common/platform/SepManagerStandIn.cpp',
-                   DRIVERS / 'common/platform/KeyStoreStandIn.cpp',
-                   DRIVERS / 'common/platform/DiagnosticDataReadOnly.cpp'])
+    platform = DRIVERS / 'common/platform'
+    compile_driver(
+        'ARMPlatformStandIn',
+        [
+            platform / 'ARMPlatformStandIn.cpp',
+            platform / 'UsbCableKeys.cpp',
+            platform / 'PianoUsbHostStandIn.cpp',
+            DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
+            platform / 'SepManagerStandIn.cpp',
+            platform / 'KeyStoreStandIn.cpp',
+            platform / 'DiagnosticDataReadOnly.cpp',
+            platform / 'FairPlayIdentity.cpp',
+            platform / 'MinimalAppleACM.cpp',
+            platform / 'MinimalAppleACMProbe.cpp',
+            platform / 'MinimalAppleACMRegistry.c',
+            platform / 'MinimalAppleSEP.cpp',
+            platform / 'MinimalAppleSEPProbe.cpp',
+            platform / 'MinimalAppleSEPRegistry.c',
+            platform / 'MinimalAppleSEPMuyuBridge.cpp',
+            platform / 'MuyuAuthBridge.cpp',
+        ],
+        includes=[INCLUDE, platform],
+        defines=['MINIMAL_SEP_HAVE_PLATFORM_BRIDGE=1', 'MINIMAL_SEP_HAVE_QTEE_BRIDGE=1'],
+    )
+    target = OUTPUT / 'ARMPlatformStandIn'
+    objects_json = target / 'objects.json'
+    objects = json.loads(objects_json.read_text())
+    for stem, cpp_name in (
+        ('MinimalAppleACM', 'MinimalAppleACM.cpp'),
+        ('MinimalAppleSEP', 'MinimalAppleSEP.cpp'),
+    ):
+        obj = target / f'{stem}.o'
+        late = target / f'{stem}.late.o'
+        run(
+            '/usr/lib/llvm-21/bin/llvm-objcopy',
+            '--remove-section=__DATA,__mod_init_func',
+            f'--globalize-symbol=__GLOBAL__sub_I_{cpp_name}',
+            obj,
+            late,
+        )
+        objects = [str(late) if item == str(obj) else item for item in objects]
+    objects_json.write_text(json.dumps(objects, indent=1) + '\n')
     descriptor = OUTPUT / 'ARMPlatformStandIn.json'
     spec = json.loads(descriptor.read_text())
     spec['stands_in_for'].append('com.apple.driver.AppleSEPManager')
-    spec.setdefault('libraries', {})['com.apple.kpi.bsd'] = '18.0.0'
+    libs = spec.setdefault('libraries', {})
+    for kpi in (
+        'com.apple.kpi.bsd',
+        'com.apple.kpi.mach',
+        'com.apple.kpi.private',
+        'com.apple.kpi.unsupported',
+    ):
+        libs.setdefault(kpi, '18.0.0')
     spec.setdefault('personalities', {})['AppleKeyStore'] = {
         'CFBundleIdentifier': 'com.unixnu.driver.ARMPlatformStandIn',
         'IOClass': 'AppleKeyStore',
@@ -250,7 +292,7 @@ def platform_standin():
         'IOResourceMatch': 'IOKit',
         'IOUserClientClass': 'AppleKeyStoreUserClient',
     }
-    local = json.loads((DRIVERS / 'common/platform/ARMPlatformStandIn.json').read_text())
+    local = json.loads((platform / 'ARMPlatformStandIn.json').read_text())
     spec['personalities'].update(local['personalities'])
     descriptor.write_text(json.dumps(spec, indent=2) + '\n')
 
