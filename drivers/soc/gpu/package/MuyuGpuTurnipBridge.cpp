@@ -375,6 +375,22 @@ bool runCoherenceProbe()
     return pass;
 }
 
+uint64_t readCb0Ttbr0()
+{
+    const uint64_t fallback = gTurnip.space.rootPhysical()
+        ? (gTurnip.space.rootPhysical() | (uint64_t(kTurnipAsid) << 48))
+        : 0ull;
+    if (gTurnip.power_gate.suspended())
+        return fallback;
+    const size_t cb = size_t(gTurnip.cb_prog.context_offset);
+    if (!cb || !gTurnip.smmu_io.read64)
+        return fallback;
+    uint64_t ttbr0 = 0;
+    if (gTurnip.smmu_io.read64(gTurnip.smmu_io.cookie, cb + 0x20u, &ttbr0))
+        return fallback;
+    return ttbr0;
+}
+
 bool clearCb0Fault(uint32_t *fsr_out, uint64_t *far_out)
 {
     if (fsr_out) *fsr_out = 0;
@@ -484,8 +500,16 @@ void runHangRecovery(bool blame)
 
     uint32_t fsr = 0;
     uint64_t far = 0;
-    if (clearCb0Fault(&fsr, &far))
+    if (clearCb0Fault(&fsr, &far)) {
+        MuyuGpuTurnipFaultDiag fd{};
+        muyu_gpu_turnip_fault_diag(&fd);
+        IOLog("MuyuGpu[turnip]: CB0 fault fsr=%#x far=%#llx ring=%u/%u preempt_sw=%u/%u/%u ctx=%u r1=%x/%x f1=%x ttbr0=%#llx\n",
+              fsr, static_cast<unsigned long long>(far),
+              fd.ring, fd.in_flight, fd.preempt_sw, fd.preempt_ok, fd.preempt_to,
+              fd.ctx, fd.r1_rptr, fd.r1_wptr, fd.r1_fence,
+              static_cast<unsigned long long>(fd.ttbr0));
         gTurnip.device.faulted(far);
+    }
 
     uint32_t replayed = 0;
     (void)gTurnip.device.rewind(blame, &replayed);
@@ -1023,6 +1047,32 @@ extern "C" void muyu_gpu_turnip_preempt_irq(void)
     if (!gTurnip.started || !gTurnip.preempt_active || gTurnip.power_gate.suspended())
         return;
     gTurnip.device.preemptCompleted();
+}
+
+extern "C" void muyu_gpu_turnip_fault_diag(MuyuGpuTurnipFaultDiag *out)
+{
+    if (!out)
+        return;
+    *out = {};
+    if (!gTurnip.prepared)
+        return;
+    out->preempt_active = gTurnip.preempt_active ? 1u : 0u;
+    if (gTurnip.preempt_active) {
+        gTurnip.rings.faultSnapshot(&out->ring, &out->in_flight,
+                                    &out->preempt_sw, &out->preempt_ok, &out->preempt_to);
+    }
+    NativeAdrenoRing *const active_ring =
+        (out->preempt_active && out->ring == MuyuGpuTurnipRings::Low && gTurnip.hw.ring1)
+            ? gTurnip.hw.ring1
+            : gTurnip.hw.ring;
+    out->ctx = active_ring ? active_ring->context() : 0u;
+    if (gTurnip.hw.ring1) {
+        const volatile uint32_t *const m1 = gTurnip.hw.ring1->memptrs();
+        out->r1_rptr = m1 ? __atomic_load_n(const_cast<const uint32_t *>(&m1[0]), __ATOMIC_ACQUIRE) : 0u;
+        out->r1_wptr = gTurnip.hw.ring1->writePointer();
+        out->r1_fence = m1 ? __atomic_load_n(const_cast<const uint32_t *>(&m1[1]), __ATOMIC_ACQUIRE) : 0u;
+    }
+    out->ttbr0 = readCb0Ttbr0();
 }
 
 extern "C" uint32_t muyu_gpu_turnip_last_submitted(void)

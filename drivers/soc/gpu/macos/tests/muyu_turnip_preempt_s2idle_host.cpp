@@ -560,8 +560,9 @@ static void testWindowServerVsWebKitRouting()
     CHECK(env.device.createQueue(webkit, &q_wk) == kIOReturnSuccess);
     CHECK(env.device.createQueue(ws, &q_ws) == kIOReturnSuccess);
 
-    /* 1. Heavy WebKit.GPU 3-IB WebGL2 submission arrives first while WindowServer is idle:
-     *    MUST route to Low (Ring 1), emit between-IB CP_CONTEXT_SWITCH_YIELD markers (2 between + 1 end = 3),
+    /* 1. Heavy WebKit.GPU 3-IB submission arrives first while WindowServer is idle:
+     *    MUST route to Low (Ring 1), emit all 3 IBs contiguously (ZERO mid-IB CP_THREAD_CONTROL(BOTH)
+     *    or CP_CONTEXT_SWITCH_YIELD between Turnip tu_cs chunks — only the single trailing yield),
      *    and trigger an uncontested switch High -> Low (low_until_ == 0)! */
     struct Submit3Ib { GpuSubmit h; GpuIb ib[3]; };
     Submit3Ib wk_heavy{{q_wk.handle, 3, 0, 0, 0}, {{ib_wk.iova, 8, 0}, {ib_wk.iova + 32, 8, 0}, {ib_wk.iova + 64, 8, 0}}};
@@ -571,7 +572,8 @@ static void testWindowServerVsWebKitRouting()
     CHECK(env.device.submit(webkit, &wk_heavy, sizeof(wk_heavy), &wk_v1) == kIOReturnSuccess);
     CHECK(env.r0.submissions() == r0_before); /* NOT on Ring 0! */
     CHECK(env.r1.submissions() == 1u);        /* ON Ring 1 (Low)! */
-    CHECK(countOpcodeInRing(env.r1, r1_wptr0, env.r1.writePointer(), GPU_PM4_CP_CONTEXT_SWITCH_YIELD) == 3u);
+    CHECK(countOpcodeInRing(env.r1, r1_wptr0, env.r1.writePointer(), GPU_PM4_CP_CONTEXT_SWITCH_YIELD) == 1u);
+    CHECK(countOpcodeInRing(env.r1, r1_wptr0, env.r1.writePointer(), GPU_PM4_CP_INDIRECT_BUFFER) == 3u);
     CHECK(env.rings.inFlight());
 
     /* Complete High -> Low switch. */
@@ -977,11 +979,123 @@ static void testS2IdleDualRingSuspendAndColdRestart()
     drainHostCalls();
 }
 
+/* ---- Test 4 (Wave Z48): Multi-IB Low packet contiguity + atomic faultSnapshot + single-count timeout ---- */
+
+static void testZ48MultiIbContiguityAndFaultSnapshot()
+{
+    gNowNs = 3000000000ull;
+    DualTurnipEnv env;
+    env.init();
+
+    auto *p_wk = new GpuPage{};
+    GpuConnection *wk = env.device.open(p_wk, p_wk, 829, "iconservicesagent", false);
+    GpuBoCreated ib{};
+    CHECK(env.device.createBo(wk, reinterpret_cast<void *>(1), {0, 16384, GpuBoNew, GpuBoNoCpu}, &ib) == kIOReturnSuccess);
+    GpuQueueCreated q{};
+    CHECK(env.device.createQueue(wk, &q) == kIOReturnSuccess);
+
+    /* Submit a 4-IB multi-chunk Turnip job onto Low (Ring 1): walk every PM4 packet and prove:
+     * 1. All 4 CP_INDIRECT_BUFFER packets are strictly back-to-back (16 consecutive dwords),
+     *    with ZERO intervening CP_THREAD_CONTROL (0x17) or CP_CONTEXT_SWITCH_YIELD (0x6b).
+     * 2. RM6_IB1LIST_START (0x101) precedes IB0, and RM6_IB1LIST_END (0x100) precedes the
+     *    single trailing CP_CONTEXT_SWITCH_YIELD (0x6b) at the end of the framed submission. */
+    struct Submit4Ib { GpuSubmit h; GpuIb ib[4]; };
+    Submit4Ib job4{
+        {q.handle, 4, 0, 0, 0},
+        {
+            {ib.iova + 0, 16, 0},
+            {ib.iova + 64, 24, 0},
+            {ib.iova + 160, 12, 0},
+            {ib.iova + 208, 20, 0},
+        }
+    };
+    const uint32_t w0 = env.r1.writePointer();
+    uint64_t v = 0;
+    CHECK(env.device.submit(wk, &job4, sizeof(job4), &v) == kIOReturnSuccess && v == 1);
+    const uint32_t w1 = env.r1.writePointer();
+
+    /* Walk Ring 1 packets from w0 to w1 and verify exact positions of markers, IBs, and yield. */
+    constexpr uint32_t kMask = uint32_t(sizeof(env.hw.ring_buf[1]) / 4u - 1u);
+    uint32_t ib_offsets[4] = {};
+    unsigned ib_seen = 0;
+    uint32_t start_marker_off = UINT32_MAX;
+    uint32_t end_marker_off = UINT32_MAX;
+    uint32_t yield_off = UINT32_MAX;
+    unsigned yield_count = 0;
+    for (uint32_t cur = w0; cur != w1;) {
+        uint32_t hdr = 0;
+        env.r1.peekRing(cur, &hdr, 1u);
+        const uint32_t type = hdr >> 28;
+        if (type == 7u) {
+            const uint32_t op = (hdr >> 16) & 0x7fu;
+            const uint32_t cnt = hdr & 0x3fffu;
+            if (op == GPU_PM4_CP_INDIRECT_BUFFER) {
+                CHECK(ib_seen < 4u);
+                CHECK(cnt == 3u);
+                uint32_t payload[3] = {};
+                env.r1.peekRing((cur + 1u) & kMask, payload, 3u);
+                const uint64_t got_iova = uint64_t(payload[0]) | (uint64_t(payload[1]) << 32);
+                CHECK(got_iova == job4.ib[ib_seen].iova);
+                CHECK(payload[2] == job4.ib[ib_seen].dwords);
+                ib_offsets[ib_seen++] = cur;
+            } else if (op == 0x65u && cnt == 1u) {
+                uint32_t m = 0;
+                env.r1.peekRing((cur + 1u) & kMask, &m, 1u);
+                if (m == 0x101u && start_marker_off == UINT32_MAX) start_marker_off = cur;
+                if (m == 0x100u) end_marker_off = cur;
+            } else if (op == GPU_PM4_CP_CONTEXT_SWITCH_YIELD) {
+                ++yield_count;
+                yield_off = cur;
+            }
+            cur = (cur + 1u + cnt) & kMask;
+        } else if (type == 4u) {
+            const uint32_t cnt = hdr & 0x7fu;
+            cur = (cur + 1u + cnt) & kMask;
+        } else {
+            CHECK(false);
+        }
+    }
+    CHECK(ib_seen == 4u);
+    CHECK(ib_offsets[1] == ((ib_offsets[0] + 4u) & kMask));
+    CHECK(ib_offsets[2] == ((ib_offsets[1] + 4u) & kMask));
+    CHECK(ib_offsets[3] == ((ib_offsets[2] + 4u) & kMask));
+    CHECK(start_marker_off < ib_offsets[0]);
+    CHECK(end_marker_off > ib_offsets[3]);
+    CHECK(yield_count == 1u);
+    CHECK(yield_off == ((end_marker_off + 2u) & kMask));
+
+    /* Verify atomic faultSnapshot() & single-count timeout guard when switch stays wedged. */
+    uint32_t ring = 99, infl = 99, sw = 99, ok = 99, to = 99;
+    env.rings.faultSnapshot(&ring, &infl, &sw, &ok, &to);
+    CHECK(ring == MuyuGpuTurnipRings::High && env.rings.currentAtomic() == MuyuGpuTurnipRings::High);
+    CHECK(infl == 1u && env.rings.inFlight());
+    CHECK(sw == 1u && ok == 0u && to == 0u);
+
+    /* Advance past 100 ms switch timeout and call turn() 3 times: timeout MUST be counted ONCE. */
+    gNowNs += 150000000ull;
+    CHECK(env.rings.turn(false, true) == kIOReturnTimeout);
+    CHECK(env.rings.turn(false, true) == kIOReturnTimeout);
+    CHECK(env.rings.turn(false, true) == kIOReturnTimeout);
+    env.rings.faultSnapshot(&ring, &infl, &sw, &ok, &to);
+    CHECK(to == 1u && env.rings.stats().timeouts == 1u);
+
+    /* After restart(), in_flight_ clears and currentAtomic() returns to High while cumulative stats remain accurate. */
+    CHECK(env.rings.restart(env.maxSubmittedFence()) == kIOReturnSuccess);
+    env.rings.faultSnapshot(&ring, &infl, &sw, &ok, &to);
+    CHECK(ring == MuyuGpuTurnipRings::High && infl == 0u && !env.rings.inFlight());
+    CHECK(sw == 1u && ok == 0u && to == 1u);
+
+    env.device.close(wk);
+    env.device.forget(wk);
+    drainHostCalls();
+}
+
 int main()
 {
     testPrimingPollAndRearmGuard();
     testWindowServerVsWebKitRouting();
     testS2IdleDualRingSuspendAndColdRestart();
+    testZ48MultiIbContiguityAndFaultSnapshot();
     for (A830Call *c : gCalls) delete c;
     printf("muyu_turnip_preempt_s2idle_host: ALL PASSED\n");
     return 0;
