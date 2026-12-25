@@ -2,6 +2,7 @@
 #include "machine_code.h"
 
 #include <mutex>
+#include <optional>
 
 #include "tu_descriptor_set.h"
 #include "tu_shader.h"
@@ -41,14 +42,83 @@ bool fromRecord(nir_def *slot) {
            (nir_intrinsic_access(nir_instr_as_intrinsic(nir_def_instr(scalar.def))) & ACCESS_CAN_SPECULATE);
 }
 
+struct DescriptorContext {
+    const shader::CompiledStage *stage = nullptr;
+    bool isFragment = false;
+    uint8_t usedDirectTextures = 0;
+    uint8_t usedDirectSamplers = 0;
+};
+
+// If SLOT is a constant-offset load from the argument record for a direct fragment texture/sampler slot, return its set 1 index.
+std::optional<uint32_t> directSlot(const DescriptorContext &ctx, nir_def *slot, bool isTexture) {
+    if (!ctx.isFragment || !ctx.stage) return std::nullopt;
+    const auto &stage = *ctx.stage;
+    if (!(isTexture ? stage.directTextures : stage.directSamplers)) return std::nullopt;
+    auto scalar = nir_scalar_resolved(slot, 0);
+    while (nir_scalar_is_alu(scalar)) {
+        const nir_op op = nir_scalar_alu_op(scalar);
+        if (op == nir_op_u2u32 || op == nir_op_u2u64) {
+            scalar = nir_scalar_chase_alu_src(scalar, 0);
+            continue;
+        }
+        if (op == nir_op_iadd) {
+            const auto s1 = nir_scalar_chase_alu_src(scalar, 1);
+            if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0) {
+                scalar = nir_scalar_chase_alu_src(scalar, 0);
+                continue;
+            }
+        }
+        break;
+    }
+    if (!nir_scalar_is_intrinsic(scalar) || nir_scalar_intrinsic_op(scalar) != nir_intrinsic_load_deref) return std::nullopt;
+    auto *load = nir_instr_as_intrinsic(nir_def_instr(scalar.def));
+    if (!(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE)) return std::nullopt;
+    nir_deref_instr *deref = nir_src_as_deref(load->src[0]);
+    if (!deref || deref->deref_type != nir_deref_type_array || !nir_src_is_const(deref->arr.index)) return std::nullopt;
+    nir_deref_instr *parent = nir_deref_instr_parent(deref);
+    if (!parent || parent->deref_type != nir_deref_type_cast || !nir_deref_mode_is(parent, nir_var_mem_global)) return std::nullopt;
+    const uint32_t offset = uint32_t(nir_src_as_uint(deref->arr.index) * 4);
+    if (isTexture) {
+        for (unsigned i = 0; i < shader::directTextureCount; ++i)
+            if ((stage.directTextures >> i & 1) && stage.arguments.textureOffset(i) == offset) return i;
+        return std::nullopt;
+    }
+    for (unsigned i = 0; i < shader::directSamplerCount; ++i)
+        if ((stage.directSamplers >> i & 1) && stage.arguments.samplerOffset(i) == offset) return shader::directSamplerBase + i;
+    for (unsigned i = 0; i < shader::directConstSamplerCount; ++i)
+        if ((stage.directSamplers >> (4 + i) & 1) && stage.arguments.samplerOffset(16 + i) == offset)
+            return shader::directConstSamplerBase + i;
+    return std::nullopt;
+}
+
 nir_def *descriptor(nir_builder *b, nir_def *slot) {
     return nir_bindless_resource_ir3(b, 32, slot, .desc_set = 0, .access = fromRecord(slot) ? ACCESS_CAN_SPECULATE : gl_access_qualifier(0));
 }
 
-bool useDescriptors(nir_builder *b, nir_instr *instruction, void *) {
+bool useDescriptors(nir_builder *b, nir_instr *instruction, void *data) {
+    auto *ctx = static_cast<DescriptorContext *>(data);
     b->cursor = nir_before_instr(instruction);
     if (instruction->type == nir_instr_type_tex) {
         auto *tex = nir_instr_as_tex(instruction);
+        int texSrc = -1, sampSrc = -1;
+        for (unsigned i = 0; i < tex->num_srcs; ++i) {
+            if (tex->src[i].src_type == nir_tex_src_texture_heap_offset) texSrc = int(i);
+            else if (tex->src[i].src_type == nir_tex_src_sampler_heap_offset) sampSrc = int(i);
+        }
+        // Only promote to direct set 1 when both texture and sampler are constant-offset record loads so both share desc_set=1.
+        if (texSrc >= 0 && sampSrc >= 0 && ctx) {
+            const auto dTex = directSlot(*ctx, tex->src[texSrc].src.ssa, true);
+            const auto dSamp = directSlot(*ctx, tex->src[sampSrc].src.ssa, false);
+            if (dTex && dSamp) {
+                nir_src_rewrite(&tex->src[texSrc].src, nir_bindless_resource_ir3(b, 32, nir_imm_int(b, int(*dTex)), .desc_set = 1, .access = ACCESS_CAN_SPECULATE));
+                tex->src[texSrc].src_type = nir_tex_src_texture_handle;
+                nir_src_rewrite(&tex->src[sampSrc].src, nir_bindless_resource_ir3(b, 32, nir_imm_int(b, int(*dSamp)), .desc_set = 1, .access = ACCESS_CAN_SPECULATE));
+                tex->src[sampSrc].src_type = nir_tex_src_sampler_handle;
+                ctx->usedDirectTextures |= uint8_t(1u << *dTex);
+                ctx->usedDirectSamplers |= uint8_t(1u << (*dSamp - shader::directSamplerBase));
+                return true;
+            }
+        }
         bool progress = false;
         for (unsigned i = 0; i < tex->num_srcs; ++i) {
             const auto kind = tex->src[i].src_type;
@@ -90,7 +160,12 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
         if (stage.threadExecutionWidth) splitWaves(s, width, stage.threadExecutionWidth);
         else stage.threadExecutionWidth = width;
         if (which == MESA_SHADER_COMPUTE) orderThreads(s);
-        NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, nullptr);
+        DescriptorContext descCtx{.stage = &stage, .isFragment = which == MESA_SHADER_FRAGMENT};
+        NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, &descCtx);
+        if (which == MESA_SHADER_FRAGMENT) {
+            stage.directTextures = descCtx.usedDirectTextures;
+            stage.directSamplers = descCtx.usedDirectSamplers;
+        }
         tu_preprocess_nir(&compiler, s, &k);
     }
 

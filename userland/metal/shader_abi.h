@@ -114,6 +114,16 @@ constexpr uint32_t recordAddressOffset(Stage stage) { return stage == Stage::Fra
 constexpr uint32_t heapSlotBytes = 64;
 constexpr uint32_t writableSlot(uint32_t texture, uint32_t level = 0) { return texture + 1 + level; }
 
+// Optional direct descriptor table (descriptor set 1) for constant-index fragment texture/sampler prefetch (SP_FS_PREFETCH on A735).
+// Slots 0..3: fragment texture(0..3); slots 4..7: fragment sampler(0..3); slots 8..11: fragment constantSampler[0..3].
+constexpr uint32_t directTextureCount = 4;
+constexpr uint32_t directSamplerBase = directTextureCount;
+constexpr uint32_t directSamplerCount = 4;
+constexpr uint32_t directConstSamplerBase = directSamplerBase + directSamplerCount;
+constexpr uint32_t directConstSamplerCount = 4;
+constexpr uint32_t directDescriptorCount = directConstSamplerBase + directConstSamplerCount;
+constexpr uint32_t directDescriptorBytes = directDescriptorCount * heapSlotBytes;
+
 constexpr uint8_t filterCubic = 2;                     // VK_FILTER_CUBIC_EXT does not fit
 
 // A sampler from either source, MTLSamplerDescriptor or a constexpr in the shader.
@@ -142,6 +152,8 @@ struct CompiledStage {
     uint16_t threadExecutionWidth, maxTotalThreads;
     uint8_t readsAttachments;                          // fragment: colour attachments it reads
     uint8_t writesAttachments;
+    uint8_t directTextures;                            // fragment: bitmask of texture(0..3) mirrored in descriptor set 1
+    uint8_t directSamplers;                            // fragment: bits 0..3 sampler(0..3), bits 4..7 constantSampler[0..3] in set 1
     uint32_t vertexAttributes, floatAttributes;        // vertex: attribute indices it fetches, and those of floating point
     uint32_t codeBytes[3];                             // vertex, then tessellation control and evaluation; or the one stage
 };

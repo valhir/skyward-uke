@@ -61,6 +61,7 @@ uint32_t reserveTexture(Device *, uint32_t writableLevels);
 uint32_t reserveSampler(Device *, const shader::SamplerState &);        // equal samplers share a slot
 void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);
 void writeTexelBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat);      // with one level to write
+void copyDescriptor(Device *, uint32_t slot, void *dst);
 void releaseSlot(Device *, uint32_t slot);
 
 // ---- shaders
@@ -78,6 +79,8 @@ ShaderLink link(ShaderCode *);
 // vkEndCommandBuffer fails; it is null only when the process has none either. It is submitted once.
 VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
 void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
+void drainCommandPools(Device *);                      // frees every pooled command buffer on device teardown
+void bindDirectDescriptors(Device *, VkCommandBuffer, uint64_t directAddress);
 
 struct Dispatch {
     uint32_t threadsPerThreadgroup[3];
