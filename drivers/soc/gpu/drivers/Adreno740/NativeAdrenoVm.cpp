@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoVm.h"
 #include "NativeAdrenoVmAlias.h"
+#include "NativeAdrenoGlobalImportIndex.h"
 #include "NativeAdrenoGpuContext.h"
 #include <pexpert/pexpert.h>
 extern "C" void proc_selfname(char *,int);
@@ -499,6 +500,7 @@ IOReturn NativeAdrenoVm::mapInternal(NativeAdrenoMemory *memory,unsigned upper,u
     if(memory->imported()) {
         import_spans_[cls]+=spans;
         trackImportedMap(record,(uint32_t)(record-mappings_));
+        if(global_imports_)global_imports_->trackMap(memory);
     }
     clock.lap(0,4);clock.done(0,memory->bytes());
     {
@@ -554,6 +556,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     if(record->memory->imported()) {
         import_spans_[aliasClass(record->permissions,record->writeback,record->shareability)&15]-=spans;
         trackImportedUnmap(record,(uint32_t)(record-mappings_));
+        if(global_imports_)global_imports_->trackUnmap(record->memory);
     }
     {
         const unsigned kind=record->memory->bytes()<=(size_t)ArmSmmu4KTlbPageLimit*4096?3:4;   /* page TLBIs, else the ASID */
@@ -762,6 +765,65 @@ IOReturn NativeAdrenoVm::surfaceGen(uint64_t handle,uint64_t *out_gen) const
     if(!m || !m->memory)return kIOReturnBadArgument;
     *out_gen=m->surface_gen;
     return kIOReturnSuccess;
+}
+static bool extractWriteTarget(const NativeAdrenoMemory *memory,NativeAdrenoWriteTarget *out)
+{
+    if(!memory || !out)return false;
+    const size_t sc=memory->spanCount();
+    const NativeAdrenoPhysicalSpan *spans=memory->spans();
+    if(!sc || !spans)return false;
+    const uint64_t byte_len=memory->bytes();
+    const uint64_t first_pa=spans[0].physical;
+    const NativeAdrenoPhysicalSpan &last_span=spans[sc-1];
+    const uint64_t last_pa=last_span.bytes>=4096u?last_span.physical+last_span.bytes-4096u:last_span.physical;
+    uint64_t mid_pa=first_pa;
+    const uint64_t mid_off=(byte_len/2u)&~4095ull;
+    uint64_t acc=0;
+    for(size_t si=0;si<sc;++si) {
+        if(mid_off>=acc && mid_off<acc+spans[si].bytes) {
+            mid_pa=spans[si].physical+(mid_off-acc);
+            break;
+        }
+        acc+=spans[si].bytes;
+    }
+    *out={first_pa,mid_pa,last_pa,byte_len};
+    return true;
+}
+bool NativeAdrenoVm::extractSurfaceTarget(const NativeAdrenoMemory *memory,NativeAdrenoWriteTarget *out)
+{
+    return extractWriteTarget(memory,out);
+}
+bool NativeAdrenoVm::describeSurfaceTarget(uint64_t handle,NativeAdrenoWriteTarget *out) const
+{
+    if(!attached_ || poisoned_ || !out)return false;
+    const Mapping *m=find(handle);
+    if(!m || !m->memory || !m->memory->imported() || m->mapped_spans!=m->spans)return false;
+    return extractWriteTarget(m->memory,out);
+}
+bool NativeAdrenoVm::collectWriteTargets(const NativeAdrenoVmManifestAccess *accesses,size_t count,bool complete,
+    NativeAdrenoWriteTarget *out,uint8_t max_out,uint8_t *out_count) const
+{
+    if(out_count)*out_count=0;
+    if(!complete || !attached_ || poisoned_ || !out || !out_count)return false;
+    if(count && !accesses)return false;
+    uint8_t n=0;
+    for(size_t i=0;i<count;++i) {
+        if(!(accesses[i].pages_and_flags&NativeAdrenoAccessWrite))continue;
+        const Mapping *m=find(accesses[i].handle);
+        if(!m || !m->memory)return false;
+        NativeAdrenoWriteTarget target{};
+        if(!extractWriteTarget(m->memory,&target))return false;
+        bool dup=false;
+        for(uint8_t k=0;k<n;++k) {
+            if(out[k].first_pa==target.first_pa && out[k].mid_pa==target.mid_pa &&
+               out[k].last_pa==target.last_pa && out[k].byte_len==target.byte_len) {dup=true;break;}
+        }
+        if(dup)continue;
+        if(n>=max_out)return false;
+        out[n++]=target;
+    }
+    *out_count=n;
+    return true;
 }
 IOReturn NativeAdrenoVm::publishRange(uint64_t iova,size_t bytes) const
 {

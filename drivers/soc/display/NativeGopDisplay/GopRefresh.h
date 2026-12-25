@@ -248,9 +248,13 @@ constexpr uint64_t fenceDeadlineAbs(uint64_t nowAbs, uint64_t lastVsyncAbs, uint
 }
 
 // Track true panel VBlank period across a 64-frame span so intermediate interrupt latencies cancel out,
-// smoothing successive spans with a 3:1 exponential moving average.
+// smoothing successive spans with a 3:1 exponential moving average (ported from UniXNU/GopFramebuffer 379eaa8).
+constexpr uint64_t kMaxPhaseAgePeriods = 120;
+constexpr uint64_t kUncalibratedMaxPhaseAgePeriods = 16;
+constexpr unsigned kPeriodSpanFrames = 64;
+
 struct VblankPeriodTracker {
-    static constexpr uint32_t kCalibrationWindow = 64;
+    static constexpr uint32_t kCalibrationWindow = kPeriodSpanFrames;
     uint64_t windowStart = 0;
     uint64_t lastEdge = 0;
     uint32_t steps = 0;
@@ -298,9 +302,43 @@ struct VblankPeriodTracker {
         return true;
     }
 
+    // Explicit (now, last, nominal) observation matching UniXNU/GopFramebuffer PeriodEstimator::observe().
+    constexpr bool observe(uint64_t now, uint64_t last, uint64_t nominal)
+    {
+        if (!last || now <= last || !nominal) {
+            windowStart = now;
+            lastEdge = now;
+            steps = 0;
+            return false;
+        }
+        const uint64_t delta = now - last;
+        if (delta < nominal - nominal / 8 || delta > nominal + nominal / 8) {
+            windowStart = now;
+            lastEdge = now;
+            steps = 0;
+            return false;
+        }
+        if (steps == 0) {
+            windowStart = last;
+            lastEdge = now;
+            steps = 1;
+            return false;
+        }
+        lastEdge = now;
+        if (++steps < kCalibrationWindow)
+            return false;
+        const uint64_t spanAvg = (now - windowStart + steps / 2) / steps;
+        periodAbs = periodAbs ? (periodAbs * 3 + spanAvg + 2) / 4 : spanAvg;
+        windowStart = now;
+        steps = 0;
+        return true;
+    }
+
     constexpr uint64_t effective(uint64_t nominalAbs) const { return periodAbs ? periodAbs : nominalAbs; }
     constexpr bool calibrated() const { return periodAbs != 0; }
 };
+
+using PeriodEstimator = VblankPeriodTracker;
 
 enum class PresentVerdict : uint8_t {
     Due = 0,
@@ -323,10 +361,13 @@ struct PresentQuery {
     uint64_t horizonAbs = 0;
     uint64_t acceptedCont = 0;
     bool calibrated = false;
+    bool antiLatchup = true;     // Darwin 26/27 2-frame 60 Hz latch-up breaker (native-gop-display-anti-latchup=0 disables)
+    bool phasedOrdinary = false; // false on macOS 27.x: render server stamps the frame end it wants
 };
 
 // Decide whether a swap's requested presentation timestamp is due for the upcoming VBlank edge.
-// Defers explicit future targets (e.g. 60 fps video) while releasing 2-frame latch-up stamps early.
+// Defers explicit future targets (e.g. 60 fps video) while breaking Darwin 26/27 2-frame 60 Hz latch-up
+// stamps (nextEdge + (0.75..0.9375)*P) when antiLatchup is enabled (UniXNU/GopFramebuffer 379eaa8).
 constexpr PresentVerdict evaluatePresent(uint64_t requestedCont, const PresentQuery &q)
 {
     if (!requestedCont || !q.periodAbs || q.nowCont < q.nowAbs)
@@ -335,17 +376,16 @@ constexpr PresentVerdict evaluatePresent(uint64_t requestedCont, const PresentQu
     if (requestedCont <= sleepDelta)
         return PresentVerdict::Due;
     const uint64_t targetAbs = requestedCont - sleepDelta;
-    if (targetAbs <= q.nowAbs + q.periodAbs / 2 || targetAbs - q.nowAbs > q.horizonAbs)
+    if (targetAbs <= q.nowAbs || targetAbs - q.nowAbs <= q.periodAbs / 2 || targetAbs - q.nowAbs > q.horizonAbs)
         return PresentVerdict::Due;
     const uint64_t acceptedAbs = q.acceptedCont > sleepDelta ? (q.acceptedCont - sleepDelta) : 0;
-    const bool singleFrame = acceptedAbs != 0 && targetAbs <= acceptedAbs + q.periodAbs + q.periodAbs / 16;
+    const uint64_t span = q.periodAbs + (q.phasedOrdinary ? q.periodAbs / 2 : q.periodAbs / 16);
+    const bool singleFrame = acceptedAbs != 0 && (targetAbs <= acceptedAbs || (targetAbs - acceptedAbs) <= span);
 
-    constexpr uint64_t kMaxCalibratedAge = 120;
-    constexpr uint64_t kMaxRawAge = 16;
     const uint64_t anchor = q.anchorAbs > q.nowAbs ? q.nowAbs : q.anchorAbs;
     const uint64_t elapsed = anchor ? (q.nowAbs - anchor) : 0;
     const uint64_t age = elapsed / q.periodAbs;
-    if (!anchor || age >= (q.calibrated ? kMaxCalibratedAge : kMaxRawAge))
+    if (!anchor || age >= (q.calibrated ? kMaxPhaseAgePeriods : kUncalibratedMaxPhaseAgePeriods))
         return singleFrame ? PresentVerdict::DueUnphased : PresentVerdict::HoldForPhase;
 
     uint64_t nextEdge = anchor + q.periodAbs;
@@ -357,11 +397,43 @@ constexpr PresentVerdict evaluatePresent(uint64_t requestedCont, const PresentQu
             return singleFrame ? PresentVerdict::DueUnphased : PresentVerdict::HoldForPhase;
         nextEdge = grid > q.nowAbs ? grid : (grid + q.periodAbs);
     }
-    if (targetAbs <= nextEdge + q.periodAbs / 2)
+    if (targetAbs <= nextEdge || targetAbs - nextEdge <= q.periodAbs / 2)
         return PresentVerdict::Due;
-    if (age <= 2 && targetAbs > nextEdge + (q.periodAbs * 3) / 4 && targetAbs < nextEdge + q.periodAbs - q.periodAbs / 16)
+    if (q.antiLatchup && !q.phasedOrdinary && age <= 2 &&
+        targetAbs > nextEdge + (q.periodAbs * 3) / 4 &&
+        targetAbs < nextEdge + q.periodAbs - q.periodAbs / 16)
         return PresentVerdict::EscapeLatchup;
-    return PresentVerdict::HoldUntilEdge;
+    return (singleFrame && q.phasedOrdinary) ? PresentVerdict::Due : PresentVerdict::HoldUntilEdge;
+}
+
+static constexpr int kLagEarliest = -2;
+static constexpr unsigned kLagBins = 7;
+static constexpr unsigned kLagUnknownBin = kLagBins;
+
+constexpr unsigned lagBin(uint64_t requested, uint64_t shownAt, uint64_t period)
+{
+    if (!requested || !period)
+        return kLagUnknownBin;
+    const uint64_t half = period / 2;
+    const uint64_t maxTracked = static_cast<uint64_t>(kLagBins) * period;
+    int64_t periods = 0;
+    if (shownAt >= requested) {
+        const uint64_t late = shownAt - requested;
+        if (late >= maxTracked)
+            return kLagBins - 1;
+        periods = static_cast<int64_t>((late + half) / period);
+    } else {
+        const uint64_t early = requested - shownAt;
+        if (early >= maxTracked)
+            return 0;
+        periods = -static_cast<int64_t>((early + half) / period);
+    }
+    int64_t bin = periods - kLagEarliest;
+    if (bin < 0)
+        bin = 0;
+    if (bin >= static_cast<int64_t>(kLagBins))
+        bin = kLagBins - 1;
+    return static_cast<unsigned>(bin);
 }
 
 // Pack swap_wait(swapID, options) results and kLastCompletedSwap into two 32-bit trace fields.

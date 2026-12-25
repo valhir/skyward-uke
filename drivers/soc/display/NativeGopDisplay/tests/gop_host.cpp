@@ -44,6 +44,7 @@
 #include "GopFrameInfo.h"
 #include "GopPanelPower.h"
 #include "GopRefresh.h"
+#include "GopRelatch.h"
 #include "GopEarlyDone.h"
 #include "GopShotDiagnostics.h"
 #include "../SwapChainTimeline.h"
@@ -2369,6 +2370,158 @@ static void testTimedPresent()
     PresentQuery aged = base;
     aged.anchorAbs = now - 3 * P - P / 4;
     CHECK(evaluatePresent(nextEdge + (P * 7) / 8, aged) == PresentVerdict::HoldUntilEdge);
+
+    // Boot-arg escape hatch (native-gop-display-anti-latchup=0): disables 2-frame latch-up escape.
+    PresentQuery noAntiLatchup = base;
+    noAntiLatchup.antiLatchup = false;
+    CHECK(evaluatePresent(nextEdge + (P * 7) / 8, noAntiLatchup) == PresentVerdict::HoldUntilEdge);
+
+    // phasedOrdinary=true disables latch-up escape and marks single-frame targets Due.
+    PresentQuery phased = base;
+    phased.phasedOrdinary = true;
+    CHECK(evaluatePresent(nextEdge + (P * 7) / 8, phased) == PresentVerdict::HoldUntilEdge);
+    CHECK(evaluatePresent(nextEdge + P + P / 4, phased) == PresentVerdict::HoldUntilEdge);
+    phased.acceptedCont = now + P / 4;
+    CHECK(evaluatePresent(now + P + P / 4, phased) == PresentVerdict::Due);
+
+    // Overflow-safe underflow when requestedCont <= sleepDelta.
+    PresentQuery underflowSlept = base;
+    underflowSlept.nowCont = underflowSlept.nowAbs + 5000000;
+    CHECK(evaluatePresent(4000000, underflowSlept) == PresentVerdict::Due);
+    CHECK(evaluatePresent(5000000, underflowSlept) == PresentVerdict::Due);
+
+    // 64-frame elastic PeriodEstimator::observe() with jitter cancellation, 3:1 EMA, and idle-gap elasticity.
+    PeriodEstimator est{};
+    const uint64_t nom = 200000;     // 120.00 Hz @ 24 MHz
+    const uint64_t actual = 200512;  // 119.69 Hz crystal
+    CHECK(!est.calibrated() && est.effective(nom) == nom);
+    uint64_t last = 1000000;
+    bool fired = false;
+    for (unsigned i = 1; i <= kPeriodSpanFrames; ++i) {
+        const int64_t jitter = (i == kPeriodSpanFrames) ? 0 : ((i & 1u) ? 4000 : -4000);
+        const uint64_t edge = 1000000 + uint64_t(i) * actual + jitter;
+        const bool updated = est.observe(edge, last, nom);
+        if (i < kPeriodSpanFrames) CHECK(!updated);
+        else fired = updated;
+        last = edge;
+    }
+    CHECK(fired && est.calibrated());
+    CHECK(est.periodAbs >= actual - 1 && est.periodAbs <= actual + 1);
+
+    // Idle gap (> 9/8 P) resets the active span without clobbering calibrated periodAbs.
+    const uint64_t savedPeriod = est.periodAbs;
+    const uint64_t afterIdle = last + 10 * nom;
+    CHECK(!est.observe(afterIdle, last, nom));
+    CHECK(est.calibrated() && est.periodAbs == savedPeriod && est.steps == 0);
+    // Subsequent 64-frame span at slightly different rate blends with 3:1 EMA.
+    const uint64_t actual2 = 200112;
+    last = afterIdle;
+    fired = false;
+    for (unsigned i = 1; i <= kPeriodSpanFrames; ++i) {
+        const uint64_t edge = afterIdle + uint64_t(i) * actual2;
+        if (est.observe(edge, last, nom)) fired = true;
+        last = edge;
+    }
+    CHECK(fired && est.periodAbs == (savedPeriod * 3 + actual2 + 2) / 4);
+    est.reset();
+    CHECK(!est.calibrated() && est.effective(nom) == nom);
+
+    // lagBin(): all 7 bins [-2..+4] plus kLagUnknownBin and saturation without overflow.
+    CHECK(lagBin(0, 1000000, P) == kLagUnknownBin);
+    CHECK(lagBin(1000000, 1000000, 0) == kLagUnknownBin);
+    CHECK(lagBin(1000000, 1000000 - 2 * P, P) == 0);
+    CHECK(lagBin(1000000, 1000000 - P, P) == 1);
+    CHECK(lagBin(1000000, 1000000, P) == 2);
+    CHECK(lagBin(1000000, 1000000 + P, P) == 3);
+    CHECK(lagBin(1000000, 1000000 + 2 * P, P) == 4);
+    CHECK(lagBin(1000000, 1000000 + 3 * P, P) == 5);
+    CHECK(lagBin(1000000, 1000000 + 4 * P, P) == 6);
+    CHECK(lagBin(1000000, 1000000 + 50 * P, P) == 6);
+    CHECK(lagBin(100000000, 1000000, P) == 0);
+}
+
+static void testPreRow0Relatch()
+{
+    using namespace goprelatch;
+    const uint64_t kMs = 24000;        // 1 ms @ 24 MHz
+    const uint64_t kPoll = 4800;       // 200 us
+    const uint64_t kGuard = 24000;     // 1.0 ms
+    const uint64_t kMaxGuard = 96000;  // 4.0 ms
+    const uint64_t kPeriod = 200000;   // 8.333 ms (120 Hz)
+    const void *swapA = reinterpret_cast<const void *>(0x111100);
+    const void *swapB = reinterpret_cast<const void *>(0x222200);
+
+    // 1. Mode::Off never arms.
+    Relatch off{};
+    off.init(Mode::Off, kPoll, kGuard, kMaxGuard, kMs);
+    CHECK(!off.canArm(1000000, 1000000 + kPeriod));
+
+    // 2. Mode::Active: arm before deadline, Wait while busy, clamp nextPollAbs at deadline, Go on early release.
+    Relatch r{};
+    r.init(Mode::Active, kPoll, kGuard, kMaxGuard, kMs);
+    const uint64_t t0 = 1000000;
+    const uint64_t row0 = t0 + kPeriod;
+    CHECK(r.canArm(t0, row0));
+    CHECK(!r.canArm(row0 - kGuard, row0));       // at deadline: too late
+    CHECK(!r.canArm(row0 + 1000, row0));         // past row0: never arm
+    r.arm(swapA, 10, row0, t0);
+    CHECK(r.pending && r.open && r.armed == 1 && r.totalArmed == 1);
+    CHECK(r.check(swapA, 10, true, t0 + kPoll) == Outcome::Wait);
+    CHECK(r.nextPollAbs(r.deadlineAbs - 1000) == r.deadlineAbs);
+    // Released at +1.5 ms (< 2 ms -> bin 1), well before deadline: returns Go!
+    CHECK(r.check(swapA, 10, false, t0 + kMs + kMs / 2) == Outcome::Go);
+    CHECK(r.hist[1] == 1);
+    // gatedOut() increments gated while keeping relatch armed for retry.
+    r.gatedOut();
+    CHECK(r.gated == 1 && r.pending);
+    r.copied(true, t0 + kMs + kMs / 2, false);
+    CHECK(!r.pending && r.go == 1 && r.totalGo == 1 && r.leadCount == 1 && r.leadMin == row0 - (t0 + kMs + kMs / 2));
+
+    // 3. Deadline expiry flips open=false, increments late, and subsequent release returns Done (not Go).
+    r.arm(swapA, 11, row0 + kPeriod, row0);
+    CHECK(r.check(swapA, 11, true, r.deadlineAbs) == Outcome::Wait);
+    CHECK(!r.open && r.late == 1 && r.totalLate == 1);
+    CHECK(r.check(swapA, 11, false, r.deadlineAbs + 2000) == Outcome::Done);
+    CHECK(!r.pending);
+
+    // 4. Head change (pointer or swapID mismatch) returns Gone.
+    r.arm(swapA, 12, row0 + 2 * kPeriod, row0 + kPeriod);
+    CHECK(r.check(swapB, 12, true, row0 + kPeriod + kPoll) == Outcome::Gone);
+    CHECK(!r.pending && r.gone == 1 && r.totalGone == 1);
+    r.arm(swapA, 13, row0 + 2 * kPeriod, row0 + kPeriod);
+    CHECK(r.check(swapA, 14, true, row0 + kPeriod + kPoll) == Outcome::Gone);
+    CHECK(!r.pending && r.gone == 2 && r.totalGone == 2);
+
+    // 5. onTick() bins unreleased pending head into hist[kBins-1] and clears pending.
+    r.arm(swapA, 15, row0 + 3 * kPeriod, row0 + 2 * kPeriod);
+    r.onTick();
+    CHECK(!r.pending && r.hist[kBins - 1] == 1 && r.late == 2 && r.totalLate == 2);
+
+    // 6. Adaptive guard slack: overtake widens guard, 16 clean Gos halve slack, nextWindow preserves totals & slack.
+    const uint64_t g0 = r.effectiveGuard();
+    r.arm(swapA, 16, row0 + 4 * kPeriod, row0 + 3 * kPeriod);
+    CHECK(r.check(swapA, 16, false, row0 + 3 * kPeriod + kPoll) == Outcome::Go);
+    r.copied(true, row0 + 3 * kPeriod + kPoll, true /* overtook */);
+    CHECK(r.ovt == 1 && r.totalOvt == 1 && r.slackAbs > 0 && r.effectiveGuard() > g0);
+    const uint64_t slackAfterOvt = r.slackAbs;
+    r.nextWindow();
+    CHECK(r.armed == 0 && r.go == 0 && r.ovt == 0 && r.totalOvt == 1 && r.slackAbs == slackAfterOvt);
+    for (uint32_t i = 0; i < kCleanDecayStreak; ++i) {
+        const uint64_t s = row0 + (5 + i) * kPeriod;
+        r.arm(swapA, 20 + i, s + kPeriod, s);
+        CHECK(r.check(swapA, 20 + i, false, s + kPoll) == Outcome::Go);
+        r.copied(true, s + kPoll, false);
+    }
+    CHECK(r.slackAbs == slackAfterOvt / 2);
+
+    // 7. Mode::MeasureOnly never returns Go; bins release time and returns Done.
+    Relatch meas{};
+    meas.init(Mode::MeasureOnly, kPoll, kGuard, kMaxGuard, kMs);
+    CHECK(meas.canArm(t0, row0));
+    meas.arm(swapA, 99, row0, t0);
+    CHECK(meas.check(swapA, 99, true, t0 + kPoll) == Outcome::Wait);
+    CHECK(meas.check(swapA, 99, false, t0 + 2 * kPoll) == Outcome::Done);
+    CHECK(!meas.pending && meas.go == 0 && meas.hist[0] == 1);
 }
 
 static void testHwCursorAndUbwcLayout()
@@ -3371,6 +3524,7 @@ int main()
     testVsyncPacing();
     testPeriodTracker();
     testTimedPresent();
+    testPreRow0Relatch();
     testFencePoll();
     testColorLog();
   testGeometry();

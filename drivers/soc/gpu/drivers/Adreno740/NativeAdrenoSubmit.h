@@ -4,6 +4,7 @@
 #include "NativeAdrenoPreempt.h"
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoVm.h"
+#include "NativeAdrenoGlobalImportIndex.h"
 #include "../../package/MuyuGpuSubmitPack.h"
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
@@ -12,6 +13,16 @@ struct NativeAdrenoSubmitBuffer {
     uint64_t handle;
     uint64_t iova;
     size_t bytes;      /* Complete indirect-buffer range in bytes. */
+};
+/* Per-surface producer fence query result for direct/GOP scanout sync (UniXNU/Adreno740 29ae992). */
+struct NativeAdrenoSurfaceFenceInfo {
+    uint32_t global_submitted;
+    uint32_t global_retired;
+    uint32_t ring_done[2];
+    uint32_t surf_target[2];   /* highest pending fence per ring that may write surface (0 = none) */
+    uint32_t recovery_epoch;   /* increments on recover()/markPreemptDead() -> fallback to global */
+    uint32_t detail_state;     /* 0=notpub, 1=trylock_busy, 2=ok, 3=unknown */
+    uint32_t flags;            /* bit0=fallback_job, bit1=matched_r0, bit2=matched_r1, bit3=preemption_on */
 };
 /* Coherence samples (int-070): [0] submissions sampled; [1..3] the last one's first IB word through the kernel's cacheable alias,
  * through DRAM before and through DRAM after the CPU cache maintenance of every mapped BO (~0 when unreadable); [4] samples whose
@@ -93,9 +104,13 @@ public:
     };
 private:
     struct Job {
+        static constexpr uint8_t JobWriteMax=8u;
         uint32_t fence=0;
         size_t count=0;
         uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
+        NativeAdrenoWriteTarget writes[JobWriteMax]{};
+        uint8_t write_count=0;
+        bool writes_complete=false;
         uint64_t queue=0;
         bool active=false;
         bool retiring=false;  /* Claimed by two-phase unlocked acquireDeviceWrites() pass */
@@ -169,6 +184,8 @@ private:
     uint32_t last_retired_fence_[2]={0,0};
     uint64_t low_service_us_=0,low_slice_until_=0;
     uint32_t dead_reason_=0,rescues_=0;
+    uint32_t recovery_epoch_=0;
+    NativeAdrenoGlobalImportIndex global_imports_{};
     void markPreemptDead(uint32_t reason);
     NativeAdrenoRing *ringOfFence(uint32_t fence) const;
     unsigned ringForPriority() const;
@@ -298,6 +315,19 @@ public:
     /* Display scanout fence query: when preempting and Ring 0 has submitted work, tracks Ring 0 / ws_fence
      * instead of blocking on Ring 1 background submits. */
     bool displayFencesLockFree(uint32_t ws_fence,uint32_t *submitted,uint32_t *retired) const;
+    /* Per-surface producer fence query (UniXNU/Adreno740 29ae992) and scanout claim fence polling. */
+    bool surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,NativeAdrenoSurfaceFenceInfo *info);
+    bool scanoutFenceRing(uint32_t fence,uint32_t &ring_out) const;
+    bool scanoutFenceProgress(uint32_t fence,uint32_t ring_idx,bool &complete);
+    uint32_t recoveryEpoch() const {return __atomic_load_n(&recovery_epoch_,__ATOMIC_ACQUIRE);}
+    bool preemptDead() const {return preempt_dead_;}
+    NativeAdrenoGlobalImportIndex *globalImportIndex() {return &global_imports_;}
+    bool hasPartialImportedAlias() const {return global_imports_.hasPartialAlias();}
+    size_t partialImportedAliasPages() const {return global_imports_.partialAliasPages();}
+    bool scanoutProofCached(uint64_t mapping_serial) const {return global_imports_.scanoutProofCached(mapping_serial);}
+    NativeAdrenoScanoutPageProof auditScanoutPages(const NativeAdrenoScanoutSurface &s,const uint64_t *ptes) const {
+        return global_imports_.auditScanoutPages(s,ptes);
+    }
     /* The switch counters, the ring the CP runs, whether a switch is in flight and the control register as the hardware holds it. */
     /* A word of ring `index`'s preemption record as the CPU sees it now (the CP saves the read pointer, info and errno there). */
     uint32_t recordWord(unsigned index,uint32_t byte_offset) const

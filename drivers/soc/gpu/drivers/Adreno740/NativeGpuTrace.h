@@ -13,8 +13,17 @@ enum {
     GpuTraceSubmit=10, GpuTraceRetire=11,
     GpuTraceDisplay=20, GpuTraceDisplaySurface=21, GpuTraceDisplayFence=22,
     GpuTraceDisplayLatch=23, GpuTraceTurnipPass=36, GpuTraceTurnipGmemSide=37, GpuTraceTurnipAttachment=44,
-    GpuTraceThread=63, GpuTraceProblem=65
+    GpuTraceThread=63, GpuTraceProblem=65,
+    GpuTraceScanoutHandoff=71, GpuTraceScanoutReady=72
 };
+#ifndef NATIVE_GPU_SCANOUT_FENCE_DEFINED
+#define NATIVE_GPU_SCANOUT_FENCE_DEFINED
+struct NativeGpuScanoutFence {
+    uint64_t faults, suspends;
+    uint32_t fence, ring;
+    uint64_t connection;
+};
+#endif
 struct NativeGpuTraceRecord {
     uint64_t sequence,us;
     uint32_t event,pid;

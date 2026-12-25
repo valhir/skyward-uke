@@ -5,11 +5,14 @@ evidence = "docs/GPU-NATIVEMETAL-V2.md"
 comparison = "Local Adreno740 fork diverged from UniXNU/Adreno740 (0bd6c5e) with SM8635 / Adreno 735 (0x43030b00) adaptations, dual-ring sync, manifest ABI, and QUERY DPU_UBWC_MODE_SHIFT (bits 10..11) advertisement; per-file upstream diff requires manual audit against UniXNU/Adreno740."
 ported = [
     "PR 36 physical page index and alias preflight",
+    "PR 36 (cecd849, MIT) IOAccelSurface open types 0/0x20 and IOSurfaceSendRight GL drawable broker (selectors 20/21/22)",
     "PR 37 coherent imports and two-stage retirement",
     "PR 38 (6093143, MIT) bounded SMMU StateMismatch observation retry under ttbr0_switched",
+    "PR 39 (29ae992, MIT) NativeAdrenoScanoutSync.h + NativeAdrenoGlobalImportIndex.h per-surface scanout fence sync",
     "PR 39 (b3244e0, MIT) native_adreno_both_rings_fences dual-ring DPU sync export (seqlock-backed)",
+    "TongHuaQWQ/macOS-ForUke (3cbf985, MIT) NativeScanoutClaims.h per-thread/per-surface scanout handoff claims",
 ]
-excluded = ["PR 39 gpu_render_sched", "GL broker"]
+excluded = ["PR 39 gpu_render_sched"]
 modifications = "Muyu board cells, dual-ring progress and recovery, diagnostics and import handling"
 
 [related_userland]

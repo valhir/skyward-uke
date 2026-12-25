@@ -54,6 +54,18 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -o "$TMP/muyu_submit_manifest_host"
 "$TMP/muyu_submit_manifest_host"
 
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$TESTS_DIR/stubs" -I "$GPU_DIR/../../common/include" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/AdrenoPM4" -I "$GPU_DIR/kits/ArmSmmu4K" \
+  "$TESTS_DIR/muyu_gl_broker_scanout_sync_host.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoUserClient.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoSubmit.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoVm.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoRing.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoPreempt.cpp" \
+  "$TMP/AdrenoPM4.o" \
+  -o "$TMP/muyu_gl_broker_scanout_sync_host"
+"$TMP/muyu_gl_broker_scanout_sync_host"
+
 "$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
   -I "$GPU_DIR/kits/AdrenoFirmware" \
   -c "$GPU_DIR/kits/AdrenoFirmware/AdrenoHfi.c" -o "$TMP/AdrenoHfi.o"

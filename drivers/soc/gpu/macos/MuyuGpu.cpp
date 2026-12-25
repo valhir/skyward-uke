@@ -20,8 +20,15 @@
 #include <Sm8750PowerContract.h>
 #include "DisplayHold.h"
 #include "MuyuFrameDeadline.h"
+#if __has_include("MuyuGpuScanoutSync.h")
+#include "MuyuGpuScanoutSync.h"
+#else
+#include "../../../common/include/MuyuGpuScanoutSync.h"
+#endif
 #include "MuyuGpuUbwc.h"
 #include "NativeAdrenoMailbox.h"
+#include "NativeAdrenoScanoutSync.h"
+#include "NativeScanoutClaims.h"
 #include "../MuyuGpuFrameTrace.h"
 #include "../include/PianoExtraRamKernel.h"
 #include "../include/PianoExtraRamSysctl.h"
@@ -108,6 +115,9 @@ volatile uint32_t *native_gpu_display_irq(void);
 bool native_adreno_display_hold_snapshot(DisplayHoldSnapshot *out, bool watermarkOnly);
 IOReturn native_adreno_display_hold_wait(uint64_t watermark, uint32_t timeoutMs, DisplayHoldWaitResult *out);
 void native_adreno_display_hold_stats(DisplayHoldStats *out);
+bool native_adreno_take_scanout_fence(uint32_t surface, uint32_t format, uint32_t width, uint32_t height,
+                                      NativeGpuScanoutFence *fence);
+unsigned native_adreno_poll_scanout_fence(const NativeGpuScanoutFence *fence);
 IOReturn native_adreno_new_user_client(IOService *provider, task_t owningTask, void *securityID, UInt32 type,
                                        OSDictionary *properties, IOUserClient **handler, unsigned limit);
 void native_adreno_note_property_read(const char *key);
@@ -806,6 +816,54 @@ IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitFo
         if (!q)
             return kIOReturnBadArgument;
         return native_adreno_ubwc_lookup(q->anchorPa, q) ? kIOReturnSuccess : kIOReturnNotFound;
+    }
+    if (functionName && functionName->isEqualTo(kMuyuGpuSurfaceFencesFunction)) {
+        auto *q = static_cast<MuyuGpuSurfaceFenceQuery *>(param1);
+        if (!q || !q->count || q->count > kMuyuGpuSurfaceMaxKeys)
+            return kIOReturnBadArgument;
+        NativeAdrenoScanoutSurface keys[kMuyuGpuSurfaceMaxKeys]{};
+        for (uint32_t i = 0; i < q->count; ++i) {
+            keys[i].first = q->keys[i].firstPa;
+            keys[i].middle = q->keys[i].middlePa;
+            keys[i].last = q->keys[i].lastPa;
+            keys[i].iova = q->keys[i].iova;
+            keys[i].pages = q->keys[i].pages;
+            keys[i].mapping = q->keys[i].mapping;
+        }
+        uint32_t issued = 0, retired = 0, status = 0;
+        const bool ok = native_adreno_surface_fences(keys, q->count, &issued, &retired, &status);
+        q->issued = issued;
+        q->retired = retired;
+        q->status = status;
+        q->recoveryEpoch = native_adreno_recovery_epoch();
+        q->ok = ok;
+        return kIOReturnSuccess;
+    }
+    if (functionName && functionName->isEqualTo(kMuyuGpuScanoutClaimFunction)) {
+        auto *q = static_cast<MuyuGpuScanoutClaimQuery *>(param1);
+        if (!q)
+            return kIOReturnBadArgument;
+        if (q->op == kMuyuGpuScanoutClaimOpTake) {
+            NativeGpuScanoutFence claim{};
+            const bool ok = native_adreno_take_scanout_fence(q->surface, q->format, q->width, q->height, &claim);
+            q->ok = ok;
+            if (ok) {
+                q->fence.faults = claim.faults;
+                q->fence.suspends = claim.suspends;
+                q->fence.fence = claim.fence;
+                q->fence.ring = claim.ring;
+                q->fence.connection = claim.connection;
+            }
+            return kIOReturnSuccess;
+        }
+        if (q->op == kMuyuGpuScanoutClaimOpPoll) {
+            NativeGpuScanoutFence claim{
+                q->fence.faults, q->fence.suspends, q->fence.fence, q->fence.ring, q->fence.connection};
+            q->pollState = native_adreno_poll_scanout_fence(&claim);
+            q->ok = q->pollState != kMuyuGpuScanoutClaimInvalid;
+            return kIOReturnSuccess;
+        }
+        return kIOReturnBadArgument;
     }
     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
