@@ -78,6 +78,16 @@
 #else
 #include "../../../common/include/MuyuGpuScanoutSync.h"
 #endif
+#if __has_include("GpuFrame.h")
+#include "GpuFrame.h"
+#else
+#include "../../gpu/GpuFrame.h"
+#endif
+#if __has_include("SurfacePixels.h")
+#include "SurfacePixels.h"
+#else
+#include "../../../common/include/SurfacePixels.h"
+#endif
 #include "MuyuGpuUbwc.h"
 #include "FrameTrace.h"                       // the frame timeline ring (machdep.erhai_trace_display_on, off by default)
 static void qualificationDisplay(const PianoGpuQualificationDisplay *evidence) {
@@ -340,6 +350,29 @@ uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *, uint32_t) __asm("__ZNK9IOS
 uint64_t ioSurfacePlaneBytesPerElement(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface23getPlaneBytesPerElementEj");
 uint64_t ioSurfacePlaneWidth(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface13getPlaneWidthEj");
 uint64_t ioSurfacePlaneHeight(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface14getPlaneHeightEj");
+uint32_t ioSurfacePlaneElementWidth(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface20getPlaneElementWidthEj");
+uint32_t ioSurfacePlaneElementHeight(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface21getPlaneElementHeightEj");
+uint32_t ioSurfaceCompressionTypeOfPlane(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface25getCompressionTypeOfPlaneEj");
+uint64_t ioSurfaceAllocSize(const IOSurface *) __asm("__ZNK9IOSurface12getAllocSizeEv");
+
+static SurfacePlane ioSurfacePlaneInfo(const IOSurface *surface, uint32_t plane)
+{
+    return {ioSurfacePlaneOffset(surface, plane), ioSurfacePlaneWidth(surface, plane), ioSurfacePlaneHeight(surface, plane),
+            ioSurfacePlaneBytesPerRow(surface, plane), static_cast<uint32_t>(ioSurfacePlaneBytesPerElement(surface, plane)),
+            ioSurfacePlaneElementWidth(surface, plane) * ioSurfacePlaneElementHeight(surface, plane),
+            ioSurfaceCompressionTypeOfPlane(surface, plane), ioSurfacePlaneCount(surface), ioSurfaceAllocSize(surface)};
+}
+
+static SurfacePixels planePixels(const IOSurface *surface, uint32_t plane)
+{
+    return surfacePixels(ioSurfacePlaneInfo(surface, plane));
+}
+
+static bool isSurfacePixelsCompressed(const IOSurface *surface)
+{
+    return surface && ioSurfacePixelFormat(surface) == gopcompose::kFormatBGRALossless &&
+           ioSurfacePlaneCount(surface) == 1 && planePixels(surface, 0).flagsBytesPerRow != 0;
+}
 // A cursor surface's glyph rectangle (x, y, width, height) and hot spot (x, y) as six words, returned through x8: AppleParavirtDisplay
 // zeroes 24 bytes and reads them so (program_hardware_cursor_gated +0xb8..+0x110). GopCompose.h's glyphRect checks them.
 struct IOSurfaceOriginAndExtents {
@@ -557,7 +590,7 @@ private:
     volatile bool fThumbRequested;    // a refresh copy was asked for to take it (a static screen has no new frames)
     uint32_t *fThumbLuma, *fThumbCount;
     uint64_t fTicks, fDropped, fReported;
-    uint64_t fWaitFailures, fWaitReleased;
+    uint64_t fWaitFailures, fWaitReleased, fWaitTimeouts;
     uint64_t fCopies, fCopyNs, fCopyMaxNs, fReadNs, fConvertNs, fWriteNs, fPrepareNs;
     // The family's queue after each swap_begin_gated (a VBL tick, a submission, a deferred completion; GopCompose.h queueTick):
     // fStalled ("ticks stalled"), a swap queued while none is current, which nothing in progress will program (0 expected, as in every
@@ -828,6 +861,9 @@ private:
     uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
     uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
     IOService *ensureGpu(bool force = false);
+    bool gpuFrameActive() const { return __atomic_load_n(&fGpuFrameMode, __ATOMIC_ACQUIRE) == 1u; }
+    void probeGpuFrame(IOService *gpu);
+    IOReturn waitGpuFrame(const Job &job, uint32_t *fence, bool *handled);
     bool gpuFence(uint32_t *fence, uint32_t *retiredOut = nullptr);
     bool querySurfaceFences(IOSurface *layer0, IOSurface *layer1, uint32_t *issued, uint32_t *retired, uint32_t *status);
     bool gpuHoldSnapshot(DisplayHoldSnapshot *out);
@@ -836,6 +872,11 @@ private:
     void armGpuFenceDeadline(uint32_t fence, bool noteActivity = true);
     bool waitGpuFence(uint32_t fence, bool *answered);
     bool gpuRetired(uint32_t fence);
+    const OSSymbol *fGpuFrameSymbol = nullptr;
+    const OSSymbol *fGpuFrameAliasSymbol = nullptr;
+    volatile uint8_t fGpuFrameMode = 0;   // 0: unknown, 1: GpuFrame active (muyu-gpu-turnip=1), 2: legacy fallback
+    volatile uint8_t fGpuFrameUseAlias = 0;
+    uint64_t fGpuFrameWaits = 0, fGpuFrameWaitNs = 0, fGpuFrameWaitMaxNs = 0, fGpuFrameUnfinished = 0;
     const OSSymbol *fGpuHoldSymbol = nullptr;
     const OSSymbol *fGpuSurfaceFencesSymbol = nullptr;
     const OSSymbol *fGpuScanoutClaimSymbol = nullptr;
@@ -894,7 +935,8 @@ private:
     uint32_t fSwapWaitActive = 0;
     uint32_t fSubmittingSwaps = 0;
     bool anySwapQueueActive() const;
-    void recordSwapCompleted(uint32_t swapID);
+    void finishSwap(uint32_t swapID);
+    void reconcileIdle_gated();
     void recordVblankEdge(uint64_t edgeAbs, uint64_t hwSeq);
     void wakeSwapWaiters();
     void stopSwapWaiters();
@@ -1373,10 +1415,9 @@ bool NativeGopDisplay::start(IOService *provider)
     unsigned antiLatchup = 1;
     PE_parse_boot_argn("native-gop-display-anti-latchup", &antiLatchup, sizeof(antiLatchup));
     fAntiLatchup = antiLatchup != 0 && !fExternal;
-    unsigned relatchMode = 1;
-    PE_parse_boot_argn("native-gop-display-relatch", &relatchMode, sizeof(relatchMode));
-    if (relatchMode > 2u || fExternal || !fSurfaceSync)
-        relatchMode = 0u;
+    unsigned relatchArg = 1;
+    PE_parse_boot_argn("native-gop-display-relatch", &relatchArg, sizeof(relatchArg));
+    PE_parse_boot_argn("native-gop-relatch", &relatchArg, sizeof(relatchArg));
     uint32_t relatchPollUs = 200u;
     PE_parse_boot_argn("native-gop-display-relatch-poll-us", &relatchPollUs, sizeof(relatchPollUs));
     if (relatchPollUs < 50u) relatchPollUs = 50u;
@@ -1390,6 +1431,8 @@ bool NativeGopDisplay::start(IOService *provider)
     nanoseconds_to_absolutetime(uint64_t(relatchGuardUs) * 1000ull, &relatchGuardAbs);
     nanoseconds_to_absolutetime(goprefresh::periodNs(fRefreshHz) / 2ull, &relatchMaxGuardAbs);
     nanoseconds_to_absolutetime(1000000ull, &oneMsAbs);
+    fGpuFrameSymbol = OSSymbol::withCStringNoCopy(kGpuFrameFunction);
+    fGpuFrameAliasSymbol = OSSymbol::withCStringNoCopy(kGpuFrameFunctionAlias);
     fGpuFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-fences");
     fGpuHoldSymbol = OSSymbol::withCStringNoCopy("native-adreno-display-hold");
     fGpuSurfaceFencesSymbol = OSSymbol::withCStringNoCopy(kMuyuGpuSurfaceFencesFunction);
@@ -1398,11 +1441,6 @@ bool NativeGopDisplay::start(IOService *provider)
     fGpuTimeoutSymbol = OSSymbol::withCStringNoCopy("piano-gpu-fence-timeout");
     fGpuUbwcSymbol = OSSymbol::withCStringNoCopy("muyu-gpu-ubwc");
     fDpuVsyncSymbol = OSSymbol::withCStringNoCopy(kPianoDpuVsyncFunction);
-    if (!fExternal) {
-        GOPLOG("scanout pacing: surface-sync=%u period-est=%u timed-present=%u anti-latchup=%u relatch=%u (poll=%u us guard=%u us)\n",
-               fSurfaceSync ? 1u : 0u, fPeriodEstEnabled ? 1u : 0u, fTimedPresent ? 1u : 0u,
-               fAntiLatchup ? 1u : 0u, relatchMode, relatchPollUs, relatchGuardUs);
-    }
     fCopyMode = kCopyCachedRead;
     PE_parse_boot_argn("native-gop-display-copy", &fCopyMode, sizeof(fCopyMode));
     fCopyThreads = 6;
@@ -1681,11 +1719,19 @@ bool NativeGopDisplay::start(IOService *provider)
     fInFlight = static_cast<InFlightQueue *>(IOMalloc(sizeof(InFlightQueue)));
     if (fInFlight)
         *fInFlight = InFlightQueue{};
+    const goprelatch::Mode effectiveRelatchMode =
+        goprelatch::resolveMode(relatchArg, fFlipMode, fExternal, fSurfaceSync);
+    if (!fExternal) {
+        GOPLOG("scanout pacing: surface-sync=%u period-est=%u timed-present=%u anti-latchup=%u relatch=%u (arg=%u flip=%u poll=%u us guard=%u us)\n",
+               fSurfaceSync ? 1u : 0u, fPeriodEstEnabled ? 1u : 0u, fTimedPresent ? 1u : 0u,
+               fAntiLatchup ? 1u : 0u, static_cast<unsigned>(effectiveRelatchMode), relatchArg,
+               fFlipMode ? 1u : 0u, relatchPollUs, relatchGuardUs);
+    }
     fPacing = static_cast<PacingAux *>(IOMalloc(sizeof(PacingAux)));
     if (fPacing) {
         *fPacing = PacingAux{};
         fPacing->swapSync.reset();
-        fPacing->relatch.init(static_cast<goprelatch::Mode>(relatchMode), relatchPollAbs, relatchGuardAbs,
+        fPacing->relatch.init(effectiveRelatchMode, relatchPollAbs, relatchGuardAbs,
                               relatchMaxGuardAbs > relatchGuardAbs ? relatchMaxGuardAbs : relatchGuardAbs, oneMsAbs);
     }
     if (!fInFlight || !fPacing || !fCopyLock || !fSwapWaitLock || !fAnchorLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
@@ -1726,7 +1772,7 @@ bool NativeGopDisplay::start(IOService *provider)
             while (fInFlight->popDone(UINT64_MAX, &e)) {
                 at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
                 swap_complete_gated();
-                recordSwapCompleted(e.id);
+                finishSwap(e.id);
             }
             __atomic_store_n(&fInFlightCount, 0u, __ATOMIC_RELEASE);
             IOFree(fInFlight, sizeof(InFlightQueue));
@@ -1837,7 +1883,7 @@ void NativeGopDisplay::stop(IOService *provider)
         while (fInFlight->popDone(UINT64_MAX, &e)) {
             at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
             swap_complete_gated();
-            recordSwapCompleted(e.id);
+            finishSwap(e.id);
         }
         __atomic_store_n(&fInFlightCount, 0u, __ATOMIC_RELEASE);
         IOFree(fInFlight, sizeof(InFlightQueue));
@@ -1878,6 +1924,8 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fPlugTimer);
     OSSafeReleaseNULL(fRelatchTimer);
     OSSafeReleaseNULL(fGpu);
+    OSSafeReleaseNULL(fGpuFrameSymbol);
+    OSSafeReleaseNULL(fGpuFrameAliasSymbol);
     OSSafeReleaseNULL(fGpuFenceSymbol);
     OSSafeReleaseNULL(fGpuHoldSymbol);
     OSSafeReleaseNULL(fGpuSurfaceFencesSymbol);
@@ -2105,7 +2153,7 @@ void NativeGopDisplay::relatchFired(OSObject *owner, IOTimerEventSource *)
     if (!display->fPacing || !display->fPacing->relatch.pending || !display->fRelatchTimer)
         return;
     goprelatch::Relatch &relatch = display->fPacing->relatch;
-    if (display->fDpuPanel && display->fPowerPublish.isPublishedOff()) {
+    if (display->gpuFrameActive() || (display->fDpuPanel && display->fPowerPublish.isPublishedOff())) {
         relatch.cancel();
         display->fRelatchTimer->cancelTimeout();
         return;
@@ -2168,7 +2216,7 @@ bool NativeGopDisplay::clean_queue_gated()
              it = at<IOMFBSwapIORequest *>(it, kSwapNext))
             kept = at<uint32_t>(it, kSwapID) == queued[i];
         if (!kept)
-            recordSwapCompleted(queued[i]);
+            finishSwap(queued[i]);
     }
     return !obsolete && at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
 }
@@ -2219,7 +2267,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         bool relatchJustCleared = false;
         uint64_t relatchGoNow = 0;
         uint64_t relatchGoRow0 = 0;
-        if (!fExternal && fSurfaceSync && fPacing && fPacing->relatch.mode != goprelatch::Mode::Off && !fInRelatchGo) {
+        if (!fExternal && fSurfaceSync && !gpuFrameActive() && fPacing && fPacing->relatch.mode != goprelatch::Mode::Off && !fInRelatchGo) {
             goprelatch::Relatch &relatch = fPacing->relatch;
             const uint64_t nowAbs = mach_absolute_time();
             if (relatch.pending && (relatch.head != swap || relatch.headId != swapID)) {
@@ -2292,15 +2340,16 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             const uint32_t prevInFlight = fInFlight->count;
             program_hardware_gated();
             if (!at<IOMFBSwapIORequest *>(this, kCurrentSwap) && fInFlight->count == prevInFlight)
-                recordSwapCompleted(swapID);
+                finishSwap(swapID);
         } else {
             dropSwap_gated(swap, false);
-            recordSwapCompleted(swapID);
+            finishSwap(swapID);
             fDropped++;
         }
         if (relatchJustCleared && fPacing)
             fPacing->relatch.copied(!dropped, relatchGoNow, !dropped && relatchGoRow0 != 0 && mach_absolute_time() >= relatchGoRow0);
     }
+    reconcileIdle_gated();
     // The refresh countdown of the frame on screen (none while a swap waits for the copy thread; the copy thread skips the ones a
     // fence-covered frame does not need, GopCompose.h refreshNeeded).
     Job refresh;
@@ -2321,7 +2370,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                                       fInFlight && fInFlight->full())) {
         case gopcompose::QueueTick::Behind:
             fBehind++;
-            if (!fExternal && fGpuFences) {
+            if (!fExternal && fGpuFences && !gpuFrameActive()) {
                 uint32_t qFence = 0, qRetired = 0;
                 if (gpuFence(&qFence, &qRetired) && static_cast<int32_t>(qRetired - qFence) < 0)
                     armGpuFenceDeadline(qFence);
@@ -2376,12 +2425,12 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         }
         GOPSTATUS("%llu swaps submitted, %llu shown, %llu dropped, %llu ticks stalled (current %p), last frame %llu.%llu%% "
               "non-black mean #%06llx centre #%06llx; %llu copies mean %llu us (prepare %llu read %llu convert %llu write %llu) max %llu us, "
-              "%llu waits released\n",
+              "%llu waits released (%llu timeouts)\n",
               fSubmitted, fFrames, fDropped, fStalled, at<IOMFBSwapIORequest *>(this, kCurrentSwap), fLastLitPerMille / 10,
               fLastLitPerMille % 10, fLastMean, fLastCenter,
               fCopies, fCopies ? fCopyNs / fCopies / 1000 : 0, fCopies ? fPrepareNs / fCopies / 1000 : 0,
               fCopies ? fReadNs / fCopies / 1000 : 0, fCopies ? fConvertNs / fCopies / 1000 : 0, fCopies ? fWriteNs / fCopies / 1000 : 0,
-              fCopyMaxNs / 1000, fWaitReleased);
+              fCopyMaxNs / 1000, fWaitReleased, fWaitTimeouts);
         uint64_t reportNs=0;
         absolutetime_to_nanoseconds(reportNow, &reportNs);
         const PianoGpuQualificationDisplay evidence={reportNs/1000,periodNs/1000,fSubmitted,fFrames,fDropped,fCopies,
@@ -2584,8 +2633,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     const int32_t idleStopOverride = __atomic_load_n(&fVblIdleStopOverride, __ATOMIC_ACQUIRE);
     const bool idleStop = goprefresh::resolveIdleStop(fFlipMode, fVblIdleStop, idleStopOverride);
     if (!fExternal && fVsyncEvent) {
-        if (!fDpuVsyncRegistered)
-            ensureDpuVsync();
+        ensureDpuVsync();
         if (hasActivity)
             dpuVsyncActivity();
     }
@@ -2742,20 +2790,22 @@ IOService *NativeGopDisplay::lookupDpuForVsync(bool allowThrottle)
 
 void NativeGopDisplay::ensureDpuVsync()
 {
-    if (fExternal || !fDpuVsyncSymbol || !fVsyncEvent || fDpuVsyncRegistered)
+    if (fExternal || !fDpuVsyncSymbol || !fVsyncEvent)
         return;
-    IOService *dpu = lookupDpuForVsync(true);
+    IOService *dpu = lookupDpuForVsync(!fDpuVsyncRegistered);
     if (!dpu)
         return;
     PianoDpuVsyncRequest req{};
     req.size = sizeof(req);
     req.version = kPianoDpuVsyncVersion;
-    req.op = kPianoDpuVsyncRegister;
-    req.callback = &NativeGopDisplay::vsyncIrqCallback;
-    req.context = this;
+    req.op = fDpuVsyncRegistered ? kPianoDpuVsyncQuery : kPianoDpuVsyncRegister;
+    req.callback = fDpuVsyncRegistered ? nullptr : &NativeGopDisplay::vsyncIrqCallback;
+    req.context = fDpuVsyncRegistered ? nullptr : this;
     if (dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
-        fDpuVsyncRegistered = true;
-        GOPLOG("hardware vsync subscribed via PianoDpu (irqLive %u)\n", req.irqLive);
+        if (!fDpuVsyncRegistered) {
+            fDpuVsyncRegistered = true;
+            GOPLOG("hardware vsync subscribed via PianoDpu (irqLive %u)\n", req.irqLive);
+        }
         fHwVsyncLive = req.irqLive != 0;
         if (req.timestampAbs && !__atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&fVsyncAbs, req.timestampAbs, __ATOMIC_RELEASE);
@@ -2775,7 +2825,8 @@ void NativeGopDisplay::dpuVsyncActivity()
     req.size = sizeof(req);
     req.version = kPianoDpuVsyncVersion;
     req.op = kPianoDpuVsyncActivity;
-    req.idleFrames = kPianoDpuVsyncDefaultIdleFrames;
+    const uint32_t hz = fRefreshHz ? fRefreshHz : 120u;
+    req.idleFrames = (kPianoDpuVsyncOffDelayMs * hz) / 1000u;
     if (dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess)
         fHwVsyncLive = req.irqLive != 0;
 }
@@ -2870,7 +2921,24 @@ void NativeGopDisplay::stopSwapWaiters()
     IOLockFree(lock);
 }
 
-void NativeGopDisplay::recordSwapCompleted(uint32_t swapID)
+// On the work loop, where the family's queues and its current slot hold still: with nothing queued, current or in flight and no
+// submit between its timeline note and the family's queue, whatever the timeline still has outstanding finished unseen.
+void NativeGopDisplay::reconcileIdle_gated()
+{
+    IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
+    if (!lock || (fInFlight && !fInFlight->empty()) || at<IOMFBSwapIORequest *>(this, kCurrentSwap) ||
+        at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) || at<IOMFBSwapIORequest *>(this, kFenceQueueFirst))
+        return;
+    IOLockLock(lock);
+    if (fSubmittingSwaps == 0 && fSwapTimeline.outstandingCount) {
+        fSwapTimeline.reconcileIdleQueue();
+        thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
+    }
+    IOLockUnlock(lock);
+}
+
+// The family completed or dropped swapID (notify_swap_done_gated, clean_queue_gated) or aborted it (abort_swap_gated).
+void NativeGopDisplay::finishSwap(uint32_t swapID)
 {
     IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
     if (!lock)
@@ -2881,12 +2949,9 @@ void NativeGopDisplay::recordSwapCompleted(uint32_t swapID)
     uint64_t latchNs = 0;
     if (latchAbs)
         absolutetime_to_nanoseconds(latchAbs, &latchNs);
-    const uint32_t familyLast = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
     IOLockLock(lock);
-    if (swapID)
-        fSwapTimeline.noteComplete(swapID, latchNs);
-    fSwapTimeline.syncCompleted(familyLast);
-    if (fPacing)
+    fSwapTimeline.noteFinished(swapID, latchNs);
+    if (fPacing && swapID)
         fPacing->swapSync.cancel(swapID);
     thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
     IOLockUnlock(lock);
@@ -2900,10 +2965,8 @@ void NativeGopDisplay::recordVblankEdge(uint64_t edgeAbs, uint64_t hwSeq)
     uint64_t tsNs = 0;
     if (edgeAbs)
         absolutetime_to_nanoseconds(edgeAbs, &tsNs);
-    const uint32_t familyLast = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
     IOLockLock(lock);
     fSwapTimeline.noteVblank(hwSeq, tsNs);
-    fSwapTimeline.syncCompleted(familyLast);
     thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
     IOLockUnlock(lock);
 }
@@ -2913,23 +2976,13 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
 {
     const uint32_t abortedID = swap ? at<uint32_t>(swap, kSwapID) : 0;
     const IOReturn ret = IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
-    if (IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
-        const uint32_t familyLast = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
-        const bool queuesBusy = anySwapQueueActive();
-        IOLockLock(lock);
-        fSwapTimeline.syncCompleted(familyLast);
-        fSwapTimeline.onAbortSwap(abortedID, queuesBusy || fSubmittingSwaps != 0);
-        if (fPacing)
-            fPacing->swapSync.cancel(abortedID);
-        thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
-        IOLockUnlock(lock);
-    }
+    finishSwap(abortedID);
+    reconcileIdle_gated();
     return ret;
 }
 
-// SwapChainTimeline.h implements the 120 Hz triple-buffered swap_wait contract across all SkyLight / CoreAnimation option modes:
-// wrap-safe retirement for any swapID <= completedSwapID, power-state delegation (modes 3/4), non-blocking poll (bit 31), and
-// bounded assert_wait_deadline waiting (<= 25 ms = 3 VBlanks at 120 Hz) woken on DPU flip latch or hardware VBlank IRQ.
+// The swap_wait contract is SwapChainTimeline.h's; the wait ends at a latch, a VBlank or a completion, or with kIOReturnTimeout at
+// the caller's deadline.
 IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
 {
     IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
@@ -2955,7 +3008,9 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
     }
     ++fSwapWaitActive;
     const uint64_t entryVblanks = fSwapTimeline.vblankCount;
-    uint64_t deadlineAbs = 0;
+    uint64_t deadlineAbs = 0;   // timeout 0: no deadline, matching IOMobileFramebufferLegacy::swap_wait_gated
+    if (timeout)
+        clock_interval_to_deadline(timeout, kMillisecondScale, &deadlineAbs);
     for (;;) {
         if (fSwapWaitStopping) {
             result = kIOReturnOffline;
@@ -2966,13 +3021,10 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
             delegateOffline = true;
             break;
         }
-        fSwapTimeline.syncCompleted(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE));
         const bool queueActive = anySwapQueueActive() || fSubmittingSwaps != 0;
-        if (!queueActive)
-            fSwapTimeline.reconcileIdleQueue();
-        const uint64_t periodNs = goprefresh::periodNs(fRefreshHz ? fRefreshHz : 60u);
-        const uint64_t maxWaitNs = fFlipMode ? (3ull * periodNs) : (6ull * periodNs);
-        const gopswap::WaitDecision decision = fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, maxWaitNs);
+        const bool deadlinePassed = deadlineAbs && mach_absolute_time() >= deadlineAbs;
+        const gopswap::WaitDecision decision =
+            fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed);
         if (decision.verdict == gopswap::WaitVerdict::CompleteNow) {
             fWaitReleased++;
             result = kIOReturnSuccess;
@@ -2982,19 +3034,17 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
             result = kIOReturnBusy;
             break;
         }
-        const uint64_t nowAbs = mach_absolute_time();
-        if (!deadlineAbs) {
-            uint64_t budgetAbs = 0;
-            nanoseconds_to_absolutetime(decision.waitBudgetNs, &budgetAbs);
-            deadlineAbs = nowAbs + budgetAbs;
-        }
-        if (nowAbs >= deadlineAbs) {
-            fWaitReleased++;
-            result = kIOReturnSuccess;
+        if (decision.verdict == gopswap::WaitVerdict::TimedOut) {
+            fWaitTimeouts++;
+            result = kIOReturnTimeout;
             break;
         }
-        // XNU osfmk/kern/sched_prim.c & Linux panel-novatek-nt36536.c (3 VBlanks = 25 ms bound): arm wait under fSwapWaitLock.
-        const wait_result_t wr = assert_wait_deadline(reinterpret_cast<event_t>(&fSwapTimeline), THREAD_ABORTSAFE, deadlineAbs);
+        // Armed under fSwapWaitLock, woken by a flip latch, a hardware VBlank or a completion. Without a deadline the state is looked
+        // at again every 5 s, matching the family's own sleep slice (swap_wait_gated: clock_interval_to_deadline(5000, kMillisecondScale)).
+        uint64_t sliceAbs = 0;
+        clock_interval_to_deadline(5000, kMillisecondScale, &sliceAbs);
+        const wait_result_t wr = assert_wait_deadline(reinterpret_cast<event_t>(&fSwapTimeline), THREAD_ABORTSAFE,
+                                                      deadlineAbs && deadlineAbs < sliceAbs ? deadlineAbs : sliceAbs);
         IOLockUnlock(waitLock);
         wait_result_t blockRes = wr;
         if (wr == THREAD_WAITING)
@@ -3054,7 +3104,7 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
     uint64_t submitHoldWatermark = 0;
     uint32_t submitFence = 0;
     bool submitFenced = false;
-    if (recSwapID && waitLock) {
+    if (recSwapID && waitLock && ensureGpu() && !gpuFrameActive()) {
         submitHoldWatermark = gpuHoldWatermark();
         if (!submitHoldWatermark && gpuFence(&submitFence))
             submitFenced = true;
@@ -3066,7 +3116,7 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
         prevHadSubmitted = fSwapTimeline.hasSubmitted;
         if (recSwapID) {
             fSwapTimeline.noteSubmit(recSwapID);
-            if (fPacing)
+            if (fPacing && (submitHoldWatermark || submitFenced))
                 fPacing->swapSync.record(recSwapID, submitHoldWatermark, submitFenced, submitFence);
         }
         IOLockUnlock(waitLock);
@@ -3077,7 +3127,6 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
         swapBrightness(reinterpret_cast<const uint8_t *>(rec));
     const IOReturn ret = IOMobileFramebufferLegacy::swap_submit(rec, client, out);
     if (waitLock) {
-        const bool queuesBusy = anySwapQueueActive();
         IOLockLock(waitLock);
         --fSubmittingSwaps;
         if (ret != kIOReturnSuccess) {
@@ -3086,19 +3135,10 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
                 if (fPacing)
                     fPacing->swapSync.cancel(recSwapID);
             }
-            fSwapTimeline.syncCompleted(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE));
-            if (!queuesBusy && fSubmittingSwaps == 0)
-                fSwapTimeline.reconcileIdleQueue();
-            thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
-        } else {
-            if (out && *out)
-                fSwapTimeline.noteSubmit(*out);
-            fSwapTimeline.syncCompleted(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE));
-            if (!queuesBusy && fSubmittingSwaps == 0) {
-                fSwapTimeline.reconcileIdleQueue();
-                thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
-            }
+        } else if (out && *out && *out != recSwapID) {
+            fSwapTimeline.noteSubmit(*out);
         }
+        thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
         IOLockUnlock(waitLock);
     }
     return ret;
@@ -3463,40 +3503,43 @@ void NativeGopDisplay::program_hardware_gated()
         syncTaken = fPacing->swapSync.take(swapID, &sync);
         IOLockUnlock(waitLock);
     }
+    const bool useGpuFrame = gpuFrameActive();
     bool hasHold = false;
     uint64_t holdWatermark = 0;
     bool fenced = false;
     uint32_t fence = 0, retired = 0;
-    if (syncTaken) {
-        hasHold = sync.holdWatermark != 0;
-        holdWatermark = sync.holdWatermark;
-        fenced = !hasHold && sync.fenced;
-        fence = sync.fence;
-    } else {
-        holdWatermark = gpuHoldWatermark();
-        hasHold = holdWatermark != 0;
-        fenced = !hasHold && gpuFence(&fence, &retired);
-    }
-    if (fSurfaceSync && !hasHold) {
-        IOSurface *s0 = static_cast<IOSurface *>(const_cast<void *>(layers.surface[0]));
-        IOSurface *s1 = static_cast<IOSurface *>(const_cast<void *>(layers.surface[1]));
-        uint32_t surfIssued = 0, surfRetired = 0, surfStatus = 0;
-        if ((s0 || s1) && querySurfaceFences(s0, s1, &surfIssued, &surfRetired, &surfStatus)) {
-            if (static_cast<int32_t>(surfRetired - surfIssued) >= 0) {
-                fenced = false;
-                fence = 0;
-                retired = surfRetired;
-                if (fPacing)
-                    __atomic_fetch_add(&fPacing->surfaceSyncElided, 1ull, __ATOMIC_RELAXED);
-            } else {
-                fenced = true;
-                fence = surfIssued;
-                retired = surfRetired;
-                if (fPacing)
-                    __atomic_fetch_add(&fPacing->surfaceSyncTargeted, 1ull, __ATOMIC_RELAXED);
+    if (!useGpuFrame) {
+        if (syncTaken) {
+            hasHold = sync.holdWatermark != 0;
+            holdWatermark = sync.holdWatermark;
+            fenced = !hasHold && sync.fenced;
+            fence = sync.fence;
+        } else {
+            holdWatermark = gpuHoldWatermark();
+            hasHold = holdWatermark != 0;
+            fenced = !hasHold && gpuFence(&fence, &retired);
+        }
+        if (fSurfaceSync && !hasHold) {
+            IOSurface *s0 = static_cast<IOSurface *>(const_cast<void *>(layers.surface[0]));
+            IOSurface *s1 = static_cast<IOSurface *>(const_cast<void *>(layers.surface[1]));
+            uint32_t surfIssued = 0, surfRetired = 0, surfStatus = 0;
+            if ((s0 || s1) && querySurfaceFences(s0, s1, &surfIssued, &surfRetired, &surfStatus)) {
+                if (static_cast<int32_t>(surfRetired - surfIssued) >= 0) {
+                    fenced = false;
+                    fence = 0;
+                    retired = surfRetired;
+                    if (fPacing)
+                        __atomic_fetch_add(&fPacing->surfaceSyncElided, 1ull, __ATOMIC_RELAXED);
+                } else {
+                    fenced = true;
+                    fence = surfIssued;
+                    retired = surfRetired;
+                    if (fPacing)
+                        __atomic_fetch_add(&fPacing->surfaceSyncTargeted, 1ull, __ATOMIC_RELAXED);
+                }
+            } else if ((s0 || s1) && fPacing) {
+                __atomic_fetch_add(&fPacing->surfaceSyncFallback, 1ull, __ATOMIC_RELAXED);
             }
-        } else if ((s0 || s1) && fPacing) {
-            __atomic_fetch_add(&fPacing->surfaceSyncFallback, 1ull, __ATOMIC_RELAXED);
         }
     }
     gopcompose::LayerChange change;
@@ -3742,11 +3785,14 @@ void NativeGopDisplay::clearAnchorCache()
 
 bool NativeGopDisplay::hasGpuUbwcCompanion(IOSurface *surface)
 {
+    if (!surface)
+        return false;
+    // TurnipMetal (GpuFrame active) uses deterministic SurfacePixels.h plane-0 layout with zero PA-registry queries.
+    if (gpuFrameActive())
+        return isSurfacePixelsCompressed(surface);
     if (__atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE) > 0 || fFlipUbwc)
         __atomic_store_n(&gUbwcScanoutEverEnabled, 1u, __ATOMIC_RELEASE);
     const bool ubwcEver = __atomic_load_n(&gUbwcScanoutEverEnabled, __ATOMIC_ACQUIRE) != 0u;
-    if (!surface)
-        return false;
     const uint32_t format = ioSurfacePixelFormat(surface);
     if (format != gopcompose::kFormatBGRALossless && format != gopcompose::kFormatBGRA)
         return false;
@@ -3832,17 +3878,29 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
                        ioSurfacePlaneOffset(surface, pi), ioSurfacePlaneBytesPerRow(surface, pi),
                        ioSurfacePlaneBytesPerElement(surface, pi));
         }
-        // plane 0 (and optional UBWC meta plane 1) is read only for an '&BGA' surface that has them
-        const bool planar = format == gopcompose::kFormatBGRALossless && planes >= 1;
-        const bool hasMeta = fFlipUbwc && format == gopcompose::kFormatBGRALossless && planes == 2;
-        const gopcompose::FlipLayout layout = gopcompose::flipLayout(
-            format, planes, ioSurfaceBaseOffset(surface), ioSurfaceBytesPerRow(surface), planar ? ioSurfacePlaneOffset(surface, 0) : 0,
-            planar ? ioSurfacePlaneBytesPerRow(surface, 0) : 0, planar ? ioSurfacePlaneBytesPerElement(surface, 0) : 0,
-            __atomic_load_n(&gFlipLossless, __ATOMIC_ACQUIRE) != 0,
-            hasMeta,
-            hasMeta ? ioSurfacePlaneOffset(surface, 1) : 0,
-            hasMeta ? ioSurfacePlaneBytesPerRow(surface, 1) : 0,
-            hasMeta ? ioSurfacePlaneBytesPerElement(surface, 1) : 0);
+        const bool useSurfacePixels = gpuFrameActive();
+        gopcompose::FlipLayout layout{};
+        if (useSurfacePixels) {
+            const SurfacePlane plane0 = (format == gopcompose::kFormatBGRALossless && planes == 1)
+                                            ? ioSurfacePlaneInfo(surface, 0)
+                                            : SurfacePlane{};
+            layout = gopcompose::surfacePixelsFlipLayout(
+                format, plane0, ioSurfaceBaseOffset(surface), ioSurfaceBytesPerRow(surface),
+                __atomic_load_n(&gFlipLossless, __ATOMIC_ACQUIRE) != 0,
+                fFlipUbwc && __atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE) > 0);
+        } else {
+            // Legacy NativeAdrenoMetalV2: plane 0 (and optional UBWC meta plane 1) for '&BGA'.
+            const bool planar = format == gopcompose::kFormatBGRALossless && planes >= 1;
+            const bool hasMeta = fFlipUbwc && format == gopcompose::kFormatBGRALossless && planes == 2;
+            layout = gopcompose::flipLayout(
+                format, planes, ioSurfaceBaseOffset(surface), ioSurfaceBytesPerRow(surface), planar ? ioSurfacePlaneOffset(surface, 0) : 0,
+                planar ? ioSurfacePlaneBytesPerRow(surface, 0) : 0, planar ? ioSurfacePlaneBytesPerElement(surface, 0) : 0,
+                __atomic_load_n(&gFlipLossless, __ATOMIC_ACQUIRE) != 0,
+                hasMeta,
+                hasMeta ? ioSurfacePlaneOffset(surface, 1) : 0,
+                hasMeta ? ioSurfacePlaneBytesPerRow(surface, 1) : 0,
+                hasMeta ? ioSurfacePlaneBytesPerElement(surface, 1) : 0);
+        }
         ubwc = layout.ubwc;
         normalized = !ubwc && format == gopcompose::kFormatBGRALossless && layout.format == gopcompose::kFormatBGRA;
         request->surface = surface;
@@ -3863,8 +3921,8 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
             request->metaRowBytes = layout.metaRowBytes;
         }
         request->format = layout.format;
-        request->planes = planes;
-        if (!ubwc && fGpuUbwcSymbol && surfaceMem && fFlipUbwc &&
+        request->planes = ubwc ? 2u : planes;
+        if (!useSurfacePixels && !ubwc && fGpuUbwcSymbol && surfaceMem && fFlipUbwc &&
             __atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE) > 0 &&
             (format == gopcompose::kFormatBGRALossless || format == gopcompose::kFormatBGRA)) {
             IOService *gpu = ensureGpu(true);
@@ -4052,7 +4110,7 @@ bool NativeGopDisplay::completeInFlight()
         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
         swap_complete_gated();
         fPendingRelbufAbs = 0;
-        recordSwapCompleted(e.id);
+        finishSwap(e.id);
         IOLockLock(fCopyLock);
         fWaitSerial = fInFlight->empty() ? 0 : fInFlight->front().serial;
         IOLockUnlock(fCopyLock);
@@ -4238,12 +4296,14 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
                            pianoDpuFlipResultName(request.result));
                 }
             }
-            if (IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE))
-                if (fGpuTimeoutSymbol)
-                    gpu->callPlatformFunction(fGpuTimeoutSymbol, false,
-                                              reinterpret_cast<void *>(uintptr_t(job.fence)),
-                                              reinterpret_cast<void *>(uintptr_t(fGpuFenceWaitMs)),
-                                              nullptr, nullptr);
+            if (!gpuFrameActive()) {
+                if (IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE))
+                    if (fGpuTimeoutSymbol)
+                        gpu->callPlatformFunction(fGpuTimeoutSymbol, false,
+                                                  reinterpret_cast<void *>(uintptr_t(job.fence)),
+                                                  reinterpret_cast<void *>(uintptr_t(fGpuFenceWaitMs)),
+                                                  nullptr, nullptr);
+            }
             static unsigned undrawn;
             if (++undrawn <= 8 || undrawn % 100 == 0)
                 GOPLOG("the GPU had not finished %s after %u ms (fence %u): not copied, the previous frame stays; retried at the next "
@@ -4459,6 +4519,7 @@ IOService *NativeGopDisplay::ensureGpu(bool force)
     }
     if (!gpu)
         return nullptr;
+    probeGpuFrame(gpu);
     if (!__atomic_compare_exchange_n(&fGpu, &found, gpu, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         gpu->release();
         return found;
@@ -4466,6 +4527,75 @@ IOService *NativeGopDisplay::ensureGpu(bool force)
     GOPLOG("GPU fences from %s: a swap's copy waits for the GPU work handed out before it (at most %u ms)\n",
            gpu->getName(), fGpuFenceWaitMs);
     return gpu;
+}
+
+void NativeGopDisplay::probeGpuFrame(IOService *gpu)
+{
+    if (!gpu || __atomic_load_n(&fGpuFrameMode, __ATOMIC_ACQUIRE) != 0u)
+        return;
+    static_assert(static_cast<int32_t>(kIOReturnUnsupported) == gopcompose::kIOReturnUnsupportedCode,
+                  "kIOReturnUnsupported drift");
+    static_assert(static_cast<int32_t>(kIOReturnTimeout) == gopcompose::kIOReturnTimeoutCode,
+                  "kIOReturnTimeout drift");
+    GpuFrame probe{{nullptr, nullptr}, mach_absolute_time(), 0, 0, 0, 0};
+    IOReturn st = kIOReturnUnsupported;
+    bool useAlias = false;
+    if (fGpuFrameSymbol)
+        st = gpu->callPlatformFunction(fGpuFrameSymbol, false, &probe, nullptr, nullptr, nullptr);
+    if (st == kIOReturnUnsupported && fGpuFrameAliasSymbol) {
+        st = gpu->callPlatformFunction(fGpuFrameAliasSymbol, false, &probe, nullptr, nullptr, nullptr);
+        if (st != kIOReturnUnsupported)
+            useAlias = true;
+    }
+    if (gopcompose::classifyGpuFrameStatus(int32_t(st)).active) {
+        __atomic_store_n(&fGpuFrameUseAlias, useAlias ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&fGpuFrameMode, 1u, __ATOMIC_RELEASE);
+        GOPLOG("GpuFrame sync active via %s (%s, st=%#x): direct copyLoop wait + SurfacePixels UBWC4\n",
+               gpu->getName(), useAlias ? kGpuFrameFunctionAlias : kGpuFrameFunction, unsigned(st));
+    } else {
+        __atomic_store_n(&fGpuFrameMode, 2u, __ATOMIC_RELEASE);
+        GOPLOG("GpuFrame unsupported by %s: keeping legacy surface-fences / muyu-gpu-ubwc path\n", gpu->getName());
+    }
+}
+
+// The copy thread: wait directly in MuyuGpu (GpuFrame.h) for the GPU's writes of {job.base, job.overlay}
+// and feed the display's VSync deadline into GPU DCVS. Returns *handled=false when legacy mode is active.
+IOReturn NativeGopDisplay::waitGpuFrame(const Job &job, uint32_t *fence, bool *handled)
+{
+    *handled = false;
+    if (!fGpuFences)
+        return kIOReturnUnsupported;
+    IOService *service = ensureGpu();
+    if (!service || !gpuFrameActive())
+        return kIOReturnUnsupported;
+    const OSSymbol *sym = __atomic_load_n(&fGpuFrameUseAlias, __ATOMIC_ACQUIRE) ? fGpuFrameAliasSymbol : fGpuFrameSymbol;
+    if (!sym)
+        return kIOReturnUnsupported;
+    const uint64_t start = mach_absolute_time();
+    uint64_t marginAbs = 0;
+    nanoseconds_to_absolutetime(500000ULL, &marginAbs);
+    const uint64_t period = effectivePeriodAbs();
+    GpuFrame frame = {{job.base, job.overlay}, job.refresh ? start : UINT64_MAX,
+                      goprefresh::fenceDeadlineAbs(start, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs),
+                      period, 0, 0};
+    const IOReturn status = service->callPlatformFunction(sym, false, &frame, nullptr, nullptr, nullptr);
+    if (status == kIOReturnUnsupported) {
+        __atomic_store_n(&fGpuFrameMode, 2u, __ATOMIC_RELEASE);
+        return status;
+    }
+    *handled = true;
+    *fence = frame.fence;
+    if (frame.done > start) {
+        uint64_t waited = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - start, &waited);
+        fGpuFrameWaits++;
+        fGpuFrameWaitNs += waited;
+        if (waited > fGpuFrameWaitMaxNs)
+            fGpuFrameWaitMaxNs = waited;
+    }
+    if (status == kIOReturnTimeout)
+        fGpuFrameUnfinished++;
+    return status;
 }
 
 // The newest fence the GPU handed out (the swap path only: it also looks PianoA830's service up, once a second until found).
@@ -4818,6 +4948,15 @@ void NativeGopDisplay::copyLoop()
         bool covered = false;
         uint32_t tracedFence = job.fence;
         bool tracedFenced = job.fenced;
+        bool gpuFrameHandled = false;
+        const IOReturn gpuFrameStatus = waitGpuFrame(job, &tracedFence, &gpuFrameHandled);
+        if (gpuFrameHandled) {
+            const gopcompose::GpuFrameOutcome outcome = gopcompose::classifyGpuFrameStatus(int32_t(gpuFrameStatus));
+            retired = outcome.retired;
+            covered = outcome.covered;
+            answered = outcome.answered;
+            tracedFenced = tracedFence != 0;
+        } else {
         gopcompose::HoldFenceCover holdCover{};
         bool surfaceSyncResolved = false;
         if (job.holdWatermark) {
@@ -4918,6 +5057,7 @@ void NativeGopDisplay::copyLoop()
                     retired = false;
                 covered = retired;
             }
+        }
         }
         if (tracedFence)
             job.fence = tracedFence;
@@ -5410,7 +5550,8 @@ bool NativeGopDisplay::openSource(IOSurface *surface, gopcompose::RowSource *sou
     // '&BGA' (gopcompose::kFormatBGRALossless) is read as BGRA from its one plane, for a frame and for the cursor.
     const bool lossless = format == gopcompose::kFormatBGRALossless;
     const uint32_t planes = ioSurfacePlaneCount(surface);
-    const bool ubwcSuspect = base && ((lossless && planes != 1) ||
+    const bool surfacePixelsUbwc = base && gpuFrameActive() && isSurfacePixelsCompressed(surface);
+    const bool ubwcSuspect = base && ((lossless && planes != 1) || surfacePixelsUbwc ||
                                      (surface == fFlippedSurface && fFlippedUbwc));
     const uint32_t readFormat = lossless ? gopcompose::kFormatBGRA : format;
     bool usable = base ? gopcompose::cpuReadableBaseLayout(format, planes, ubwcSuspect)
@@ -5418,8 +5559,14 @@ bool NativeGopDisplay::openSource(IOSurface *surface, gopcompose::RowSource *sou
     const bool tenBitPlane = (format == gopcompose::kFormatB3A8 || format == gopcompose::kFormatW30R ||
                               format == gopcompose::kFormatL10R || format == gopcompose::kFormatR10K);
     if (usable && (tenBitPlane || lossless)) {
-        const uint32_t planes = ioSurfacePlaneCount(surface);
-        if (format == gopcompose::kFormatB3A8 || lossless) {
+        if (lossless && gpuFrameActive()) {
+            const SurfacePixels px = planes == 1 ? planePixels(surface, 0) : SurfacePixels{};
+            usable = planes == 1 && px.bytesPerPixel == 4 && px.flagsBytesPerRow == 0;
+            if (usable) {
+                offset = px.offset;
+                rowBytes = px.bytesPerRow;
+            }
+        } else if (format == gopcompose::kFormatB3A8 || lossless) {
             usable = (lossless ? planes == 1 : planes >= 1) && ioSurfacePlaneBytesPerElement(surface, 0) == 4;
             if (usable) {
                 offset = ioSurfacePlaneOffset(surface, 0);
@@ -6483,6 +6630,7 @@ IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRe
 // clients (swap_info_notify_dispatch_gated, which calls do_swap_info_notify_gated per request) unless notifications are held.
 IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInfoBlob *, unsigned int *, unsigned int)
 {
+    finishSwap(swapID);
     IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
     if (at<uint32_t>(swap, kSwapDropReasons)) {
         fPendingRelbufAbs = 0;

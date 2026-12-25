@@ -49,8 +49,9 @@ constexpr uint32_t kSctlr = 0x000, kResume = 0x008, kTcr2 = 0x010, kTtbr0Lo = 0x
 constexpr unsigned kTlbValPageLimit = 2048;                      // 8 MiB @ 4 KiB; larger ranges fall back to TLBIASID/TLBIALL
 constexpr unsigned kDescCacheLineBytes = 64;                     // coalesce dirty PTE cleans to cacheline-aligned runs
 constexpr unsigned kDescPerCacheLine = kDescCacheLineBytes / sizeof(uint64_t);
-// SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate.
-constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7;
+// SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate, HUPCF 1: accesses after
+// a fault are served although its status has not been cleared (0: every subsequent fetch terminates -> black panel).
+constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7, kSctlrHupcf = 1u << 8;
 // FSR: TF 1, AFF 2, PF 3, EF 4, TLBMCF 5, TLBLKF 6, ASF 7, UUT 8, SS 30 (a stalled transaction), MULTI 31; write one to clear.
 constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrSs = 1u << 30;
 // TCR (VA64): T0SZ 5:0, IRGN0 9:8, ORGN0 11:10, SH0 13:12, TG0 15:14 (0 = 4 KiB), EPD1 23; for stage 2 also SL0 7:6, PS 18:16.
@@ -83,15 +84,16 @@ constexpr uint32_t kWindowBase = 0x10000000u, kSlotBytes = kSmmuSlotBytes;
 constexpr unsigned kSlots = 4;
 constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 16384 PTEs a slot on Erhai (64 MiB)
 constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 32 level-3 tables (2 MiB each) a slot
-// Dedicated 2-slot HW cursor IOVA pool (0x20000000..0x203fffff, 2 MiB each, 1 L3 table per slot).
+// Dedicated 16-slot HW cursor IOVA pool (0x20000000..0x21ffffff, 2 MiB each, 1 L3 table per slot) covering WindowServer's
+// cursor pool without live TLBIALL thrash during window resize.
 constexpr uint32_t kCursorWindowBase = 0x20000000u, kCursorSlotBytes = 0x200000u;
-constexpr unsigned kCursorSlots = 2;
+constexpr unsigned kCursorSlots = 16;
 constexpr unsigned kCursorSlotPages = kCursorSlotBytes / 4096;   // 512 PTEs per cursor slot (2 MiB)
 constexpr unsigned kCursorL3PerSlot = kCursorSlotBytes >> 21;    // 1 level-3 table per cursor slot
 constexpr unsigned kGuardPages = 4;                              // one 16 KiB scratch page after every surface
 constexpr unsigned kL1Page = 0, kL2Page = 1, kL3FirstPage = 2;
 constexpr unsigned kCursorL3FirstPage = kL3FirstPage + kSlots * kL3PerSlot;
-constexpr unsigned kTablePages = kCursorL3FirstPage + kCursorSlots * kCursorL3PerSlot;   // 132 pages, 528 KiB, contiguous
+constexpr unsigned kTablePages = kCursorL3FirstPage + kCursorSlots * kCursorL3PerSlot;   // 146 pages, 584 KiB, contiguous
 constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
 constexpr uint64_t kIdentityBase = 0x80000000ull, kIdentityEnd = 0x100000000ull;
 constexpr uint32_t slotIova(unsigned slot) { return kWindowBase + kSlotBytes * slot; }
@@ -338,7 +340,8 @@ inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool
   return p;
 }
 
-// What the bank is set to: our table, translation on, faults reported and terminated (never a stalled display fetch).
+// What the bank is set to: our table, translation on, a fault reported and terminated (never a stalled display fetch) and that
+// access's alone (HUPCF: subsequent scanout fetches continue cleanly).
 inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tablePa)
 {
   BankRegs w = found;
@@ -351,7 +354,7 @@ inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tabl
   } else {
     w.tcr = tcrS2(p.pasize);
   }
-  w.sctlr = (found.sctlr & ~kSctlrCfcfg) | kSctlrM | kSctlrCfre | kSctlrCfie;
+  w.sctlr = (found.sctlr & ~kSctlrCfcfg) | kSctlrM | kSctlrCfre | kSctlrCfie | kSctlrHupcf;
   return w;
 }
 

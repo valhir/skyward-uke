@@ -50,6 +50,7 @@
 #include "../SwapChainTimeline.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"           // pianoPrepareSurface: how the copy's kept maps prepare a surface
 #include "../../PianoDpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
+#include "../../../gpu/GpuFrame.h"                    // GpuFrame contract for TurnipMetal vs legacy fallback
 
 using namespace gopcompose;
 static int failures, checks;
@@ -2843,10 +2844,14 @@ static void testFlipResultFatalContract()
 
   // Hardware/DPU revert results remain fatal regardless of UBWC flag.
   for (uint32_t fatal : {uint32_t(kPianoDpuFlipUbwc), uint32_t(kPianoDpuFlipFault),
-                         uint32_t(kPianoDpuFlipUnderrun), uint32_t(kPianoDpuFlipLatch)}) {
+                         uint32_t(kPianoDpuFlipUnderrun)}) {
     CHECK(pianoDpuFlipIsFatalForUbwc(fatal, false));
     CHECK(pianoDpuFlipIsFatalForUbwc(fatal, true));
   }
+
+  // Per-frame latch timeout recovers via settle() and must stay non-fatal for UBWC scanout.
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipLatch, false));
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipLatch, true));
 
   // Ordinary request validation refusals stay non-fatal.
   for (uint32_t nonFatal : {uint32_t(kPianoDpuFlipFormat), uint32_t(kPianoDpuFlipPlanes),
@@ -3003,7 +3008,7 @@ static void testSwapChainTimeline()
       kSwapWaitNonBlocking | kSwapWaitCompleted | kSwapWaitForVblank,
   };
 
-  // 1. Triple-buffered 120 Hz ring: completed and older drawables never report Busy; active drawable blocks or returns Busy.
+  // 1. Triple-buffered 120 Hz ring: finished swaps never report Busy; active swap blocks (0 = no deadline) or returns Busy.
   {
     SwapChainTimeline tl;
     uint64_t nowNs = 1000000000ULL;
@@ -3015,31 +3020,64 @@ static void testSwapChainTimeline()
           CHECK(d.verdict == WaitVerdict::NonBlockingBusy);
         else {
           CHECK(d.verdict == WaitVerdict::BlockForRetirement);
-          CHECK(d.waitBudgetNs == kMaxInFlightWaitNs);
+          CHECK(d.waitBudgetNs == 0ULL);
         }
       }
-      if (tl.hasCompleted) {
+      if (frame >= 2) {
         for (uint32_t opt : skyLightOptions) {
-          const auto latestDone = tl.evaluate(tl.completedSwapID, opt, 0, tl.vblankCount, /*queueActive=*/true);
-          CHECK(latestDone.verdict == WaitVerdict::CompleteNow);
+          const auto prevDone = tl.evaluate(frame - 1, opt, 0, tl.vblankCount, /*queueActive=*/true);
+          CHECK(prevDone.verdict == WaitVerdict::CompleteNow);
         }
       }
       nowNs += kVblank120HzNs;
       tl.noteVblank(frame, nowNs);
-      if (frame >= 2) {
-        tl.noteComplete(frame - 1, nowNs);
-        CHECK(tl.lastVblankTimestampNs == nowNs);
-        CHECK(tl.vblankCount == frame);
-      }
+      tl.noteFinished(frame, nowNs);
+      CHECK(tl.lastVblankTimestampNs == nowNs);
+      CHECK(tl.vblankCount == frame);
+      CHECK(tl.outstandingCount == 0u);
     }
-    nowNs += kVblank120HzNs;
-    tl.noteVblank(1201, nowNs);
-    tl.noteComplete(1200, nowNs);
     for (uint32_t opt : skyLightOptions)
       CHECK(tl.evaluate(1200, opt, 0, tl.vblankCount - 1, /*queueActive=*/false).verdict == WaitVerdict::CompleteNow);
   }
 
-  // 2. Wraparound UINT32_MAX -> 1 and failed swap_submit rollback.
+  // 2. Out-of-order completion: finishing a later priority swap NEVER prematurely retires earlier in-flight swaps.
+  {
+    SwapChainTimeline tl;
+    tl.noteSubmit(10u);
+    tl.noteSubmit(11u);
+    tl.noteSubmit(12u);
+    tl.noteSubmit(13u);
+    CHECK(tl.outstandingCount == 4u);
+
+    // Swap 12 finishes before 10 and 11 (e.g. unfenced priority/cursor swap).
+    tl.noteFinished(12u, 20000ULL);
+    CHECK(tl.outstandingCount == 3u);
+    CHECK(tl.retired(12u));
+    CHECK(!tl.retired(10u) && !tl.retired(11u) && !tl.retired(13u));
+    CHECK(tl.evaluate(12u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(10u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+    CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+
+    // Even if queueActive is temporarily false, outstanding[64] still blocks WaitAllCompleted until reconciled or finished.
+    CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, false).verdict == WaitVerdict::NonBlockingBusy);
+    CHECK(tl.evaluate(10u, kSwapWaitCompleted, 100, 0, false).verdict == WaitVerdict::BlockForRetirement);
+
+    // Swap 13 finishes out of order too; 10 and 11 remain busy.
+    tl.noteFinished(13u, 30000ULL);
+    CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(10u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+
+    // Idle reconciliation clears unseen finishes strictly on work loop and counts them in `reconciled`.
+    tl.reconcileIdleQueue();
+    CHECK(tl.outstandingCount == 0u && tl.reconciled == 2u);
+    CHECK(tl.evaluate(10u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+  }
+
+  // 3. Wraparound UINT32_MAX -> 1, failed swap_submit rollback, and 64-entry overflow eviction of oldest.
   {
     SwapChainTimeline tl;
     const uint32_t seq[] = {0xfffffffdu, 0xfffffffeu, 0xffffffffu, 1u, 2u, 3u};
@@ -3051,45 +3089,41 @@ static void testSwapChainTimeline()
       if (seq[i] == 2u) {
         tl.rollbackSubmit(2u, prev, prevHas);
         CHECK(tl.submittedSwapID == 1u);
+        CHECK(!tl.isOutstanding(2u));
         continue;
       }
       ts += kVblank120HzNs;
-      tl.noteComplete(seq[i], ts);
+      tl.noteFinished(seq[i], ts);
       CHECK(tl.evaluate(seq[i], kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
     }
     CHECK(tl.evaluate(1u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::CompleteNow);
     CHECK(tl.evaluate(3u, kSwapWaitNonBlocking | kSwapWaitForVblank, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+
+    // Fill all 64 slots across wraparound; submitting 65th evicts the oldest (0xffffffe0u).
+    SwapChainTimeline full;
+    const uint32_t base = 0xffffffe0u;
+    for (unsigned i = 0; i < SwapChainTimeline::kOutstanding; ++i) {
+      uint32_t id = base + i;
+      if (!id) id = 1u;
+      full.noteSubmit(base + i == 0 ? 1u : base + i);
+    }
+    // Use clean monotonic IDs 1..66 for exact oldest-eviction assertion.
+    full.reset();
+    for (uint32_t i = 1; i <= 64u; ++i) full.noteSubmit(i);
+    CHECK(full.outstandingCount == 64u && full.evicted == 0u);
+    CHECK(full.isOutstanding(1u) && full.isOutstanding(64u));
+    full.noteSubmit(65u);
+    CHECK(full.outstandingCount == 64u && full.evicted == 1u);
+    CHECK(!full.isOutstanding(1u) && full.retired(1u));
+    CHECK(full.isOutstanding(2u) && full.isOutstanding(65u));
   }
 
-  // 3. abort_swap_gated reconciliation (out-of-order interior, head, and drained queue).
+  // 4. Power-state delegation, exact caller timeout ms (no 25 ms premature Success!), and WaitVerdict::TimedOut.
   {
     SwapChainTimeline tl;
+    tl.noteSubmit(9u);
+    tl.noteFinished(9u, 50000ULL);
     tl.noteSubmit(10u);
-    tl.noteComplete(10u, 10000ULL);
-    tl.noteSubmit(11u);
-    tl.noteSubmit(12u);
-    tl.noteSubmit(13u);
-
-    tl.onAbortSwap(12u, /*queueStillActive=*/true);
-    CHECK(tl.evaluate(12u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
-    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
-    CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
-
-    tl.onAbortSwap(13u, /*queueStillActive=*/true);
-    CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::CompleteNow);
-    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
-
-    tl.onAbortSwap(11u, /*queueStillActive=*/false);
-    CHECK(tl.hasCompleted && tl.completedSwapID == tl.submittedSwapID);
-    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, false).verdict == WaitVerdict::CompleteNow);
-    CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
-  }
-
-  // 4. Power-state delegation, budget bounds (including maxWaitNs), and VBlank queries.
-  {
-    SwapChainTimeline tl;
-    tl.noteSubmit(10u);
-    tl.noteComplete(9u, 50000ULL);
 
     for (uint32_t opt : {kSwapWaitPowerOn, kSwapWaitPowerOff,
                          kSwapWaitNonBlocking | kSwapWaitPowerOn,
@@ -3097,17 +3131,31 @@ static void testSwapChainTimeline()
       CHECK(tl.evaluate(0u, opt, 5000, 0, true).verdict == WaitVerdict::DelegatePowerState);
     }
 
-    CHECK(tl.evaluate(10u, kSwapWaitCompleted, 5000, 0, true).waitBudgetNs == kMaxInFlightWaitNs);
-    CHECK(tl.evaluate(10u, kSwapWaitCompleted, 7, 0, true).waitBudgetNs == 7000000ULL);
-    CHECK(tl.evaluate(10u, kSwapWaitCompleted, 0, 0, true, 50000000ULL).waitBudgetNs == 50000000ULL);
+    // Exact caller timeout in ms (e.g. 5000 ms -> 5,000,000,000 ns; 0 -> 0 = no deadline).
+    const auto d5000 = tl.evaluate(10u, kSwapWaitCompleted, 5000, 0, true, /*deadlinePassed=*/false);
+    CHECK(d5000.verdict == WaitVerdict::BlockForRetirement && d5000.waitBudgetNs == 5000000000ULL);
+    const auto d7 = tl.evaluate(10u, kSwapWaitCompleted, 7, 0, true, /*deadlinePassed=*/false);
+    CHECK(d7.verdict == WaitVerdict::BlockForRetirement && d7.waitBudgetNs == 7000000ULL);
+    const auto d0 = tl.evaluate(10u, kSwapWaitCompleted, 0, 0, true, /*deadlinePassed=*/false);
+    CHECK(d0.verdict == WaitVerdict::BlockForRetirement && d0.waitBudgetNs == 0ULL);
 
+    // When deadlinePassed=true while swap 10 is still in flight, verdict MUST be TimedOut (kIOReturnTimeout), NEVER CompleteNow!
+    const auto dTimeout = tl.evaluate(10u, kSwapWaitCompleted, 100, 0, true, /*deadlinePassed=*/true);
+    CHECK(dTimeout.verdict == WaitVerdict::TimedOut);
+
+    // Completed swap ignores deadlinePassed=true and returns CompleteNow immediately.
+    const auto dDoneLate = tl.evaluate(9u, kSwapWaitCompleted, 100, 0, true, /*deadlinePassed=*/true);
+    CHECK(dDoneLate.verdict == WaitVerdict::CompleteNow);
+
+    // VBlank wait respects deadlinePassed=true -> TimedOut, and completes once vblank advances.
     const uint64_t entryVbl = tl.vblankCount;
-    CHECK(tl.evaluate(0u, kSwapWaitForVblank, 0, entryVbl, true).verdict == WaitVerdict::BlockForRetirement);
+    CHECK(tl.evaluate(0u, kSwapWaitForVblank, 50, entryVbl, true, false).verdict == WaitVerdict::BlockForRetirement);
+    CHECK(tl.evaluate(0u, kSwapWaitForVblank, 50, entryVbl, true, true).verdict == WaitVerdict::TimedOut);
     tl.noteVblank(1, 58333333ULL);
-    CHECK(tl.evaluate(0u, kSwapWaitForVblank, 0, entryVbl, false).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(0u, kSwapWaitForVblank, 50, entryVbl, false, true).verdict == WaitVerdict::CompleteNow);
   }
 
-  // 5. Concurrent in-flight wakeup across threads.
+  // 5. Concurrent in-flight wakeup across threads (out-of-order finish of 42 does not wake waiter for 41).
   {
     SwapChainTimeline tl;
     std::mutex lock;
@@ -3115,7 +3163,8 @@ static void testSwapChainTimeline()
     bool queueActive = true;
 
     tl.noteVblank(100, 800000000ULL);
-    tl.noteComplete(40u, 800000000ULL);
+    tl.noteSubmit(40u);
+    tl.noteFinished(40u, 800000000ULL);
     tl.noteSubmit(41u);
     tl.noteSubmit(42u);
 
@@ -3143,22 +3192,133 @@ static void testSwapChainTimeline()
     {
       std::lock_guard<std::mutex> g(lock);
       tl.noteVblank(101, 808333333ULL);
-      tl.noteComplete(41u, 808333333ULL);
+      tl.noteFinished(42u, 808333333ULL);
     }
     cv.notify_all();
-    waiter1.join();
-    CHECK(wait41Done);
-
     {
       std::lock_guard<std::mutex> g(lock);
+      CHECK(!wait41Done && !waitAllDone);
       tl.noteVblank(102, 816666666ULL);
-      tl.noteComplete(42u, 816666666ULL);
+      tl.noteFinished(41u, 816666666ULL);
       queueActive = false;
     }
     cv.notify_all();
+    waiter1.join();
     waiter2.join();
-    CHECK(waitAllDone);
+    CHECK(wait41Done && waitAllDone);
   }
+}
+
+static void testGpuFrameSurfacePixelsAndFlipRelatch()
+{
+  // 1. GpuFrame contract & active vs legacy fallback classification.
+  CHECK(std::strcmp(kGpuFrameFunction, "muyu-gpu-frame") == 0);
+  CHECK(std::strcmp(kGpuFrameFunctionAlias, "sm8750-gpu-frame") == 0);
+  {
+    GpuFrame f{};
+    f.surfaces[0] = reinterpret_cast<const void *>(0x1000);
+    f.surfaces[1] = reinterpret_cast<const void *>(0x2000);
+    f.deadline = UINT64_MAX;
+    f.wanted = 12345678ULL;
+    f.period = 200000ULL;
+    CHECK(f.surfaces[0] != nullptr && f.surfaces[1] != nullptr && f.deadline == UINT64_MAX);
+  }
+  {
+    // Legacy MuyuGpu (muyu-gpu-turnip=0) returns kIOReturnUnsupported -> active=false, falls back cleanly.
+    const auto legacy = classifyGpuFrameStatus(kIOReturnUnsupportedCode);
+    CHECK(!legacy.active && legacy.retired && !legacy.covered && !legacy.answered);
+
+    // Active TurnipMetal (muyu-gpu-turnip=1): Success, Timeout, NotReady, NotResponding.
+    const auto ok = classifyGpuFrameStatus(kIOReturnSuccessCode);
+    CHECK(ok.active && ok.retired && ok.covered && ok.answered);
+
+    const auto timedOut = classifyGpuFrameStatus(kIOReturnTimeoutCode);
+    CHECK(timedOut.active && !timedOut.retired && !timedOut.covered && timedOut.answered);
+
+    constexpr int32_t kNotReady = static_cast<int32_t>(0xe00002d8u);
+    const auto notReady = classifyGpuFrameStatus(kNotReady);
+    CHECK(notReady.active && notReady.retired && !notReady.covered && !notReady.answered);
+
+    constexpr int32_t kNotResponding = static_cast<int32_t>(0xe00002edu);
+    const auto lost = classifyGpuFrameStatus(kNotResponding);
+    CHECK(lost.active && lost.retired && !lost.covered && !lost.answered);
+  }
+
+  // 2. Deterministic SurfacePixels.h UBWC 4.0 plane-0 layout (3200x2136 CSOT O81 panel).
+  {
+    SurfacePlane p{};
+    p.offset = 0;
+    p.width = 3200;
+    p.height = 2136;
+    p.bytesPerRow = 12800;
+    p.bytesPerElement = 4;
+    p.elementPixels = 1;
+    p.compressionType = SurfaceCompressionAgx;
+    p.planes = 1;
+    p.surfaceBytes = 32ull * 1024ull * 1024ull;
+
+    const SurfacePixels px = surfacePixels(p);
+    CHECK(px.bytesPerPixel == 4u);
+    CHECK(px.flagsBytesPerRow == 256u);           // align(align(3200,16)/16, 64) = align(200,64) = 256
+    CHECK(px.flagsBytes == 139264ull);            // align(256 * align(align(2136,4)/4, 16), 4096) = 256 * 544 = 139264
+    CHECK(px.offset == 139264ull);                // pixels follow flags at 4 KiB-aligned boundary
+    CHECK(px.bytesPerRow == 12800u);              // align(3200*4, 256) = 12800
+
+    // surfacePixelsFlipLayout produces exact UBWC4 PianoDpuFlipRequest parameters.
+    const FlipLayout fl = surfacePixelsFlipLayout(kFormatBGRALossless, p, 0, 3200, true, true);
+    CHECK(fl.ubwc && fl.format == kFormatBGRA);
+    CHECK(fl.offset == 139264ull && (fl.offset % 4096u) == 0u);
+    CHECK(fl.metaOffset == 0ull && (fl.metaOffset % 4096u) == 0u);
+    CHECK(fl.rowBytes == 12800ull && (fl.rowBytes % 256u) == 0u);
+    CHECK(fl.metaRowBytes == 256u && (fl.metaRowBytes % 64u) == 0u);
+
+    // When ubwcEnabled=false, compressed surface is NOT mislabelled as linear BGRA.
+    const FlipLayout flNoUbwc = surfacePixelsFlipLayout(kFormatBGRALossless, p, 0, 3200, true, false);
+    CHECK(!flNoUbwc.ubwc && flNoUbwc.format == kFormatBGRALossless);
+
+    // Non-zero 4 KiB-aligned plane offset keeps flags at plane.offset and pixels at plane.offset + flagsBytes.
+    SurfacePlane pOff = p;
+    pOff.offset = 0x10000ull;
+    const FlipLayout flOff = surfacePixelsFlipLayout(kFormatBGRALossless, pOff, 0, 3200, true, true);
+    CHECK(flOff.ubwc && flOff.metaOffset == 0x10000ull && flOff.offset == 0x10000ull + 139264ull);
+
+    // Uncompressed '&BGA' (compressionType == 0) resolves cleanly to linear plane-0 BGRA.
+    SurfacePlane pLin = p;
+    pLin.compressionType = 0;
+    const FlipLayout flLin = surfacePixelsFlipLayout(kFormatBGRALossless, pLin, 0, 3200, true, true);
+    CHECK(!flLin.ubwc && flLin.format == kFormatBGRA && flLin.offset == 0ull && flLin.rowBytes == 12800ull);
+
+    // Undersized allocation falls back to plain rows (flagsBytesPerRow == 0).
+    SurfacePlane pSmall = p;
+    pSmall.surfaceBytes = 1024ull * 1024ull;
+    CHECK(surfacePixels(pSmall).flagsBytesPerRow == 0u);
+  }
+
+  // 3. Flip-mode GopRelatch bypass (default Off in flip mode for both TurnipMetal and legacy B1b).
+  {
+    using namespace goprelatch;
+    // CPU-copy mode: 0->Off, 1 (default)->Active, 2->MeasureOnly.
+    CHECK(resolveMode(0u, /*flipMode=*/false, false, true, false) == Mode::Off);
+    CHECK(resolveMode(1u, /*flipMode=*/false, false, true, false) == Mode::Active);
+    CHECK(resolveMode(2u, /*flipMode=*/false, false, true, false) == Mode::MeasureOnly);
+
+    // Flip mode (legacy B1b): default 1 -> Off! Explicit opt-in native-gop-relatch=2 -> Active.
+    CHECK(resolveMode(0u, /*flipMode=*/true, false, true, false) == Mode::Off);
+    CHECK(resolveMode(1u, /*flipMode=*/true, false, true, false) == Mode::Off);
+    CHECK(resolveMode(2u, /*flipMode=*/true, false, true, false) == Mode::Active);
+
+    // Flip mode + TurnipMetal GpuFrame active: ALWAYS Off (even with arg=2).
+    CHECK(resolveMode(1u, /*flipMode=*/true, false, true, /*gpuFrameActive=*/true) == Mode::Off);
+    CHECK(resolveMode(2u, /*flipMode=*/true, false, true, /*gpuFrameActive=*/true) == Mode::Off);
+
+    // External display or surfaceSync=false: ALWAYS Off.
+    CHECK(resolveMode(1u, false, /*external=*/true, true, false) == Mode::Off);
+    CHECK(resolveMode(1u, false, false, /*surfaceSync=*/false, false) == Mode::Off);
+  }
+
+  // 4. VSync keep-alive off-delay raised to 5000 ms (600 frames @ 120 Hz).
+  CHECK(kPianoDpuVsyncOffDelayMs == 5000u);
+  CHECK(kPianoDpuVsyncDefaultIdleFrames == 600u);
 }
 
 static void testFrameInfo()
@@ -3537,6 +3697,7 @@ int main()
     testPresentFeedbackTracker();
     testSwapSyncAndHoldFenceCover();
     testSwapChainTimeline();
+    testGpuFrameSurfacePixelsAndFlipRelatch();
   testLayerRoles();
   testOverlay();
   testCompose();

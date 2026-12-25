@@ -25,6 +25,11 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#if __has_include("SurfacePixels.h")
+#include "SurfacePixels.h"
+#else
+#include "../../../common/include/SurfacePixels.h"
+#endif
 
 namespace gopcompose {
 
@@ -118,6 +123,49 @@ inline FlipLayout ubwcPackedFlipLayout(uint32_t format, uint32_t width, uint32_t
     if (pixelPitch > 0xffffu || flagPitch > 0xffffu || allocBytes < flagBytes + pixelBytes)
         return {};
     return {flagBytes, pixelPitch, kFormatBGRA, true, 0, uint32_t(flagPitch)};
+}
+
+// Deterministic SurfacePixels.h -> FlipLayout resolution for TurnipMetal (GpuFrame active).
+// For 1-plane '&BGA' surfaces, SurfacePixels.h places UBWC 4.0 metadata flags at plane.offset
+// and macrotile pixels at plane.offset + flagsBytes (zero PA-registry queries).
+inline FlipLayout surfacePixelsFlipLayout(uint32_t format, const SurfacePlane &plane0,
+                                          uint64_t baseOffset, uint64_t baseRowBytes,
+                                          bool losslessEnabled, bool ubwcEnabled)
+{
+    if (format == kFormatBGRALossless && plane0.planes == 1) {
+        const SurfacePixels px = surfacePixels(plane0);
+        if (px.flagsBytesPerRow != 0) {
+            if (!ubwcEnabled)
+                return {baseOffset, baseRowBytes, format, false, 0, 0};
+            return {px.offset, px.bytesPerRow, kFormatBGRA, true,
+                    px.offset - px.flagsBytes, px.flagsBytesPerRow};
+        }
+        if (losslessEnabled && px.bytesPerPixel == 4)
+            return {px.offset, px.bytesPerRow, kFormatBGRA, false, 0, 0};
+    }
+    return {baseOffset, baseRowBytes, format, false, 0, 0};
+}
+
+// Classify a GpuFrame callPlatformFunction probe/wait status:
+//   - kIOReturnUnsupported (0xe00002c7) -> legacy NativeAdrenoMetalV2 fallback
+//   - any other status (Success, Timeout, NotReady, NotResponding) -> GpuFrame active
+constexpr int32_t kIOReturnUnsupportedCode = static_cast<int32_t>(0xe00002c7u);
+constexpr int32_t kIOReturnTimeoutCode = static_cast<int32_t>(0xe00002d6u);
+
+struct GpuFrameOutcome {
+    bool active = false;
+    bool retired = true;
+    bool covered = false;
+    bool answered = false;
+};
+
+constexpr GpuFrameOutcome classifyGpuFrameStatus(int32_t status)
+{
+    if (status == kIOReturnUnsupportedCode)
+        return {false, true, false, false};
+    const bool ok = status == 0;
+    const bool timedOut = status == kIOReturnTimeoutCode;
+    return {true, !timedOut, ok, ok || timedOut};
 }
 static constexpr uint32_t kBlack = 0xff000000u;
 static constexpr unsigned kLayers = 4;         // the family's layers in a swap (IOMFBSwapIORequest: surfaces at 2944 + 8 * i)
