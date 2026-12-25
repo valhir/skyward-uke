@@ -7,6 +7,7 @@
 #include "../core/GpuScheduler.h"
 #include "../drivers/Adreno740/NativeAdrenoPreempt.h"
 #include "../drivers/Adreno740/NativeAdrenoRing.h"
+#include "../kits/AdrenoPM4/AdrenoPM4.h"
 
 /* Dual-ring A7XX hardware preemption controller for Turnip on SM8635 Adreno 735.
  * Clean synthesis of two-ring priority scheduling (High=0 for Desktop/Before, Low=1 for Rest)
@@ -27,6 +28,7 @@ struct MuyuGpuTurnipRingsConfig {
     void *clock_cookie = nullptr;
     void (*schedule_poll)(void *cookie, uint64_t delay_ns) = nullptr;
     void *poll_cookie = nullptr;
+    void (*cancel_poll)(void *cookie) = nullptr;
 };
 
 struct MuyuGpuTurnipRingsStats {
@@ -121,8 +123,8 @@ public:
                     if (preempt_.timedOut(threshold) && preempt_.idleStuck(&hw_wptr)) {
                         static constexpr uint32_t kRearmCntl[4] = {0x341u, 0x101u, 0x001u, 0x341u};
                         const uint32_t attempt = nudges_++;
-                        (void)preempt_.rearm(kRearmCntl[attempt & 3u]);
-                        if (cfg_.ring[current_]->nudgePreemptYield(hw_wptr) == kIOReturnSuccess)
+                        if (preempt_.rearm(kRearmCntl[attempt & 3u]) &&
+                            cfg_.ring[current_]->nudgePreemptYield(hw_wptr) == kIOReturnSuccess)
                             ++stats_.nudges;
                     }
                 }
@@ -182,23 +184,160 @@ public:
     {
         if (!active_)
             return kIOReturnSuccess;
+        if (cfg_.cancel_poll)
+            cfg_.cancel_poll(cfg_.poll_cookie);
         const IOReturn st = cfg_.ring[Low]->restartSecondary(completed);
         if (st != kIOReturnSuccess)
             return st;
         for (unsigned i = 0; i < Count; ++i) {
-            (void)NativeAdrenoPreempt::writeSmmuInfo(cfg_.pages.smmu_cpu[i], cfg_.ttbr0, cfg_.asid, 0u);
-            (void)cfg_.ring[i]->resetExecutedTable(cfg_.ttbr0);
-            (void)cfg_.ring[i]->writePreemptRecord(cfg_.pages.record_cpu[i]);
+            if (!NativeAdrenoPreempt::writeSmmuInfo(cfg_.pages.smmu_cpu[i], cfg_.ttbr0, cfg_.asid, 0u))
+                return kIOReturnBadArgument;
+            if (cfg_.ring[i]->resetExecutedTable(cfg_.ttbr0) != kIOReturnSuccess)
+                return kIOReturnIOError;
+            if (cfg_.ring[i]->writePreemptRecord(cfg_.pages.record_cpu[i]) != kIOReturnSuccess)
+                return kIOReturnBadArgument;
         }
         cfg_.ring[High]->setCurrent(true);
+        cfg_.ring[High]->clearRestoreWptr();
         cfg_.ring[Low]->setCurrent(false);
+        cfg_.ring[Low]->clearRestoreWptr();
         preempt_.restart(High);
+        /* Unconditionally clear GMU_PWR_COL_PREEMPT_KEEPALIVE (0x1f8c4) even if software
+         * keepalive_ was already false, preventing a stranded vote across non-collapse reset. */
+        if (cfg_.io.gmu_write32) {
+            (void)cfg_.io.gmu_write32(cfg_.io.gmu_cookie, 0x1f8c4u, 0u);
+            if (cfg_.io.barrier)
+                (void)cfg_.io.barrier(cfg_.io.cookie);
+        }
         current_ = High;
         low_until_ = 0;
         low_waited_since_ = 0;
         nudges_ = 0;
         switch_contested_ = false;
         return kIOReturnSuccess;
+    }
+
+    /* Sync the currently-loaded ring's preemption record rptr (+20) and wptr (+24) to its
+     * current writePointer() after unfenced bring-up / restart packets have drained idle. */
+    void syncLoadedRecord()
+    {
+        if (!active_)
+            return;
+        uint8_t *const rec = cfg_.pages.record_cpu[current_];
+        if (!rec)
+            return;
+        const uint32_t wptr = cfg_.ring[current_]->writePointer();
+        rec[20] = uint8_t(wptr);
+        rec[21] = uint8_t(wptr >> 8);
+        rec[22] = uint8_t(wptr >> 16);
+        rec[23] = uint8_t(wptr >> 24);
+        (void)cfg_.ring[current_]->writePreemptWptr(rec);
+        if (cfg_.io.barrier)
+            (void)cfg_.io.barrier(cfg_.io.cookie);
+    }
+
+    /* Prime the loaded ring (Ring 0) after boot, hang recovery, or s2idle cold restart so the
+     * SQE has NON_SECURE_SAVE=record0, KMD postamble, BOTH threads, RM6 markers, and a clean
+     * CP_CONTEXT_SWITCH_YIELD even if the very first post-reset job lands on Low/Ring 1. */
+    IOReturn primeLoadedRing(uint32_t timeout_us = 10000u)
+    {
+        if (!active_)
+            return kIOReturnSuccess;
+        NativeAdrenoRing *const ring = cfg_.ring[current_];
+        const uint64_t record_iova = ring->recordIova();
+        const uint64_t amble_iova = ring->fenceIova() + 64ull;
+        if (!record_iova || !ring->fenceIova())
+            return kIOReturnNotReady;
+
+        enum : uint32_t {
+            kCpThreadControl = 0x17u,
+            kCpSetAmble = 0x55u,
+            kCpSetPseudoReg = 0x56u,
+            kCpSetMarker = 0x65u,
+            kCpContextSwitchYield = 0x6bu,
+            kPostambleWords = 11u,
+            kPrimeWords = 2u + 13u + 4u + 2u + 2u + 2u + 2u + 5u,
+        };
+        uint32_t words[kPrimeWords] = {};
+        auto emit = [&](size_t at, uint32_t opcode, const uint32_t *payload, uint32_t count) -> size_t {
+            if (AdrenoPM4Type7(opcode, count, &words[at]) != AdrenoPM4Success)
+                return 0;
+            for (uint32_t i = 0; i < count; ++i)
+                words[at + 1 + i] = payload[i];
+            return at + 1 + count;
+        };
+        const uint32_t br = (1u << 31) | 1u;
+        const uint32_t both = 3u;
+        const uint32_t m_direct = 1u;
+        const uint32_t m_start = 0x101u;
+        const uint32_t m_end = 0x100u;
+        const uint32_t pseudo[12] = {
+            0u, 0u, 0u,
+            1u, uint32_t(record_iova), uint32_t(record_iova >> 32),
+            3u, 0u, 0u,
+            4u, 0u, 0u
+        };
+        const uint32_t amble[3] = {
+            uint32_t(amble_iova), uint32_t(amble_iova >> 32), kPostambleWords | (3u << 20)
+        };
+        const uint32_t floor[4] = {0u, 0u, 1u, 0u};
+
+        size_t n = emit(0, kCpThreadControl, &br, 1);
+        if (n) n = emit(n, kCpSetPseudoReg, pseudo, 12);
+        if (n) n = emit(n, kCpSetAmble, amble, 3);
+        if (n) n = emit(n, kCpThreadControl, &both, 1);
+        if (n) n = emit(n, kCpSetMarker, &m_direct, 1);
+        if (n) n = emit(n, kCpSetMarker, &m_start, 1);
+        if (n) n = emit(n, kCpSetMarker, &m_end, 1);
+        if (n) n = emit(n, kCpContextSwitchYield, floor, 4);
+        if (n != kPrimeWords)
+            return kIOReturnIOError;
+
+        const IOReturn sst = ring->submitUnfenced(words, kPrimeWords);
+        if (sst != kIOReturnSuccess)
+            return sst;
+        const uint32_t want = ring->writePointer();
+        const uint64_t wait_start = nowNs();
+        const uint64_t limit_ns = uint64_t(timeout_us) * 1000ull;
+        uint32_t rptr = 0;
+        for (;;) {
+            const IOReturn rst = ring->currentRptr(&rptr);
+            if (rst != kIOReturnSuccess)
+                return rst;
+            if (rptr == want)
+                break;
+            if ((nowNs() - wait_start) >= limit_ns)
+                return kIOReturnTimeout;
+            a830DelayUs(10);
+        }
+        syncLoadedRecord();
+        return kIOReturnSuccess;
+    }
+
+    static bool ringHasPendingFence(const NativeAdrenoRing *ring)
+    {
+        if (!ring)
+            return false;
+        const uint32_t submitted = ring->lastSubmitted();
+        if (!submitted)
+            return false;
+        uint32_t done = 0;
+        if (!ring->fenceWordLockless(&done))
+            return false;
+        return int32_t(done - submitted) < 0;
+    }
+
+    /* Drives preemption completion, idle-stuck nudges, and cross-ring switching during
+     * s2idle suspend drain while GpuDevice::drive()/preemptCompleted() are paused. */
+    IOReturn drainTurn()
+    {
+        if (!active_)
+            return kIOReturnSuccess;
+        const bool high_busy = ringHasPendingFence(cfg_.ring[High]);
+        const bool low_busy = ringHasPendingFence(cfg_.ring[Low]);
+        if (!high_busy && !low_busy && !preempt_.inFlight())
+            return kIOReturnSuccess;
+        return turn(high_busy, low_busy);
     }
 
     GpuPreemptOps ops()
@@ -246,6 +385,10 @@ private:
         nudges_ = 0;
         switch_contested_ = (target == Low) && contested;
         ++stats_.switches;
+        /* Arm a 1 ms poll immediately so A7XX idle-stuck switches nudge at 1 ms instead of
+         * waiting up to 16 ms for the DCVS service thread tick. */
+        if (cfg_.schedule_poll)
+            cfg_.schedule_poll(cfg_.poll_cookie, uint64_t(NudgeFirstUs) * 1000ull);
         return kIOReturnSuccess;
     }
 
@@ -277,6 +420,8 @@ private:
             low_until_ = 0;
         }
         switch_contested_ = false;
+        if (cfg_.cancel_poll && low_until_ == 0 && !(current_ == High && high_busy && low_busy))
+            cfg_.cancel_poll(cfg_.poll_cookie);
     }
 
     static IOReturn turnThunk(void *c, bool high_busy, bool low_busy)
