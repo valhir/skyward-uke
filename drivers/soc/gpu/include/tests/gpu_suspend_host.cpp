@@ -1499,18 +1499,22 @@ static void testZ46TurnipSuspendOobAndCxPowerHelpers() {
         uint32_t oobSetCalls = 0;
         uint32_t oobClearCalls = 0;
 
+        bool keepGxOnAfterRelease = false;
+
         static void sRelOob(void *c) {
             auto *r = static_cast<TurnipOobRig *>(c);
             ++r->oobReleases;
             r->oobGpuSetHeld = false;
             ++r->oobClearCalls;
-            r->gxOn = false;
+            if (!r->keepGxOnAfterRelease) r->gxOn = false;
             r->log.push_back("oob_release");
         }
         static void sResOob(void *c) {
             auto *r = static_cast<TurnipOobRig *>(c);
             ++r->oobRestores;
-            if (!r->ifpcWanted && !r->gxOn) {
+            if (!r->ifpcWanted) {
+                // Must re-assert OOB_GPU_SET unconditionally on rollback even if gxOn() still
+                // reads true microseconds after pmReleaseOobVotes() dropped OOB_GPU_SET (#312).
                 r->oobGpuSetHeld = true;
                 ++r->oobSetCalls;
                 r->gxOn = true;
@@ -1624,7 +1628,30 @@ static void testZ46TurnipSuspendOobAndCxPowerHelpers() {
         }
         assert(m.stats().suspends == 3u && m.stats().resumes == 3u && m.stats().failures == 0u);
     }
-    puts("PASS: Z46 Turnip err=15/fs=10 repro, OOB_GPU_SET hold on !ifpc, IFPC release, and isCxPoweredOn");
+
+    // 4c. Regression for #312: !ifpcWanted suspend rollback when hfiPrepareSlumber fails (-2)
+    //     microseconds after releaseOobVotes() while gxOn() STILL reads true:
+    //     restoreOobVotes() MUST unconditionally re-assert OOB_GPU_SET so GX cannot collapse later!
+    {
+        TurnipOobRig rig;
+        rig.ifpcWanted = false;
+        rig.oobGpuSetHeld = true;
+        rig.gxOn = true;
+        rig.keepGxOnAfterRelease = true;  // GX has not collapsed yet right after releaseOobVotes()
+        rig.hfiRc = -2;                   // BusyHfiPending -> rollbackBeforeCxGate(needGmuWake=false)
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.turnipOps(), &rig) == ErrorCode::HfiFailed);
+        assert(m.phase() == Phase::Active);
+        assert(rig.oobReleases == 1u && rig.oobRestores == 1u);
+        assert(rig.oobGpuSetHeld && rig.gxOn);
+        assert(rig.oobClearCalls == 1u && rig.oobSetCalls == 1u);
+        assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+    }
+    puts("PASS: Z46 Turnip err=15/fs=10 repro, OOB_GPU_SET hold on !ifpc, HFI -2 rollback, IFPC release, and isCxPoweredOn");
 }
 
 int main() {

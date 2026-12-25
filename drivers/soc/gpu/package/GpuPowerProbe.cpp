@@ -3689,7 +3689,7 @@ void pmReleaseOobVotes(void *) {
 void pmRestoreOobVotes(void *) {
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
     if (!gIfpcWanted) {
-        if (!gxOn()) (void)gmuSetOobGpuSet();
+        (void)gmuSetOobGpuSet();
     } else if (__atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE) && !gIfpcPerfHeld &&
                muyu_gpu_ifpc::shouldHoldOobPerf(gIfpcWanted, gIfpcInterframe)) {
         if (gmuSetOobPerf()) {
