@@ -33,21 +33,40 @@ static bool makeDevice(Device *d) {
 }
 
 static bool makeLayout(Device *d) {
-    // The heap is descriptor set 0. Shaders index it freely, so the count says nothing.
+    // Set 0 is the process-wide heap; shaders index it freely, so the count says nothing.
     const VkDescriptorSetLayoutBinding heap = {.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1,
                                                .stageFlags = VK_SHADER_STAGE_ALL};
     const VkDescriptorSetLayoutCreateInfo setInfo = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                                      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
                                                      .bindingCount = 1, .pBindings = &heap};
-    VkDescriptorSetLayout set;
-    if (vkCreateDescriptorSetLayout(d->handle, &setInfo, nullptr, &set) != VK_SUCCESS)
+    // Set 1 holds direct constant-index fragment texture/sampler descriptors for SP_FS_PREFETCH.
+    const VkDescriptorSetLayoutBinding direct = {.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                                 .descriptorCount = shader::directDescriptorCount,
+                                                 .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
+    const VkDescriptorSetLayoutCreateInfo directInfo = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                        .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+                                                        .bindingCount = 1, .pBindings = &direct};
+    VkDescriptorSetLayout sets[2] = {};
+    if (vkCreateDescriptorSetLayout(d->handle, &setInfo, nullptr, &sets[0]) != VK_SUCCESS)
         return false;
+    if (vkCreateDescriptorSetLayout(d->handle, &directInfo, nullptr, &sets[1]) != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(d->handle, sets[0], nullptr);
+        return false;
+    }
     const VkPushConstantRange constants = {VK_SHADER_STAGE_ALL, 0, shader::pushConstantBytes};
-    const VkPipelineLayoutCreateInfo info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &set,
+    const VkPipelineLayoutCreateInfo info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = sets,
                                              .pushConstantRangeCount = 1, .pPushConstantRanges = &constants};
     const bool made = vkCreatePipelineLayout(d->handle, &info, nullptr, &d->layout) == VK_SUCCESS;
-    vkDestroyDescriptorSetLayout(d->handle, set, nullptr);
+    vkDestroyDescriptorSetLayout(d->handle, sets[0], nullptr);
+    vkDestroyDescriptorSetLayout(d->handle, sets[1], nullptr);
     return made;
+}
+
+State::~State() {
+    if (handle) {
+        drainCommandPools(this);
+        if (commands) vkDestroyCommandPool(handle, commands, nullptr);
+    }
 }
 
 static State *make(io_service_t accelerator) {
@@ -57,7 +76,8 @@ static State *make(io_service_t accelerator) {
     if (!makeDevice(d) || !makeLayout(d))
         return nullptr;
     d->tu = tu_device_from_handle(d->handle);
-    const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                          .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
     if (vkCreateCommandPool(d->handle, &pool, nullptr, &d->commands) != VK_SUCCESS || !makeHeap(d))
         return nullptr;
     const GpuInfo &info = kernel::info();

@@ -2,6 +2,7 @@
 #import "Texture.h"
 #import "Buffer.h"
 #import "Heap.h"
+#include "TextureFormats.h"
 #include "../../../drivers/common/include/SurfacePixels.h"
 
 #include <algorithm>
@@ -185,15 +186,15 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
         .pPlaneLayouts = layout,
     };
     const MTLPixelFormat twin = format::twin(_shape.pixelFormat);
-    const VkFormat twins[] = {_format, twin == _shape.pixelFormat ? _format : format::info(twin).format};
+    const VkFormat twinFormat = twin == _shape.pixelFormat ? _format : format::info(twin).format;
+    const format::MutableFormatList fmtList =
+        format::mutableFormatList(_format, twinFormat, (_shape.usage & MTLTextureUsagePixelFormatView) != 0, _compressed);
     const VkImageFormatListCreateInfo list = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
         .pNext = layout ? &placed : nullptr,
-        .viewFormatCount = 2,
-        .pViewFormats = twins,
+        .viewFormatCount = fmtList.count,
+        .pViewFormats = fmtList.formats,
     };
-    // An image for views of any format keeps its channels in another order than the display reads.
-    const bool anyView = (_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed, twinView = twins[0] != twins[1];
     const bool is3D = _shape.type == MTLTextureType3D;
     const bool is1D = _shape.type == MTLTextureType1D || _shape.type == MTLTextureType1DArray;
     VkImageUsageFlags usage = self.imageUsage;
@@ -204,8 +205,10 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     if (_hostTransfer) usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     const VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext = !anyView && twinView ? static_cast<const void *>(&list) : list.pNext,
-        .flags = (anyView || twinView ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
+        // Always pass an explicit same-family format list for mutable images so A735 (ubwc_all_formats_compatible == false)
+        // retains TILE6_3 + UBWC 4.0 instead of hitting tu_image.cc force_linear_tile.
+        .pNext = fmtList.count ? static_cast<const void *>(&list) : list.pNext,
+        .flags = (fmtList.isMutable ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
                  (_shape.isCube() ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) |
                  (is3D && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u),
         .imageType = is3D ? VK_IMAGE_TYPE_3D : is1D ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,

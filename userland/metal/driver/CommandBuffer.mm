@@ -114,12 +114,12 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     if (!last && _segments.empty()) _segments.emplace_back();
     if (_times != Timestamps::none)
         vkCmdWriteTimestamp2(last, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestamps().pool(), _times + 1);
-    // What later command buffers find in memory is what this one left there, so no hazard reaches from one into the next.
-    Barrier everything;
-    everything.add(everyUnit, everyUnit);
+    // Flush only the units that actually wrote in this command buffer instead of issuing an unconditional everyUnit->everyUnit barrier.
+    Barrier ending;
+    if (const Units dirty = _hazards.dirtyWrites()) ending.add(dirty, everyUnit);
     for (const Segment &segment : _segments) {
         if (!segment.commands) continue;
-        record(segment.commands, everything);
+        if (!ending.empty()) record(segment.commands, ending);
         if (vkEndCommandBuffer(segment.commands) != VK_SUCCESS) [self failWithoutMemoryFor:@"commands"];
     }
     if (_upkeep.lacksMemory()) [self failWithoutMemoryFor:@"arguments"];

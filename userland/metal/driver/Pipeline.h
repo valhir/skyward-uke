@@ -12,6 +12,8 @@ NS_ASSUME_NONNULL_BEGIN
 struct StageInterface {
     shader::Arguments arguments;
     uint32_t constantSamplers[16];                     // heap slots
+    uint8_t directTextures;
+    uint8_t directSamplers;
 };
 
 struct VertexBuffers {

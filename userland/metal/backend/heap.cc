@@ -143,6 +143,16 @@ static void write(Device *d, uint32_t slot, VkDescriptorType type, const VkDescr
     vkGetDescriptorEXT(d->handle, &get, shader::heapSlotBytes, descriptor(state(d).heap, slot));
 }
 
+void copyDescriptor(Device *d, uint32_t slot, void *dst) {
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
+    if (!slot || slot >= heap.touched) {
+        memset(dst, 0, shader::heapSlotBytes);
+        return;
+    }
+    memcpy(dst, descriptor(heap, slot), shader::heapSlotBytes);
+}
+
 void writeTexture(Device *d, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable) {
     const VkDescriptorImageInfo read = {.imageView = sampled};
     std::lock_guard lock(state(d).heap.mutex);

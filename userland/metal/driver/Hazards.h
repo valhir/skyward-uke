@@ -119,6 +119,7 @@ public:
         State &state = _table[memory];
         if (!memory->_tracked && state.scope < _encoder) state.forget();
         state.everWritten |= writes != 0;
+        _dirtyWrites |= writes;
         if (state.scope != _scope) state.beginScope(_scope);
         reads &= ~state.now.reads;
         writes &= ~state.now.writes;
@@ -145,10 +146,12 @@ public:
         for (const auto &entry : _table.entries()) visit(entry.memory, entry.state.everWritten);
     }
     bool accessed(const Memory *memory) const { return _table.contains(memory); }
+    Units dirtyWrites() const { return _dirtyWrites; }
 
     void clear() {
         _table.clear();
         _scope = _encoder = 1;
+        _dirtyWrites = 0;
         std::ranges::fill(&_synchronized[0][0], &_synchronized[0][0] + UnitCount * UnitCount, 0u);
         _barrier = {};
     }
@@ -191,6 +194,7 @@ private:
 
     HazardTable<Memory, State> _table;
     uint32_t _scope = 1, _encoder = 1;                 // the current scope, and the first of the current encoder
+    Units _dirtyWrites = 0;                            // units that wrote during this command buffer
     uint32_t _synchronized[UnitCount][UnitCount] = {}; // the last scope in front of which unit t waited for unit s
     Barrier _barrier;
 };

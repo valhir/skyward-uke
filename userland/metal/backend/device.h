@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "adreno.h"
+#include "cmd_pool.h"
 #include "tu_device.h"
 #include "tu_knl_darwin.h"
 #include "util/vma.h"
@@ -75,10 +76,13 @@ struct State : Device {
     Pool writeCombined, cached;
     std::mutex commandsMutex;
     VkCommandPool commands;
+    CommandBufferPool<VkCommandBuffer> commandPool;
     std::mutex submitting;
     Jobs jobs;
     std::mutex conversionsMutex;
     VkPipeline conversions[2] = {};                    // by Conversion
+
+    ~State();
 };
 
 inline State &state(Device *device) { return *static_cast<State *>(device); }

@@ -340,6 +340,27 @@ STAGE(Fragment, _fragment)
     table.forEachCopy(stage.arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { _part->copies.add(texture, written); });
     const uint64_t record = table.write(*_upkeep, stage, nullptr, 0, factors);
     vkCmdPushConstants(_commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, offset, sizeof record, &record);
+    if (unit == UnitFragment && (stage.directTextures | stage.directSamplers)) {
+        const Slice direct = _upkeep->allocate(shader::directDescriptorBytes, shader::heapSlotBytes);
+        auto *slots = static_cast<uint8_t *>(direct.contents);
+        memset(slots, 0, shader::directDescriptorBytes);
+        for (unsigned i = 0; i < shader::directTextureCount; i++) {
+            if (!(stage.directTextures >> i & 1)) continue;
+            const AdrenoTexture *texture = table.texture(i);
+            adreno::copyDescriptor(_device->_gpu, texture ? texture->_slot : 0, slots + i * shader::heapSlotBytes);
+        }
+        for (unsigned i = 0; i < shader::directSamplerCount; i++) {
+            if (!(stage.directSamplers >> i & 1)) continue;
+            adreno::copyDescriptor(_device->_gpu, table.sampler(i),
+                                   slots + (shader::directSamplerBase + i) * shader::heapSlotBytes);
+        }
+        for (unsigned i = 0; i < shader::directConstSamplerCount; i++) {
+            if (!(stage.directSamplers >> (4 + i) & 1)) continue;
+            adreno::copyDescriptor(_device->_gpu, stage.constantSamplers[i],
+                                   slots + (shader::directConstSamplerBase + i) * shader::heapSlotBytes);
+        }
+        adreno::bindDirectDescriptors(_device->_gpu, _commands, direct.address);
+    }
 }
 
 - (void)bindVertexBuffers __attribute__((objc_direct)) {
@@ -379,6 +400,10 @@ STAGE(Fragment, _fragment)
                         offset:shader::recordAddressOffset(shader::Stage::Fragment)
                        factors:nullptr];
     }
+    if (_pipelineChanged || _vertex.vbChanged(_pipeline->_vertexBuffers.used)) {
+        [self bindVertexBuffers];
+        _vertex.clearVbChanged(_pipeline->_vertexBuffers.used);
+    }
     if (_pipelineChanged || _vertex.changed()) {
         if (_vertex.coded(_pipeline->_vertex.arguments)) {
             [_owner fail:@"a texture of video or an extended range in a vertex function"];
@@ -397,7 +422,6 @@ STAGE(Fragment, _fragment)
             factors.most = _pipeline->_mostFactor;
             if (_factorMemory) [self use:_factorMemory by:UnitVertex written:false];
         }
-        [self bindVertexBuffers];
         [self writeArgumentsOf:_vertex
                          stage:_pipeline->_vertex
                           unit:UnitVertex

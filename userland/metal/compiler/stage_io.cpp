@@ -2,7 +2,9 @@
 // How a stage finds its arguments and hands on its results: the argument record of shader_abi.h, varyings, system values,
 // attachments.
 #include "translator.h"
+#include "builtins.h"
 
+#include <cstdlib>
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 
@@ -35,6 +37,25 @@ nir_def *encode(nir_builder *b, nir_def *x, shader::ColorCode code) {
 nir_def *groupsIn(nir_builder *b, nir_def *size, nir_def *threads) {     // of so many threads, in a threadgroup of this size
     nir_def *total = nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)), nir_channel(b, size, 2));
     return nir_udiv(b, nir_iadd(b, total, nir_iadd_imm(b, threads, -1)), threads);
+}
+
+bool fsPrefetchEnabled() {
+    const char *env = std::getenv("TURNIP_METAL_FS_PREFETCH");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+// Metal's measured interpolation of a constant infinite varying is the largest finite value of its sign, while Adreno's
+// bary.f returns a canonical NaN; a half varying rounds back to infinity at the fragment input. Finite and NaN stay.
+nir_def *mapVaryingInfinity(nir_builder *b, nir_def *x) {
+    const unsigned lanes = x->num_components;
+    auto splat = [&](uint32_t bits) {
+        const nir_const_value one = nir_const_value_for_raw_uint(bits, 32);
+        nir_const_value values[NIR_MAX_VEC_COMPONENTS];
+        for (unsigned i = 0; i < lanes; ++i) values[i] = one;
+        return nir_build_imm(b, lanes, 32, values);
+    };
+    x = nir_bcsel(b, nir_ieq(b, x, splat(0x7f800000)), splat(0x7f7fffff), x);
+    return nir_bcsel(b, nir_ieq(b, x, splat(0xff800000)), splat(0xff7fffff), x);
 }
 
 }  // namespace
@@ -117,6 +138,21 @@ void Translator::assignArguments() {
     llvm::copy(samplers, stage.constantSampler);
     stage.constantSamplers = samplers.size();
     a.samplers |= ((1u << samplers.size()) - 1) << 16;
+
+    // Candidate fragment slots eligible for direct descriptor set 1 (constant-index SP_FS_PREFETCH on A735).
+    stage.directTextures = 0;
+    stage.directSamplers = 0;
+    if (entry.stage == shader::Stage::Fragment && !privateResources && fsPrefetchEnabled()) {
+        for (unsigned n = 0; n < shader::directTextureCount; ++n)
+            if ((a.textures[0] >> n & 1) && !(a.writtenTextures[0] >> n & 1) && !(a.codedTextures >> n & 1))
+                stage.directTextures |= uint8_t(1u << n);
+        for (unsigned n = 0; n < shader::directSamplerCount; ++n)
+            if (a.samplers >> n & 1)
+                stage.directSamplers |= uint8_t(1u << n);
+        for (unsigned n = 0; n < shader::directConstSamplerCount; ++n)
+            if (a.samplers >> (16 + n) & 1)
+                stage.directSamplers |= uint8_t(1u << (4 + n));
+    }
 }
 
 static nir_def *recordAddress(nir_builder *b, shader::Stage stage) {
@@ -348,7 +384,10 @@ nir_def *Translator::shaderInput(unsigned location, llvm::Type *t, const Item *i
         v->data.centroid = item && item->has("centroid");
         v->data.sample = item && item->has("sample");
     }
-    return fit(nir_load_var(&b, v), t);
+    nir_def *x = nir_load_var(&b, v);
+    // convertFloat owns AIR's f32 -> f16 rounding (RNE, as Metal); fit leaves it undef, which ir3 create_cov
+    // compiles as ROUND_ZERO (ir3_compiler_nir.c:399-413, instr-a3xx.h ROUND_ZERO = 0).
+    return isFloat ? convertFloat(&b, x, llvm::Type::getFloatTy(module.getContext()), t) : fit(x, t);
 }
 
 nir_def *Translator::attachment(unsigned index, llvm::Type *t) {
@@ -429,7 +468,7 @@ void Translator::output(const Item &item, const Value &value, llvm::Type *t) {
     if (!x) throw Refusal("The output attribute " + kind.str() + " is not supported");
     if (kind == "vertex_output") {                     // without a location, no fragment function reads it
         if (auto slot = item.value("location").value_or(-1); slot >= 0)
-            outputVariable(VARYING_SLOT_VAR0 + slot, isFloat ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, isFloat ? number(x) : index(x));
+            outputVariable(VARYING_SLOT_VAR0 + slot, isFloat ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, isFloat ? mapVaryingInfinity(&b, number(x)) : index(x));
     } else if (kind == "position") {
         auto *v = nir_variable_create(shader, nir_var_shader_out, glsl_vec4_type(), "position");
         v->data.location = VARYING_SLOT_POS;
