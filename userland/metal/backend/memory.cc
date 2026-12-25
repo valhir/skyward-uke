@@ -59,13 +59,20 @@ static bool allocateWhole(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
             if (a.memory) vkFreeMemory(d->handle, a.memory, nullptr);
         };
         if (state(d).boCache.acquire(sc, bytes, monotonicNs(), done, destroy, out)) {
-            if (out->contents)
-                memset(out->contents, 0, out->bytes);
+            const tu_device_memory *memory = tu_device_memory_from_handle(out->memory);
+            void *map = memory->bo ? memory->bo->map : nullptr;
+            if (map)
+                memset(map, 0, bytes);
+            out->bytes = bytes;
+            out->contents = storage == Storage::Private ? nullptr : map;
             return true;
         }
     }
 
-    const VkMemoryPropertyFlags wanted = properties(storage);
+    // Cacheable Private BOs use Shared (WC) backing so acquire() can zero-init them while keeping contents == nullptr,
+    // matching allocateRange(). Uncached Private BOs (> 2 MiB) stay GpuBoNoCpu and are zeroed by the kernel.
+    const VkMemoryPropertyFlags wanted =
+        properties(cacheable && storage == Storage::Private ? Storage::Shared : storage);
     const auto &types = state(d).tu->physical_device->memory;
     const uint32_t type = std::find(types.types, types.types + types.type_count, wanted) - types.types;
     if (type == types.type_count)
@@ -77,8 +84,9 @@ static bool allocateWhole(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
             return false;
     }
     const tu_device_memory *memory = tu_device_memory_from_handle(handle);
-    *out = {.memory = handle, .offset = 0, .bytes = allocBytes, .address = memory->iova,
-            .contents = memory->bo ? memory->bo->map : nullptr, .block = nullptr, .cacheTag = tag};
+    void *map = memory->bo ? memory->bo->map : nullptr;
+    *out = {.memory = handle, .offset = 0, .bytes = bytes, .address = memory->iova,
+            .contents = storage == Storage::Private ? nullptr : map, .block = nullptr, .cacheTag = tag};
     return true;
 }
 

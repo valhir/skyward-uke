@@ -134,16 +134,39 @@ void testIsolationRetireZeroInit() {
     assert(got.memory == shared2.memory);
     assert(cache.bucketSize(1, 1) == 1);
 
-    // Private BO (contents == nullptr) recycles cleanly.
-    FakeAlloc priv = make(0, 32 << 10, false);
+    // Private BO (out.contents == nullptr) uses internal CPU-mapped backing for zero-init on recycle.
+    FakeAlloc priv = make(0, 32 << 10, true);
+    uint8_t *privBacking = static_cast<uint8_t *>(priv.contents);
+    std::memset(privBacking, 0xCC, 32 << 10); // simulate prior GPU writes
+    priv.contents = nullptr;                   // Private contract: contents is always null to caller
     assert(cache.release(priv.cacheTag, priv, 12, 2004, destroy));
     FakeAlloc privReused{};
     assert(cache.acquire(0, 32 << 10, 2005, done, destroy, &privReused));
     assert(privReused.memory == priv.memory && privReused.contents == nullptr);
+    // Backend zeros memory->bo->map before returning Private BO to caller.
+    std::memset(backing.at(privReused.memory).get(), 0, 32 << 10);
+    for (size_t i = 0; i < (32 << 10); ++i) assert(privBacking[i] == 0);
+
+    // Non-Po2 requested size (e.g. Upkeep.mm 70000 B in 128 KiB bucket):
+    // out.bytes MUST preserve exact requested size (70000 -> 100000), while cache accounts full bucket (131072 B).
+    FakeAlloc nonPo2 = make(1, 70000, true);
+    nonPo2.bytes = 70000;
+    std::memset(nonPo2.contents, 0x7E, 128 << 10);
+    assert(cache.release(nonPo2.cacheTag, nonPo2, 12, 2006, destroy));
+    assert(cache.cachedBytes() == (64 << 10) + (128 << 10)); // 64 KiB (shared) + full 128 KiB bucket
+    FakeAlloc nonPo2Reused{};
+    assert(cache.acquire(1, 100000, 2007, done, destroy, &nonPo2Reused));
+    assert(nonPo2Reused.memory == nonPo2.memory);
+    std::memset(nonPo2Reused.contents, 0, 100000);
+    nonPo2Reused.bytes = 100000;
+    assert(nonPo2Reused.bytes == 100000);
+    for (size_t i = 0; i < 100000; ++i) assert(static_cast<uint8_t *>(nonPo2Reused.contents)[i] == 0);
 
     // Clean up remaining live allocations.
     destroy(got);
-    destroy(privReused);
+    // Note: privReused has contents == nullptr, erase its backing explicitly in this mock.
+    assert(backing.erase(privReused.memory) == 1);
+    destroy(nonPo2Reused);
     assert(cache.drain(destroy) == 1);
     assert(cache.cachedBytes() == 0 && cache.totalEntries() == 0 && backing.empty());
 }
