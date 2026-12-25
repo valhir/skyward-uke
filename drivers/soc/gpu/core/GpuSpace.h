@@ -85,6 +85,7 @@ private:
     size_t count_=0,capacity_=0;
     uint64_t taken_=0;                                 /* bytes of the ranges */
     uint64_t hint_=0;                                  /* nothing free in the pool below it */
+    uint64_t block_hint_=0;                            /* nothing 2 MiB-aligned free in the pool below it */
     Chunk *chunks_=nullptr;
     size_t chunk_count_=0,free_pages_=0;
     uint64_t free_head_=0;                             /* free table pages, linked through their first word */

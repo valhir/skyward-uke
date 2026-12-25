@@ -17,9 +17,9 @@ public:
     using TimePoint = typename Clock::time_point;
     using Duration = typename Clock::duration;
 
-    static constexpr size_t defaultMaxEntries = 64;
-    static constexpr uint64_t defaultMaxBytes = 128ull << 20;
-    static constexpr std::chrono::seconds defaultIdleTimeout{2};
+    static constexpr size_t defaultMaxEntries = 128;
+    static constexpr uint64_t defaultMaxBytes = 256ull << 20;
+    static constexpr std::chrono::seconds defaultIdleTimeout{4};
 
     explicit SurfaceLruCache(size_t maxEntries = defaultMaxEntries,
                              uint64_t maxBytes = defaultMaxBytes,

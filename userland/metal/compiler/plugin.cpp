@@ -3,15 +3,23 @@
 #include "compiler.h"
 
 #include <cstring>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
 
 namespace {
 
+constexpr uint32_t reliefInterval = 16;                // compiles between periodic malloc magazine trims
+constexpr size_t largeReplyBytes = 64u << 10;          // trim immediately after unusually large shader compiles
+
 struct Plugin {
     std::unique_ptr<compiler::Compiler> compiler;
     std::vector<uint8_t> reply;
     std::string error;
+    size_t lastReplyBytes = 0;
+    uint32_t compilesSinceRelief = 0;
 };
 
 }  // namespace
@@ -33,6 +41,7 @@ EXPORT int MTLCompilerBuildRequestWithSerializedBitcode(void *opaque, const void
     auto &plugin = *static_cast<Plugin *>(opaque);
     *binary = *statistics = *compileTime = nullptr;
     *binarySize = *statisticsSize = *compileTimeSize = 0;
+    plugin.lastReplyBytes = 0;
     shader::CompileKey key;
     if (!plugin.compiler) return *error = plugin.error.c_str(), 1;
     if (keySize != sizeof key) return *error = "The shader key is of another version of the driver", 1;
@@ -43,11 +52,25 @@ EXPORT int MTLCompilerBuildRequestWithSerializedBitcode(void *opaque, const void
         return *error = plugin.error.c_str(), 1;
     }
     plugin.reply = std::move(std::get<std::vector<uint8_t>>(result));
+    plugin.lastReplyBytes = plugin.reply.size();
     *binary = plugin.reply.data();
     *binarySize = plugin.reply.size();
     *error = nullptr;
     return 0;
 }
 
-// Called once the reply is on its way.
-EXPORT void MTLCompilerReleaseReply(void *plugin) { static_cast<Plugin *>(plugin)->reply = {}; }
+// Called once the reply is on its way. Shed freed LLVM/NIR/IR3 malloc magazines periodically so MTLCompilerService RSS stays bounded.
+EXPORT void MTLCompilerReleaseReply(void *opaque) {
+    auto &plugin = *static_cast<Plugin *>(opaque);
+    plugin.reply = {};
+    if (!plugin.error.empty() && plugin.compiler) std::string().swap(plugin.error);
+    const size_t bytes = plugin.lastReplyBytes;
+    plugin.lastReplyBytes = 0;
+    ++plugin.compilesSinceRelief;
+    if (plugin.compilesSinceRelief >= reliefInterval || bytes >= largeReplyBytes) {
+        plugin.compilesSinceRelief = 0;
+#ifdef __APPLE__
+        malloc_zone_pressure_relief(nullptr, 0);
+#endif
+    }
+}
