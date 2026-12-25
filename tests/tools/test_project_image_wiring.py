@@ -47,8 +47,8 @@ def sha256_file(path: Path) -> str:
 def make_memory_map(path: Path) -> Path:
     """Write a minimal valid synthetic memory map JSON matching tools/muyu-memory.py."""
     data = {
-        "banks": [[0x80000000, 0x100000000], [0x100000000, 0x180000000]],
-        "granted": [[0x80000000, 0xFF000000], [0x100000000, 0x180000000]],
+        "banks": [[0x80000000, 0x100000000], [0x880000000, 0xA00000000]],
+        "granted": [[0x80000000, 0xFF000000], [0x880000000, 0xA00000000]],
         "reserved": [[0x9919c000, 0x9989c000]],
     }
     path.write_text(json.dumps(data), encoding="utf-8")
