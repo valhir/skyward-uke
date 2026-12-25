@@ -267,6 +267,38 @@ DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
             },
         ),
     },
+    {
+        "name": "boot-switch",
+        "source_dir": "tools/boot-switch",
+        "build_cmd": (
+            "python3",
+            "tools/boot-switch/build.py",
+            "<out>/boot-switch",
+            "--codesign-pagesize",
+            "16384",
+        ),
+        "signed_macho": True,
+        "entries": (
+            {
+                "artifact": "boot-switch/install/usr/local/bin/boot-switch",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/bin/boot-switch",
+                "mode": "0755",
+                "runtime_link": "/usr/local/bin/boot-switch",
+            },
+            {
+                "artifact": "boot-switch/install/Library/Application Support/Muyu/bin/boot-healthy.sh",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/bin/boot-healthy.sh",
+                "mode": "0755",
+                "signed_macho": False,
+            },
+            {
+                "artifact": "boot-switch/install/Library/LaunchDaemons/org.muyu.boot-healthy.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchDaemons/org.muyu.boot-healthy.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/LaunchDaemons/org.muyu.boot-healthy.plist",
+            },
+        ),
+    },
 )
 
 # Mach-O and code-signing constants.
@@ -2120,7 +2152,7 @@ def build_daily_driver_overlay_manifest(
     extra_entries: Iterable[dict[str, object]] = (),
     extra_mounts: Iterable[str] = (),
 ) -> dict[str, object]:
-    """Build a validated Project Overlay manifest for the 7-component daily-driver suite.
+    """Build a validated Project Overlay manifest for the daily-driver suite.
 
     All Mach-O components are required to be signed with ``pagesize`` (default 16384 for
     mixed16k). Target paths respect DISALLOWED_SHARED_DIRS: executables, LaunchAgents,
@@ -2141,7 +2173,13 @@ def build_daily_driver_overlay_manifest(
                 "mode": str(item["mode"]),
                 "component": str(spec["name"]),
             }
-            if spec.get("signed_macho") and str(item["mode"]) == "0755":
+            item_signed = item.get("signed_macho")
+            is_signed_macho = (
+                bool(item_signed)
+                if item_signed is not None
+                else bool(spec.get("signed_macho") and str(item["mode"]) == "0755")
+            )
+            if is_signed_macho:
                 entry["codesign_pagesize"] = pagesize
             entries.append(entry)
             if "runtime_link" in item:

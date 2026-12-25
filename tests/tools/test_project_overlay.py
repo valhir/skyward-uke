@@ -1277,6 +1277,7 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
                 "airplay-config",
                 "securetoken-disable",
                 "muyu-rotate",
+                "boot-switch",
             ],
         )
         self.assertEqual(
@@ -1316,9 +1317,26 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
             manifest["runtime_links"]["/Library/LaunchDaemons/org.unixnu.securetoken-disable.plist"],
             "/Library/Application Support/Muyu/LaunchDaemons/org.unixnu.securetoken-disable.plist",
         )
+        self.assertIn("Library/Application Support/Muyu/bin/boot-switch", paths)
+        self.assertIn("Library/Application Support/Muyu/bin/boot-healthy.sh", paths)
+        self.assertIn(
+            "Library/Application Support/Muyu/LaunchDaemons/org.muyu.boot-healthy.plist",
+            paths,
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/usr/local/bin/boot-switch"],
+            "/Library/Application Support/Muyu/bin/boot-switch",
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.boot-healthy.plist"],
+            "/Library/Application Support/Muyu/LaunchDaemons/org.muyu.boot-healthy.plist",
+        )
         for entry in manifest["entries"]:
             if entry["mode"] == "0755":
-                self.assertEqual(entry.get("codesign_pagesize"), 16384)
+                if entry["path"].endswith(".sh"):
+                    self.assertNotIn("codesign_pagesize", entry)
+                else:
+                    self.assertEqual(entry.get("codesign_pagesize"), 16384)
         with self.assertRaises(overlay.OverlayError):
             overlay.build_daily_driver_overlay_manifest(Path("/artifacts"), pagesize=8192)
         with tempfile.TemporaryDirectory() as tmp:

@@ -790,11 +790,22 @@ def thermal_driver():
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=thermal / 'MuyuThermal.json')
 
 
+def boot_mailbox_driver():
+    mailbox = DRIVERS / 'common/boot-mailbox'
+    compile_driver(
+        'ErhaiBootMailbox',
+        [mailbox / 'ErhaiBootMailbox.cpp'],
+        [mailbox, INCLUDE],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=mailbox / 'ErhaiBootMailbox.json',
+    )
+
+
 MVP_KEXTS = (
     'ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
     'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch',
     'PianoInput', 'MuyuBacklight', 'MuyuKeyboard', 'MuyuSensors',
-    'Sm8750Policy', 'MuyuDevProxy', 'MuyuThermal', 'MuyuGpu',
+    'Sm8750Policy', 'MuyuDevProxy', 'ErhaiBootMailbox', 'MuyuThermal', 'MuyuGpu',
     'PianoVideo', 'MuyuAdspCore', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost',
     'MuyuAudioBackend', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost',
     'PianoWifi', 'PianoWifiEthernet', 'Sm8750Bluetooth',
@@ -843,6 +854,8 @@ def mvp_group(persistent=False, kexts=None):
     for name, fn in builders:
         if selected is None or name in selected:
             fn()
+    if selected is None or 'ErhaiBootMailbox' in selected:
+        boot_mailbox_driver()
     if selected is None or 'MuyuAudioBackend' in selected or 'MuyuAudioOutput' in selected:
         audio_drivers(selected)
     if selected is None or 'MuyuPower' in selected:

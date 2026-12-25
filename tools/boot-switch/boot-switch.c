@@ -634,6 +634,13 @@ static int macos_kext_op(const char *key, CFTypeRef val)
     CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
     CFMutableDictionaryRef d = CFDictionaryCreateMutable(
         kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!k || !d) {
+        if (d) CFRelease(d);
+        if (k) CFRelease(k);
+        IOObjectRelease(s);
+        fprintf(stderr, "boot-switch: CoreFoundation allocation failed\n");
+        return -1;
+    }
     CFDictionarySetValue(d, k, val);
     kern_return_t kr = IORegistryEntrySetCFProperties(s, d);
     CFRelease(d);

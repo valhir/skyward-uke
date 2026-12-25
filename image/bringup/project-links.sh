@@ -20,7 +20,11 @@
 #      ensure ssh.plist is enabled/bootstrapped, merge unique keys into root and
 #      local user authorized_keys (StrictModes-safe), write sshd_config.d drop-in
 #      verified by sshd -t, and best-effort add users to com.apple.access_ssh.
-#   4. Incremental launchd disabled-jobs sync from image/disabled-jobs staged into
+#   4. Boot-healthy LaunchDaemon & boot-switch wiring (idempotent): when staged
+#      under /Library/Application Support/Muyu, link /usr/local/bin/boot-switch
+#      and (unless /System/Library/LaunchDaemons/org.muyu.boot-healthy.plist is
+#      already mounted) install/bootstrap /Library/LaunchDaemons/org.muyu.boot-healthy.plist.
+#   5. Incremental launchd disabled-jobs sync from image/disabled-jobs staged into
 #      the overlay (default: /Library/Application Support/Muyu/share/disabled-jobs),
 #      compared by SHA-256 against /private/var/db/muyu-disabled-jobs.sha256.
 #
@@ -70,6 +74,12 @@ USERS_DIR_NAME="Users"
 USERS_ROOT="${MUYU_USERS_DIR:-${DATA_ROOT}/${USERS_DIR_NAME}}"
 LAB_KEYS_SRC="${MUYU_LAB_AUTHORIZED_KEYS:-${SYS_ROOT}/Library/Application Support/Muyu/share/lab_authorized_keys}"
 VAR_RUN_DIR="${MUYU_VAR_RUN_DIR:-${DATA_ROOT}/private/var/run}"
+BOOT_SWITCH_SRC="${MUYU_BOOT_SWITCH_SRC:-${SYS_ROOT}/Library/Application Support/Muyu/bin/boot-switch}"
+BOOT_SWITCH_LINK="${MUYU_BOOT_SWITCH_LINK:-${DATA_ROOT}/usr/local/bin/boot-switch}"
+BOOT_SWITCH_TARGET="${MUYU_BOOT_SWITCH_TARGET:-/Library/Application Support/Muyu/bin/boot-switch}"
+BOOT_HEALTHY_SYS_PLIST="${MUYU_BOOT_HEALTHY_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.muyu.boot-healthy.plist}"
+BOOT_HEALTHY_OVERLAY_PLIST="${MUYU_BOOT_HEALTHY_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.muyu.boot-healthy.plist}"
+BOOT_HEALTHY_DATA_PLIST="${MUYU_BOOT_HEALTHY_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.muyu.boot-healthy.plist}"
 
 # Step A: Auto-retire stale seed /Library/GPUBundles/NativeAdrenoMetalV2.{bundle,publish}
 # that would shadow /System/Library/Extensions/NativeAdrenoMetalV2.bundle.
@@ -407,9 +417,82 @@ EOF
     fi
 }
 
+# Step D: Idempotent boot-switch symlink and org.muyu.boot-healthy LaunchDaemon wiring.
+# No-op unless the corresponding files are staged under /Library/Application Support/Muyu.
+wire_boot_healthy() {
+    if [ -f "$BOOT_SWITCH_SRC" ]; then
+        link_dir="$(dirname "$BOOT_SWITCH_LINK")"
+        if mkdir -p "$link_dir" 2>/dev/null; then
+            cur_target=""
+            if [ -L "$BOOT_SWITCH_LINK" ]; then
+                cur_target="$(readlink "$BOOT_SWITCH_LINK" 2>/dev/null || true)"
+            fi
+            if [ "$cur_target" != "$BOOT_SWITCH_TARGET" ]; then
+                if ln -sfn "$BOOT_SWITCH_TARGET" "$BOOT_SWITCH_LINK" 2>/dev/null; then
+                    printf 'muyu-project-links: linked %s -> %s\n' "$BOOT_SWITCH_LINK" "$BOOT_SWITCH_TARGET" >&2
+                else
+                    printf 'muyu-project-links: failed to link %s -> %s\n' "$BOOT_SWITCH_LINK" "$BOOT_SWITCH_TARGET" >&2
+                fi
+            fi
+        else
+            printf 'muyu-project-links: failed to create %s\n' "$link_dir" >&2
+        fi
+    fi
+
+    # If System/Library/LaunchDaemons already provides org.muyu.boot-healthy.plist,
+    # launchd loads it directly at boot; avoid duplicating it in /Library/LaunchDaemons.
+    if [ -f "$BOOT_HEALTHY_SYS_PLIST" ] || [ ! -f "$BOOT_HEALTHY_OVERLAY_PLIST" ]; then
+        return 0
+    fi
+
+    plist_dir="$(dirname "$BOOT_HEALTHY_DATA_PLIST")"
+    if ! mkdir -p "$plist_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$plist_dir" >&2
+        return 0
+    fi
+
+    need_copy=1
+    if [ -f "$BOOT_HEALTHY_DATA_PLIST" ] && [ ! -L "$BOOT_HEALTHY_DATA_PLIST" ] && \
+        cmp -s "$BOOT_HEALTHY_OVERLAY_PLIST" "$BOOT_HEALTHY_DATA_PLIST"; then
+        need_copy=0
+    fi
+    if [ "$need_copy" -eq 1 ]; then
+        plist_tmp="${BOOT_HEALTHY_DATA_PLIST}.tmp.$$"
+        if cp "$BOOT_HEALTHY_OVERLAY_PLIST" "$plist_tmp" 2>/dev/null && \
+            chmod 0644 "$plist_tmp" 2>/dev/null; then
+            if [ "$(id -u)" -eq 0 ]; then
+                chown 0:0 "$plist_tmp" 2>/dev/null || true
+            fi
+            if mv -f "$plist_tmp" "$BOOT_HEALTHY_DATA_PLIST" 2>/dev/null; then
+                printf 'muyu-project-links: installed %s\n' "$BOOT_HEALTHY_DATA_PLIST" >&2
+            else
+                rm -f "$plist_tmp" 2>/dev/null || true
+                printf 'muyu-project-links: failed to install %s\n' "$BOOT_HEALTHY_DATA_PLIST" >&2
+                return 0
+            fi
+        else
+            rm -f "$plist_tmp" 2>/dev/null || true
+            printf 'muyu-project-links: failed to stage %s\n' "$BOOT_HEALTHY_DATA_PLIST" >&2
+            return 0
+        fi
+    fi
+
+    if [ -x "$LAUNCHCTL" ]; then
+        "$LAUNCHCTL" enable system/org.muyu.boot-healthy >/dev/null 2>&1 || true
+        if ! "$LAUNCHCTL" print system/org.muyu.boot-healthy >/dev/null 2>&1; then
+            if "$LAUNCHCTL" bootstrap system "$BOOT_HEALTHY_DATA_PLIST" >/dev/null 2>&1; then
+                printf 'muyu-project-links: bootstrapped system/org.muyu.boot-healthy\n' >&2
+            else
+                printf 'muyu-project-links: launchctl bootstrap system %s failed\n' "$BOOT_HEALTHY_DATA_PLIST" >&2
+            fi
+        fi
+    fi
+}
+
 retire_legacy_gpubundles
 bootstrap_ssh
 install_lab_ssh_keys
+wire_boot_healthy
 
 if [ ! -f "$SRC" ]; then
     printf 'muyu-project-links: source missing (%s); skipping\n' "$SRC" >&2
