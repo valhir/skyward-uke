@@ -81,21 +81,41 @@ static uint64_t volatileNeed(const VolatileDisk &d, uint64_t offset, uint64_t le
 }
 
 // Unmap (TRIM) of [offset, offset + length): every page it covers whole goes back through give(page) and reads as the seed's page
-// again (an unmapped block's content is undefined; APFS writes before it reads). Parts of pages are kept. Leaves stay. Returns the
-// pages given back.
+// again (an unmapped block's content is undefined; APFS writes before it reads). Parts of pages are kept. Leaves that become
+// completely empty are also returned through give() so deleting large files reclaims 100% of data and leaf pages. Returns the
+// total pages (data + emptied leaves) given back.
 template<class Give> static uint64_t volatileUnmap(VolatileDisk &d, uint64_t offset, uint64_t length, Give &give)
 {
   if (!d.dir || !length || offset > d.bytes || length > d.bytes - offset) return 0;
   uint64_t first = (offset + 4095) / 4096, end = (offset + length) / 4096, freed = 0;   // whole pages only
-  for (uint64_t i = first; i < end; ++i) {
-    uint8_t **leaf = d.dir[i / VolatileDisk::kLeafPages];
-    if (!leaf) { i = (i / VolatileDisk::kLeafPages + 1) * VolatileDisk::kLeafPages - 1; continue; }   // a whole leaf never written
-    uint8_t *&page = leaf[i % VolatileDisk::kLeafPages];
-    if (!page) continue;
-    give(page);
-    page = nullptr;
-    d.resident -= 4096;
-    ++freed;
+  for (uint64_t i = first; i < end;) {
+    const uint64_t e = i / VolatileDisk::kLeafPages;
+    uint8_t **leaf = d.dir[e];
+    const uint64_t leafEnd = (e + 1) * VolatileDisk::kLeafPages;
+    const uint64_t stop = end < leafEnd ? end : leafEnd;
+    if (!leaf) { i = stop; continue; }   // a whole leaf never written
+    uint64_t freedInLeaf = 0;
+    for (; i < stop; ++i) {
+      uint8_t *&page = leaf[i % VolatileDisk::kLeafPages];
+      if (!page) continue;
+      give(page);
+      page = nullptr;
+      d.resident -= 4096;
+      ++freed;
+      ++freedInLeaf;
+    }
+    if (freedInLeaf) {
+      bool empty = true;
+      for (uint64_t k = 0; k < VolatileDisk::kLeafPages; ++k) {
+        if (leaf[k]) { empty = false; break; }
+      }
+      if (empty) {
+        d.dir[e] = nullptr;
+        give(reinterpret_cast<uint8_t *>(leaf));
+        --d.leaves;
+        ++freed;
+      }
+    }
   }
   return freed;
 }

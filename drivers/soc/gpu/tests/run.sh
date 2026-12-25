@@ -91,3 +91,22 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$GPU_DIR/core/GpuMemory.cpp" \
   -o "$TMP/z45_gpu_cache_host"
 "$TMP/z45_gpu_cache_host"
+
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  -c "$GPU_DIR/kits/ArmSmmu4K/ArmSmmu4KStreams.c" -o "$TMP/ArmSmmu4KStreams.o"
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
+  -DMUYU_GPU_CORE_HOST_TEST=1 \
+  -I "$GPU_DIR/macos/tests/stubs_turnip" \
+  -I "$GPU_DIR/macos/tests/stubs_mem" \
+  -I "$GPU_DIR" \
+  -I "$GPU_DIR/core" \
+  -I "$GPU_DIR/package" \
+  -I "$GPU_DIR/drivers/Adreno740" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  "$TESTS_DIR/z46_suspend_smmu_host.cpp" \
+  "$TMP/ArmSmmu4KStreams.o" \
+  "$TMP/ArmSmmu4KProgram.o" \
+  "$TMP/ArmSmmu4KContext.o" \
+  -o "$TMP/z46_suspend_smmu_host"
+"$TMP/z46_suspend_smmu_host"

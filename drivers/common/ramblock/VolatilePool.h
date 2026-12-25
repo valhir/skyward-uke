@@ -45,8 +45,10 @@ struct VolatilePool {
   static constexpr uint32_t kChunkPages = 512;                    // 2 MiB chunks when they can be had
   static constexpr uint64_t kChunkBytes = kChunkPages * 4096ULL;
   static constexpr uint32_t kLevels = 5;                          // the fallback sizes: 2 MiB, 512 KiB, 128 KiB, 32 KiB, a page
+  static constexpr uint64_t kMetaWriteMaxPages = 8;               // <= 32 KiB: APFS metadata/omap/checkpoint writes
   static uint32_t levelPages(uint32_t level) { static const uint32_t pages[kLevels] = {512, 128, 32, 8, 1}; return pages[level]; }
   uint64_t budgetPages = 0;          // the most pages handed out at once (data pages and leaves)
+  uint64_t metaReservePages = 0;     // pages at the top of budgetPages reserved for small metadata/checkpoint writes (<= 32 KiB)
   uint64_t prefillPages = 0;         // taken at once when the disk starts (the boot reservation), at most the budget
   uint64_t reservePages = 16384;     // kept ready ahead of the writers (64 MiB) ...
   uint64_t reserveMaxPages = 65536;  // ... doubled after every wait, up to this (256 MiB)
@@ -63,9 +65,21 @@ struct VolatilePool {
   uint32_t level = 0, levelWins = 0; // the refill thread's place on the fallback sizes, and chunks taken there since
   uint32_t backoffMs = 0;            // after a round where nothing could be had (0: none)
   uint64_t refusedNoSpace = 0, refusedNoMemory = 0, waits = 0, chunkFailures = 0, unmapped = 0;
+  uint64_t spaceWaits = 0;           // writes that waited briefly for concurrent UNMAP/TRIM before failing NoSpace
+  uint64_t refusedMetaReserve = 0;   // bulk writes refused to protect APFS metadata emergency cushion
   uint64_t fallbackChunks = 0;       // chunks below 2 MiB or not from the first kind
   uint64_t exhaustedRounds = 0;      // rounds in which every size of every kind failed
   uint64_t recordGrowths = 0;
+
+  uint64_t effectiveBudget(uint64_t need) const {
+    if (metaReservePages > 0 && metaReservePages < budgetPages && need > kMetaWriteMaxPages)
+      return budgetPages - metaReservePages;
+    return budgetPages;
+  }
+  bool fitsBudget(uint64_t need) const {
+    const uint64_t limit = effectiveBudget(need);
+    return need <= limit && inUse <= limit - need;
+  }
 
   // The records a budget starts with: every chunk it needs at 2 MiB, and room for some fallbacks (the refill thread grows them).
   static uint64_t capacityFor(uint64_t budget) { return (budget + kChunkPages - 1) / kChunkPages + 64; }
@@ -126,28 +140,98 @@ struct VolatilePool {
 
 enum class VolatileAdmit { Ok, NoSpace, NoMemory };
 
+// Pure RAM-scaled volatile Data disk budget policy (4 KiB pages):
+// - Explicit `data-volatile-mib` boot-arg (64..65536 MiB) always overrides.
+// - <= 8 GiB managed RAM: 25% of physBytes (256 MiB .. 2048 MiB), preserving safe 8 GB limits.
+// - >  8 GiB managed RAM (k27 0065 is in the kernel so KMA_DATA -> KMA_DATA_SHARED fallback
+//   cleanly ungobbles failed contiguous allocations): smoothly scales 2048 MiB + (physBytes - 8 GiB)/2
+//   up to 4096 MiB (e.g. 10 GiB XNU RAM window on 12 GB hardware -> 3072 MiB).
+static inline uint64_t volatileDefaultBudgetPages(uint64_t physBytes, bool hasArg, uint32_t argMib)
+{
+  if (hasArg && argMib >= 64 && argMib <= 65536) return (uint64_t) argMib * 256ULL;
+  constexpr uint64_t kMinPages = 65536ULL;     // 256 MiB
+  constexpr uint64_t kCap8GiB = 524288ULL;     // 2048 MiB
+  constexpr uint64_t kMaxPages = 1048576ULL;   // 4096 MiB
+  constexpr uint64_t k8GiB = 8ULL << 30;
+  uint64_t pages = physBytes <= k8GiB
+      ? (physBytes / 4 / 4096)
+      : (kCap8GiB + (physBytes - k8GiB) / 2 / 4096);
+  return pages < kMinPages ? kMinPages : pages > kMaxPages ? kMaxPages : pages;
+}
+
+// Pure boot reservation policy (4 KiB pages wired upfront before desktop/GPU):
+// - Explicit `data-volatile-reserve-mib` (0..65536 MiB) overrides, clamped to budgetPages.
+// - Default: min(budgetPages, min(2048 MiB, physBytes / 6)) so headroom above 2 GiB grows
+//   dynamically on demand without wiring extra RAM at boot.
+static inline uint64_t volatileDefaultReservePages(uint64_t physBytes, uint64_t budgetPages, bool hasArg, uint32_t argMib)
+{
+  constexpr uint64_t kMaxDefaultReserve = 524288ULL;   // 2048 MiB
+  uint64_t pages = physBytes / 6 / 4096;
+  if (pages > kMaxDefaultReserve) pages = kMaxDefaultReserve;
+  if (hasArg && argMib <= 65536) pages = (uint64_t) argMib * 256ULL;
+  return pages < budgetPages ? pages : budgetPages;
+}
+
+// Pure APFS metadata emergency cushion (4 KiB pages):
+// Reserves up to 64 MiB (capped at budget/16) exclusively for small writes (<= 32 KiB) so bulk
+// cache/temp writes (e.g. coresymbolicationd) cannot starve APFS checkpoint/omap/unlink commits.
+static inline uint64_t volatileDefaultMetaReservePages(uint64_t budgetPages)
+{
+  constexpr uint64_t kMaxMetaReserve = 16384ULL;   // 64 MiB
+  const uint64_t cap = budgetPages / 16;
+  return cap > kMaxMetaReserve ? kMaxMetaReserve : cap;
+}
+
 // A write that may take up to env.need() new pages (evaluated again after every sleep: the lock was released). Env (called with the
 // caller's lock held):
 //   uint64_t need();                the pages the write may take now (VolatileDisk.h volatileNeed)
 //   void wakeRefill();              wake the refill thread
 //   bool sleep();                   sleep, the lock released, until woken or the request's deadline; false once the deadline is past
-// Bounded: every pass either returns or sleeps toward the one deadline. A wait deepens the reserve (a burst is coming).
+//   bool sleepForSpace();           brief bounded sleep waiting for concurrent UNMAP/TRIM to free pages; false if unavailable/expired
+// Bounded: every pass either returns or sleeps toward its deadline. A wait deepens the reserve (a burst is coming).
 template <class Env> VolatileAdmit volatileAdmit(VolatilePool &p, Env &env)
 {
   uint64_t need = env.need();
-  if (!need || p.available() >= need) return VolatileAdmit::Ok;
+  if (!need) return VolatileAdmit::Ok;
+  if (p.fitsBudget(need) && p.available() >= need) return VolatileAdmit::Ok;
+  // If over budget (or over bulk-write budget protecting APFS metadata reserve), give concurrent
+  // APFS UNMAP/TRIM a brief bounded window to return freed pages before refusing with NoSpace.
+  if (!p.fitsBudget(need)) {
+    bool waitedSpace = false;
+    while (!p.fitsBudget(need)) {
+      if (!env.sleepForSpace()) {
+        ++p.refusedNoSpace;
+        if (need <= p.budgetPages && p.inUse <= p.budgetPages - need) ++p.refusedMetaReserve;
+        return VolatileAdmit::NoSpace;
+      }
+      if (!waitedSpace) { ++p.spaceWaits; waitedSpace = true; }
+      need = env.need();
+      if (!need) return VolatileAdmit::Ok;
+    }
+    if (p.available() >= need) return VolatileAdmit::Ok;
+  }
   ++p.waits;
   if (p.reservePages < p.reserveMaxPages) p.reservePages = p.reservePages * 2 > p.reserveMaxPages ? p.reserveMaxPages : p.reservePages * 2;
   for (bool more = true;;) {
-    // inUse + need <= budget can always be owned: the refill thread takes chunks up to the budget.
-    if (p.inUse + need > p.budgetPages) { ++p.refusedNoSpace; return VolatileAdmit::NoSpace; }
+    // fitsBudget(need) guarantees inUse + need <= budgetPages so refill can always satisfy it.
+    if (!p.fitsBudget(need)) {
+      if (!env.sleepForSpace()) {
+        ++p.refusedNoSpace;
+        if (need <= p.budgetPages && p.inUse <= p.budgetPages - need) ++p.refusedMetaReserve;
+        return VolatileAdmit::NoSpace;
+      }
+      ++p.spaceWaits;
+      need = env.need();
+      if (!need || (p.fitsBudget(need) && p.available() >= need)) return VolatileAdmit::Ok;
+      continue;
+    }
     if (!more) { ++p.refusedNoMemory; return VolatileAdmit::NoMemory; }
     if (need > p.wanted) p.wanted = need;
     env.wakeRefill();
     more = env.sleep();
     if (p.wanted == need) p.wanted = 0;
     need = env.need();
-    if (!need || p.available() >= need) return VolatileAdmit::Ok;
+    if (!need || (p.fitsBudget(need) && p.available() >= need)) return VolatileAdmit::Ok;
   }
 }
 

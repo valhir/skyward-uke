@@ -236,28 +236,22 @@ class NativeRamBlock : public IOBlockStorageDevice {
   bool refillStop = false, unmapOn = false;        // the refill thread's backoff sleeps on &refillStop: only stop() wakes it
   uint8_t spareEvent = 0;                          // writers wait on &spareEvent, the refill thread on &pool
   uint64_t statusShown = ~0ULL, refusalsShown = 0, statusAt = 0, refillStartedAt = 0;
+  uint32_t highWaterShown = 0;                     // bit0 = >=85%, bit1 = >=95% one-shot warning latches
   bool reserveShown = false;
   static constexpr uint32_t kAdmitMs = 10000;      // the longest a write waits for pages before it is refused (an I/O error)
+  static constexpr uint32_t kSpaceWaitMs = 250;    // brief bounded grace wait for concurrent APFS UNMAP/TRIM before NoSpace
   static uint64_t volatileBudgetPages() {
     uint32_t mib = 0;
-    if (PE_parse_boot_argn("data-volatile-mib", &mib, sizeof mib) && mib >= 64 && mib <= 65536) return mib * 256ULL;
-    uint64_t pages = gPhysSize / 4 / 4096;          // a quarter of the memory this kernel manages
-    // At most 2 GiB until k27 0065 is in the kernel: with the 13 GiB window kmem's private data range is 2611 MiB, and a budget
-    // past it sends chunks into the shared range, where a failed contiguous allocation leaks gobbled pages (0065, bringup-debugging.md §6).
-    return pages < 65536 ? 65536 : pages > 524288 ? 524288 : pages;   // 256 MiB .. 2 GiB
+    const bool hasArg = PE_parse_boot_argn("data-volatile-mib", &mib, sizeof mib);
+    return volatileDefaultBudgetPages(gPhysSize, hasArg, mib);
   }
   // The boot reservation, taken by the refill thread as soon as the disk is set up, before the GPU and the desktop take memory and
-  // the kernel's address ranges (2026-11-12: at 1080 MiB held no 2 MiB was left in the range IOMallocAligned uses). Default a sixth of
-  // the memory this kernel manages, at most 2 GiB and the budget: 2 GiB with the 13 GiB window, 1365 MiB with 8 GiB; the two desktop
-  // sessions of 2026-11-12 peaked at 1080 and 1552 MiB held. Its pages are wired for the whole boot. Past it the pool grows as Data
-  // is written, from kmem's private data range first (not the GPU's) and smaller chunks when 2 MiB fail.
+  // the kernel's address ranges. Default min(budget, min(2 GiB, gPhysSize/6)) so headroom above 2 GiB grows dynamically on demand.
   // data-volatile-reserve-mib=N: N MiB (up to the budget; 0: none, the pool grows from the start).
   static uint64_t volatileReservePages(uint64_t budget) {
-    uint64_t pages = gPhysSize / 6 / 4096;
-    if (pages > 524288) pages = 524288;
     uint32_t mib = 0;
-    if (PE_parse_boot_argn("data-volatile-reserve-mib", &mib, sizeof mib) && mib <= 65536) pages = mib * 256ULL;
-    return pages < budget ? pages : budget;
+    const bool hasArg = PE_parse_boot_argn("data-volatile-reserve-mib", &mib, sizeof mib);
+    return volatileDefaultReservePages(gPhysSize, budget, hasArg, mib);
   }
   // The refill thread's allocators, in the order it tries them at each chunk size (VolatilePool.h kinds): 0 IOMallocData, kmem's
   // private data range (kalloc_large: KMA_DATA); 1 IOMallocAligned, the shared data range (KMA_DATA_SHARED, where the GPU's kernel
@@ -971,6 +965,7 @@ public:
       // pages from a budgeted pool that a refill thread fills (VolatilePool.h): the I/O path never allocates.
       vol.bytes = big.bytes;
       pool.budgetPages = volatileBudgetPages();
+      pool.metaReservePages = volatileDefaultMetaReservePages(pool.budgetPages);
       pool.prefillPages = volatileReservePages(pool.budgetPages);
       pool.chunkCapacity = VolatilePool::capacityFor(pool.budgetPages);
       pool.chunks = static_cast<VolatileChunk *>(IOMallocZero(pool.chunkCapacity * sizeof(VolatileChunk)));
@@ -1000,10 +995,10 @@ public:
           }
         }
         erhai_log::logf("NativeRamBlock: ",
-                        "volatile: budget %llu MiB (data-volatile-mib), %llu MiB reserved at start (data-volatile-reserve-mib), "
-                        "chunks of 2 MiB down to a page; a write past the budget (no space) or after %u ms without pages (no memory) fails as an "
+                        "volatile: budget %llu MiB (%llu MiB meta reserve, data-volatile-mib), %llu MiB reserved at start (data-volatile-reserve-mib), "
+                        "chunks of 2 MiB down to a page; a write past the budget (no space, after %u ms TRIM grace) or after %u ms without pages (no memory) fails as an "
                         "I/O error; unmap %s",
-                        pool.budgetPages / 256, pool.prefillPages / 256, kAdmitMs, unmapOn ? "on" : "off (data-volatile-unmap=0)");
+                        pool.budgetPages / 256, pool.metaReservePages / 256, pool.prefillPages / 256, kSpaceWaitMs, kAdmitMs, unmapOn ? "on" : "off (data-volatile-unmap=0)");
       }
     }
     if (!direct)
@@ -1411,11 +1406,21 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
     bool write=buffer->getDirection()==kIODirectionOut;
     if(write){
       struct AdmitEnv {
-        NativeRamBlock *self;uint64_t deadline,offset,length;
+        NativeRamBlock *self;uint64_t deadline,spaceDeadline,offset,length;bool spaceArmed;
         uint64_t need(){return self->online?volatileNeed(self->vol,offset,length):0;}
         void wakeRefill(){IOLockWakeup(self->gate,&self->pool,false);}
-        bool sleep(){return IOLockSleepDeadline(self->gate,&self->spareEvent,deadline,THREAD_UNINT)!=THREAD_TIMED_OUT;}
-      } env={this,0,block*512,bytes};
+        bool sleep(){return self->online && IOLockSleepDeadline(self->gate,&self->spareEvent,deadline,THREAD_UNINT)!=THREAD_TIMED_OUT;}
+        bool sleepForSpace(){
+          if(!self->online || !self->unmapOn)return false;
+          if(!spaceArmed){
+            clock_interval_to_deadline(kSpaceWaitMs,kMillisecondScale,&spaceDeadline);
+            if(spaceDeadline>deadline)spaceDeadline=deadline;
+            spaceArmed=true;
+          }
+          if(mach_absolute_time()>=spaceDeadline)return false;
+          return IOLockSleepDeadline(self->gate,&self->spareEvent,spaceDeadline,THREAD_UNINT)!=THREAD_TIMED_OUT && self->online;
+        }
+      } env={this,0,0,block*512,bytes,false};
       clock_interval_to_deadline(kAdmitMs,kMillisecondScale,&env.deadline);
       VolatileAdmit admit=volatileAdmit(pool,env);
       if(admit!=VolatileAdmit::Ok)refused=kIOReturnIOError;
@@ -1545,24 +1550,29 @@ void NativeRamBlock::volatileStatus(bool always)
 {
   const uint64_t refusals = pool.refusedNoSpace + pool.refusedNoMemory;
   const uint64_t pages = vol.resident / 4096;
+  const uint32_t hwBit = (pool.budgetPages && pool.inUse * 100 >= pool.budgetPages * 95) ? 2u
+                       : (pool.budgetPages && pool.inUse * 100 >= pool.budgetPages * 85) ? 1u : 0u;
+  const bool newHighWater = (hwBit != 0u) && ((highWaterShown & hwBit) == 0u);
   uint64_t now = mach_absolute_time(), since = 0;
   absolutetime_to_nanoseconds(now - statusAt, &since);
   const bool due = statusAt == 0 || since >= 10000000000ULL;                       // 10 s
   const bool refusedNow = refusals != refusalsShown && (statusAt == 0 || since >= 1000000000ULL);   // new refusals: 1 s
-  if (!always && !refusedNow && !(due && pages != statusShown)) return;
+  if (!always && !refusedNow && !newHighWater && !(due && pages != statusShown)) return;
+  if (newHighWater) highWaterShown |= hwBit;
   statusAt = now;
   statusShown = pages;
   refusalsShown = refusals;
   const uint64_t held = pool.heldBytes() >> 20, budget = pool.budgetPages / 256, peak = pool.peak / 256;
   const uint64_t noSpace = pool.refusedNoSpace, noMemory = pool.refusedNoMemory, waits = pool.waits, failures = pool.chunkFailures;
+  const uint64_t spaceWaits = pool.spaceWaits, metaRefused = pool.refusedMetaReserve;
   const uint64_t unmapped = pool.unmapped, fallbacks = pool.fallbackChunks, exhausted = pool.exhaustedRounds;
   const uint64_t ready = pool.available() / 256, reserve = pool.reservePages / 256;
   IOLockUnlock(gate);   // IOLog without the disk's lock
   erhai_log::logf("NativeRamBlock: ",
                   "volatile: %llu pages, %llu MiB resident (%llu MiB held in chunks, peak %llu MiB, budget %llu MiB); "
-                  "%llu pages unmapped; writes refused: %llu no space, %llu no memory; %llu waits, %llu chunk failures; %llu MiB ready "
+                  "%llu pages unmapped; writes refused: %llu no space (%llu meta-guard), %llu no memory; %llu waits (%llu space), %llu chunk failures; %llu MiB ready "
                   "(reserve %llu MiB), %llu fallback chunks, %llu rounds with nothing to be had",
-                  pages, pages / 256, held, peak, budget, unmapped, noSpace, noMemory, waits, failures, ready, reserve, fallbacks, exhausted);
+                  pages, pages / 256, held, peak, budget, unmapped, noSpace, metaRefused, noMemory, waits, spaceWaits, failures, ready, reserve, fallbacks, exhausted);
   IOLockLock(gate);
 }
 
@@ -1798,12 +1808,15 @@ IOReturn NativeRamBlock::unmap(IOBlockStorageDeviceExtent *extents, UInt32 exten
   }
   if (!online || !isBig || direct || !vol.dir || !unmapOn) { IOLockUnlock(gate); return kIOReturnUnsupported; }
   struct Give { VolatilePool *pool; void operator()(uint8_t *page) { pool->give(page); } } give = { &pool };
+  uint64_t freedTotal = 0;
   for (UInt32 k = 0; k < extentsCount; ++k) {
     const uint64_t first = extents[k].blockStart, count = extents[k].blockCount;
     if (first >= capacity || count > capacity - first) continue;   // outside the disk: nothing to give back
-    pool.unmapped += volatileUnmap(vol, first * 512, count * 512, give);
+    freedTotal += volatileUnmap(vol, first * 512, count * 512, give);
   }
+  pool.unmapped += freedTotal;
   native_ram_block_volatile_bytes = vol.resident;
+  if (freedTotal) IOLockWakeup(gate, &spareEvent, false);
   IOLockUnlock(gate);
   return kIOReturnSuccess;
 }
