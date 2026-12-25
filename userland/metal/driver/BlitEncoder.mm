@@ -14,7 +14,7 @@ VkOffset3D offset(MTLOrigin origin) { return {int32_t(origin.x), int32_t(origin.
 VkExtent3D extent(MTLSize size) { return {uint32_t(size.width), uint32_t(size.height), uint32_t(size.depth)}; }
 
 // Whether texels can be moved in and out as they are.
-bool isPlain(AdrenoTexture *texture) { return texture->_image && texture->_format == format::info(texture->_shape.pixelFormat).format; }
+bool isPlain(AdrenoTexture *texture) { return texture && texture->_image && texture->_format == format::info(texture->_shape.pixelFormat).format; }
 
 // The part of a texture that a copy with OPTIONS moves, and the bytes of its texels or blocks.
 struct Part {
@@ -86,6 +86,7 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
                   size:(NSUInteger)size {
     AdrenoBuffer *source = (AdrenoBuffer *)sourceBuffer, *destination = (AdrenoBuffer *)destinationBuffer;
     if (!size) return;
+    if (!source || !destination) return [self refuse:_cmd];
     [self orderFrom:source to:destination];
     const VkBufferCopy region = {sourceOffset, destinationOffset, size};
     vkCmdCopyBuffer(_commands, source->_buffer, destination->_buffer, 1, &region);
@@ -94,6 +95,7 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
 // Writes copies of PATTERN, of which vkCmdFillBuffer does the whole words.
 - (void)fill:(AdrenoBuffer *)buffer range:(NSRange)range pattern:(uint32_t)pattern __attribute__((objc_direct)) {
     if (!range.length) return;
+    if (!buffer) return [self refuse:_cmd];
     [self orderFrom:nil to:buffer];
     const NSUInteger begin = range.location, end = NSMaxRange(range);
     const NSUInteger firstWord = std::min((begin + 3) & ~NSUInteger(3), end), lastWord = std::max(end & ~NSUInteger(3), firstWord);
@@ -101,6 +103,7 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
     for (const auto &[from, to] : {std::pair(begin, firstWord), std::pair(lastWord, end)}) {
         if (from == to) continue;
         const Slice bytes = _owner->_upkeep.copy(&pattern, sizeof pattern);
+        if (!bytes.buffer) return;
         const VkBufferCopy region = {bytes.offset, from, to - from};
         vkCmdCopyBuffer(_commands, bytes.buffer, buffer->_buffer, 1, &region);
     }
@@ -156,7 +159,7 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
     AdrenoBuffer *source = (AdrenoBuffer *)sourceBuffer;
     AdrenoTexture *destination = (AdrenoTexture *)texture;
     VkBufferImageCopy region;
-    if (!isPlain(destination) ||
+    if (!source || !isPlain(destination) ||
         ![self region:&region of:destination slice:slice level:level origin:origin size:size offset:sourceOffset bytesPerRow:bytesPerRow
               bytesPerImage:bytesPerImage options:options])
         return [self refuse:_cmd];
@@ -189,7 +192,7 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
     AdrenoTexture *source = (AdrenoTexture *)texture;
     AdrenoBuffer *destination = (AdrenoBuffer *)buffer;
     VkBufferImageCopy region;
-    if (!isPlain(source) ||
+    if (!destination || !isPlain(source) ||
         ![self region:&region of:source slice:slice level:level origin:origin size:size offset:destinationOffset bytesPerRow:bytesPerRow
               bytesPerImage:bytesPerImage options:options])
         return [self refuse:_cmd];
@@ -269,6 +272,7 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
 }
 // Copies as many levels as the two have in common, from the first that has the size of the other's first.
 - (void)copyFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination {
+    if (!isPlain((AdrenoTexture *)source) || !isPlain((AdrenoTexture *)destination)) return [self refuse:_cmd];
     const TextureShape &from = ((AdrenoTexture *)source)->_shape, &to = ((AdrenoTexture *)destination)->_shape;
     NSUInteger sourceLevel = 0, destinationLevel = 0;
     while (sourceLevel + 1 < from.levels && from.sizeOfLevel(sourceLevel).width > to.width) sourceLevel++;
@@ -281,6 +285,11 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)mipmapped {
     AdrenoTexture *texture = (AdrenoTexture *)mipmapped;
+    constexpr VkFormatFeatureFlags2 blitFeatures = VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
+    if (!isPlain(texture) || (texture->_features & blitFeatures) != blitFeatures || texture->_aspects != VK_IMAGE_ASPECT_COLOR_BIT)
+        return [self refuse:_cmd];
+    const VkFilter filter =
+        (texture->_features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     const NSUInteger slices = texture->_shape.slices();
     for (NSUInteger level = 1; level < texture->_shape.levels; level++) {
         const MTLSize from = texture->_shape.sizeOfLevel(level - 1), to = texture->_shape.sizeOfLevel(level);
@@ -292,18 +301,21 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
             {{0, 0, 0}, {int32_t(to.width), int32_t(to.height), int32_t(to.depth)}},
         };
         vkCmdBlitImage(_commands, texture->_image, VK_IMAGE_LAYOUT_GENERAL, texture->_image, VK_IMAGE_LAYOUT_GENERAL, 1, &region,
-                       VK_FILTER_LINEAR);
+                       filter);
     }
 }
 
 // ---- indirect command buffers, which are the CPU's
 
-- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range { [buffer resetWithRange:range]; }
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if (buffer) [buffer resetWithRange:range];
+}
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {}
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
                       sourceRange:(NSRange)range
                       destination:(id<MTLIndirectCommandBuffer>)destination
                  destinationIndex:(NSUInteger)index {
+    if (!source || !destination) return;
     [(AdrenoIndirectCommands *)source copyRange:range to:(AdrenoIndirectCommands *)destination at:index];
 }
 

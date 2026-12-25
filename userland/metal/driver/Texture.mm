@@ -84,6 +84,7 @@ SurfacePixels pixelsOf(IOSurfaceRef surface, NSUInteger plane) {
 bool isOwnFormat(VkFormat format, IOSurfaceRef surface) {
     switch (IOSurfaceGetPixelFormat(surface)) {
     case '&BGA': return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+    case '&RGA': return format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB;
     case '&w3r': return format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     default: return false;
     }
@@ -137,6 +138,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     NSUInteger _bufferOffset;                          // of the texels in either
     NSUInteger _texelBytes, _plane;
     bool _compressed;                                  // a surface's pixels are, see SurfacePixels.h
+    format::MutableFormatList _formatList;             // compatible view formats declared at vkCreateImage
     AdrenoBuffer *_codedRows;                          // adreno::CodedRows: the copy is of colours, and the surface holds codes
     uint32_t _conversionSlot;
 }
@@ -189,6 +191,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     const VkFormat twinFormat = twin == _shape.pixelFormat ? _format : format::info(twin).format;
     const format::MutableFormatList fmtList =
         format::mutableFormatList(_format, twinFormat, (_shape.usage & MTLTextureUsagePixelFormatView) != 0, _compressed);
+    _formatList = fmtList;
     const VkImageFormatListCreateInfo list = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
         .pNext = layout ? &placed : nullptr,
@@ -595,6 +598,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     _bytesPerRow = parent->_bytesPerRow;
     _texelBytes = parent->_texelBytes;
     _compressed = parent->_compressed;
+    _formatList = parent->_formatList;
     _hostTransfer = parent->_hostTransfer;
     const format::Coded *coded = parent->_codes ? format::coded(shape.pixelFormat) : nullptr;
     if (coded && coded->format == parent->_format) {
@@ -603,6 +607,17 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
         _second = parent->_second;
         _codes = std::make_unique<shader::TextureCodes>(*parent->_codes);
         _codes->srgb = coded->srgb;
+    } else if (_format != parent->_format && (_compressed || (_formatList.count && !_formatList.contains(_format)))) {
+        // Safely emulate BGRA8 <-> RGBA8 cross-swizzle views via parent-compatible format + R<->B swizzle
+        // so UBWC 4.0 / TILE6_3 images and compressed IOSurfaces never corrupt metadata or return nil.
+        const format::CrossSwizzleView cross = format::crossSwizzleView(parent->_format, _format);
+        if (cross.swapRB && (cross.format == parent->_format || _formatList.contains(cross.format))) {
+            _format = cross.format;
+            constexpr MTLTextureSwizzleChannels swapRB = {
+                MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleAlpha,
+            };
+            _shape.swizzle = compose(_shape.swizzle, swapRB);
+        }
     }
     _features = format::features(_device->_gpu->physical, _format);
     if (_features && (!_compressed || isOwnFormat(_format, _memory->_surface)) && [self describe]) return self;
@@ -636,7 +651,16 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     shape.height = size.height;
     shape.depth = size.depth;
     shape.levels = levels.length;
-    shape.layers = slices.length / shape.faces();
+    const NSUInteger faces = shape.faces();
+    if (slices.length < faces || slices.length % faces != 0) {
+        logRefusal(@"a cube texture view with fewer than 6 slices or a slice count not divisible by 6");
+        return nil;
+    }
+    shape.layers = slices.length / faces;
+    if (!shape.layers || (shape.type == MTLTextureTypeCube && shape.layers != 1)) {
+        logRefusal(@"a texture view with invalid layer count");
+        return nil;
+    }
     shape.swizzle = compose(swizzle, _shape.swizzle);
     return [[AdrenoTexture alloc] initAsViewOf:self shape:shape level:levels.location slice:slices.location];
 }
@@ -656,6 +680,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 }
 
 - (id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor {
+    if (!descriptor) return nil;
     return [self newTextureViewWithPixelFormat:descriptor.pixelFormat
                                    textureType:descriptor.textureType
                                         levels:descriptor.levelRange

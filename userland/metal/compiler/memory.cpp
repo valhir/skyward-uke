@@ -214,12 +214,30 @@ nir_def *Translator::global(const llvm::GlobalVariable *g) {
 
 // ---- loads and stores
 
-unsigned Translator::access(const llvm::Value *p, uint64_t bytes) {
+unsigned Translator::access(const llvm::Value *p, uint64_t bytes, const llvm::Instruction *at) {
     if (p->getType()->getPointerAddressSpace() != Constant) return 0;
     llvm::APInt offset(64, 0);
     auto *base = p->stripAndAccumulateConstantOffsets(layout, offset, true);
     auto *a = dyn_cast<llvm::Argument>(base);
-    const bool readable = a && !offset.isNegative() && offset.getZExtValue() + bytes <= a->getDereferenceableBytes();
+    const bool nonNeg = !offset.isNegative() && offset.getActiveBits() <= 63;
+    const uint64_t endByte = nonNeg && offset.getZExtValue() <= UINT64_MAX - bytes ? offset.getZExtValue() + bytes : UINT64_MAX;
+    bool readable = a && nonNeg && endByte <= a->getDereferenceableBytes();
+    if (!readable && a && nonNeg && a->hasNonNullAttr() && endByte <= a->getDereferenceableOrNullBytes()) readable = true;
+    // Constant-offset loads from an entry-point constant buffer in the entry block execute unconditionally for every lane
+    // (provided no prior call/discard/side-effect precedes them), so they are safe to hoist into the ir3 preamble.
+    if (!readable && at && a && nonNeg && calls.size() == 1 && a->getParent() == entry.function &&
+        at->getParent() == &entry.function->getEntryBlock()) {
+        bool entrySafe = true;
+        for (const llvm::Instruction &prior : entry.function->getEntryBlock()) {
+            if (&prior == at) break;
+            if (prior.isDebugOrPseudoInst()) continue;
+            if (isa<llvm::CallBase>(&prior) || prior.isVolatile() || prior.isAtomic() || isa<llvm::FenceInst>(&prior)) {
+                entrySafe = false;
+                break;
+            }
+        }
+        readable = entrySafe;
+    }
     return ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | (readable ? ACCESS_CAN_SPECULATE : 0);
 }
 

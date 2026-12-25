@@ -81,6 +81,7 @@ public:
         _uses.push_back({texture, written});
         return true;
     }
+    bool empty() const { return _uses.empty(); }
     void refresh(VkCommandBuffer commands, Hazards &hazards) const {
         for (const Use &one : _uses) [one.texture refreshIn:commands after:hazards];
     }

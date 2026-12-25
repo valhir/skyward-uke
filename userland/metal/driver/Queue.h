@@ -8,6 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLCommandQueueDescriptor *)descriptor;
 - (void)waitForValue:(uint64_t)value;                  // and finishes the command buffers up to it, unless another thread does
 - (uint64_t)newestValueUsing:(AdrenoMemory *)memory;   // of an unfinished command buffer, or zero
+- (bool)hasResidencySets;
 @end
 
 NS_ASSUME_NONNULL_END

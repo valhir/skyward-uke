@@ -62,6 +62,11 @@ public:
         return place >> indexBits == _serial ? _entries[place & maxIndex].state : find(memory);
     }
     bool contains(const Memory *memory) const { return !_index.empty() && _index[slotOf(memory)]; }
+    const State *lookup(const Memory *memory) const {
+        if (_index.empty()) return nullptr;
+        const uint32_t entry = _index[slotOf(memory)];
+        return entry ? &_entries[entry - 1].state : nullptr;
+    }
     const std::vector<Entry> &entries() const { return _entries; }
     void clear() {
         _entries.clear();
@@ -145,6 +150,9 @@ public:
     template <typename Visit> void forEach(Visit visit) const {
         for (const auto &entry : _table.entries()) visit(entry.memory, entry.state.everWritten);
     }
+    // Records potential bindless/indirect writes (useHeap:, useResidencySet:, useResource:Write, ArgumentBuffer bind)
+    // so end-of-CB cache flushes are never skipped even when direct resource hazard tables see no explicit writes.
+    void markIndirectWrites(Units units) { _dirtyWrites |= units; }
     bool accessed(const Memory *memory) const { return _table.contains(memory); }
     Units dirtyWrites() const { return _dirtyWrites; }
 

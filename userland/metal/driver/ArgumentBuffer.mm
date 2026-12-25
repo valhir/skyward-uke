@@ -156,6 +156,7 @@ SizeAndAlign list(MTLStructType *type, NSUInteger offset, NSUInteger index, Argu
 
 - (void)setArgumentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
     _target = (AdrenoBuffer *)buffer;
+    if (_target) _target->_argumentBuffer = true;
     char *contents = static_cast<char *>(buffer.contents);
     _contents = contents ? contents + offset : nullptr;
 }

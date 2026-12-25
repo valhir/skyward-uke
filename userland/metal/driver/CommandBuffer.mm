@@ -5,6 +5,7 @@
 #import "Events.h"
 #import "ParallelRenderEncoder.h"
 #import "RenderEncoder.h"
+#import "RenderPass.h"
 #import "ResidencySet.h"
 
 #include <algorithm>
@@ -107,16 +108,44 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setProtectionOptions:(NSUInteger)options {}
 
+- (void)submitPass:(std::unique_ptr<RenderPass>)pass parts:(std::vector<std::unique_ptr<PassPart>>)parts {
+    if (_failure || !pass) {
+        _pendingPass.reset();
+        return;
+    }
+    const bool hasIndirect = _hasIndirectWrites || [(AdrenoQueue *)self.commandQueue hasResidencySets];
+    if (_pendingPass && _pendingPass->pass->canMergeWith(*pass, _pendingPass->parts, parts, hasIndirect)) {
+        _pendingPass->pass->mergeWith(*pass);
+        for (auto &part : parts) _pendingPass->parts.push_back(std::move(part));
+        return;
+    }
+    [self flushPendingPass];
+    _pendingPass = std::make_unique<PendingPass>(PendingPass{std::move(pass), std::move(parts)});
+}
+
+- (void)flushPendingPass {
+    if (!_pendingPass) return;
+    auto pending = std::move(_pendingPass);
+    if (_failure) return;
+    std::vector<PassPart *> rawParts;
+    rawParts.reserve(pending->parts.size());
+    for (const auto &part : pending->parts) rawParts.push_back(part.get());
+    pending->pass->record(self, rawParts);
+}
+
 - (void)close {
+    [self flushPendingPass];
     VkCommandBuffer last = VK_NULL_HANDLE;
     for (const Segment &segment : _segments)
         if (segment.commands) last = segment.commands;
     if (!last && _segments.empty()) _segments.emplace_back();
-    if (_times != Timestamps::none)
+    if (_times != Timestamps::none && last)
         vkCmdWriteTimestamp2(last, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestamps().pool(), _times + 1);
-    // Flush only the units that actually wrote in this command buffer instead of issuing an unconditional everyUnit->everyUnit barrier.
+    // Flush only the units that actually wrote in this command buffer, plus shader units whenever bindless/indirect writes may have occurred.
     Barrier ending;
-    if (const Units dirty = _hazards.dirtyWrites()) ending.add(dirty, everyUnit);
+    Units dirty = _hazards.dirtyWrites();
+    if (_hasIndirectWrites) dirty |= bit(UnitVertex) | bit(UnitFragment) | bit(UnitCompute);
+    if (dirty) ending.add(dirty, everyUnit);
     for (const Segment &segment : _segments) {
         if (!segment.commands) continue;
         if (!ending.empty()) record(segment.commands, ending);
@@ -155,6 +184,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     }
     // A client may keep the command buffer long after; what it used is free from here on.
     _hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceDecrementUseCount(memory->_surface); });
+    _pendingPass.reset();
+    _hasIndirectWrites = false;
     _upkeep.release();
     _hazards.clear();
     _segments.clear();
@@ -171,15 +202,19 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 
 // ---- encoders
 
-- (id<MTLBlitCommandEncoder>)blitCommandEncoder { return [[AdrenoBlitEncoder alloc] initWithCommandBuffer:self]; }
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    [self flushPendingPass];
+    return [[AdrenoBlitEncoder alloc] initWithCommandBuffer:self];
+}
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor { return self.blitCommandEncoder; }
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
+    [self flushPendingPass];
     return [[AdrenoComputeEncoder alloc] initWithCommandBuffer:self dispatchType:type];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder { return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial]; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor {
-    return [self computeCommandEncoderWithDispatchType:descriptor.dispatchType];
+    return [self computeCommandEncoderWithDispatchType:descriptor ? descriptor.dispatchType : MTLDispatchTypeSerial];
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
@@ -205,11 +240,15 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 // ---- events and fences
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    if (!event) return;
+    [self flushPendingPass];
     if (_segments.empty() || _segments.back().commands || !_segments.back().signals.empty()) _segments.emplace_back();
     _segments.back().waits.push_back({((AdrenoEvent *)event)->_event, value});
     _upkeep.retain((id)event);
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    if (!event) return;
+    [self flushPendingPass];
     if (_segments.empty()) _segments.emplace_back();
     _segments.back().signals.push_back({((AdrenoEvent *)event)->_event, value});
     _upkeep.retain((id)event);
@@ -218,6 +257,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     [self encodeSignalEvent:event value:value];
 }
 - (void)encodeSignalEventScheduled:(id<MTLSharedEvent>)event value:(uint64_t)value {
+    if (!event) return;
     [super addScheduledHandler:^(id<MTLCommandBuffer>) { event.signaledValue = value; }];
 }
 REFUSED_OBJECT(debugCommandEncoder)
@@ -225,12 +265,14 @@ REFUSED(encodeConditionalAbortEvent:(id<MTLEvent>)event)
 REFUSED(encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout)
 
 - (void)updateFence:(AdrenoFence *)fence after:(Units)units {
+    if (!fence) return;
     const auto known = std::ranges::find(_updatedFences, fence, &std::pair<AdrenoFence *, Units>::first);
     if (known == _updatedFences.end()) _updatedFences.push_back({fence, units});
     else known->second |= units;
 }
 
 - (void)waitForFence:(AdrenoFence *)fence before:(Units)units {
+    if (!fence) return;
     for (const auto &[updated, by] : _updatedFences)
         if (updated == fence) _hazards.wait(by, units);
 }
@@ -238,9 +280,15 @@ REFUSED(encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(ui
 // ---- what a command buffer is asked besides
 
 - (void)useResidencySet:(id<MTLResidencySet>)set {
-    @synchronized(self) { _residencySets.push_back((AdrenoResidencySet *)set); }
+    if (!set) return;
+    @synchronized(self) {
+        _residencySets.push_back((AdrenoResidencySet *)set);
+        _hasIndirectWrites = true;
+    }
+    _hazards.markIndirectWrites(bit(UnitVertex) | bit(UnitFragment) | bit(UnitCompute));
 }
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
+    if (!sets) return;
     for (NSUInteger i = 0; i < count; i++) [self useResidencySet:sets[i]];
 }
 

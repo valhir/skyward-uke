@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "RenderPass.h"
+#include "RenderPassMerge.h"
 #import "Buffer.h"
 #import "Events.h"
 
@@ -120,6 +121,7 @@ bool RenderPass::make(MTLRenderPassDescriptor *descriptor, NSString **problem) {
 }
 
 NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
+    if (!descriptor) return @"a nil render pass descriptor";
     for (uint32_t i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
         if (!color.texture) continue;
@@ -182,7 +184,100 @@ VkCommandBuffer RenderPass::beginPart(adreno::Device *gpu) const {
     return adreno::begin(gpu, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
 }
 
-void RenderPass::setStoreAction(MTLStoreAction action, unsigned color) { _color[color].store = action; }
+void RenderPass::setStoreAction(MTLStoreAction action, unsigned color) {
+    if (color < 8) _color[color].store = action;
+}
+
+static_assert(int(MTLLoadActionDontCare) == int(renderpass::LoadOp::DontCare) &&
+              int(MTLLoadActionLoad) == int(renderpass::LoadOp::Load) &&
+              int(MTLLoadActionClear) == int(renderpass::LoadOp::Clear));
+static_assert(int(MTLStoreActionDontCare) == int(renderpass::StoreOp::DontCare) &&
+              int(MTLStoreActionStore) == int(renderpass::StoreOp::Store) &&
+              int(MTLStoreActionMultisampleResolve) == int(renderpass::StoreOp::MultisampleResolve) &&
+              int(MTLStoreActionStoreAndMultisampleResolve) == int(renderpass::StoreOp::StoreAndMultisampleResolve) &&
+              int(MTLStoreActionUnknown) == int(renderpass::StoreOp::Unknown) &&
+              int(MTLStoreActionCustomSampleDepthStore) == int(renderpass::StoreOp::CustomSampleDepthStore));
+
+static renderpass::MergeAttachment mergeAttachmentOf(const Attachment &a) {
+    return {
+        .texture = (__bridge const void *)a.texture,
+        .resolveTexture = (__bridge const void *)a.resolveTexture,
+        .level = a.level,
+        .slice = a.slice,
+        .resolveLevel = a.resolveLevel,
+        .resolveSlice = a.resolveSlice,
+        .load = renderpass::LoadOp(a.load),
+        .store = renderpass::StoreOp(a.store),
+        .copied = a.texture && a.texture->_copied,
+    };
+}
+
+bool RenderPass::canMergeWith(const RenderPass &next, std::span<const std::unique_ptr<PassPart>> ownParts,
+                              std::span<const std::unique_ptr<PassPart>> nextParts, bool cbHasIndirectWrites) const {
+    auto buildInfo = [&](const RenderPass &rp, std::span<const std::unique_ptr<PassPart>> parts) {
+        renderpass::MergePassInfo info;
+        info.width = rp._width;
+        info.height = rp._height;
+        info.layers = rp._layers;
+        info.samples = uint32_t(rp._samples);
+        info.colors = rp._colors;
+        info.promotesDepth16 = rp.promotesDepth16();
+        info.hasResolveProblem = rp.problemWithResolves() != nil;
+        info.visibilityBuffer = (__bridge const void *)rp._visibility;
+        info.hasIndirectWrites = cbHasIndirectWrites;
+        for (const auto &part : parts) {
+            if (!part->queries.empty()) info.hasQueries = true;
+            if (!part->updates.empty()) info.hasFenceUpdates = true;
+            if (!part->waits.empty()) info.hasFenceWaits = true;
+            if (!part->copies.empty()) info.hasCopies = true;
+            if (part->hasIndirectWrites) info.hasIndirectWrites = true;
+        }
+        for (uint32_t i = 0; i < rp._colors && i < 8; i++) info.color[i] = mergeAttachmentOf(rp._color[i]);
+        info.depth = mergeAttachmentOf(rp._depth);
+        info.stencil = mergeAttachmentOf(rp._stencil);
+        return info;
+    };
+    const renderpass::MergePassInfo p1 = buildInfo(*this, ownParts);
+    const renderpass::MergePassInfo p2 = buildInfo(next, nextParts);
+    // Reject merge on any RAW, WAW, or WAR resource hazard between P1 and P2 (pure read-read is safe).
+    auto hasCrossPassHazard = [&] {
+        for (const auto &part1 : ownParts) {
+            for (const auto &entry1 : part1->accesses.entries()) {
+                for (const auto &part2 : nextParts) {
+                    const Access *acc2 = part2->accesses.lookup(entry1.memory);
+                    if (acc2 && (entry1.state.writes || acc2->writes)) return true;
+                }
+            }
+        }
+        return false;
+    };
+    return renderpass::canMergePasses(
+        p1, p2,
+        [&](const void *rawTex) {
+            AdrenoTexture *tex = (__bridge AdrenoTexture *)rawTex;
+            if (!tex || !tex->_memory) return false;
+            for (const auto &part : nextParts)
+                if (part->accesses.contains(tex->_memory)) return true;
+            return false;
+        },
+        hasCrossPassHazard);
+}
+
+void RenderPass::mergeWith(const RenderPass &next) {
+    auto mergeOne = [](Attachment &a1, const Attachment &a2) {
+        if (!a1.texture) return;
+        a1.store = a2.store;
+        if (resolves(a2.store)) {
+            a1.resolveTexture = a2.resolveTexture;
+            a1.resolveLevel = a2.resolveLevel;
+            a1.resolveSlice = a2.resolveSlice;
+            a1.resolveMode = a2.resolveMode;
+        }
+    };
+    for (uint32_t i = 0; i < _colors && i < 8; i++) mergeOne(_color[i], next._color[i]);
+    mergeOne(_depth, next._depth);
+    mergeOne(_stencil, next._stencil);
+}
 
 bool RenderPass::onlyLoads() {
     bool only = true;

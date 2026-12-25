@@ -37,6 +37,7 @@ struct PassPart {
     };
     std::vector<Query> queries;
     bool draws;
+    bool hasIndirectWrites = false;
     VkRect2D drawn;                                    // the scissors of every draw together
     uint8_t usedColors;                                // the colour attachments that a draw may have written or read
     bool commandsMatter() const { return draws || !queries.empty(); }
@@ -55,6 +56,9 @@ public:
     void setDepthStoreAction(MTLStoreAction action) { _depth.store = action; }
     void setStencilStoreAction(MTLStoreAction action) { _stencil.store = action; }
 
+    bool canMergeWith(const RenderPass &next, std::span<const std::unique_ptr<PassPart>> ownParts,
+                      std::span<const std::unique_ptr<PassPart>> nextParts, bool cbHasIndirectWrites) const;
+    void mergeWith(const RenderPass &next);
     void record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *const> parts);
 
     uint32_t width() const { return _width; }
@@ -78,6 +82,11 @@ private:
     uint32_t _colors = 0, _width = 0, _height = 0, _layers = 1;
     VkSampleCountFlagBits _samples = VK_SAMPLE_COUNT_1_BIT;
     AdrenoBuffer *_Nullable _visibility = nil;
+};
+
+struct PendingPass {
+    std::unique_ptr<RenderPass> pass;
+    std::vector<std::unique_ptr<PassPart>> parts;
 };
 
 NS_ASSUME_NONNULL_END

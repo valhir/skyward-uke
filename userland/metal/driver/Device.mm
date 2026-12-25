@@ -8,9 +8,12 @@
 #import "Queue.h"
 #import "ResidencySet.h"
 #import "States.h"
+#include "SurfaceCache.h"
 #import "Texture.h"
+#include "../../../drivers/common/include/SurfacePixels.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <mach/mach_time.h>
 #include <mutex>
 #include <os/log.h>
@@ -22,6 +25,23 @@ using Clock = std::chrono::steady_clock;
 // A screen of RGBA16F is 65 MB, and a pass that renders outside tile memory has the kernel find and clear that.
 constexpr size_t memorylessKept = 4;
 constexpr std::chrono::seconds memorylessIdle(2);
+constexpr std::chrono::seconds surfaceLruIdle(2);
+
+bool appUbwcEnabled() {
+    const char *env = std::getenv("TURNIP_METAL_APP_UBWC");
+    return env && env[0] == '1' && env[1] == '\0';
+}
+
+uint32_t ubwcSurfaceFourCC(MTLPixelFormat pixelFormat) {
+    switch (pixelFormat) {
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB: return '&BGA';
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatRGBA8Unorm_sRGB: return '&RGA';
+    case MTLPixelFormatBGR10A2Unorm: return '&w3r';
+    default: return 0;
+    }
+}
 
 }  // namespace
 
@@ -65,6 +85,9 @@ void startThread(const char *name, std::function<void()> run) {
     id _acceleratorService;
     __weak id _wrapper;
     NSMapTable<NSNumber *, AdrenoMemory *> *_surfaces;
+    SurfaceLruCache<AdrenoMemory *, Clock> _surfaceLru;
+    std::mutex _surfaceLock;
+    bool _trimmingSurfaces;
     NSHashTable<AdrenoQueue *> *_queues;
     adreno::Queue *_queue;                             // for work of the driver's own
     std::mutex _queueLock;
@@ -117,12 +140,43 @@ void startThread(const char *name, std::function<void()> run) {
 }
 
 - (AdrenoMemory *)memoryOfSurface:(IOSurfaceRef)surface {
-    NSNumber *name = @(IOSurfaceGetID(surface));
-    @synchronized(_surfaces) {
-        AdrenoMemory *known = [_surfaces objectForKey:name];
-        if (!known && (known = [AdrenoMemory importSurface:surface device:self])) [_surfaces setObject:known forKey:name];
-        return known;
+    if (!surface) return nil;
+    const IOSurfaceID surfaceID = IOSurfaceGetID(surface);
+    // Local/unshared IOSurfaces all report ID 0: never deduplicate or cache them under @(0).
+    if (!surfaceID) return [AdrenoMemory importSurface:surface device:self];
+    NSNumber *name = @(surfaceID);
+    const Clock::time_point now = Clock::now();
+    std::vector<AdrenoMemory *> evicted;
+    AdrenoMemory *known = nil;
+    {
+        std::lock_guard lock(_surfaceLock);
+        known = _surfaceLru.lookup(surfaceID, now);
+        if (!known) {
+            known = [_surfaces objectForKey:name];
+            if (!known && (known = [AdrenoMemory importSurface:surface device:self])) [_surfaces setObject:known forKey:name];
+            if (known) {
+                evicted = _surfaceLru.touch(surfaceID, known, known->_allocation.bytes, now);
+                if (!_trimmingSurfaces && !_surfaceLru.empty()) [self trimSurfaces];
+            }
+        }
     }
+    return known;
+}
+
+// Drops idle IOSurface strong LRU entries after 2 s so SMMU mappings do not stay pinned indefinitely. Caller holds _surfaceLock.
+- (void)trimSurfaces {
+    _trimmingSurfaces = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(surfaceLruIdle).count()),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        std::vector<AdrenoMemory *> evicted;
+        {
+            std::lock_guard lock(self->_surfaceLock);
+            bool stillNonEmpty = false;
+            evicted = self->_surfaceLru.trim(Clock::now(), &stillNonEmpty);
+            self->_trimmingSurfaces = false;
+            if (stillNonEmpty) [self trimSurfaces];
+        }
+    });
 }
 
 - (AdrenoMemory *)takeMemoryless:(MTLSizeAndAlign)size {
@@ -183,9 +237,10 @@ void startThread(const char *name, std::function<void()> run) {
     return [[AdrenoBuffer alloc] initWithDevice:self length:length options:options];
 }
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
+    if (length && !bytes) return nil;
     AdrenoBuffer *buffer = [[AdrenoBuffer alloc] initWithDevice:self length:length options:options];
     if (!buffer.contents) return nil;
-    memcpy(buffer.contents, bytes, length);
+    if (length) memcpy(buffer.contents, bytes, length);
     return buffer;
 }
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)bytes
@@ -202,11 +257,13 @@ void startThread(const char *name, std::function<void()> run) {
 // ---- textures
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    if (!descriptor) return nil;
     if (descriptor.textureType != MTLTextureTypeTextureBuffer) return [[AdrenoTexture alloc] initWithDevice:self descriptor:descriptor];
     const NSUInteger bytes = descriptor.width * format::info(descriptor.pixelFormat).blockBytes;
     return [[self newBufferWithLength:bytes options:descriptor.resourceOptions] newTextureWithDescriptor:descriptor offset:0 bytesPerRow:bytes];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
+    if (!descriptor || !surface) return nil;
     AdrenoMemory *memory = [self memoryOfSurface:surface];
     return memory ? [[AdrenoTexture alloc] initWithSurface:memory plane:plane descriptor:descriptor] : nil;
 }
@@ -219,8 +276,51 @@ void startThread(const char *name, std::function<void()> run) {
 }
 // The surface behind a texture that another process can open; Metal adds what the texture is.
 - (NSDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)descriptor {
+    if (!descriptor) return nil;
     const format::Info &info = format::info(descriptor.pixelFormat);
     if (descriptor.textureType != MTLTextureType2D || descriptor.mipmapLevelCount != 1 || info.blockWidth != 1 || !info.blockBytes) return nil;
+    // Opt-in UBWC 4.0 layout for framebufferOnly (RenderTarget-only) 4 Bpp swapchain drawables (gated by TURNIP_METAL_APP_UBWC=1).
+    if (appUbwcEnabled() && descriptor.usage == MTLTextureUsageRenderTarget && descriptor.width >= 64 && info.blockBytes == 4) {
+        if (const uint32_t fourCC = ubwcSurfaceFourCC(descriptor.pixelFormat)) {
+            const uint64_t width = descriptor.width, height = descriptor.height;
+            const uint64_t flagsRow = surfaceAlign(surfaceAlign(width, 16) / 16, 64);
+            const uint64_t flagsBytes = surfaceAlign(flagsRow * surfaceAlign(surfaceAlign(height, 4) / 4, 16), 4096);
+            const uint64_t row = surfaceAlign(width * 4, 256);
+            const uint64_t tilesBytes = surfaceAlign(row * surfaceAlign(height, 16), 4096);
+            const uint64_t allocSize = flagsBytes + tilesBytes;
+            const SurfacePixels check = surfacePixels({
+                .offset = 0,
+                .width = width,
+                .height = height,
+                .bytesPerRow = row,
+                .bytesPerElement = 4,
+                .elementPixels = 1,
+                .compressionType = SurfaceCompressionAgx,
+                .planes = 1,
+                .surfaceBytes = allocSize,
+            });
+            if (check.flagsBytesPerRow == flagsRow && check.flagsBytes == flagsBytes) {
+                NSDictionary *plane = @{
+                    (__bridge NSString *)kIOSurfacePlaneWidth: @(width),
+                    (__bridge NSString *)kIOSurfacePlaneHeight: @(height),
+                    (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @(4),
+                    (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(row),
+                    (__bridge NSString *)kIOSurfacePlaneOffset: @(0),
+                    (__bridge NSString *)kIOSurfacePlaneSize: @(allocSize),
+                    @"IOSurfacePlaneCompressionType": @(SurfaceCompressionAgx),
+                };
+                return @{
+                    (__bridge NSString *)kIOSurfaceWidth: @(width),
+                    (__bridge NSString *)kIOSurfaceHeight: @(height),
+                    (__bridge NSString *)kIOSurfacePixelFormat: @(fourCC),
+                    (__bridge NSString *)kIOSurfaceBytesPerElement: @(4),
+                    (__bridge NSString *)kIOSurfaceBytesPerRow: @(row),
+                    (__bridge NSString *)kIOSurfaceAllocSize: @(allocSize),
+                    (__bridge NSString *)kIOSurfacePlaneInfo: @[plane],
+                };
+            }
+        }
+    }
     const NSUInteger alignment = _gpu->limits.linearTextureAlignment;
     const NSUInteger bytesPerRow = (descriptor.width * info.blockBytes + alignment - 1) / alignment * alignment;
     return @{

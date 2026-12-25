@@ -23,27 +23,32 @@ class StageArguments {
 public:
     // The callers have put the objects in the command buffer's upkeep, so the table holds plain pointers.
     void setBuffer(AdrenoBuffer *_Nullable buffer, NSUInteger offset, NSUInteger index, NSUInteger stride = 0) {
+        if (index >= 31) return;
         _buffers[index] = buffer ? BoundBuffer{buffer->_address + offset, buffer->_buffer, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
         _argChanged = true;
-        if (index < 31) _vbChanged |= 1u << index;
+        _vbChanged |= 1u << index;
     }
     void setBufferOffset(NSUInteger offset, NSUInteger index) {
+        if (index >= 31) return;
         BoundBuffer &bound = _buffers[index];
         bound.address += offset - bound.offset;
         bound.offset = offset;
         _argChanged = true;
-        if (index < 31) _vbChanged |= 1u << index;
+        _vbChanged |= 1u << index;
     }
     void setBytes(const Slice &slice, NSUInteger index, NSUInteger stride = 0) {
+        if (index >= 31) return;
         _buffers[index] = {slice.address, slice.buffer, slice.offset, nil, uint32_t(stride)};
         _argChanged = true;
-        if (index < 31) _vbChanged |= 1u << index;
+        _vbChanged |= 1u << index;
     }
     void setStride(NSUInteger stride, NSUInteger index) {
+        if (index >= 31) return;
         _buffers[index].stride = uint32_t(stride);
-        if (index < 31) _vbChanged |= 1u << index;
+        _vbChanged |= 1u << index;
     }
     void setTexture(AdrenoTexture *_Nullable texture, NSUInteger index) {
+        if (index >= 128) return;
         _textures[index] = texture;
         if (index < 64) {
             const uint64_t bit = uint64_t(1) << index;
@@ -52,17 +57,22 @@ public:
         _argChanged = true;
     }
     void setSampler(uint32_t slot, NSUInteger index) {
+        if (index >= 16) return;
         _samplers[index] = slot;
         _argChanged = true;
     }
     void setThreadgroupMemory(uint32_t bytes, NSUInteger index) {
+        if (index >= 31) return;
         _threadgroupBytes[index] = bytes;
         _argChanged = true;
     }
 
-    const BoundBuffer &buffer(unsigned index) const { return _buffers[index]; }
-    AdrenoTexture *_Nullable texture(unsigned index) const { return _textures[index]; }
-    uint32_t sampler(unsigned index) const { return _samplers[index]; }
+    const BoundBuffer &buffer(unsigned index) const {
+        static constexpr BoundBuffer empty = {};
+        return index < 31 ? _buffers[index] : empty;
+    }
+    AdrenoTexture *_Nullable texture(unsigned index) const { return index < 128 ? _textures[index] : nil; }
+    uint32_t sampler(unsigned index) const { return index < 16 ? _samplers[index] : 0; }
     // The textures the function uses that hold codes.
     uint64_t coded(const shader::Arguments &arguments) const { return _coded & arguments.textures[0]; }
 
@@ -101,7 +111,10 @@ public:
             threadgroupStart += (_threadgroupBytes[i] + 15) & ~15u;
         });
         forEachBit(arguments.codedTextures, [&](unsigned i) {
-            memcpy(word, _textures[i]->_codes.get(), sizeof(shader::TextureCodes));
+            if (_textures[i] && _textures[i]->_codes)
+                memcpy(word, _textures[i]->_codes.get(), sizeof(shader::TextureCodes));
+            else
+                memset(word, 0, sizeof(shader::TextureCodes));
             word += sizeof(shader::TextureCodes) / sizeof *word;
         });
         if (arguments.readsGrid) memcpy(word, grid, sizeof *grid);
