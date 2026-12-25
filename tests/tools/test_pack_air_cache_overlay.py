@@ -191,6 +191,7 @@ class PackAirCacheOverlayTests(unittest.TestCase):
             text=True,
         ).stdout
         self.assertIn("--pagesize {4096,16384}", help_out)
+        self.assertIn("--turnip-bundle", help_out)
         self.assertIn("--extra-file", help_out)
         self.assertIn("--extra-dir", help_out)
         self.assertIn("--sync-disabled-jobs", help_out)
@@ -302,6 +303,48 @@ class PackAirCacheOverlayTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(jobs_dst.stat().st_mode), 0o644)
             self.assertEqual(stat.S_IMODE(sh_dst.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE(pl_dst.stat().st_mode), 0o644)
+
+    def test_turnip_bundle_staging_modes_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            nmv2 = root / "NativeAdrenoMetalV2.bundle"
+            (nmv2 / "Contents/MacOS").mkdir(parents=True)
+            (nmv2 / "Contents/Info.plist").write_text("<plist/>")
+            (nmv2 / "Contents/MacOS/NativeAdrenoMetalV2").write_bytes(b"nmv2")
+
+            turnip = root / "TurnipMetal.bundle"
+            (turnip / "Contents/MacOS").mkdir(parents=True)
+            (turnip / "Contents/Resources").mkdir(parents=True)
+            (turnip / "Contents/_CodeSignature").mkdir(parents=True)
+            (turnip / "Contents/MacOS/TurnipMetal").write_bytes(b"turnip")
+            (turnip / "Contents/Resources/libAdrenoCompiler.dylib").write_bytes(b"dylib")
+            (turnip / "Contents/Resources/compiler.identity").write_text("a735-id\n")
+            (turnip / "Contents/Info.plist").write_text("<plist/>")
+            (turnip / "Contents/_CodeSignature/CodeResources").write_text("<plist/>")
+
+            overlay = root / "overlay"
+            marker_rel, _ = MOD.stage_bundle_overlay_dir(
+                nmv2,
+                overlay,
+                stage_dir="System/Library/Extensions",
+                turnip_bundle=turnip,
+            )
+            self.assertEqual(marker_rel, "System/Library/Extensions/NativeAdrenoMetalV2.publish")
+            for rel, expected_mode in MOD.TURNIP_BUNDLE_REQUIRED_MODES.items():
+                dst = overlay / "System/Library/Extensions/TurnipMetal.bundle" / rel
+                self.assertTrue(dst.is_file(), rel)
+                self.assertEqual(stat.S_IMODE(dst.stat().st_mode), expected_mode, rel)
+
+            # Empty compiler.identity fails closed.
+            (turnip / "Contents/Resources/compiler.identity").write_text("  \n")
+            with self.assertRaisesRegex(ValueError, "compiler.identity"):
+                MOD.stage_turnip_bundle(turnip, root / "ov-empty-id")
+
+            # Missing libAdrenoCompiler.dylib fails closed.
+            (turnip / "Contents/Resources/compiler.identity").write_text("a735-id\n")
+            (turnip / "Contents/Resources/libAdrenoCompiler.dylib").unlink()
+            with self.assertRaisesRegex(ValueError, "libAdrenoCompiler.dylib"):
+                MOD.stage_turnip_bundle(turnip, root / "ov-missing-dylib")
 
 
 if __name__ == "__main__":

@@ -30,6 +30,8 @@ COMMON_STAGED_HEADERS = (
     "drivers/common/log/LogLine.h",
     "drivers/soc/frametrace/FrameTrace.h",
     "drivers/soc/gpu/DisplayHold.h",
+    "drivers/soc/gpu/GpuFrame.h",
+    "drivers/common/include/SurfacePixels.h",
     "drivers/common/include/MuyuGpuUbwc.h",
     "drivers/common/include/MuyuConfig.h",
     "drivers/common/include/MuyuFrameDeadline.h",
@@ -200,6 +202,15 @@ KEXT_SPECS: dict[str, KextSpec] = {
             "drivers/soc/gpu/soc/ShengGmu.c",
             "drivers/soc/gpu/soc/ShengGmuCommandDb.c",
             "drivers/soc/gpu/package/ShengGmuVotes.c",
+            "drivers/soc/gpu/core/GpuCache.cpp",
+            "drivers/soc/gpu/core/GpuDevice.cpp",
+            "drivers/soc/gpu/core/GpuMemory.cpp",
+            "drivers/soc/gpu/core/GpuResidency.cpp",
+            "drivers/soc/gpu/core/GpuScheduler.cpp",
+            "drivers/soc/gpu/core/GpuSpace.cpp",
+            "drivers/soc/gpu/core/GpuSurfaceCache.cpp",
+            "drivers/soc/gpu/core/GpuUserClient.cpp",
+            "drivers/soc/gpu/package/MuyuGpuTurnipBridge.cpp",
             "glob:drivers/soc/gpu/drivers/Adreno740/NativeAdreno*.cpp",
             "drivers/soc/gpu/package/GpuPowerProbe.cpp",
             "drivers/soc/gpu/macos/MuyuGpu.cpp",
@@ -209,6 +220,7 @@ KEXT_SPECS: dict[str, KextSpec] = {
             "out:include",
             "out:include-shim",
             "project:drivers/soc/gpu",
+            "project:drivers/soc/gpu/core",
             "project:drivers/soc/gpu/macos",
             "project:drivers/soc/gpu/package",
             "project:drivers/soc/gpu/soc",
@@ -421,11 +433,13 @@ SHARED_PATH_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("drivers/soc/usb/host/spmi/", ("PianoDwc3", "PianoUsbHost", "Sm8750Bluetooth")),
     ("drivers/soc/wifi/include/", ("PianoWifi", "PianoWifiEthernet", "Sm8750Bluetooth")),
     ("drivers/common/include/MuyuGpuUbwc.h", ("MuyuGpu", "NativeGopDisplay")),
+    ("drivers/common/include/SurfacePixels.h", ("MuyuGpu", "NativeGopDisplay", "PianoDpu")),
     ("drivers/common/include/MuyuConfig.h", (
         "MuyuDevProxy", "Sm8750Policy", "PianoInput", "MuyuBacklight", "PianoDpu", "NativeUfs",
     )),
     ("drivers/common/include/MuyuFrameDeadline.h", ("MuyuThermal", "MuyuGpu")),
     ("drivers/soc/gpu/DisplayHold.h", ("MuyuGpu", "NativeGopDisplay")),
+    ("drivers/soc/gpu/GpuFrame.h", ("MuyuGpu", "NativeGopDisplay")),
     ("drivers/common/platform/SmcChargeLimit.h", ("ARMPlatformStandIn", "MuyuPower")),
     ("drivers/common/smmu/Sm8750SmmuLock.h", (
         "ARMPlatformStandIn", "NativeUfs", "PianoDpu", "MuyuTouch", "PianoVideo",
@@ -1076,6 +1090,26 @@ def self_test() -> None:
     m5 = map_paths_to_kexts(["drivers/soc/adsp/FatVolume.c"])
     assert set(m5) == {"MuyuAdspCore", "PianoVideo", "PianoWifi", "Sm8750Bluetooth"}, m5
     assert all(v is None for v in m5.values()), m5
+
+    m6 = map_paths_to_kexts([
+        "drivers/soc/gpu/core/GpuDevice.cpp",
+        "drivers/soc/gpu/package/MuyuGpuTurnipBridge.cpp",
+    ])
+    assert m6 == {
+        "MuyuGpu": {
+            "drivers/soc/gpu/core/GpuDevice.cpp",
+            "drivers/soc/gpu/package/MuyuGpuTurnipBridge.cpp",
+        }
+    }, m6
+    assert map_paths_to_kexts(["drivers/soc/gpu/GpuFrame.h"]) == {
+        "MuyuGpu": None,
+        "NativeGopDisplay": None,
+    }
+    assert map_paths_to_kexts(["drivers/common/include/SurfacePixels.h"]) == {
+        "MuyuGpu": None,
+        "NativeGopDisplay": None,
+        "PianoDpu": None,
+    }
 
     assert map_paths_to_kexts(["docs/foo.md", "tools/foo.py"]) == {}
     assert parse_kext_names(["MuyuGpu,PianoDpu", "MuyuGpu"]) == ["MuyuGpu", "PianoDpu"]

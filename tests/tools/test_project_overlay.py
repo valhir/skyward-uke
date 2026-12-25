@@ -1687,5 +1687,208 @@ class ProjectLinksFreshSeedTests(unittest.TestCase):
             self.assertIn("disable system/com.apple.watchdogd", calls)
 
 
+class DualBundleTurnipOverlayTests(unittest.TestCase):
+    @staticmethod
+    def _load_packer_module():
+        import importlib.util
+
+        tool_path = REPO_ROOT / "tools" / "pack-air-cache-overlay.py"
+        spec = importlib.util.spec_from_file_location("pack_air_cache_overlay_dual_test", tool_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _make_turnip_bundle(
+        root: Path,
+        *,
+        plugin_pagesize: int = 16384,
+        compiler_pagesize: int = 16384,
+        compiler_signed: bool = True,
+    ) -> tuple[Path, bytes, bytes]:
+        bundle = root / "TurnipMetal.bundle"
+        (bundle / "Contents/MacOS").mkdir(parents=True)
+        (bundle / "Contents/Resources").mkdir(parents=True)
+        (bundle / "Contents/_CodeSignature").mkdir(parents=True)
+
+        plugin_bin = make_thin_macho64(
+            filetype=8,  # MH_BUNDLE
+            pagesize=plugin_pagesize,
+            body_bytes=b"TURNIPBUNDLE" + b"\x55" * 128,
+            ident="com.unixnu.TurnipMetal",
+        )
+        compiler_bin = make_thin_macho64(
+            filetype=6,  # MH_DYLIB
+            signed=compiler_signed,
+            pagesize=compiler_pagesize,
+            body_bytes=b"ADRENOCOMPILER" + b"\x77" * 128,
+            ident="libAdrenoCompiler",
+        )
+        (bundle / "Contents/MacOS/TurnipMetal").write_bytes(plugin_bin)
+        os.chmod(bundle / "Contents/MacOS/TurnipMetal", 0o700)
+        (bundle / "Contents/Resources/libAdrenoCompiler.dylib").write_bytes(compiler_bin)
+        os.chmod(bundle / "Contents/Resources/libAdrenoCompiler.dylib", 0o700)
+        (bundle / "Contents/Resources/compiler.identity").write_text("turnip-a735-synthetic-id\n", encoding="utf-8")
+        os.chmod(bundle / "Contents/Resources/compiler.identity", 0o600)
+        (bundle / "Contents/Info.plist").write_text("<plist><dict/></plist>\n", encoding="utf-8")
+        os.chmod(bundle / "Contents/Info.plist", 0o600)
+        (bundle / "Contents/_CodeSignature/CodeResources").write_text("<plist><dict/></plist>\n", encoding="utf-8")
+        os.chmod(bundle / "Contents/_CodeSignature/CodeResources", 0o600)
+        return bundle, plugin_bin, compiler_bin
+
+    @staticmethod
+    def _make_nmv2_bundle(root: Path, *, pagesize: int = 16384) -> tuple[Path, bytes]:
+        bundle = root / "NativeAdrenoMetalV2.bundle"
+        (bundle / "Contents/MacOS").mkdir(parents=True)
+        nmv2_bin = make_thin_macho64(
+            filetype=8,  # MH_BUNDLE
+            pagesize=pagesize,
+            body_bytes=b"NMV2BUNDLE" + b"\x33" * 128,
+            ident="com.unixnu.NativeAdrenoMetalV2",
+        )
+        (bundle / "Contents/MacOS/NativeAdrenoMetalV2").write_bytes(nmv2_bin)
+        os.chmod(bundle / "Contents/MacOS/NativeAdrenoMetalV2", 0o755)
+        (bundle / "Contents/Info.plist").write_text("<plist><dict/></plist>\n", encoding="utf-8")
+        os.chmod(bundle / "Contents/Info.plist", 0o644)
+        return bundle, nmv2_bin
+
+    def test_dual_bundle_staging_and_trustcache_emits_both_turnip_cdhashes(self) -> None:
+        import stat as stat_mod
+
+        packer = self._load_packer_module()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            nmv2_src, nmv2_bin = self._make_nmv2_bundle(root, pagesize=16384)
+            turnip_src, turnip_bin, compiler_bin = self._make_turnip_bundle(
+                root, plugin_pagesize=16384, compiler_pagesize=16384
+            )
+            overlay_dir = root / "staged-overlay"
+            marker_rel, shader_count = packer.stage_bundle_overlay_dir(
+                nmv2_src,
+                overlay_dir,
+                stage_dir="System/Library/Extensions",
+                turnip_bundle=turnip_src,
+            )
+            self.assertEqual(marker_rel, "System/Library/Extensions/NativeAdrenoMetalV2.publish")
+            self.assertEqual(shader_count, 0)
+
+            # Verify side-by-side layout and exact enforced modes on TurnipMetal.bundle files.
+            self.assertTrue(
+                (overlay_dir / "System/Library/Extensions/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2").is_file()
+            )
+            expected_modes = {
+                "System/Library/Extensions/TurnipMetal.bundle/Contents/MacOS/TurnipMetal": 0o755,
+                "System/Library/Extensions/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib": 0o755,
+                "System/Library/Extensions/TurnipMetal.bundle/Contents/Resources/compiler.identity": 0o644,
+                "System/Library/Extensions/TurnipMetal.bundle/Contents/Info.plist": 0o644,
+                "System/Library/Extensions/TurnipMetal.bundle/Contents/_CodeSignature/CodeResources": 0o644,
+            }
+            for rel, mode in expected_modes.items():
+                p = overlay_dir / rel
+                self.assertTrue(p.is_file(), f"missing staged file: {rel}")
+                self.assertEqual(stat_mod.S_IMODE(p.stat().st_mode), mode, f"wrong mode on {rel}")
+
+            base_tc = make_v2_trustcache([("12" * 20, 2)])
+            res = overlay.pack_project_dbdisk(
+                overlay_dir,
+                mounts=["System/Library/Extensions"],
+                required_markers=[marker_rel],
+                pagesize=16384,
+                build_id="dual-bundle-16k-test",
+                base_trustcache_blob=base_tc,
+                apfs_builder=lambda req: make_synthetic_apfs_container(req.output_disk),
+            )
+            self.assertIsNotNone(res.dbdisk_bytes)
+
+            slices_by_path = {s.path: s for s in res.slices}
+            nmv2_rel = "System/Library/Extensions/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2"
+            turnip_rel = "System/Library/Extensions/TurnipMetal.bundle/Contents/MacOS/TurnipMetal"
+            compiler_rel = "System/Library/Extensions/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib"
+            self.assertEqual(set(slices_by_path), {nmv2_rel, turnip_rel, compiler_rel})
+
+            # Compare emitted slices against direct Mach-O parsing and verify all 3 CDHashes are in TrustCache.
+            expected_nmv2 = overlay.parse_macho_bytes(nmv2_bin, path=nmv2_rel, expected_pagesize=16384)[0]
+            expected_turnip = overlay.parse_macho_bytes(turnip_bin, path=turnip_rel, expected_pagesize=16384)[0]
+            expected_compiler = overlay.parse_macho_bytes(compiler_bin, path=compiler_rel, expected_pagesize=16384)[0]
+            self.assertEqual(slices_by_path[nmv2_rel].cdhash, expected_nmv2.cdhash)
+            self.assertEqual(slices_by_path[turnip_rel].cdhash, expected_turnip.cdhash)
+            self.assertEqual(slices_by_path[compiler_rel].cdhash, expected_compiler.cdhash)
+            self.assertEqual(slices_by_path[turnip_rel].page_size, 16384)
+            self.assertEqual(slices_by_path[compiler_rel].page_size, 16384)
+
+            trusted = trust_gate.trusted(res.trustcache_bytes)
+            self.assertIn(("12" * 20, 2), trusted)
+            self.assertIn((expected_nmv2.cdhash, expected_nmv2.hash_type), trusted)
+            self.assertIn((expected_turnip.cdhash, expected_turnip.hash_type), trusted)
+            self.assertIn((expected_compiler.cdhash, expected_compiler.hash_type), trusted)
+
+            inv_paths = {rec["path"] for rec in res.project_inventory_records}
+            self.assertIn(overlay.PROJECT_INVENTORY_PREFIX + turnip_rel, inv_paths)
+            self.assertIn(overlay.PROJECT_INVENTORY_PREFIX + compiler_rel, inv_paths)
+
+    def test_dual_bundle_rejects_4k_compiler_dylib_or_4k_turnip_or_unsigned_dylib(self) -> None:
+        packer = self._load_packer_module()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            nmv2_src, _ = self._make_nmv2_bundle(root, pagesize=16384)
+            base_tc = make_v2_trustcache([("12" * 20, 2)])
+
+            # 1) 4K-signed libAdrenoCompiler.dylib MUST fail closed under --pagesize 16384.
+            turnip_4k_dylib, _, _ = self._make_turnip_bundle(
+                root / "case_4k_dylib", plugin_pagesize=16384, compiler_pagesize=4096
+            )
+            ov1 = root / "ov1"
+            marker1, _ = packer.stage_bundle_overlay_dir(
+                nmv2_src, ov1, stage_dir="System/Library/Extensions", turnip_bundle=turnip_4k_dylib
+            )
+            with self.assertRaisesRegex(overlay.OverlayError, "libAdrenoCompiler.dylib.*page size mismatch"):
+                overlay.pack_project_dbdisk(
+                    ov1,
+                    mounts=["System/Library/Extensions"],
+                    required_markers=[marker1],
+                    pagesize=16384,
+                    base_trustcache_blob=base_tc,
+                    dry_run=True,
+                )
+
+            # 2) 4K-signed TurnipMetal plugin MUST fail closed under --pagesize 16384.
+            turnip_4k_plugin, _, _ = self._make_turnip_bundle(
+                root / "case_4k_plugin", plugin_pagesize=4096, compiler_pagesize=16384
+            )
+            ov2 = root / "ov2"
+            marker2, _ = packer.stage_bundle_overlay_dir(
+                nmv2_src, ov2, stage_dir="System/Library/Extensions", turnip_bundle=turnip_4k_plugin
+            )
+            with self.assertRaisesRegex(overlay.OverlayError, "TurnipMetal\\[0\\].*page size mismatch"):
+                overlay.pack_project_dbdisk(
+                    ov2,
+                    mounts=["System/Library/Extensions"],
+                    required_markers=[marker2],
+                    pagesize=16384,
+                    base_trustcache_blob=base_tc,
+                    dry_run=True,
+                )
+
+            # 3) Unsigned libAdrenoCompiler.dylib MUST fail closed.
+            turnip_unsigned_dylib, _, _ = self._make_turnip_bundle(
+                root / "case_unsigned_dylib", plugin_pagesize=16384, compiler_signed=False
+            )
+            ov3 = root / "ov3"
+            marker3, _ = packer.stage_bundle_overlay_dir(
+                nmv2_src, ov3, stage_dir="System/Library/Extensions", turnip_bundle=turnip_unsigned_dylib
+            )
+            with self.assertRaisesRegex(overlay.OverlayError, "Unsigned Mach-O files.*libAdrenoCompiler.dylib"):
+                overlay.pack_project_dbdisk(
+                    ov3,
+                    mounts=["System/Library/Extensions"],
+                    required_markers=[marker3],
+                    pagesize=16384,
+                    base_trustcache_blob=base_tc,
+                    dry_run=True,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
