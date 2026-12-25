@@ -92,6 +92,9 @@ bool GpuScheduler::complete()
     GpuHeld held(completion_);
     const volatile uint32_t *memptrs=ring_->memptrs();
     if(!memptrs)return false;
+#if defined(__aarch64__)
+    __asm__ volatile("dsb ld" ::: "memory");
+#endif
     const uint32_t fence=__atomic_load_n(const_cast<const uint32_t *>(&memptrs[GPU_MEMPTRS_FENCE_OFF/4]),__ATOMIC_ACQUIRE);
 #if !defined(ADRENO830_HOST_TEST) && !defined(MUYU_GPU_CORE_HOST_TEST)
     if(fence!=seen_)MUYU_GPU_TRACE(kErhaiTraceGpuRetire,fence,seen_,0);

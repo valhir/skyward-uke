@@ -27,8 +27,17 @@ static uint64_t gNowAbs = 1000000000ull; /* 1 s in ns (1:1 abs/ns in host test) 
 uint64_t a830Now(void) { return gNowAbs; }
 uint64_t a830NsToAbs(uint64_t ns) { return ns; }
 uint64_t a830AbsToNs(uint64_t abs) { return abs; }
-int a830AssertWait(void *, uint64_t, bool) { return A830WaitAwakened; }
-int a830Block(void) { return A830WaitAwakened; }
+static void (*gOnBlockHook)() = nullptr;
+int a830AssertWait(void *, uint64_t, bool) { return gOnBlockHook ? A830WaitWaiting : A830WaitAwakened; }
+int a830Block(void)
+{
+    if (gOnBlockHook) {
+        auto fn = gOnBlockHook;
+        gOnBlockHook = nullptr;
+        fn();
+    }
+    return A830WaitAwakened;
+}
 void a830ClearWait(void) {}
 void a830Wakeup(void *) {}
 
@@ -270,6 +279,7 @@ static void testA735GpuInfo()
     static_assert(sizeof(GpuInfo) == 72, "GpuInfo ABI size");
     static_assert(sizeof(GpuPage) == 16384, "GpuPage 16K size");
 
+    gHostCpuPage = 16384;
     uint64_t reserve = 0;
     MuyuGpuTurnipInfoParams p{true, true, false, UINT64_C(12) << 30};
     GpuInfo info = muyuGpuBuildA735Info(p, &reserve);
@@ -282,9 +292,17 @@ static void testA735GpuInfo()
     assert(info.ubwc_swizzle == 6u);
     assert(info.ubwc_version == 4u);
     assert(info.macrotile_mode == 1u);
-    assert(info.max_bo_bytes == GpuMemoryMaxBytes);
+    assert(info.max_bo_bytes == 0xFFFFC000ull);
+    assert(info.max_bo_bytes % GpuCpuPageBytes() == 0);
     assert(info.budget_bytes == (UINT64_C(9) << 30));  /* 75% of 12 GiB */
     assert(reserve == (UINT64_C(1536) << 20));         /* 1.5 GiB WindowServer reserve */
+
+    /* On 4 KiB page size, max_bo_bytes stays 0xFFFFF000 (4 KiB aligned). */
+    gHostCpuPage = 4096;
+    GpuInfo info_4k = muyuGpuBuildA735Info(p, &reserve);
+    assert(info_4k.max_bo_bytes == 0xFFFFF000ull);
+    assert(info_4k.max_bo_bytes % GpuCpuPageBytes() == 0);
+    gHostCpuPage = 16384;
 
     /* Without IO coherence, GpuInfoCached must be 0. */
     MuyuGpuTurnipInfoParams nc{false, true, false, UINT64_C(16) << 30};
@@ -435,6 +453,40 @@ static void testSchedulerRewindAndSurfaceSync()
     assert(run.seq == 3 && run.done > 0);
     assert(gHostPhysInv == inv_before + 1); /* invalidated CPU cache for non-coherent surface */
 
+    /* Async Asked -> Wired waitSurface(): surface is imported and submitted BEFORE worker wires it;
+     * waitSurface() starts while s->pages == Asked, worker wires & GPU completes during waitMoment(),
+     * and waitSurface() MUST STILL invalidate CPU cache when surface_coherent=false! */
+    FakeSurfaceObj surf2{new HostMemDesc(65536, 16384), 43, 0, false};
+    env.surf_table[1] = &surf2;
+    GpuBoCreate sreq2{43, 0, GpuBoSurface, 0};
+    GpuBoCreated sbo2{};
+    assert(env.device.createBo(c1, reinterpret_cast<void *>(1), sreq2, &sbo2) == kIOReturnSuccess);
+    /* Do NOT drainHostCalls() yet: surf2 is still in GpuSurfacePages::Asked! */
+    Submit1Ib1Surf s2{};
+    s2.h = {q1.handle, 1, 1, 0, 0};
+    s2.ib = {ib1.iova, 4, 0};
+    s2.su = {sbo2.handle, GpuSurfaceWrite, 0};
+    uint64_t v4 = 0;
+    assert(env.device.submit(c1, &s2, sizeof(s2), &v4) == kIOReturnSuccess && v4 == 4);
+    assert(env.ring.lastSubmitted() == 3); /* held in holding_ while surf2 is Asked */
+
+    static TestEnv *sHookEnv = nullptr;
+    sHookEnv = &env;
+    gOnBlockHook = []() {
+        drainHostCalls(); /* transitions surf2 Asked -> Wired and pushes seq 4 onto ring */
+        assert(sHookEnv->ring.lastSubmitted() == 4);
+        sHookEnv->ring_hw.advanceFence(4);
+        sHookEnv->device.completed();
+        sHookEnv->device.retired();
+    };
+    GpuRun run2{};
+    const uint32_t inv_before2 = gHostPhysInv;
+    assert(env.device.waitSurface(&surf2, UINT64_MAX, &run2) == kIOReturnSuccess);
+    assert(run2.seq == 4 && run2.done > 0);
+    assert(gHostPhysInv == inv_before2 + 1); /* invalidated CPU cache after Asked -> Wired transition! */
+    assert(gOnBlockHook == nullptr);
+    sHookEnv = nullptr;
+
     /* Hang recovery & revocation: c1 hangs 3 times -> 4th submit returns kIOReturnNotPermitted;
      * c2 (WindowServer) job is replayed cleanly! */
     struct Submit1Ib { GpuSubmit h; GpuIb ib; };
@@ -474,6 +526,7 @@ static void testSchedulerRewindAndSurfaceSync()
     env.device.close(c2);
     env.device.forget(c2);
     drainHostCalls();
+    surf2.md->release();
     surf.md->release();
 }
 

@@ -293,7 +293,7 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
         while(s && s->surface!=surface && s->watch!=surface)s=s->next;
         if(!s || !s->written.timeline)return kIOReturnSuccess;
         written=s->written;written.timeline->retain();
-        if(!config_.surface_coherent && s->pages==GpuSurfacePages::Wired && !s->cached && !s->owner_uncached) {
+        if(!config_.surface_coherent) {
             ++s->jobs;
             held_surface=s;
         }
@@ -301,7 +301,14 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
     const IOReturn status=waitMoment(written,deadline,run);
     written.timeline->release();
     if(held_surface) {
-        if(!status && held_surface->memory.wired() && held_surface->memory.spans() && held_surface->memory.spanCount()) {
+        bool need_inv=false;
+        if(!status) {
+            GpuHeld held(lock_);
+            need_inv=held_surface->pages==GpuSurfacePages::Wired &&
+                !held_surface->cached && !held_surface->owner_uncached &&
+                held_surface->memory.wired() && held_surface->memory.spans() && held_surface->memory.spanCount();
+        }
+        if(need_inv) {
             (void)GpuCacheMaintainPhysical(held_surface->memory.spans(),held_surface->memory.spanCount(),GpuCacheInvalidate);
         }
         GpuHeld held(lock_);

@@ -482,6 +482,9 @@ void runHangRecovery(bool blame)
         return;
     }
 
+    if (gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie) && gTurnip.hw.ifpc_hold_gx)
+        gTurnip.hw.ifpc_hold_gx(gTurnip.hw.cookie);
+
     if (gTurnip.hw.arm_busy_counter)
         gTurnip.hw.arm_busy_counter(gTurnip.hw.cookie);
 

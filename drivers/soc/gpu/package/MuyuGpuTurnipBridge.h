@@ -35,7 +35,8 @@ inline GpuInfo muyuGpuBuildA735Info(const MuyuGpuTurnipInfoParams &p,uint64_t *r
     info.ubwc_version=4u;                              /* UBWC 4.0 */
     info.macrotile_mode=1u;                            /* FDL_MACROTILE_8_CHANNEL */
     info.zero=0u;
-    info.max_bo_bytes=GpuMemoryMaxBytes;               /* 0xFFFFF000 (< 4 GiB line) */
+    const uint64_t cpu_page=GpuCpuPageBytes()?uint64_t(GpuCpuPageBytes()):uint64_t(GpuPageSize);
+    info.max_bo_bytes=uint64_t(GpuMemoryMaxBytes)&~(cpu_page-1ull); /* 0xFFFFC000 on 16K XNU, 0xFFFFF000 on 4K */
     const uint64_t ram=p.ram_bytes?p.ram_bytes:(UINT64_C(8)<<30);
     uint64_t budget=(ram/4ull)*3ull;                   /* 75% of system RAM */
     budget&=~uint64_t((UINT64_C(1)<<20)-1ull);
