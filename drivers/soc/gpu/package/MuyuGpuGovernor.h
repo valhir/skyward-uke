@@ -1,0 +1,303 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef MUYU_GPU_GOVERNOR_H
+#define MUYU_GPU_GOVERNOR_H
+#include <stdint.h>
+
+/* The lowest GPU clock that keeps up, in kHz. Two things ask for one:
+ *   the work: a window of time in which the GPU was busy for a share of it needs the clock that makes the share BusyTarget;
+ *   the display: a frame worked on from since to done needs the clock that makes it for the first refresh any clock makes. A load whose
+ *     frames take 9 ms shows at 60 Hz with the GPU 60 % busy, so the first rule alone leaves it there.
+ * A video's frames come at every other refresh and leave the GPU idle for longer than one: no clock shows more of them, so each may take a
+ * whole refresh, whenever it began.
+ * Neither depends on the clock it was measured at: raising the clock does not raise what is asked for. What was asked in the last Windows
+ * windows holds. Times are ns. */
+class MuyuGpuGovernor {
+public:
+    enum : uint32_t {
+        BusyTarget=750,                                /* permille: above it fewer seconds of a 120 Hz load reach 115 fps */
+        BusySlow=450,                                  /* of the slow frames': below half, where the same work fits in one refresh */
+        BusyFull=900,                                  /* the window says nothing about how much more there is */
+        FrameMargin=1100,
+        Windows=6,                                     /* outlasts the pause that counts as idle: what a load asked for is there when it resumes */
+        LateFrames=8,                                  /* in a row, for all the clock did */
+        SlowFrames=8,                                  /* in a row, two refreshes apart or more */
+        ResumeKhz=700000,                              /* the desktop's full frame, 4 million cycles, inside a 120 Hz refresh */
+    };
+    static constexpr uint64_t GiveUpNs=1000000000;
+
+    /* A window closed. */
+    void window(uint64_t now,uint32_t khz,uint32_t busy_permille)
+    {
+        resuming_=false;
+        const uint32_t frame=__atomic_exchange_n(&frame_,0u,__ATOMIC_ACQ_REL);
+        if(__atomic_load_n(&late_,__ATOMIC_ACQUIRE)>=LateFrames) {
+            deaf_until_=now+GiveUpNs;
+            __atomic_store_n(&late_,0u,__ATOMIC_RELEASE);
+            for(Ask &ask:asks_)ask.frame=0;
+        }
+        __atomic_store_n(&deaf_,now<deaf_until_,__ATOMIC_RELEASE);
+        const bool slow=busy_permille<500 && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
+        __atomic_store_n(&unhurried_,slow,__ATOMIC_RELEASE);
+        const uint32_t target=slow?BusySlow:BusyTarget;
+        asks_[next_++%Windows]={busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
+    }
+    /* A frame the display wanted by due, or else a period later. From one thread, any. */
+    void frame(uint32_t khz,uint32_t top_khz,uint64_t since,uint64_t done,uint64_t due,uint64_t period)
+    {
+        if(done<=since || !period || !top_khz)return;
+        const bool apart=since>=last_ && since-last_>=period*3/2;
+        last_=since;
+        const uint32_t slow=apart?__atomic_load_n(&slow_,__ATOMIC_ACQUIRE)+1:0;
+        __atomic_store_n(&slow_,slow<SlowFrames?slow:uint32_t(SlowFrames),__ATOMIC_RELEASE);
+        if(slow>=SlowFrames && __atomic_load_n(&unhurried_,__ATOMIC_ACQUIRE) && due<since+period)due=since+period;
+        const uint64_t cycles=uint64_t(khz)*(done-since),soonest=since+cycles/top_khz+1;
+        uint64_t by=__atomic_load_n(&deaf_,__ATOMIC_ACQUIRE)?due+period:due;
+        if(by<soonest)by+=(soonest-by+period-1)/period*period;
+        const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
+        __atomic_store_n(&late_,done<=due?0:late || by==due?late+1:0,__ATOMIC_RELEASE);
+        if(by<=since)return;
+        uint64_t ask=cycles/(by-since)*FrameMargin/1000;
+        if(ask>top_khz)ask=top_khz;
+        if(ask>__atomic_load_n(&frame_,__ATOMIC_ACQUIRE))__atomic_store_n(&frame_,uint32_t(ask),__ATOMIC_RELEASE);
+    }
+    /* The GPU went idle: the next work starts at twice what the last asked for, until a window has measured it (Linux msm_devfreq_active).
+     * An animation opens with its heaviest frame, so never below ResumeKhz. */
+    void pause() {resuming_=true;}
+    bool resuming() const {return resuming_;}
+    bool deaf() const {return __atomic_load_n(&deaf_,__ATOMIC_ACQUIRE);}
+    bool unhurried() const {return __atomic_load_n(&unhurried_,__ATOMIC_ACQUIRE);}
+    uint32_t khz() const
+    {
+        uint32_t most=0;
+        for(const Ask &ask:asks_)most=ask.work>most?ask.work:most,most=ask.frame>most?ask.frame:most;
+        return !resuming_?most:most*2>ResumeKhz?most*2:ResumeKhz;
+    }
+
+private:
+    struct Ask {uint32_t work,frame;} asks_[Windows]={};
+    uint32_t next_=0;
+    bool resuming_=false;
+    uint32_t frame_=0;                                 /* the most a frame asked for since the last window */
+    uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */
+    uint64_t last_=0;                                  /* when the last frame began */
+    uint32_t slow_=0;                                  /* frames in a row far apart, up to SlowFrames */
+    bool unhurried_=false;                             /* they are, and the GPU idles for more than a refresh between them */
+    bool deaf_=false;                                  /* it did not: they get a refresh more for now */
+    uint64_t deaf_until_=0;
+};
+
+/* Pure SM8635 Adreno 735 (11-OPP / 7-BW) frame-aware DCVS controller wrapping MuyuGpuGovernor.
+ * Zero IOKit dependencies so ASan/UBSan host tests exercise the exact kernel governor + OPP/ceiling/slumber logic. */
+struct MuyuGpuTurnipDcvsConfig {
+    uint8_t floorLevel=1;                              /* 1..11 (255 MHz) */
+    uint8_t topLevel=11;                               /* 1..11 (1100 MHz) */
+    uint32_t windowMs=16;                              /* XO-busy measurement window */
+    uint32_t idleMs=64;                                /* without a submission and nothing in flight: pause & drop to floor */
+    uint32_t slumberMs=4000;                           /* idle duration before slumber request (0 disables) */
+    uint32_t touchBoostKhz=736000;                     /* L6 (736 MHz, 12.45 GB/s, avoids ACV perfmode=8) */
+    uint32_t touchHoldMs=300;                          /* input boost hold duration */
+};
+
+struct MuyuGpuTurnipDcvsDecision {
+    uint8_t wantLevel=1;
+    bool voteChanged=false;
+    bool idle=false;
+    bool wantSlumber=false;
+    bool inputWake=false;
+    uint32_t busyPermille=0;
+    uint32_t governorKhz=0;
+};
+
+class MuyuGpuTurnipDcvs {
+public:
+    static constexpr unsigned kLevels=11u;
+    static constexpr unsigned kCeilingSlots=4u;
+    static constexpr uint32_t kOppKhz[kLevels+1]={
+        0u, 255000u, 353000u, 500000u, 633000u, 684000u, 736000u, 835000u, 900000u, 950000u, 1000000u, 1100000u
+    };
+
+    void init(const MuyuGpuTurnipDcvsConfig &cfg,uint8_t initialLevel,uint64_t nowNs)
+    {
+        config_=cfg;
+        if(config_.floorLevel<1)config_.floorLevel=1;
+        if(config_.topLevel>kLevels)config_.topLevel=kLevels;
+        if(config_.floorLevel>config_.topLevel)config_.floorLevel=config_.topLevel;
+        if(!config_.windowMs)config_.windowMs=16;
+        curLevel_=initialLevel>=1 && initialLevel<=kLevels?initialLevel:config_.floorLevel;
+        __atomic_store_n(&publishedLevel_,curLevel_,__ATOMIC_RELEASE);
+        __atomic_store_n(&levelSinceNs_,nowNs,__ATOMIC_RELEASE);
+        governor_=MuyuGpuGovernor{};
+        for(unsigned i=0;i<kCeilingSlots;++i)__atomic_store_n(&ceilings_[i],0u,__ATOMIC_RELEASE);
+        lastSubmitNs_=nowNs;
+        idleSinceNs_=nowNs;
+        lastWindowNs_=nowNs;
+        touchUntilNs_=0;
+        frameDoneNs_=0;
+        khzNs_=0;
+        windowSpanNs_=0;
+        windowBusyNs_=0;
+        __atomic_store_n(&submits_,0u,__ATOMIC_RELEASE);
+        seenSubmits_=0;
+        __atomic_store_n(&inputs_,0u,__ATOMIC_RELEASE);
+        seenInputs_=0;
+        __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
+    }
+
+    static uint32_t khzOf(uint8_t level) {return level>=1 && level<=kLevels?kOppKhz[level]:0u;}
+
+    uint8_t levelAtLeast(uint32_t khz) const
+    {
+        for(uint8_t l=1;l<=kLevels;++l)if(kOppKhz[l]>=khz)return l;
+        return uint8_t(kLevels);
+    }
+
+    uint8_t effectiveCeiling() const
+    {
+        uint8_t cap=config_.topLevel;
+        for(unsigned i=0;i<kCeilingSlots;++i) {
+            const uint32_t c=__atomic_load_n(&ceilings_[i],__ATOMIC_ACQUIRE);
+            if(c>=1u && c<cap)cap=uint8_t(c);
+        }
+        return cap<1u?1u:cap;
+    }
+
+    /* Lock-free hooks (callable from any thread). */
+    void noteSubmit(uint64_t nowNs)
+    {
+        __atomic_store_n(&lastSubmitNs_,nowNs,__ATOMIC_RELEASE);
+        __atomic_fetch_add(&submits_,1u,__ATOMIC_SEQ_CST);
+    }
+
+    void noteInput()
+    {
+        __atomic_fetch_add(&inputs_,1u,__ATOMIC_RELEASE);
+    }
+
+    void setCeilingSlot(unsigned slot,uint8_t maxLevel)
+    {
+        if(slot<kCeilingSlots)__atomic_store_n(&ceilings_[slot],maxLevel<=kLevels?maxLevel:kLevels,__ATOMIC_RELEASE);
+    }
+
+    /* Frame feedback from GpuFrame (muyu-gpu-frame): times in ns. */
+    void noteFrame(uint64_t sinceNs,uint64_t doneNs,uint64_t dueNs,uint64_t periodNs)
+    {
+        if(sinceNs<frameDoneNs_)sinceNs=frameDoneNs_;
+        if(doneNs>frameDoneNs_)frameDoneNs_=doneNs;
+        if(sinceNs<__atomic_load_n(&levelSinceNs_,__ATOMIC_ACQUIRE))return;
+        const uint32_t ran=khzOf(__atomic_load_n(&publishedLevel_,__ATOMIC_ACQUIRE));
+        const uint32_t top=khzOf(effectiveCeiling());
+        if(ran && top)governor_.frame(ran,top,sinceNs,doneNs,dueNs,periodNs);
+    }
+
+    bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
+    uint8_t level() const {return curLevel_;}
+    const MuyuGpuGovernor &governor() const {return governor_;}
+
+    void commitVote(uint8_t level,uint64_t nowNs,bool ok)
+    {
+        if(!ok || level<1 || level>kLevels)return;
+        if(level!=curLevel_) {
+            curLevel_=level;
+            __atomic_store_n(&publishedLevel_,level,__ATOMIC_RELEASE);
+            __atomic_store_n(&levelSinceNs_,nowNs,__ATOMIC_RELEASE);
+        }
+    }
+
+    MuyuGpuTurnipDcvsDecision step(uint64_t nowNs,uint64_t dtNs,uint64_t busyNs,bool inFlight)
+    {
+        MuyuGpuTurnipDcvsDecision out{};
+        const uint32_t curInputs=__atomic_load_n(&inputs_,__ATOMIC_ACQUIRE);
+        if(curInputs!=seenInputs_) {
+            seenInputs_=curInputs;
+            touchUntilNs_=nowNs+uint64_t(config_.touchHoldMs)*1000000ull;
+            out.inputWake=true;
+        }
+
+        const uint32_t curSubmits=__atomic_load_n(&submits_,__ATOMIC_ACQUIRE);
+        const bool newSubmit=(curSubmits!=seenSubmits_);
+        seenSubmits_=curSubmits;
+        if(newSubmit && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
+            /* New work after an idle pause: discard idle time so the first window measures only active work,
+             * while governor_.khz() delivers max(2*last, ResumeKhz) until the first active window closes. */
+            windowSpanNs_=0;
+            windowBusyNs_=0;
+            khzNs_=0;
+            lastWindowNs_=nowNs;
+            __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
+        }
+
+        if(dtNs) {
+            if(busyNs>dtNs)busyNs=dtNs;
+            windowSpanNs_+=dtNs;
+            windowBusyNs_+=busyNs;
+            khzNs_+=uint64_t(khzOf(curLevel_))*dtNs;
+        }
+
+        const uint64_t winNs=uint64_t(config_.windowMs)*1000000ull;
+        if(windowSpanNs_>=winNs) {
+            const uint32_t permille=uint32_t(windowBusyNs_*1000ull/windowSpanNs_);
+            const uint32_t avgKhz=uint32_t(khzNs_/windowSpanNs_);
+            out.busyPermille=permille;
+            windowSpanNs_=0;
+            windowBusyNs_=0;
+            khzNs_=0;
+            lastWindowNs_=nowNs;
+
+            const uint64_t submitted=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
+            const uint64_t idleThresholdNs=uint64_t(config_.idleMs)*1000000ull;
+            if(!__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
+                if(!inFlight && !newSubmit && nowNs>submitted && nowNs-submitted>=idleThresholdNs) {
+                    governor_.pause();
+                    idleSinceNs_=nowNs;
+                    __atomic_store_n(&idle_,true,__ATOMIC_SEQ_CST);
+                } else {
+                    governor_.window(nowNs,avgKhz?avgKhz:khzOf(curLevel_),permille);
+                }
+            }
+        }
+
+        const bool nowIdle=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE);
+        out.idle=nowIdle;
+        out.governorKhz=governor_.khz();
+
+        const uint8_t ceilLvl=effectiveCeiling();
+        const uint8_t floorLvl=config_.floorLevel<=ceilLvl?config_.floorLevel:ceilLvl;
+        uint8_t want=nowIdle?floorLvl:levelAtLeast(out.governorKhz);
+        if(want<floorLvl)want=floorLvl;
+        if(nowNs<touchUntilNs_) {
+            const uint8_t touchLvl=levelAtLeast(config_.touchBoostKhz);
+            if(touchLvl>want)want=touchLvl;
+        }
+        if(want>ceilLvl)want=ceilLvl;
+        if(want<1u)want=1u;
+
+        out.wantLevel=want;
+        out.voteChanged=(want!=curLevel_);
+        if(config_.slumberMs && nowIdle && !inFlight && nowNs>=touchUntilNs_ &&
+           nowNs>=idleSinceNs_ && (nowNs-idleSinceNs_)>=uint64_t(config_.slumberMs)*1000000ull) {
+            out.wantSlumber=true;
+        }
+        return out;
+    }
+
+private:
+    MuyuGpuTurnipDcvsConfig config_{};
+    MuyuGpuGovernor governor_{};
+    uint8_t curLevel_=1;
+    uint8_t publishedLevel_=1;
+    uint32_t ceilings_[kCeilingSlots]={};
+    uint64_t levelSinceNs_=0;
+    uint64_t lastSubmitNs_=0;
+    uint64_t idleSinceNs_=0;
+    uint64_t lastWindowNs_=0;
+    uint64_t touchUntilNs_=0;
+    uint64_t frameDoneNs_=0;
+    uint64_t khzNs_=0;
+    uint64_t windowSpanNs_=0;
+    uint64_t windowBusyNs_=0;
+    uint32_t submits_=0,seenSubmits_=0;
+    uint32_t inputs_=0,seenInputs_=0;
+    bool idle_=false;
+};
+
+#endif

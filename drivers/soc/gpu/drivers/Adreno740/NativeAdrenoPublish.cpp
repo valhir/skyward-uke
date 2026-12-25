@@ -38,6 +38,7 @@ static void nativeAdrenoRetireWorker(void *, wait_result_t);
 #include "../../MuyuGpuFrameTrace.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoGpuContext.h"
+#include "../../core/GpuUserClient.h"
 #include "NativeGpuTrace.inc"
 
 extern "C" void proc_selfname(char *, int);
@@ -530,6 +531,7 @@ OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,IOService)
 
 class AGXDeviceUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AGXDeviceUserClient)
+    GpuTurnipSession *turnip_=nullptr;       /* non-null iff opened for TurnipMetal (GpuOpenType 0x4133) */
     bool live_=false;
     bool closing_=false;
     bool handoffOnly_=false;
@@ -570,6 +572,7 @@ public:
     void setGlSurfaceOnly(task_t task) {glSurfaceOnly_=true;owningTask_=task;}
     void releaseGlSurfaceState();
     IOReturn handleGlSurfaceMethod(uint32_t selector,IOExternalMethodArguments *arguments);
+    IOReturn mountTurnip(task_t task);
     bool mount(bool kernel);
     friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t,uint64_t *,bool);
     friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
@@ -679,7 +682,7 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         backoff.onRequest();
         const uint32_t method=words[3],in_size=words[5],out_size=words[6];
         IOReturn status=kIOReturnBadArgument;
-        uint8_t output[0x700];
+        static uint8_t output[0x700];
         AGXDeviceUserClient *owner=nullptr;
         IOLockLock(g.lock);
         owner=gMailboxOwner;
@@ -687,7 +690,7 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         IOLockUnlock(g.lock);
         if(!owner)continue;
         if(in_size<=0x700 && out_size<=0x700) {
-            uint8_t input[0x700];
+            static uint8_t input[0x700];
             memcpy(input,const_cast<uint32_t *>(words)+0x10,in_size);
             status=runCore(owner,method,input,in_size,output,out_size,nullptr,true);
         }
@@ -887,8 +890,26 @@ bool AGXDeviceUserClient::growViews(uint32_t token)
     views_=made;view_capacity_=size;
     return true;
 }
+IOReturn AGXDeviceUserClient::mountTurnip(task_t task)
+{
+    auto *session=new GpuTurnipSession;
+    if(!session)return kIOReturnNoMemory;
+    const IOReturn status=session->mount(task);
+    if(status) {
+        session->teardown();
+        delete session;
+        return status;
+    }
+    turnip_=session;
+    return kIOReturnSuccess;
+}
 IOReturn AGXDeviceUserClient::clientClose()
 {
+    if(turnip_) {
+        turnip_->close();
+        terminate();
+        return kIOReturnSuccess;
+    }
     if(glSurfaceOnly_) {
         releaseGlSurfaceState();
         terminate();
@@ -978,6 +999,13 @@ IOReturn AGXDeviceUserClient::clientClose()
 }
 void AGXDeviceUserClient::free()
 {
+    if(turnip_) {
+        turnip_->teardown();
+        delete turnip_;
+        turnip_=nullptr;
+        IOUserClient::free();
+        return;
+    }
     if(glSurfaceOnly_)releaseGlSurfaceState();
     dropViews(0);
     if(g.lock) {
@@ -994,6 +1022,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
 {
     if(memory)*memory=nullptr;
     if(!memory || !options)return kIOReturnBadArgument;
+    if(turnip_)return kIOReturnUnsupported;
     if(glSurfaceOnly_)return kIOReturnUnsupported;
     if(__atomic_load_n(&closing_,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     IOReturn status=kIOReturnNotFound;
@@ -1915,6 +1944,7 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
     IOExternalMethodDispatch *,OSObject *target,void *reference)
 {
+    if(turnip_)return turnip_->externalMethod(selector,arguments);
     if(glSurfaceOnly_)return handleGlSurfaceMethod(selector,arguments);
     if(selector==NativeGpuTraceMethod && arguments)
         return run(selector,arguments->structureInput,arguments->structureInputSize,
@@ -2183,11 +2213,61 @@ IOReturn AGXDeviceUserClient::handleGlSurfaceMethod(uint32_t selector,IOExternal
 }
 /* limit > 0 caps the connections ever granted: a plugin that crashes its host process on every launch (the process respawns and
  * loads it again) must not be able to keep a system process in a crash loop, so after the cap further opens are refused. */
+extern "C" IOService *native_adreno_create_published_service(void)
+{
+    return new NativeAdrenoGpuPublished;
+}
 extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t owningTask,void *securityID,UInt32 type,
     OSDictionary *properties,IOUserClient **handler,unsigned limit)
 {
     if(handler)*handler=nullptr;
-    if(!handler || !g.published)return kIOReturnNotReady;
+    if(!handler)return kIOReturnNotReady;
+    if(GpuPublished()!=nullptr) {
+        if(type!=GpuOpenType)return kIOReturnUnsupported;
+        auto *connection=new AGXDeviceUserClient;
+        if(!connection)return kIOReturnNoMemory;
+        if(!connection->initWithTask(owningTask,securityID,type,properties)) {
+            connection->release();
+            return kIOReturnNoResources;
+        }
+        bool attached=false;
+        if(provider) {
+            attached=connection->attach(provider);
+            if(!attached || !connection->start(provider)) {
+                if(attached)connection->detach(provider);
+                connection->release();
+                return kIOReturnNoResources;
+            }
+        }
+        if(owningTask!=kernel_task) {
+            const uint32_t macf=uint32_t(mac_iokit_check_open(kauth_cred_get(),connection,type));
+            uint32_t resolver=0xfeedfeed;
+            if(gIOUCFilterCallbacks && gIOUCFilterCallbacks->io_filter_resolver) {
+                io_filter_policy_t policy=0;
+                const IOReturn resolved=gIOUCFilterCallbacks->io_filter_resolver(owningTask,connection,type,&policy);
+                resolver=uint32_t(resolved);
+                if(resolved==kIOReturnSuccess && policy && gIOUCFilterCallbacks->io_filter_release)
+                    gIOUCFilterCallbacks->io_filter_release(policy);
+            }
+            if(macf || resolver!=uint32_t(kIOReturnSuccess)) {
+                connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
+                __atomic_fetch_add(&native_adreno_metal_diag.grants,1,__ATOMIC_RELAXED);
+            }
+        }
+        const IOReturn mounted=connection->mountTurnip(owningTask);
+        if(mounted) {
+            if(provider && attached) {
+                connection->stop(provider);
+                connection->detach(provider);
+            }
+            connection->release();
+            return mounted;
+        }
+        __atomic_fetch_add(&native_adreno_metal_diag.opens,1,__ATOMIC_RELAXED);
+        *handler=connection;
+        return kIOReturnSuccess;
+    }
+    if(!g.published)return kIOReturnNotReady;
     /* Progress markers: open types 0x4147xxxx (xxxx nonzero) are not connections. The plugin sends one before and after each step so
      * that a sandbox that admits neither selectors nor mapping, or a crash, still leaves a trace of how far it got. */
     if((type>>16)==NativeAdrenoPluginOpenType && (type&0xffff)) {

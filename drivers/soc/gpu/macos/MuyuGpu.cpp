@@ -19,7 +19,9 @@
 #include <MuyuConfig.h>
 #include <Sm8750PowerContract.h>
 #include "DisplayHold.h"
+#include "GpuFrame.h"
 #include "MuyuFrameDeadline.h"
+#include "MuyuGpuTurnipBridge.h"
 #if __has_include("MuyuGpuScanoutSync.h")
 #include "MuyuGpuScanoutSync.h"
 #else
@@ -750,12 +752,19 @@ IOReturn MuyuGpu::setPowerState(unsigned long state, IOService *)
 IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                        void *param3, void *param4)
 {
+    if (functionName && (functionName->isEqualTo(kGpuFrameFunction) ||
+                         functionName->isEqualTo(kGpuFrameFunctionAlias))) {
+        if (!muyu_gpu_turnip_enabled())
+            return kIOReturnUnsupported;
+        return param1 ? muyu_gpu_frame_wait(static_cast<GpuFrame *>(param1)) : kIOReturnBadArgument;
+    }
     if (functionName && functionName->isEqualTo("muyu-thermal-ceiling")) {
         if (!param1) return kIOReturnBadArgument;
         const auto cap = *static_cast<const uint32_t *>(param1);
         if (cap > 11) return kIOReturnBadArgument;
         __atomic_store_n(&muyu_gpu_thermal_cap_level, cap, __ATOMIC_RELEASE);
         muyu_gpu_set_ceiling_slot(0, cap);
+        muyu_gpu_turnip_set_ceiling_slot(0, cap);
         if (IOLock *lock = __atomic_load_n(&gBridgeLock, __ATOMIC_ACQUIRE)) {
             IOLockLock(lock);
             IOLockWakeup(lock, &gBridgeLock, true);
@@ -785,6 +794,7 @@ IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitFo
     }
     if (functionName && functionName->isEqualTo("piano-perf-input")) {
         native_gpu_note_input_event();
+        muyu_gpu_turnip_note_input();
         return kIOReturnSuccess;
     }
     if (functionName && functionName->isEqualTo("native-adreno-display-hold")) {
@@ -889,19 +899,22 @@ bool AGXAccelerator::start(IOService *provider)
 {
     if (!IOAccelerator::start(provider))
         return false;
-    const char *pluginName = "NativeAdrenoMetalV2";
+    const bool turnip = muyu_gpu_turnip_enabled();
+    const char *pluginName = turnip ? "TurnipMetal" : "NativeAdrenoMetalV2";
+    const char *pluginClass = turnip ? "TurnipMetalDevice" : "NativeAdrenoMetalDevice";
     gMetalPluginName = pluginName;
     setProperty("MetalPluginName", pluginName);
+    setProperty("MetalPluginClassName", pluginClass);
     const bool glEnabled = bootArg("muyu-gpu-gl", 1) != 0;
     if (glEnabled)
         setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
     setProperty("model", "Adreno 735");
     // Only WindowServer uses XNU's NativeSandboxGrantProcess override; normal Metal clients use standard AGX
-    // Seatbelt admission combined with NativeAdrenoPublish's open type filter (0x4147 / 0x4148).
+    // Seatbelt admission combined with NativeAdrenoPublish's open type filter (0x4147 / 0x4148 / 0x4133).
     setProperty("NativeSandboxGrantProcess", "WindowServer");
     registerService();
-    IOLog("MuyuGpu: AGXAccelerator started on %s (MetalPluginName %s, gl=%u)\n",
-          provider->getName(), pluginName, glEnabled ? 1u : 0u);
+    IOLog("MuyuGpu: AGXAccelerator started on %s (MetalPluginName %s, class %s, turnip=%u, gl=%u)\n",
+          provider->getName(), pluginName, pluginClass, turnip ? 1u : 0u, glEnabled ? 1u : 0u);
     return true;
 }
 
