@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "BootLatencyTrace.h"
 #include "MuyuGpuSuspend.h"
+#include "MuyuGpuTurnipBridge.h"
 // Default-off, staged read-only observation of the Adreno power and clock state. `sheng-gpu-power=<n>`:
 //   1  read GCC GPU branches, GPUCC gdscr/branches, GPU SMMU global space 0 and RBBM_STATUS, each only when the previous stage
 //      showed its prerequisite on (GpuPowerBoard.h); no register is written
@@ -957,6 +958,7 @@ void gpuIrq(void *) {
     }
     if (&native_adreno_fence_page_refresh) native_adreno_fence_page_refresh();
     if (&native_adreno_irq_retire_kick) native_adreno_irq_retire_kick();
+    muyu_gpu_turnip_irq();
     __atomic_fetch_add(&gIrqCount, 1u, __ATOMIC_RELEASE);
     thread_wakeup(event_t(&gIrqCount));
     __atomic_fetch_sub(&gGpuIrqActive, 1u, __ATOMIC_RELEASE);
@@ -1069,7 +1071,8 @@ int ucRound(unsigned round, uint64_t ibIova, uint64_t tgtIova, uint32_t pattern,
     }
     for (unsigned i = 0; i < 12; ++i) iw[i] = words[i];
     if (!step(ibMem->publishForDevice(0, 4096, false)) || !step(tgtMem->publishForDevice(0, 4096, true))) return -1;
-    NativeAdrenoAbiSubmit submit{};
+    static NativeAdrenoAbiSubmit submit;
+    submit = {};
     submit.buffer_count = 1;
     submit.buffers[0] = {ib.handle, ibIova, sizeof words};
     NativeAdrenoAbiSubmitReply sr{};
@@ -1150,7 +1153,8 @@ void ucStress() {
             }
             for (unsigned i = 0; i < 8; ++i) iw[i] = words[i];
             if (built && !im->publishForDevice(0, 4096, false) && !bm->publishForDevice(0, 16u << 20, true)) {
-                NativeAdrenoAbiSubmit submit{};
+                static NativeAdrenoAbiSubmit submit;
+                submit = {};
                 submit.buffer_count = 1;
                 submit.buffers[0] = {ib.handle, kIbIova, sizeof words};
                 NativeAdrenoAbiSubmitReply sr{};
@@ -1183,7 +1187,8 @@ void ucStress() {
                 words[1] = uint32_t(kTgtIova); words[2] = uint32_t(kTgtIova >> 32); words[3] = 0xb0057000u;
                 for (unsigned i = 0; i < 4; ++i) iw[i] = words[i];
                 if (!im->publishForDevice(0, 4096, false) && !tm->publishForDevice(0, 4096, true)) {
-                    NativeAdrenoAbiSubmit submit{};
+                    static NativeAdrenoAbiSubmit submit;
+                    submit = {};
                     submit.buffer_count = 1;
                     submit.buffers[0] = {ib.handle, kIbIova, sizeof words};
                     uint64_t fences[kJobs] = {};
@@ -1353,7 +1358,8 @@ int wrapperRound(IOService *svc, int &ok, int &n, IOReturn &err, int &errAt, uin
                 }
                 for (unsigned i = 0; i < 12; ++i) iw[i] = words[i];
                 __asm__ volatile("dsb sy" ::: "memory");
-                NativeAdrenoAbiSubmit submit{};
+                static NativeAdrenoAbiSubmit submit;
+                submit = {};
                 submit.buffer_count = 1;
                 submit.buffers[0] = {ib.handle, ibIova, sizeof words};
                 NativeAdrenoAbiSubmitReply sr{};
@@ -2226,33 +2232,82 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     r[1] = 0; r[2] = 0;
     return kIOReturnSuccess;
 }
+extern "C" {
+extern uint64_t gPhysSize;
+}
+void armGmuBusyCounter();
+uint64_t gpuBusyTicks();
+bool gpuVote(unsigned level);
+
+namespace {
+bool turnipIrqAttached(void *) { return gIrqAttached; }
+bool turnipGpuCopyPage(void *, uint64_t src, uint64_t dst) { return gpuCopyPage(src, dst); }
+bool turnipDramPage(void *, uint64_t pa, uint32_t *out) { return dramPage(pa, out); }
+void turnipArmBusyCounter(void *) { armGmuBusyCounter(); }
+uint64_t turnipReadBusyTicks(void *) { return gpuBusyTicks(); }
+bool turnipVoteLevel(void *, unsigned level) { return gpuVote(level); }
+unsigned turnipCurrentLevel(void *) { return native_gpu_perf_vote[0]; }
+void turnipIfpcHoldGx(void *) { ifpcHoldGx(); }
+void turnipIfpcAllowCollapse(void *) { ifpcAllowCollapse(); }
+bool turnipIfpcEnabled(void *) { return gIfpcWanted; }
+IOReturn turnipRestartGpu(void *, uint32_t completed) { return gpuRestart(nullptr, &gRing, completed); }
+void turnipSetActlr(void *) { gpuSetActlr(); }
+uint64_t turnipRamBytes(void *) { return gPhysSize; }
+bool turnipAuxEnter(void *) {
+    if (__atomic_load_n(&gGpuRestarting, __ATOMIC_ACQUIRE)) return false;
+    __atomic_fetch_add(&gGpuAuxReaders, 1u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&gGpuRestarting, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_sub(&gGpuAuxReaders, 1u, __ATOMIC_RELEASE);
+        return false;
+    }
+    return true;
+}
+void turnipAuxExit(void *) {
+    __atomic_fetch_sub(&gGpuAuxReaders, 1u, __ATOMIC_RELEASE);
+}
+}  // namespace
+
 void gpuStart() {
     char row[64];
     uint32_t *c = native_gpu_cp;
-    if (!NativeAdrenoGpuContextBringup || !NativeAdrenoGpuContextBuffers || !gSmmuMap) {setRow(6, "Q nolink"); return;}
-    // 1. Board GPU context and buffers: bank 0, uke nonsecure DT user SID 0 only.
-    // Ring count and process VM switching remain independent of the route count.
+    const bool turnipMode = muyu_gpu_turnip_enabled();
+    if (!gSmmuMap) {setRow(6, "Q nolink"); return;}
     NativeAdrenoGmuContextReport &q = native_gpu_context;
-    // Before the bring-up: owned BOs use the IO-coherent WB-IS path by default when io_coherent=1 (sheng-gpu-owned-coherent=0 forces WC).
-    {unsigned owned = 1; PE_parse_boot_argn("sheng-gpu-owned-coherent", &owned, sizeof owned); native_adreno_owned_coherent = owned ? 1 : 0;}
-    const IOReturn ctx = NativeAdrenoGpuContextBringup(reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
-        kSmmuWindow, 0, 2, 0, 0, 1, UINT16_MAX, gpuCtxProgress, &q);
-    // Q s<step> st<IOReturn> k<program>/<attach kit status> p<phase>e<enabled> r<route phase>v<verified> n<spans>
-    snprintf(row, sizeof row, "Q s%u st%x k%u/%u p%ue%u r%uv%u n%u", q.step, unsigned(ctx), q.program_status, q.route_status,
-             q.program_phase, q.program_enabled, q.route_phase, q.routes_verified, q.spans);
-    setRow(6, row);
-    if (ctx) return;
-    gpuSetActlr();
-    c[0] = 1;
-    if (NativeAdrenoGpuContextBuffers(gGpuBuffers)) {setRow(7, "C1 buffers refused"); return;}
-    for (unsigned i = 0; i < GpuBufferCount; ++i) {
-        IODeviceMemory *m = IODeviceMemory::withRange(gGpuBuffers[i].physical, gGpuBuffers[i].bytes);
-        if (m) {
-            gGpuMaps[i] = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
-            m->release();
+    if (turnipMode) {
+        const IOReturn ctx = muyu_gpu_turnip_prepare_context(
+            reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
+            kSmmuWindow, gGpuBuffers, gGpuCpu, &q);
+        snprintf(row, sizeof row, "QT s%u st%x k%u/%u p%ue%u r%uv%u n%u", q.step, unsigned(ctx), q.program_status, q.route_status,
+                 q.program_phase, q.program_enabled, q.route_phase, q.routes_verified, q.spans);
+        setRow(6, row);
+        if (ctx) return;
+        gpuSetActlr();
+        c[0] = 1;
+    } else {
+        if (!NativeAdrenoGpuContextBringup || !NativeAdrenoGpuContextBuffers) {setRow(6, "Q nolink"); return;}
+        // 1. Board GPU context and buffers: bank 0, uke nonsecure DT user SID 0 only.
+        // Ring count and process VM switching remain independent of the route count.
+        // Before the bring-up: owned BOs use the IO-coherent WB-IS path by default when io_coherent=1 (sheng-gpu-owned-coherent=0 forces WC).
+        {unsigned owned = 1; PE_parse_boot_argn("sheng-gpu-owned-coherent", &owned, sizeof owned); native_adreno_owned_coherent = owned ? 1 : 0;}
+        const IOReturn ctx = NativeAdrenoGpuContextBringup(reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
+            kSmmuWindow, 0, 2, 0, 0, 1, UINT16_MAX, gpuCtxProgress, &q);
+        // Q s<step> st<IOReturn> k<program>/<attach kit status> p<phase>e<enabled> r<route phase>v<verified> n<spans>
+        snprintf(row, sizeof row, "Q s%u st%x k%u/%u p%ue%u r%uv%u n%u", q.step, unsigned(ctx), q.program_status, q.route_status,
+                 q.program_phase, q.program_enabled, q.route_phase, q.routes_verified, q.spans);
+        setRow(6, row);
+        if (ctx) return;
+        gpuSetActlr();
+        c[0] = 1;
+        if (NativeAdrenoGpuContextBuffers(gGpuBuffers)) {setRow(7, "C1 buffers refused"); return;}
+        for (unsigned i = 0; i < GpuBufferCount; ++i) {
+            IODeviceMemory *m = IODeviceMemory::withRange(gGpuBuffers[i].physical, gGpuBuffers[i].bytes);
+            if (m) {
+                gGpuMaps[i] = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+                m->release();
+            }
+            if (!gGpuMaps[i]) {setRow(7, "C1 nomap buffer"); return;}
+            gGpuCpu[i] = reinterpret_cast<volatile uint8_t *>(gGpuMaps[i]->getVirtualAddress());
         }
-        if (!gGpuMaps[i]) {setRow(7, "C1 nomap buffer"); return;}
-        gGpuCpu[i] = reinterpret_cast<volatile uint8_t *>(gGpuMaps[i]->getVirtualAddress());
     }
     // 2. SQE: adreno_fw_create_bo copies the firmware without its first dword.
     c[0] = 2;
@@ -2282,8 +2337,13 @@ void gpuStart() {
      gRing.setTimeline(timeline != 0); gTimelineWanted = timeline != 0;}
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);   // rbmemptr(bv_rptr)
     // Foreground interactive apps and WindowServer share Ring 0 by default (mode 1) to avoid dual-ring preempt stall;
-    // low/background work uses Ring 1. Boot overrides: 0 single strict FIFO ring, 1 default, 2 normal work on Ring 1 too.
-    {unsigned preempt = 1; PE_parse_boot_argn("sheng-gpu-preempt", &preempt, sizeof preempt); gPreemptWanted = preempt == 1 || preempt == 2; gPreemptMode = preempt == 2 ? 2 : 1;}
+    // low/background work uses Ring 1. TurnipMetal uses a single ring (GpuScheduler RingDepth=2 provides fairness).
+    if (turnipMode) {
+        gPreemptWanted = false;
+        gPreemptMode = 0;
+    } else {
+        unsigned preempt = 1; PE_parse_boot_argn("sheng-gpu-preempt", &preempt, sizeof preempt); gPreemptWanted = preempt == 1 || preempt == 2; gPreemptMode = preempt == 2 ? 2 : 1;
+    }
     if (gPreemptWanted) {
         const IOReturn second = gRing1.attachSecondary(&rio, &cache, const_cast<uint8_t *>(gGpuCpu[9]), gGpuBuffers[9].bytes,
             gGpuBuffers[9].iova, const_cast<uint8_t *>(gGpuCpu[10]), gGpuBuffers[10].bytes, gGpuBuffers[10].iova);
@@ -2338,6 +2398,28 @@ void gpuStart() {
         startHeartbeatThread();
         setRow(6, "S irq");
         irqAndTimer();
+        if (turnipMode) {
+            setRow(5, "PT start");
+            if (gIfpcWanted && !gIfpcOobLock) gIfpcOobLock = IOLockAlloc();
+            const MuyuGpuTurnipHwOps hwOps = {
+                nullptr, &gRing, turnipIrqAttached, turnipGpuCopyPage, turnipDramPage,
+                turnipArmBusyCounter, turnipReadBusyTicks, turnipVoteLevel, turnipCurrentLevel,
+                turnipIfpcHoldGx, turnipIfpcAllowCollapse, turnipIfpcEnabled, turnipRestartGpu,
+                turnipSetActlr, turnipRamBytes, turnipAuxEnter, turnipAuxExit,
+            };
+            const IOReturn pub = muyu_gpu_turnip_start(&hwOps);
+            snprintf(row, sizeof row, "PT s%x fsr%x", unsigned(pub), gpuFsr());
+            setRow(5, row);
+            if (!pub && gIfpcWanted) {
+                if (bootArg("sheng-gpu-dcvs", 1) != 0) ifpcHoldGx();
+                if (!gIfpcPerfHeld) __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
+                gmuClearOobGpuSet();
+                IOLog("MuyuGpu[turnip]: IFPC enabled (hyst=0x1680 pwrup=%zuB perf_oob=%u interframe=%u)\n",
+                      written, gIfpcPerfHeld ? 1u : 0u, gIfpcInterframe ? 1u : 0u);
+            }
+            if (!pub) __atomic_store_n(&gGpuStartComplete, 1u, __ATOMIC_RELEASE);
+            return;
+        }
         const bool selftest = bootArg("sheng-gpu-selftest", 0) != 0;
         if (selftest) userClientTest();
         setRow(5, "P start");
@@ -3415,6 +3497,7 @@ void pmSetSuspendFailed(void *, bool failed) {
 }
 
 uint32_t pmPendingSubmits(void *) {
+    if (muyu_gpu_turnip_enabled()) return muyu_gpu_turnip_pm_pending_count();
     return native_adreno_suspend_pending_count ? native_adreno_suspend_pending_count() : 0u;
 }
 
@@ -3432,15 +3515,24 @@ bool pmIsReady(void *) {
 }
 
 bool pmIsPoisoned(void *) {
+    if (muyu_gpu_turnip_enabled()) return muyu_gpu_turnip_pm_is_poisoned();
     return native_adreno_suspend_is_poisoned && native_adreno_suspend_is_poisoned();
 }
 
 void pmPauseSubmits(void *, bool paused) {
+    if (muyu_gpu_turnip_enabled()) { muyu_gpu_turnip_pm_set_paused(paused); return; }
     if (native_adreno_suspend_set_paused) native_adreno_suspend_set_paused(paused);
 }
 
 int pmDrainSubmits(void *, uint32_t timeoutUs) {
     bool poisoned = false;
+    if (muyu_gpu_turnip_enabled()) {
+        const int rc = muyu_gpu_turnip_pm_drain(timeoutUs, &poisoned);
+        if (rc == 0) gPmDrainLabel = "ok";
+        else if (rc == -1 || poisoned) gPmDrainLabel = "poisoned";
+        else gPmDrainLabel = "timeout";
+        return rc;
+    }
     if (!native_adreno_suspend_drain) { gPmDrainLabel = "ok"; return 0; }
     const int rc = native_adreno_suspend_drain(timeoutUs, &poisoned);
     if (rc == 0) gPmDrainLabel = "ok";
@@ -3459,6 +3551,7 @@ bool pmPauseTimersForDrain(void *, uint32_t timeoutUs) {
 
     __atomic_store_n(&gDcvsPaused, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gHeartbeatPaused, 1u, __ATOMIC_RELEASE);
+    if (muyu_gpu_turnip_enabled()) muyu_gpu_turnip_pm_set_timers_paused(true);
     // Pause hangcheck only; keep IRQ, mailbox, and retirement alive for drain.
     if (native_adreno_suspend_set_hangcheck_paused) native_adreno_suspend_set_hangcheck_paused(true);
     if (IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE)) {
@@ -3472,6 +3565,8 @@ bool pmPauseTimersForDrain(void *, uint32_t timeoutUs) {
         if ((pmNowUs(nullptr) - start) >= timeoutUs) return false;
         IODelay(100);
     }
+    if (muyu_gpu_turnip_enabled() && !muyu_gpu_turnip_pm_wait_timers_idle(timeoutUs))
+        return false;
     if (native_adreno_suspend_wait_hangcheck_idle && !native_adreno_suspend_wait_hangcheck_idle(timeoutUs))
         return false;
     // Wake GX out of IFPC collapse for drain (only if not already poisoned) so pending submits retire.
@@ -3484,6 +3579,7 @@ bool pmPauseTimersForDrain(void *, uint32_t timeoutUs) {
 void pmResumeTimersAfterDrain(void *) {
     __atomic_store_n(&gDcvsPaused, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gHeartbeatPaused, 0u, __ATOMIC_RELEASE);
+    if (muyu_gpu_turnip_enabled()) muyu_gpu_turnip_pm_set_timers_paused(false);
     if (native_adreno_suspend_set_hangcheck_paused) native_adreno_suspend_set_hangcheck_paused(false);
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
     __atomic_store_n(&gIfpcDrainBlocked, 0u, __ATOMIC_RELEASE);
@@ -3503,6 +3599,7 @@ bool pmStopTimers(void *, uint32_t timeoutUs) {
     __atomic_store_n(&gDcvsPaused, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gHeartbeatPaused, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gIrqDeferredPaused, 1u, __ATOMIC_RELEASE);
+    if (muyu_gpu_turnip_enabled()) muyu_gpu_turnip_pm_set_timers_paused(true);
     if (native_adreno_suspend_set_timers_paused) native_adreno_suspend_set_timers_paused(true);
     if (IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE)) {
         IOLockLock(lk);
@@ -3515,6 +3612,8 @@ bool pmStopTimers(void *, uint32_t timeoutUs) {
         if ((pmNowUs(nullptr) - start) >= timeoutUs) return false;
         IODelay(100);
     }
+    if (muyu_gpu_turnip_enabled() && !muyu_gpu_turnip_pm_wait_timers_idle(timeoutUs))
+        return false;
     if (gFaultLogCall) (void)thread_call_cancel_wait(gFaultLogCall);
     if (gPreemptCall) (void)thread_call_cancel_wait(gPreemptCall);
     if (native_adreno_suspend_wait_timers_idle && !native_adreno_suspend_wait_timers_idle(timeoutUs))
@@ -3526,6 +3625,7 @@ void pmStartTimers(void *) {
     __atomic_store_n(&gIrqDeferredPaused, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDcvsPaused, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gHeartbeatPaused, 0u, __ATOMIC_RELEASE);
+    if (muyu_gpu_turnip_enabled()) muyu_gpu_turnip_pm_set_timers_paused(false);
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
     __atomic_store_n(&gIfpcDrainBlocked, 0u, __ATOMIC_RELEASE);
     if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
@@ -3793,7 +3893,8 @@ int pmColdRestart(void *) {
     }
     __atomic_store_n(&gGpuStartComplete, 0u, __ATOMIC_RELEASE);
     // Preserve monotonic fence seqno across cold restart (NEVER reset to 0!).
-    const uint32_t completed = gSubmit.lastIssuedFence();
+    const bool turnipMode = muyu_gpu_turnip_enabled();
+    const uint32_t completed = turnipMode ? gRing.lastSubmitted() : gSubmit.lastIssuedFence();
     // Clear software IFPC state without writing write-only HOST2GMU_INTR_SET (0x1f994):
     // gmuClearOobPerf() (1<<29) / gmuClearOobGpuSet() (1<<31) latch pending HOST2GMU IRQs
     // that are NOT cleared by kG2hClr and trigger cm3=0x8000 (fwinit=0, lph=5) on CM3 boot.
@@ -3935,7 +4036,14 @@ int pmColdRestart(void *) {
         return -1;
     }
     // Rebuild GPU SMMU CB0 and re-attach streams if CX collapse wiped SMMU state, then restore ACTLR.
-    if (NativeAdrenoGpuContext *gctx = (&NativeAdrenoGpuContextObject) ? NativeAdrenoGpuContextObject() : nullptr) {
+    if (turnipMode) {
+        const IOReturn smmuRc = muyu_gpu_turnip_reprogram_smmu_after_collapse();
+        if (smmuRc != kIOReturnSuccess) {
+            if (gIfpcWanted) gmuClearOobGpuSet();
+            IOLog("MuyuGpu[turnip]: pm cold-restart SMMU CB0 reprogram failed rc=%#x\n", unsigned(smmuRc));
+            return -1;
+        }
+    } else if (NativeAdrenoGpuContext *gctx = (&NativeAdrenoGpuContextObject) ? NativeAdrenoGpuContextObject() : nullptr) {
         const IOReturn smmuRc = gctx->reprogramAfterCollapse();
         if (smmuRc != kIOReturnSuccess) {
             if (gIfpcWanted) gmuClearOobGpuSet();
@@ -3945,8 +4053,8 @@ int pmColdRestart(void *) {
     }
     gpuSetActlr();
     // Keep gGpuIrqResetting masked and OOB_GPU_SET held across BOTH gpuRestart() AND
-    // gSubmit.resetAfterColdRestart() so ~GmuOobRestartGuard() cannot drop OOB_GPU_SET or
-    // re-arm gIfpcActive=1 before preemption/table VM state is restored.
+    // post-restart restore so ~GmuOobRestartGuard() cannot drop OOB_GPU_SET or
+    // re-arm gIfpcActive=1 before state is restored.
     __atomic_store_n(&gPmKeepIrqMasked, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gPmKeepOobHeld, 1u, __ATOMIC_RELEASE);
     const IOReturn rst = gpuRestart(nullptr, &gRing, completed);
@@ -3957,8 +4065,8 @@ int pmColdRestart(void *) {
         IOLog("MuyuGpu: pm cold-restart gpuRestart failed rc=%#x\n", unsigned(rst));
         return -1;
     }
-    // Restore gSubmit table VM, secondary ring (gRing1), and preemption engine state.
-    const IOReturn subRc = gSubmit.resetAfterColdRestart(completed);
+    // Restore Turnip core state (or legacy gSubmit table VM, secondary ring, and preemption engine state).
+    const IOReturn subRc = turnipMode ? muyu_gpu_turnip_after_cold_restart() : gSubmit.resetAfterColdRestart(completed);
     __atomic_store_n(&gPmKeepOobHeld, 0u, __ATOMIC_RELEASE);
     {
         ScopedIrqDisable irqGuard;

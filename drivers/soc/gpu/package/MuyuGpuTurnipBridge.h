@@ -1,0 +1,102 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef MUYU_GPU_TURNIP_BRIDGE_H
+#define MUYU_GPU_TURNIP_BRIDGE_H
+#include <IOKit/IOTypes.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "../gpu_abi.h"
+#include "../GpuFrame.h"
+#include "../core/GpuMemory.h"
+#include "MuyuGpuGovernor.h"
+
+class NativeAdrenoRing;
+struct NativeAdrenoGpuBuffer;
+struct NativeAdrenoGmuContextReport;
+
+/* Pure SM8635 Adreno 735 (chip_id 0x43030b00) GpuInfo builder, tested directly on host. */
+struct MuyuGpuTurnipInfoParams {
+    bool io_coherent=false;
+    bool turnip_coherent=true;
+    bool surface_coherent=false;
+    uint64_t ram_bytes=0;
+};
+
+inline GpuInfo muyuGpuBuildA735Info(const MuyuGpuTurnipInfoParams &p,uint64_t *render_reserve_out=nullptr)
+{
+    GpuInfo info{};
+    info.chip_id=0x43030b00u;                          /* SM8635 cliffs Adreno 735 (FD735) */
+    info.flags=(p.io_coherent && p.turnip_coherent)?uint32_t(GpuInfoCached):0u;
+    info.page=0;                                       /* populated per connection by GpuTurnipSession */
+    info.gmem_base=0x0000000001000000ull;              /* 16 MiB (UCHE_GMEM_RANGE_MIN) */
+    info.uche_trap_base=0x0001fffffffff000ull;         /* matches gpuHwInit() & TurnipMetal shader::ucheTrapBase */
+    info.gmem_bytes=0x00180000u;                       /* 1.5 MiB GMEM */
+    info.highest_bank_bit=16u;                         /* HBB=16 (required for UBWC 4.0) */
+    info.ubwc_swizzle=6u;                              /* levels 2+3 */
+    info.ubwc_version=4u;                              /* UBWC 4.0 */
+    info.macrotile_mode=1u;                            /* FDL_MACROTILE_8_CHANNEL */
+    info.zero=0u;
+    info.max_bo_bytes=GpuMemoryMaxBytes;               /* 0xFFFFF000 (< 4 GiB line) */
+    const uint64_t ram=p.ram_bytes?p.ram_bytes:(UINT64_C(8)<<30);
+    uint64_t budget=(ram/4ull)*3ull;                   /* 75% of system RAM */
+    budget&=~uint64_t((UINT64_C(1)<<20)-1ull);
+    if(budget<(UINT64_C(1)<<30))budget=UINT64_C(1)<<30;
+    info.budget_bytes=budget;
+    uint64_t reserve=UINT64_C(1536)<<20;               /* 1.5 GiB WindowServer render_reserve */
+    if(reserve>budget/2ull)reserve=budget/2ull;
+    if(render_reserve_out)*render_reserve_out=reserve;
+    return info;
+}
+
+/* Hardware callbacks provided by GpuPowerProbe.cpp so the Turnip core rides on our proven
+ * SM8635 GMU/HFI/SQE/ZAP/LLCC/IRQ300/IFPC/s2idle bring-up without duplicating hardware code. */
+struct MuyuGpuTurnipHwOps {
+    void *cookie;
+    NativeAdrenoRing *ring;
+    bool (*irq_attached)(void *cookie);
+    bool (*gpu_copy_page)(void *cookie,uint64_t src_iova,uint64_t dst_iova);
+    bool (*dram_page)(void *cookie,uint64_t pa,uint32_t *out_words);
+    void (*arm_busy_counter)(void *cookie);
+    uint64_t (*read_busy_ticks)(void *cookie);
+    bool (*vote_level)(void *cookie,unsigned level);
+    unsigned (*current_level)(void *cookie);
+    void (*ifpc_hold_gx)(void *cookie);
+    void (*ifpc_allow_collapse)(void *cookie);
+    bool (*ifpc_enabled)(void *cookie);
+    IOReturn (*restart_gpu)(void *cookie,uint32_t completed_seq);
+    void (*set_actlr)(void *cookie);
+    uint64_t (*ram_bytes)(void *cookie);
+    bool (*aux_enter)(void *cookie);
+    void (*aux_exit)(void *cookie);
+};
+
+extern "C" {
+/* Boot-arg switch: `muyu-gpu-turnip=0|1` (default 0 = legacy NativeAdrenoMetalV2). */
+bool muyu_gpu_turnip_enabled(void);
+
+/* Stage 1 (called from gpuStart() when muyu-gpu-turnip=1): prepares GpuSpace, programs CB0 + SID 0,
+ * allocates & maps the 5 kernel buffers (sqe, ring, memptrs, pwrup, scratch) at their fixed IOVAs. */
+IOReturn muyu_gpu_turnip_prepare_context(volatile uint8_t *smmu_base,size_t smmu_bytes,
+    NativeAdrenoGpuBuffer out_buffers[5],volatile uint8_t *out_cpu[5],NativeAdrenoGmuContextReport *report);
+
+/* Stage 2 (called from gpuStart() after ZAP + IRQ300): runs coherence/walk probes, pairs clocks,
+ * publishes GpuDevice via GpuPublish(), and starts the frame-aware MuyuGpuGovernor + watchdog thread. */
+IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops);
+
+/* Called from gpuIrq() top-half when IRQ 300 fires (lock-free, no-op in legacy mode). */
+void muyu_gpu_turnip_irq(void);
+
+/* Input & thermal ceiling hooks (safe to call from any thread; no-op in legacy mode). */
+void muyu_gpu_turnip_note_input(void);
+void muyu_gpu_turnip_set_ceiling_slot(unsigned slot,unsigned max_level);
+
+/* s2idle / IOPM suspend-resume hooks (called from GpuPowerProbe.cpp PM callbacks in Turnip mode). */
+void muyu_gpu_turnip_pm_set_paused(bool paused);
+int muyu_gpu_turnip_pm_drain(uint32_t timeout_us,bool *poisoned_out);
+bool muyu_gpu_turnip_pm_is_poisoned(void);
+uint32_t muyu_gpu_turnip_pm_pending_count(void);
+void muyu_gpu_turnip_pm_set_timers_paused(bool paused);
+bool muyu_gpu_turnip_pm_wait_timers_idle(uint32_t timeout_us);
+IOReturn muyu_gpu_turnip_reprogram_smmu_after_collapse(void);
+IOReturn muyu_gpu_turnip_after_cold_restart(void);
+}
+#endif

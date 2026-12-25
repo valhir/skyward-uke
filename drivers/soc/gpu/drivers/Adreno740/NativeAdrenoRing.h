@@ -229,6 +229,7 @@ public:
     IOReturn ibBefore(uint32_t rptr,uint64_t *iova,uint32_t *dwords) const;
     /* Lock-free snapshot of the CP-written completed timestamp word (+4 in the non-cacheable memptrs page). */
     bool fenceWordLockless(uint32_t *value) const;
+    const volatile uint32_t *memptrs() const {return fence_;}
     bool poisoned() const {return __atomic_load_n(&poisoned_,__ATOMIC_ACQUIRE);}
     uint32_t outstanding() const {return lastSubmitted()-completed_;}
     uint32_t lastSubmitted() const {return __atomic_load_n(&seqno_,__ATOMIC_ACQUIRE);}      /* the newest fence number handed out */

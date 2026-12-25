@@ -20,8 +20,8 @@ static bool privKbufEnabled()
 }
 static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuRingIova,GpuMemptrsIova,GpuPwrupIova,GpuScratchIova,
     GpuPreemptRecordIova,GpuPreemptRecord1Iova,GpuPreemptSmmuIova,GpuPreemptSmmu1Iova,GpuRing1Iova,GpuMemptrs1Iova};
-static size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,
-    GpuPreemptRecordBytes,GpuPreemptRecordBytes,GpuPageBytes,GpuPageBytes,GpuRingBytes,GpuPageBytes};
+static size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuKbufPageBytes,GpuKbufPageBytes,GpuKbufPageBytes,
+    GpuPreemptRecordBytes,GpuPreemptRecordBytes,GpuKbufPageBytes,GpuKbufPageBytes,GpuRingBytes,GpuKbufPageBytes};
 extern "C" void NativeAdrenoGpuContextSetChip(uint32_t chip) {
     const auto *profile=NativeAdrenoProfileTable::find(chip);
     if(profile)kBytes[5]=kBytes[6]=profile->preempt_record_bytes;

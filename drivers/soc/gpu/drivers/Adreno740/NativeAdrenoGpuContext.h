@@ -27,7 +27,7 @@ enum : uint64_t {
     GpuClientVaStart=0x100000000
 };
 enum : size_t {
-    GpuSqeBytes=0x13000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
+    GpuSqeBytes=0x13000, GpuRingBytes=0x8000, GpuKbufPageBytes=0x1000,
     /* PREEMPT_RECORD_SIZE(adreno_gpu) = info->preempt_record_size, 4192 KiB where the catalog has none (a6xx_gpu.h); the CP stores
      * its save area in it, so the size is the firmware's, not ours. */
     GpuPreemptRecordBytes=4192*1024,
