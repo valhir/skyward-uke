@@ -513,6 +513,7 @@ IOReturn NativeAdrenoRing::restart(uint32_t completed)
     IOReturn status=program();
     if(status)return status;
     __atomic_store_n(&seqno_,completed,__ATOMIC_RELEASE);completed_=completed;
+    current_=!secondary_;restore_wptr_=false;
     context_=0;reset_pending_=true;table_=0;table_pending_=false;
     return kIOReturnSuccess;
 }
@@ -527,7 +528,7 @@ IOReturn NativeAdrenoRing::restartSecondary(uint32_t completed)
     for(size_t i=0;i<ring_bytes_/4;++i)ring_[i]=0;
     if(cache_.publish(cache_.cookie,fence_,fence_bytes_) || cache_.publish(cache_.cookie,ring_,ring_bytes_))return poison();
     next_=0;rptr_shadow_=0;__atomic_store_n(&seqno_,completed,__ATOMIC_RELEASE);completed_=completed;
-    restore_wptr_=false;reset_pending_=true;table_pending_=false;
+    current_=false;restore_wptr_=false;context_=0;reset_pending_=true;table_=0;table_pending_=false;
     return kIOReturnSuccess;
 }
 uint32_t NativeAdrenoRing::timeline(uint32_t fence,uint64_t *start,uint64_t *end)

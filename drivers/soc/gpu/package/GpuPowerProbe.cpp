@@ -3929,6 +3929,11 @@ int pmColdRestart(void *) {
         ScopedIrqDisable irqGuard;
         (void)gIfpcKeepaliveRef.reset(&kIfpcOps, nullptr);
     }
+    if (gPreemptWanted) {
+        (void)pmWriteReg(nullptr, muyu_gpu_suspend::WinGmu,
+                         muyu_gpu_suspend::gmuRegByte(0x1f8c4u), 0u);
+        pmBarrier(nullptr);
+    }
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
     gIfpcPerfHeld = false;
     __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
@@ -4099,6 +4104,11 @@ int pmColdRestart(void *) {
     {
         ScopedIrqDisable irqGuard;
         (void)gIfpcKeepaliveRef.reset(&kIfpcOps, nullptr);
+    }
+    if (gPreemptWanted) {
+        (void)pmWriteReg(nullptr, muyu_gpu_suspend::WinGmu,
+                         muyu_gpu_suspend::gmuRegByte(0x1f8c4u), 0u);
+        pmBarrier(nullptr);
     }
     if (gIfpcWanted) {
         if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
