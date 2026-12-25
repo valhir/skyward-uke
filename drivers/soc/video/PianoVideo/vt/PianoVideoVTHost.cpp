@@ -51,6 +51,8 @@ IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *) __asm("__ZNK9IOSurface19g
 namespace {
 constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
 struct Client;
+struct Session;
+void attributes(Session *s);
 struct CachedSurface {
   uint32_t id = 0;
   IOSurface *surf = nullptr;
@@ -225,7 +227,7 @@ bool zcEligible(const pianovideo::codec::Config &cfg, const contract::Surface &v
   const uint32_t cw = cfg.codedWidth ? cfg.codedWidth : session::alignUp(cfg.width, 16u);
   const uint32_t ch = cfg.codedHeight ? cfg.codedHeight : session::alignUp(cfg.height, 16u);
   const unsigned bitDepth = cfg.bitDepth ? cfg.bitDepth : 8u;
-  const auto req = direct::requirementsFor(cfg.width, cfg.height, cw, ch, cfg.cropLeft, cfg.cropTop, bitDepth);
+  const auto req = direct::requirementsFor(cfg.width, cfg.height, cw, ch, cfg.cropLeft, cfg.cropTop, bitDepth, &cfg.color);
   rawNeed = req.rawBytes;
   direct::SurfaceDesc sd;
   sd.id = v.id;
@@ -471,7 +473,17 @@ void worker(void *arg,wait_result_t){
     if(nativeStarted && s->native){
       const int rc=piano_video_native_poll(s->native,&s->frame);
       if(rc<0){IOLog("PianoVideoVT V6: poll failed rc=%d session=%u %ux%u\n",rc,s->native,s->config.width,s->config.height);failure(s,70,rc);break;}
-      if(rc==0)didWork=true;
+      if(rc==0){
+        didWork=true;
+        if(s->frame.layout.colorInfo){
+          const auto merged=pianovideo::color::mergeColor(
+              s->config.color,pianovideo::color::unpackHfiSignalColorInfo(s->frame.layout.colorInfo));
+          if(merged.valid && merged!=s->config.color){
+            s->config.color=merged;
+            attributes(s);
+          }
+        }
+      }
       uint64_t ebdTok=0, ebdUs=0;
       if(piano_video_native_last_ebd(s->native,&ebdTok,&ebdUs)) s->timing.onEbd(ebdTok,ebdUs);
     }
@@ -890,18 +902,21 @@ bool descriptor(Client *c,const Header &h,const uint8_t *m,uint32_t n,contract::
 }
 void attributes(Session *s) {
   Plist *p=new Plist();if(!p){failure(s,10,kNoMemory);return;}
-  uint8_t b[768];
+  uint8_t b[1024];
   const auto a=pianovideo::direct::attributesFor(s->config.width,s->config.height,s->config.codedWidth,s->config.codedHeight,
-                                                    s->config.bitDepth?s->config.bitDepth:8u);
+                                                    s->config.bitDepth?s->config.bitDepth:8u,&s->config.color);
   const int fmt=p->integer(int(a.pixelFormat));
+  const int iosProps=pianovideo::direct::buildIosurfacePropertiesDict(*p,a);
   int keys[7]={p->string("Width"),p->string("Height"),p->string("PixelFormatType"),p->string("BytesPerRowAlignment"),p->string("PlaneAlignment"),p->string("IOSurfaceProperties")};
   int values[7]={p->integer(int(a.width)),p->integer(int(a.height)),p->array(&fmt,1),p->integer(int(a.bytesPerRowAlignment)),
-                 p->integer(int(a.planeAlignment)),p->dict(nullptr,nullptr,0)};
+                 p->integer(int(a.planeAlignment)),iosProps};
   unsigned nkeys=6;
   if(a.extendedPixelsBottom){keys[nkeys]=p->string("ExtendedPixelsBottom");values[nkeys]=p->integer(int(a.extendedPixelsBottom));++nkeys;}
   const int attrs=p->dict(keys,values,nkeys);Writer w(b,sizeof b);w.header(cc("Dpba"),0,s->uuid,0);w.plist(cc(",pba"),*p,attrs);send(s->client,w,b);delete p;
-  IOLog("PianoVideoVT V5a: Dpba active %ux%u extB %u %s IOSurface pool align %u/%u\n",a.width,a.height,a.extendedPixelsBottom,
-        s->config.bitDepth==10u?"x420":"420v",a.bytesPerRowAlignment,a.planeAlignment);
+  IOLog("PianoVideoVT V5a: Dpba active %ux%u extB %u fmt=%08x matrix=%s prim=%s xfer=%s align %u/%u\n",
+        a.width,a.height,a.extendedPixelsBottom,a.pixelFormat,
+        a.ycbcrMatrix?a.ycbcrMatrix:"none",a.colorPrimaries?a.colorPrimaries:"none",
+        a.transferFunction?a.transferFunction:"none",a.bytesPerRowAlignment,a.planeAlignment);
 }
 int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
   contract::FormatReport r;if(!descriptor(s->client,h,m,n,r,&s->scratchConfig))return kUnsupported;

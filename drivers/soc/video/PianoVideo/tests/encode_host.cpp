@@ -969,11 +969,17 @@ static void testHevc10BitAndAdaptivePipe()
     enc::Session<EncMockOwner> s(owner, owner.layout);
     CHECK(s.openAndStart(0x564500b1u, cfg) == 0);
     auto *pFmt = owner.findProp(enc::kPropColorFormat, enc::kPortRaw);
+    auto *pDepth = owner.findProp(enc::kPropLumaChromaBitDepth, enc::kPortRaw);
     auto *pStr = owner.findProp(enc::kPropLinearStrideScanline, enc::kPortRaw);
     auto *pProf = owner.findProp(enc::kPropProfile, enc::kPortBitstream);
     auto *pPipe = owner.findProp(enc::kPropPipe, enc::kPortNone);
     const uint32_t expectPixStr = ses::p010Stride(w) / 2u;
     CHECK(pFmt && pFmt->data[0] == enc::kColorFmtP010 && enc::kColorFmtP010 == 3u);
+    CHECK(pDepth && pDepth->data[0] == enc::kBitDepth10 && enc::kBitDepth10 == 0x000a000au);
+    CHECK(enc::encLineBytes(enc::Codec::Hevc, cw, ch, true) > enc::encLineBytes(enc::Codec::Hevc, cw, ch, false));
+    CHECK(enc::encBinBytes(enc::Codec::Hevc, cw, ch, true) > enc::encBinBytes(enc::Codec::Hevc, cw, ch, false));
+    CHECK((enc::encLineBytes(enc::Codec::Hevc, cw, ch, true) & 255u) == 0u);
+    CHECK((ses::p010Stride(cw) & 255u) == 0u);
     CHECK(pStr && pStr->data.size() == 2u &&
           pStr->data[0] == ((expectPixStr << 16) | ses::p010Scanlines(h)) &&
           pStr->data[1] == ((expectPixStr << 16) | ses::p010UvScanlines(h)));
@@ -991,6 +997,41 @@ static void testHevc10BitAndAdaptivePipe()
         sawRaw10 = (pkt.data[7] == ses::p010Bytes(cw, ch));
     CHECK(sawRaw10);
     CHECK(s.shutdown() == 0);
+  }
+
+  // 8-bit encode sends HFI_PROP_LUMA_CHROMA_BIT_DEPTH = 0x00080008 on kPortRaw,
+  // and custom HDR10 colorInfo propagates onto HFI_PROP_SIGNAL_COLOR_INFO (0x03000155).
+  {
+    EncMockOwner owner8;
+    enc::Config cfg8;
+    cfg8.codec = enc::Codec::Avc;
+    cfg8.width = 1280u; cfg8.height = 720u;
+    cfg8.bitrate = 4000000u; cfg8.fps = 30u; cfg8.gop = 30u;
+    CHECK(enc::initEncLayout(owner8.layout, cfg8));
+    owner8.allocArena();
+    enc::Session<EncMockOwner> s8(owner8, owner8.layout);
+    CHECK(s8.openAndStart(0x564500b5u, cfg8) == 0);
+    auto *pDepth8 = owner8.findProp(enc::kPropLumaChromaBitDepth, enc::kPortRaw);
+    CHECK(pDepth8 && pDepth8->data[0] == enc::kBitDepth8 && enc::kBitDepth8 == 0x00080008u);
+    CHECK(s8.shutdown() == 0);
+
+    EncMockOwner ownerHdr;
+    enc::Config cfgHdr;
+    cfgHdr.codec = enc::Codec::Hevc;
+    cfgHdr.width = 1920u; cfgHdr.height = 1080u;
+    cfgHdr.bitrate = 20000000u; cfgHdr.fps = 30u; cfgHdr.gop = 30u;
+    cfgHdr.tenBit = true;
+    // HDR10 PQ BT.2020 limited range: prim=9, xfer=16, matrix=9, described=1, full=0 -> 0x01091009
+    cfgHdr.colorInfo = 0x01091009u;
+    CHECK(enc::initEncLayout(ownerHdr.layout, cfgHdr));
+    ownerHdr.allocArena();
+    enc::Session<EncMockOwner> sHdr(ownerHdr, ownerHdr.layout);
+    CHECK(sHdr.openAndStart(0x564500b6u, cfgHdr) == 0);
+    auto *pClr = ownerHdr.findProp(enc::kPropSignalColorInfo, enc::kPortRaw);
+    auto *pDepth10 = ownerHdr.findProp(enc::kPropLumaChromaBitDepth, enc::kPortRaw);
+    CHECK(pClr && pClr->data[0] == 0x01091009u);
+    CHECK(pDepth10 && pDepth10->data[0] == enc::kBitDepth10);
+    CHECK(sHdr.shutdown() == 0);
   }
 
   // 4. convertAnnexB(..., tenBit=true) emits 10-bit Main10 hvcC record.

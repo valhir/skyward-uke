@@ -159,6 +159,7 @@ constexpr uint32_t kZc8KLowBase = 0x28000000u, kZc8KHighBase = 0xd2000000u;
 constexpr uint32_t kZcSlotStride8K = 100u * 1024u * 1024u;
 constexpr unsigned kZc8KLowSlots = 14u, kZcTablePages8K = 816u;
 constexpr uint32_t kZcMultiLowBase = 0x28000000u, kZcMultiLowEnd = 0x7f800000u;
+constexpr uint32_t kZcSlotStrideLight = 8u * 1024u * 1024u;
 constexpr uint32_t kZcSlotStride1080p = 16u * 1024u * 1024u, kZcSlotStride4K = 32u * 1024u * 1024u;
 constexpr unsigned kSessionTablePages = 36, kMaxSessionTablePages = 4u + 640u + 1u + kZcTablePages8K;
 constexpr uint32_t zcSlotIova(unsigned slot) { return kZcIovaBase + slot * kZcSlotStride; }

@@ -114,11 +114,105 @@ static void testStateCacheRestoreAndSwallow()
   CHECK(!s.filterHostTx(acl, sizeof(acl)));
 }
 
+static void testThreeStepCoexFsm()
+{
+  // 1. Active Legacy LE scan (0x200B + 0x200C enable=1, dup=1):
+  //    setWifiCoex(true) MUST run 3-step COEX_FSM:
+  //      Step 1: Disable scan (0x200C enable=0) -> swallow CC(0x200C)
+  //      Step 2: Clamped params (0x200B int=80, win=16) -> swallow CC(0x200B)
+  //      Step 3: Resume saved enable (0x200C enable=1, dup=1) -> swallow CC(0x200C)
+  {
+    BtCoexState s;
+    uint8_t params[11] = {0x01, 0x0b, 0x20, 0x07, 0x01, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00};
+    uint8_t enable[6] = {0x01, 0x0c, 0x20, 0x02, 0x01, 0x01};
+    CHECK(!s.filterHostTx(params, sizeof(params)));
+    CHECK(!s.filterHostTx(enable, sizeof(enable)));
+    CHECK(s.scanActive && !s.scanIsExt && s.haveLegacyEnable);
+
+    s.setWifiCoex(true);
+    CHECK(s.fsm == kCoexFsmSendDisable && s.updatePending);
+
+    uint8_t out[kCoexSavedCmdMax] = {};
+    // Step 1: disable legacy scan
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u);
+    CHECK(out[0] == 0x01u && out[1] == 0x0cu && out[2] == 0x20u && out[3] == 0x02u && out[4] == 0x00u && out[5] == 0x00u);
+    CHECK(s.fsm == kCoexFsmWaitDisableCc && s.swallowOpcode == kHciOpLeSetScanEnable && !s.updatePending);
+    // While waiting on CC, buildPendingUpdate returns 0.
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 0u);
+    const uint8_t ccDis[6] = {0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00};
+    CHECK(s.shouldSwallowEvent(ccDis, sizeof(ccDis)));
+    CHECK(s.fsm == kCoexFsmSendParams && s.updatePending && s.swallowOpcode == 0u);
+
+    // Step 2: clamped 0x200B
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 11u);
+    CHECK(out[1] == 0x0bu && out[2] == 0x20u && rd16(out + 5) == 80u && rd16(out + 7) == 16u);
+    CHECK(s.fsm == kCoexFsmWaitParamsCc && s.swallowOpcode == kHciOpLeSetScanParams && s.clamps == 1u);
+    const uint8_t ccPar[6] = {0x0e, 0x04, 0x01, 0x0b, 0x20, 0x00};
+    CHECK(s.shouldSwallowEvent(ccPar, sizeof(ccPar)));
+    CHECK(s.fsm == kCoexFsmSendEnable && s.updatePending);
+
+    // Step 3: resume exact saved 0x200C (enable=1, filter_dup=1)
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u);
+    CHECK(std::memcmp(out, enable, sizeof(enable)) == 0);
+    CHECK(s.fsm == kCoexFsmWaitEnableCc && s.swallowOpcode == kHciOpLeSetScanEnable);
+    const uint8_t ccEn[6] = {0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00};
+    CHECK(s.shouldSwallowEvent(ccEn, sizeof(ccEn)));
+    CHECK(s.fsm == kCoexFsmIdle && !s.updatePending && s.swallowOpcode == 0u && s.reconfigs == 1u);
+
+    // Toggle coex OFF while scan still active -> runs 3-step FSM restoring original unclamped (48, 48).
+    s.setWifiCoex(false);
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u && out[4] == 0x00u);
+    CHECK(s.shouldSwallowEvent(ccDis, sizeof(ccDis)));
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 11u && rd16(out + 5) == 0x30u && rd16(out + 7) == 0x30u);
+    CHECK(s.restores == 1u);
+    CHECK(s.shouldSwallowEvent(ccPar, sizeof(ccPar)));
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 6u && std::memcmp(out, enable, sizeof(enable)) == 0);
+    CHECK(s.shouldSwallowEvent(ccEn, sizeof(ccEn)));
+    CHECK(s.fsm == kCoexFsmIdle && s.reconfigs == 2u);
+  }
+
+  // 2. Active Extended LE scan (0x2041 + 0x2042) + mid-FSM re-toggle + disable-CC error abort.
+  {
+    BtCoexState s;
+    uint8_t extParams[12] = {0x01, 0x41, 0x20, 0x08, 0x01, 0x00, 0x01, 0x01, 0x30, 0x00, 0x30, 0x00};
+    uint8_t extEnable[10] = {0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x10, 0x00, 0x20, 0x00};
+    CHECK(!s.filterHostTx(extParams, sizeof(extParams)));
+    CHECK(!s.filterHostTx(extEnable, sizeof(extEnable)));
+    CHECK(s.scanActive && s.scanIsExt && s.haveExtEnable);
+
+    s.setWifiCoex(true);
+    uint8_t out[kCoexSavedCmdMax] = {};
+    // Step 1: disable extended scan (0x2042, 10 bytes)
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 10u);
+    CHECK(out[1] == 0x42u && out[2] == 0x20u && out[4] == 0x00u);
+    // Toggle coex back OFF mid-FSM: sets reconfigWanted without corrupting current FSM.
+    s.setWifiCoex(false);
+    CHECK(s.reconfigWanted && s.fsm == kCoexFsmWaitDisableCc);
+
+    // Complete current cycle -> automatically queues follow-up cycle for reconfigWanted.
+    const uint8_t ccExtEn[6] = {0x0e, 0x04, 0x01, 0x42, 0x20, 0x00};
+    const uint8_t ccExtPar[6] = {0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
+    CHECK(s.shouldSwallowEvent(ccExtEn, sizeof(ccExtEn)));
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 12u);
+    CHECK(s.shouldSwallowEvent(ccExtPar, sizeof(ccExtPar)));
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 10u && std::memcmp(out, extEnable, sizeof(extEnable)) == 0);
+    CHECK(s.shouldSwallowEvent(ccExtEn, sizeof(ccExtEn)));
+    CHECK(s.fsm == kCoexFsmSendDisable && s.updatePending && !s.reconfigWanted);
+
+    // Disable CC error (status 0x0C) aborts FSM cleanly without stranding swallowOpcode.
+    CHECK(s.buildPendingUpdate(out, sizeof(out)) == 10u);
+    const uint8_t ccErr[6] = {0x0e, 0x04, 0x01, 0x42, 0x20, 0x0c};
+    CHECK(s.shouldSwallowEvent(ccErr, sizeof(ccErr)));
+    CHECK(s.fsm == kCoexFsmIdle && !s.updatePending && s.swallowOpcode == 0u);
+  }
+}
+
 int main()
 {
   testLegacy200b();
   testExtended2041();
   testStateCacheRestoreAndSwallow();
+  testThreeStepCoexFsm();
   if (gFailures) {
     std::fprintf(stderr, "FAIL: bt_coex_host (%u/%u failed)\n", gFailures, gChecks);
     return 1;

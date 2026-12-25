@@ -954,37 +954,8 @@ public:
     if (property(0x03000184, 1, 2) || property(0x03000101, reconfigColor, 2, 9) ||
         pair(0x03000104, (pixelStride << 16) | yScan, (pixelStride << 16) | uvScan, 2))
       return r.error;
-    if (codec == Codec::Av1) {
-      uint32_t ubwc[4] = {};
-      if (tenBitPsc) {
-        const uint32_t tp10W = irisTp10Width(cw);
-        const uint32_t uStride = alignUp(tp10W * 4u / 3u, 256u);
-        const uint32_t uYScan = alignUp(ch, 16u);
-        const uint32_t uUvScan = alignUp((ch + 1u) / 2u, 16u);
-        const uint32_t mYW = alignUp((cw + 47u) / 48u, 64u);
-        const uint32_t mYH = alignUp((ch + 3u) / 4u, 16u);
-        const uint32_t mUvW = alignUp(((cw + 1u) / 2u + 23u) / 24u, 64u);
-        const uint32_t mUvH = alignUp(((ch + 1u) / 2u + 3u) / 4u, 16u);
-        ubwc[0] = (uStride << 16) | uYScan;
-        ubwc[1] = (uStride << 16) | uUvScan;
-        ubwc[2] = (mYW << 16) | mYH;
-        ubwc[3] = (mUvW << 16) | mUvH;
-      } else {
-        const uint32_t uStride = nv12Stride(cw);
-        const uint32_t uYScan = nv12Scanlines(ch);
-        const uint32_t uUvScan = alignUp((ch + 1u) / 2u, 32u);
-        const uint32_t mYW = alignUp((cw + 31u) / 32u, 64u);
-        const uint32_t mYH = alignUp((ch + 7u) / 8u, 16u);
-        const uint32_t mUvW = alignUp(((cw + 1u) / 2u + 15u) / 16u, 64u);
-        const uint32_t mUvH = alignUp(((ch + 1u) / 2u + 7u) / 8u, 16u);
-        ubwc[0] = (uStride << 16) | uYScan;
-        ubwc[1] = (uStride << 16) | uUvScan;
-        ubwc[2] = (mYW << 16) | mYH;
-        ubwc[3] = (mUvW << 16) | mUvH;
-      }
-      if (quad(0x03000190, ubwc, 2))
-        return r.error;
-    }
+    // Port 2 output is linear NV12 (reconfigColor=1) or linear P010 (reconfigColor=3),
+    // NOT UBWC; never send HFI_PROP_UBWC_STRIDE_SCANLINE (0x03000190) for linear AV1 output.
     for (unsigned i = 0; i < 5; ++i) {
       Buffer *sb = layout.find(scratchType[i], 0);
       if (sb && sb->queued && buffer(*sb, true))

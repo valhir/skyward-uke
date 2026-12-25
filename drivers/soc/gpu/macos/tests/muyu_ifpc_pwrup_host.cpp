@@ -538,6 +538,54 @@ int main() {
         CHECK(ring.detach() == kIOReturnSuccess);
     }
 
+    // 7b. UniXNU/Adreno740 PR #43 (7bc4d61): emitPrologue() disables IFPC (CP_SET_MARKER 0x101)
+    //     at the VERY BEGINNING of the prologue (after selecting BOTH threads) BEFORE context
+    //     reset, SMMU table switch, cache flush, and WFI — never at the end of the prologue.
+    {
+        auto opOf = [](uint32_t hdr) -> uint32_t {
+            return (hdr >> 28) == 7u ? ((hdr >> 16) & 0x7fu) : 0xffu;
+        };
+        RingStubIo stub{};
+        alignas(4096) uint32_t ringBuf[2048] = {};
+        alignas(4096) uint32_t fenceBuf[1024] = {};
+        NativeAdrenoRingIo rio{&stub, RingStubIo::wr, RingStubIo::rd, RingStubIo::bar, nullptr, nullptr};
+        NativeAdrenoRingCache rcache{&stub, RingStubIo::pub, RingStubIo::acq};
+        NativeAdrenoRing ring;
+        CHECK(ring.attach(&rio, &rcache, ringBuf, sizeof ringBuf, 0x200000ull, fenceBuf, sizeof fenceBuf, 0x300000ull) == kIOReturnSuccess);
+        const uint32_t userWords[2] = {0x70100000u, 0x12345678u};
+        uint32_t fence1 = 0u;
+        CHECK(ring.submitFramed(userWords, 2u, &fence1) == kIOReturnSuccess && fence1 == 1u);
+        // Opening prologue packets: CP_THREAD_CONTROL(BOTH=3), CP_SET_MARKER(0x101), CP_THREAD_CONTROL(SYNC|BR).
+        CHECK(opOf(ringBuf[0]) == 0x17u && ringBuf[1] == 3u);
+        CHECK(opOf(ringBuf[2]) == 0x65u && ringBuf[3] == 0x101u);
+        CHECK(opOf(ringBuf[4]) == 0x17u && ringBuf[5] == 0x80000001u);
+        // Cache flush/invalidate + WFI + CP_THREAD_CONTROL(BOTH=3) immediately precede user words at index 13.
+        CHECK(opOf(ringBuf[11]) == 0x17u && ringBuf[12] == 3u);
+        CHECK(ringBuf[13] == userWords[0] && ringBuf[14] == userWords[1]);
+
+        // With context reset + SMMU table switch, CP_SET_MARKER(0x101) STILL precedes reset/table packets!
+        const uint32_t start2 = ring.writePointer();
+        ring.useContext(2u);
+        ring.useTable(0x12340000ull | (2ull << 48));
+        uint32_t fence2 = 0u;
+        CHECK(ring.submitFramed(userWords, 2u, &fence2) == kIOReturnSuccess && fence2 == 2u);
+        CHECK(opOf(ringBuf[start2 + 0]) == 0x17u && ringBuf[start2 + 1] == 3u);
+        CHECK(opOf(ringBuf[start2 + 2]) == 0x65u && ringBuf[start2 + 3] == 0x101u);
+        CHECK(opOf(ringBuf[start2 + 4]) == 0x17u && ringBuf[start2 + 5] == 0x80000001u);
+        CHECK(opOf(ringBuf[start2 + 6]) == 0x14u); // CP_WAIT_TIMESTAMP (start of reset sequence)
+        // Verify CP_SET_MARKER(0x101) occurs exactly once in the prologue (not duplicated before userWords).
+        unsigned marker101Count = 0u;
+        for (uint32_t i = start2; i < start2 + 46u; ++i) {
+            if (opOf(ringBuf[i]) == 0x65u && ringBuf[i + 1] == 0x101u) ++marker101Count;
+        }
+        CHECK(marker101Count == 1u);
+        fenceBuf[1] = fence2;  // retire outstanding fences before detach
+        NativeAdrenoRingClock clk{nullptr, [](void *) -> uint64_t { return 0ull; }, [](void *) -> int { return 0; }};
+        uint32_t retiredFence = 0u;
+        CHECK(ring.wait(fence2, &clk, 1000u, &retiredFence) == NativeAdrenoRingFenceComplete && retiredFence == fence2);
+        CHECK(ring.detach() == kIOReturnSuccess);
+    }
+
     // 8. Opt-in inter-frame IFPC (`muyu-gpu-ifpc-interframe`, default 0) and FaultIrqLatch reset.
     {
         CHECK(muyu_gpu_ifpc::shouldHoldOobPerf(false, false) == false);

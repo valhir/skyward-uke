@@ -158,6 +158,11 @@ static void testExactOrderSuspendAndReverseWake()
 {
   MockSleepHal h;
   SleepPowerState st;
+  // Clear kGdscRetainFf on usb30 and inject stale kGdscSwCollapse on usb3_phy to verify
+  // sleepPowerDown preserves RETAIN_FF and NEVER sets SW_COLLAPSE on PWRSTS_RET_ON GDSCs.
+  h.gccRegs[kGccUsb30Gdsc] = kGdscPwrOn;
+  h.gccRegs[kGccUsb3PhyGdsc] = kGdscPwrOn | kGdscSwCollapse | kGdscRetainFf;
+
   const std::vector<uint64_t> expectedSuspend = {
     kGcc + kGccUsb30Master,
     kGcc + kGccUsb30MockUtmi,
@@ -181,9 +186,20 @@ static void testExactOrderSuspendAndReverseWake()
   CHECK(h.writes.size() == expectedSuspend.size());
   for (size_t i = 0; i < expectedSuspend.size(); ++i)
     CHECK(h.writes[i].addr == expectedSuspend[i]);
+  // CRITICAL: kGdscSwCollapse must NEVER be written to usb30_gdsc or usb3_phy_gdsc; kGdscRetainFf MUST be set.
+  for (const auto &w : h.writes) {
+    if (w.addr == kGcc + kGccUsb30Gdsc || w.addr == kGcc + kGccUsb3PhyGdsc) {
+      CHECK((w.value & kGdscSwCollapse) == 0u);
+      CHECK((w.value & kGdscRetainFf) != 0u);
+    }
+  }
+  CHECK((h.gccRegs[kGccUsb30Gdsc] & (kGdscSwCollapse | kGdscRetainFf)) == kGdscRetainFf);
+  CHECK((h.gccRegs[kGccUsb3PhyGdsc] & (kGdscSwCollapse | kGdscRetainFf)) == kGdscRetainFf);
   CHECK((h.tcsr2 & kTcsrClkRefEnable) == 0 && (h.tcsr3 & kTcsrClkRefEnable) == 0);
 
-  // Verify exact reverse write sequence on wake.
+  // Simulate CX collapse dropping POWER_UP_COMPLETE during system sleep -> wake must uncollapse both GDSCs.
+  h.gccRegs[kGccUsb30Gdsc + kGdscCfgOff] &= ~kGdscPowerUpComplete;
+  h.gccRegs[kGccUsb3PhyGdsc + kGdscCfgOff] &= ~kGdscPowerUpComplete;
   h.writes.clear();
   const SleepWakeResult wake = sleepPowerResume(h, true, st);
   CHECK(wake.ok() && wake.gdscOn && wake.clocksOn && wake.usb30WasCollapsed);
@@ -263,27 +279,45 @@ static void testHwCtlVotedWake()
 
 static void testStuckGdscCollapseAndWake()
 {
-  // Stuck usb3_phy_gdsc on collapse: uncollapses usb30_gdsc and re-enables all 8 clocks.
+  // PWRSTS_RET_ON: when RETAIN_FF is already set and SW_COLLAPSE=0, sleepPowerDown performs
+  // zero GDSC writes (never writes SW_COLLAPSE) and succeeds without waiting for POWER_UP_COMPLETE=0.
   {
     MockSleepHal h;
     SleepPowerState st;
     h.gdscStuckOn[kGccUsb3PhyGdsc] = true;
     const SleepPowerResult down = sleepPowerSuspend(h, true, true, kHoStarting, st);
+    CHECK(down.ok() && down.clocksOff && down.gdscCollapsed && !down.rolledBack && down.tcsrCleared);
+    CHECK(down.gdscsCollapsed == 2 && st.suspended);
+    for (const auto &w : h.writes) {
+      CHECK(w.addr != kGcc + kGccUsb30Gdsc && w.addr != kGcc + kGccUsb3PhyGdsc);
+    }
+    CHECK((h.gccRegs[kGccUsb30Gdsc] & kGdscSwCollapse) == 0u);
+    CHECK((h.gccRegs[kGccUsb3PhyGdsc] & kGdscSwCollapse) == 0u);
+    CHECK((h.gccRegs[kGccUsb30Gdsc] & kGdscRetainFf) != 0u);
+    CHECK((h.gccRegs[kGccUsb3PhyGdsc] & kGdscRetainFf) != 0u);
+    // Resume when CX stayed powered (POWER_UP_COMPLETE remained 1) succeeds immediately.
+    const SleepWakeResult wake = sleepPowerResume(h, true, st);
+    CHECK(wake.ok() && wake.gdscOn && wake.clocksOn && !wake.usb30WasCollapsed && !st.suspended);
+  }
+  // Unreadable GDSC CFG register aborts and rolls back all 8 branch clocks cleanly.
+  {
+    MockSleepHal h;
+    SleepPowerState st;
+    h.unreadable[kGccUsb3PhyGdsc + kGdscCfgOff] = true;
+    const SleepPowerResult down = sleepPowerSuspend(h, true, true, kHoStarting, st);
     CHECK(!down.ok() && down.clocksOff && !down.gdscCollapsed && down.rolledBack && down.rollbackOk);
     CHECK(down.gdscsCollapsed == 1 && down.timeoutOffset == kGccUsb3PhyGdsc && !down.tcsrCleared);
     CHECK(!st.suspended);
-    CHECK(h.delayUs >= kSleepGdscPollUs && h.delayUs <= kSleepGdscPollUs * 4);
-    CHECK((h.gccRegs[kGccUsb30Gdsc + kGdscCfgOff] & kGdscPowerUpComplete) != 0);
-    CHECK((h.gccRegs[kGccUsb30Gdsc] & kGdscSwCollapse) == 0);
     for (unsigned i = 0; i < kSleepBranchCount; ++i)
       CHECK((h.gccRegs[kSleepBranches[i].offset] & kCbcrClkEnable) != 0);
     CHECK((h.tcsr2 & kTcsrClkRefEnable) != 0 && (h.tcsr3 & kTcsrClkRefEnable) != 0);
   }
-  // Stuck usb30_gdsc on wake: leaves branches disabled, keeps suspended=true for retry.
+  // Stuck usb30_gdsc on wake (after CX collapse dropped POWER_UP_COMPLETE): leaves branches disabled, keeps suspended=true.
   {
     MockSleepHal h;
     SleepPowerState st;
     CHECK(sleepPowerSuspend(h, true, true, kHoStarting, st).ok());
+    h.gccRegs[kGccUsb30Gdsc + kGdscCfgOff] &= ~kGdscPowerUpComplete;
     h.delayUs = 0;
     h.gdscStuckOff[kGccUsb30Gdsc] = true;
     const SleepWakeResult w1 = sleepPowerResume(h, true, st);

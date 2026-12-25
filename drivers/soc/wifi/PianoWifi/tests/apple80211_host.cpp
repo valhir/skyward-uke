@@ -349,6 +349,8 @@ int main()
     CHECK(r.at(0)[kCapTkip / 8] & (1u << (kCapTkip % 8)));
     CHECK(r.at(0)[kCapWpa / 8] & (1u << (kCapWpa % 8)));
     CHECK(r.at(0)[kCapWpa2 / 8] & (1u << (kCapWpa2 % 8)));
+    CHECK(kCapDirectedScan == 22u);
+    CHECK(r.at(0)[kCapDirectedScan / 8] & (1u << (kCapDirectedScan % 8)));
     CHECK(r.at(0)[kCapMfp / 8] & (1u << (kCapMfp % 8)));
     CHECK(r.at(0)[kCapMfpRequired / 8] & (1u << (kCapMfpRequired % 8)));
     CHECK(r.at(0)[kCapWpa3Sae / 8] & (1u << (kCapWpa3Sae % 8)));

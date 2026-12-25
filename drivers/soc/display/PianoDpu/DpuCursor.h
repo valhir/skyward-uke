@@ -54,16 +54,15 @@ constexpr uint32_t kSwPixExtUnscaledZero[3] = {0u, 0u, 0u};
 constexpr bool kBlendModeVerified = false;
 constexpr uint32_t kBlendOpOpaque = 0x00000400u;
 constexpr uint32_t kConstAlpha8BitFgFull = 0x00ff0000u;
-// macOS WindowServer Layer 1 cursor IOSurfaces store premultiplied 'BGRA' (see NativeGopDisplay/GopCompose.h).
-// DRM_MODE_BLEND_COVERAGE bits from dpu_hw_mdss.h (kept for reference only):
+// DRM_MODE_BLEND_COVERAGE (straight alpha) bits from dpu_hw_mdss.h (ref: yzddmr6/onepluspad-2pro-macos
+// Sm8750Dpu/DpuCursor.h:18-21, c5dee36, BSD-2-Clause-Patent):
 // FG_ALPHA=FG_PIXEL(2<<0) | BG_ALPHA=FG_PIXEL(2<<8) | BG_INV_ALPHA(1<<10) = 0x00000602u.
 constexpr uint32_t kBlendOpStraightAlpha = 0x00000602u;
 // DRM_MODE_BLEND_PREMULTI bits from dpu_hw_mdss.h (paired with kConstAlpha8BitFgFull = 0x00ff0000u):
-// FG_ALPHA=FG_CONST(0<<0) | BG_ALPHA=FG_PIXEL(2<<8) | BG_INV_ALPHA(1<<10) = 0x00000600u,
-// giving FG * 1.0 + BG * (1 - FG_A) for premultiplied BGRA
+// FG_ALPHA=FG_CONST(0<<0) | BG_ALPHA=FG_PIXEL(2<<8) | BG_INV_ALPHA(1<<10) = 0x00000600u
 // (deliberately omitting DPU 12.0 COLOR_OUT3 bit 30 until verified on SM8635 DPU 10.0.1).
 constexpr uint32_t kBlendOpPremulAlpha = 0x00000600u;
-constexpr uint32_t kBlendOpPlaceholder = kBlendOpPremulAlpha;
+constexpr uint32_t kBlendOpPlaceholder = kBlendOpStraightAlpha;
 constexpr uint32_t kConstAlphaPlaceholder = kConstAlpha8BitFgFull;
 
 constexpr bool kQosLutVerified = true;

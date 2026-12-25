@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Portable 2.4 GHz Wi-Fi/AWDL & Bluetooth LE scan coexistence helper for Sm8750Bluetooth (WCN7850).
-// Adapted from UniXNU/QcaBluetooth PR #7 (upstream commit 7489751: src/qbt_core.c & tests/coex_test.c).
+// Adapted from UniXNU/QcaBluetooth PR #7 (7489751) and sqlsec/Snapdragon-Hackintosh
+// tools/stage1-kc/native-bt/X1EBtH4.c (eaa3489, BSD-2-Clause-Patent).
 //
 // When 2.4 GHz Wi-Fi/AWDL coexistence is active:
 // - Caps LE scan window to 10 ms (16 * 0.625 ms); preserves nonzero HCI minimum 4 (2.5 ms).
 // - Enforces <= 10% passive duty cycle (interval >= 10 * window) and <= 20% active duty
 //   cycle (interval >= 5 * window), for both legacy HCI_LE_Set_Scan_Parameters (0x200B)
 //   and extended HCI_LE_Set_Extended_Scan_Parameters (0x2041, 1M and Coded PHYs).
-// - Caches the host's last unclamped H4 command so clearing coexistence restores the exact
-//   original parameters and swallows the single synthetic Command Complete event.
+// - Caches the host's last unclamped H4 scan-params and scan-enable commands and runs a
+//   3-step COEX_FSM when an LE scan is active (disable scan -> send 0x200B/0x2041 ->
+//   resume scan), swallowing each synthetic Command Complete/Status event so WCN7850
+//   never rejects LE_Set_Scan_Parameters with Command Disallowed (0x0C) mid-scan.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -17,12 +20,24 @@
 namespace sm8750bt {
 
 inline constexpr uint16_t kHciOpLeSetScanParams = 0x200bu;
+inline constexpr uint16_t kHciOpLeSetScanEnable = 0x200cu;
 inline constexpr uint16_t kHciOpLeSetExtScanParams = 0x2041u;
+inline constexpr uint16_t kHciOpLeSetExtScanEnable = 0x2042u;
 inline constexpr uint16_t kCoexMaxScanWindowSlots = 16u;    // 10 ms in 0.625 ms units
 inline constexpr uint16_t kCoexMinScanWindowSlots = 4u;     // 2.5 ms in 0.625 ms units
 inline constexpr uint16_t kCoexLegacyMaxInterval = 0x4000u; // 10.24 s
 inline constexpr uint16_t kCoexExtMaxInterval = 0xffffu;    // 40.96 s
 inline constexpr size_t kCoexSavedCmdMax = 32u;             // H4 type + 2B op + 1B plen + <= 13B payload
+
+enum CoexFsmState : uint8_t {
+  kCoexFsmIdle = 0u,
+  kCoexFsmSendDisable = 1u,
+  kCoexFsmWaitDisableCc = 2u,
+  kCoexFsmSendParams = 3u,
+  kCoexFsmWaitParamsCc = 4u,
+  kCoexFsmSendEnable = 5u,
+  kCoexFsmWaitEnableCc = 6u,
+};
 
 // Clamp one (scan_type, interval_le, window_le) tuple in place.
 // Returns true iff either interval or window was modified.
@@ -84,8 +99,9 @@ inline bool coexClampLeScanCmd(uint8_t *cmd, size_t len, bool coexActive)
   return false;
 }
 
-// Tracks the host's last unclamped LE scan command and coordinates synthetic clamp/restore
-// updates with single Command Complete/Status event swallowing.
+// Tracks the host's last unclamped LE scan params + active scan enable state and drives
+// either a 1-step params update (scan inactive) or the 3-step COEX_FSM (scan active:
+// stop scan -> update 0x200B/0x2041 -> resume scan) with synthetic CC/CS swallowing.
 struct BtCoexState {
   bool wifiCoex = false;
   bool updatePending = false;
@@ -95,26 +111,104 @@ struct BtCoexState {
   uint32_t clamps = 0;
   uint32_t restores = 0;
 
+  // 3-step COEX_FSM state (ref: X1EBtH4.c COEX_FSM)
+  CoexFsmState fsm = kCoexFsmIdle;
+  bool scanActive = false;
+  bool scanIsExt = false;
+  bool haveLegacyEnable = false;
+  bool haveExtEnable = false;
+  bool resumeScanAfterParams = false;
+  bool reconfigWanted = false;
+  uint8_t lastLegacyEnableCmd[6] = {0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, 0x00u};
+  uint8_t lastExtEnableCmd[10] = {0x01u, 0x42u, 0x20u, 0x06u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+  uint32_t reconfigs = 0;
+
+  bool isExtScan() const
+  {
+    if (savedLen >= 4u) {
+      const uint16_t op = uint16_t(savedCmd[1] | (uint16_t(savedCmd[2]) << 8));
+      if (op == kHciOpLeSetExtScanParams) return true;
+      if (op == kHciOpLeSetScanParams) return false;
+    }
+    return scanIsExt;
+  }
+
+  bool needsClampOnSaved() const
+  {
+    if (savedLen < 4u || savedLen > sizeof(savedCmd)) return false;
+    uint8_t tmp[kCoexSavedCmdMax] = {};
+    memcpy(tmp, savedCmd, savedLen);
+    return coexClampLeScanCmd(tmp + 1, savedLen - 1u, true);
+  }
+
   void setWifiCoex(bool active)
   {
     if (wifiCoex == active) return;
     wifiCoex = active;
-    if (savedLen >= 4u) updatePending = true;
+    if (savedLen < 4u) return;
+    if (fsm != kCoexFsmIdle || swallowOpcode != 0u) {
+      reconfigWanted = true;
+      return;
+    }
+    if (scanActive) {
+      // Avoid interrupting an active LE scan if enabling coex on already-compliant parameters.
+      if (wifiCoex && !needsClampOnSaved()) return;
+      fsm = kCoexFsmSendDisable;
+      updatePending = true;
+    } else {
+      fsm = kCoexFsmSendParams;
+      updatePending = true;
+    }
   }
 
   // Filter one complete outgoing H4 packet [type, payload...] in place before UART TX.
-  // Returns true iff the command was clamped.
+  // Returns true iff a scan-params command was clamped.
   bool filterHostTx(uint8_t *h4, size_t len)
   {
     if (!h4 || len < 4u || h4[0] != 0x01u) return false;
     const uint16_t op = uint16_t(h4[1] | (uint16_t(h4[2]) << 8));
+    if (op == kHciOpLeSetScanEnable && h4[3] == 2u && len == 6u) {
+      scanActive = (h4[4] != 0u);
+      scanIsExt = false;
+      if (scanActive) {
+        memcpy(lastLegacyEnableCmd, h4, sizeof(lastLegacyEnableCmd));
+        haveLegacyEnable = true;
+      } else {
+        reconfigWanted = false;
+        if (fsm == kCoexFsmSendDisable) {
+          fsm = kCoexFsmIdle;
+          updatePending = false;
+        }
+      }
+      return false;
+    }
+    if (op == kHciOpLeSetExtScanEnable && h4[3] == 6u && len == 10u) {
+      scanActive = (h4[4] != 0u);
+      scanIsExt = true;
+      if (scanActive) {
+        memcpy(lastExtEnableCmd, h4, sizeof(lastExtEnableCmd));
+        haveExtEnable = true;
+      } else {
+        reconfigWanted = false;
+        if (fsm == kCoexFsmSendDisable) {
+          fsm = kCoexFsmIdle;
+          updatePending = false;
+        }
+      }
+      return false;
+    }
     if (op != kHciOpLeSetScanParams && op != kHciOpLeSetExtScanParams) return false;
     if (len <= sizeof(savedCmd)) {
       memcpy(savedCmd, h4, len);
       savedLen = len;
     }
-    // Host issued a fresh explicit scan command, superseding any queued synthetic update.
-    updatePending = false;
+    scanIsExt = (op == kHciOpLeSetExtScanParams);
+    // Host issued a fresh explicit scan-params command, superseding any unstarted update.
+    reconfigWanted = false;
+    if (fsm == kCoexFsmSendDisable || fsm == kCoexFsmSendParams || fsm == kCoexFsmIdle) {
+      fsm = kCoexFsmIdle;
+      updatePending = false;
+    }
     if (wifiCoex && coexClampLeScanCmd(h4 + 1, len - 1u, true)) {
       ++clamps;
       return true;
@@ -122,26 +216,93 @@ struct BtCoexState {
     return false;
   }
 
-  // Build the pending synthetic H4 command after a coex state toggle (clamp or restore).
-  // Returns the number of bytes written to out (0 if no update needed or already compliant).
+  // Build the next pending synthetic H4 command (1-step params update when scan inactive,
+  // or 3-step COEX_FSM: disable scan -> update 0x200B/0x2041 -> resume scan when scan active).
+  // Returns bytes written to out (0 if no update needed or waiting for a Command Complete).
   size_t buildPendingUpdate(uint8_t *out, size_t cap)
   {
-    if (!updatePending || savedLen < 4u || !out || cap < savedLen || swallowOpcode != 0u) return 0u;
+    if (!updatePending || !out || swallowOpcode != 0u) return 0u;
+
+    if (fsm == kCoexFsmSendDisable) {
+      updatePending = false;
+      const bool ext = isExtScan();
+      if (ext) {
+        static constexpr uint8_t kExtDis[10] = {0x01u, 0x42u, 0x20u, 0x06u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+        if (cap < sizeof(kExtDis)) {
+          fsm = kCoexFsmIdle;
+          return 0u;
+        }
+        memcpy(out, kExtDis, sizeof(kExtDis));
+        swallowOpcode = kHciOpLeSetExtScanEnable;
+        fsm = kCoexFsmWaitDisableCc;
+        resumeScanAfterParams = true;
+        return sizeof(kExtDis);
+      }
+      static constexpr uint8_t kLegDis[6] = {0x01u, 0x0cu, 0x20u, 0x02u, 0x00u, 0x00u};
+      if (cap < sizeof(kLegDis)) {
+        fsm = kCoexFsmIdle;
+        return 0u;
+      }
+      memcpy(out, kLegDis, sizeof(kLegDis));
+      swallowOpcode = kHciOpLeSetScanEnable;
+      fsm = kCoexFsmWaitDisableCc;
+      resumeScanAfterParams = true;
+      return sizeof(kLegDis);
+    }
+
+    if (fsm == kCoexFsmSendEnable) {
+      updatePending = false;
+      resumeScanAfterParams = false;
+      const bool ext = isExtScan();
+      if (ext) {
+        if (cap < sizeof(lastExtEnableCmd)) {
+          fsm = kCoexFsmIdle;
+          return 0u;
+        }
+        memcpy(out, lastExtEnableCmd, sizeof(lastExtEnableCmd));
+        swallowOpcode = kHciOpLeSetExtScanEnable;
+        fsm = kCoexFsmWaitEnableCc;
+        return sizeof(lastExtEnableCmd);
+      }
+      if (cap < sizeof(lastLegacyEnableCmd)) {
+        fsm = kCoexFsmIdle;
+        return 0u;
+      }
+      memcpy(out, lastLegacyEnableCmd, sizeof(lastLegacyEnableCmd));
+      swallowOpcode = kHciOpLeSetScanEnable;
+      fsm = kCoexFsmWaitEnableCc;
+      return sizeof(lastLegacyEnableCmd);
+    }
+
+    // kCoexFsmSendParams (or direct legacy trigger from kCoexFsmIdle)
     updatePending = false;
+    if (savedLen < 4u || cap < savedLen) {
+      fsm = kCoexFsmIdle;
+      resumeScanAfterParams = false;
+      return 0u;
+    }
     memcpy(out, savedCmd, savedLen);
     const uint16_t op = uint16_t(out[1] | (uint16_t(out[2]) << 8));
     if (wifiCoex) {
-      if (!coexClampLeScanCmd(out + 1, savedLen - 1u, true)) return 0u;
-      ++clamps;
+      if (!coexClampLeScanCmd(out + 1, savedLen - 1u, true)) {
+        if (!resumeScanAfterParams) {
+          fsm = kCoexFsmIdle;
+          return 0u;
+        }
+      } else {
+        ++clamps;
+      }
     } else {
       ++restores;
     }
     swallowOpcode = op;
+    fsm = resumeScanAfterParams ? kCoexFsmWaitParamsCc : kCoexFsmIdle;
     return savedLen;
   }
 
   // Returns true iff an incoming HCI event (without H4 indicator, starting at event code)
   // is the synthetic Command Complete (0x0e) or Command Status (0x0f) to swallow.
+  // Advances the 3-step COEX_FSM and re-arms updatePending for the next step.
   bool shouldSwallowEvent(const uint8_t *ev, size_t len)
   {
     if (swallowOpcode == 0u || !ev || len < 5u) return false;
@@ -150,6 +311,41 @@ struct BtCoexState {
     const uint16_t op = uint16_t(ev[at] | (uint16_t(ev[at + 1u]) << 8));
     if (op != swallowOpcode) return false;
     swallowOpcode = 0u;
+
+    const uint8_t status = (ev[0] == 0x0eu) ? ((len >= 6u) ? ev[5] : 0x00u) : ev[2];
+    if (fsm == kCoexFsmWaitDisableCc) {
+      if (status != 0x00u) {
+        fsm = kCoexFsmIdle;
+        resumeScanAfterParams = false;
+        reconfigWanted = false;
+        updatePending = false;
+      } else {
+        fsm = kCoexFsmSendParams;
+        updatePending = true;
+      }
+    } else if (fsm == kCoexFsmWaitParamsCc) {
+      fsm = kCoexFsmSendEnable;
+      updatePending = true;
+    } else if (fsm == kCoexFsmWaitEnableCc) {
+      fsm = kCoexFsmIdle;
+      ++reconfigs;
+      if (reconfigWanted && savedLen >= 4u) {
+        reconfigWanted = false;
+        if (scanActive) {
+          if (!wifiCoex || needsClampOnSaved()) {
+            fsm = kCoexFsmSendDisable;
+            updatePending = true;
+          }
+        } else {
+          fsm = kCoexFsmSendParams;
+          updatePending = true;
+        }
+      }
+    } else if (reconfigWanted && savedLen >= 4u) {
+      reconfigWanted = false;
+      fsm = scanActive ? kCoexFsmSendDisable : kCoexFsmSendParams;
+      updatePending = true;
+    }
     return true;
   }
 
@@ -160,6 +356,17 @@ struct BtCoexState {
     swallowOpcode = 0u;
     savedLen = 0u;
     memset(savedCmd, 0, sizeof(savedCmd));
+    fsm = kCoexFsmIdle;
+    scanActive = false;
+    scanIsExt = false;
+    haveLegacyEnable = false;
+    haveExtEnable = false;
+    resumeScanAfterParams = false;
+    reconfigWanted = false;
+    static constexpr uint8_t kDefLegEn[6] = {0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, 0x00u};
+    static constexpr uint8_t kDefExtEn[10] = {0x01u, 0x42u, 0x20u, 0x06u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+    memcpy(lastLegacyEnableCmd, kDefLegEn, sizeof(lastLegacyEnableCmd));
+    memcpy(lastExtEnableCmd, kDefExtEn, sizeof(lastExtEnableCmd));
   }
 };
 

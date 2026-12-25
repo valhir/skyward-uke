@@ -124,10 +124,22 @@ struct Owner {
   void closed(bool held) {if(phase!=Closing)return;phase=held?Poisoned:Idle;id=0;}
 };
 
-// Multi-session budget scheduler (up to 4 concurrent decoders sharing one V3 core/SMMU bank,
-// mutually exclusive with hardware encode).
-constexpr unsigned kMaxDecoderSlots = 4u;
+// Multi-session budget scheduler (dynamic Soft=5 / Hard=6 slot quota for lightweight
+// 8-bit sessions <= 12 Mpx such as 4-way AirPlay tiles, Soft=2 / Hard=3 for heavy or
+// 10-bit sessions; ref: UniXNU/QcomIris/kernel/VtHost.cpp:164-175 @ 3944d59, BSD-2-Clause-Patent).
+constexpr unsigned kSoftHeavyDecoderSlots = 2u;
+constexpr unsigned kHardHeavyDecoderSlots = 3u;
+constexpr unsigned kSoftLightDecoderSlots = 5u;
+constexpr unsigned kHardLightDecoderSlots = 6u;
+constexpr uint64_t kLightSessionPixelBudget = 12000000ull; // 12 Mpx
+constexpr unsigned kMaxDecoderSlots = kHardLightDecoderSlots;
 constexpr uint64_t kEvictIdleUs = 500000ull; // 500 ms idle-drained threshold (matches QcomIris EvictIdleMs)
+
+inline void sessionLimits(uint64_t activePixels, bool anyTenBit, unsigned &softCap, unsigned &hardCap) {
+  const bool light = !anyTenBit && activePixels <= kLightSessionPixelBudget;
+  softCap = light ? kSoftLightDecoderSlots : kSoftHeavyDecoderSlots;
+  hardCap = light ? kHardLightDecoderSlots : kHardHeavyDecoderSlots;
+}
 
 struct SessionBudgetReq {
   uint32_t width = 0, height = 0, codedW = 0, codedH = 0;
@@ -302,7 +314,7 @@ struct SessionScheduler {
     if (encoder.phase != Owner::Idle) return AdmitError::OverBudget;
 
     unsigned activeCount = 0, active4K = 0;
-    bool active8K = false;
+    bool active8K = false, activeTenBit = false;
     uint64_t usedPixels = 0, usedWired = 0;
     int freeIdx = -1;
     for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
@@ -313,6 +325,7 @@ struct SessionScheduler {
       ++activeCount;
       if (slots[i].is4K) ++active4K;
       if (slots[i].is8K) active8K = true;
+      if (slots[i].tenBit) activeTenBit = true;
       usedPixels += slots[i].pixels;
       usedWired += slots[i].wiredBytes;
     }
@@ -321,7 +334,12 @@ struct SessionScheduler {
     if (!req.is8K) {
       if (req.is4K && active4K >= 1u) return AdmitError::OverBudget;
       const uint64_t reqPixels = uint64_t(req.width) * uint64_t(req.height);
-      if (usedPixels + reqPixels > maxPixels) return AdmitError::OverBudget;
+      const uint64_t nextPixels = usedPixels + reqPixels;
+      unsigned softCap = 0u, hardCap = 0u;
+      sessionLimits(nextPixels, activeTenBit || req.tenBit, softCap, hardCap);
+      (void)softCap;
+      if (activeCount >= hardCap) return AdmitError::OverBudget;
+      if (nextPixels > maxPixels) return AdmitError::OverBudget;
       if (usedWired + req.wiredBytes > maxWiredBytes) return AdmitError::OverBudget;
     } else {
       if (req.wiredBytes > 1280u * 1024u * 1024u) return AdmitError::OverBudget;
@@ -425,6 +443,28 @@ struct SessionScheduler {
       }
     }
     return false;
+  }
+
+  bool needsSoftEviction(const SessionBudgetReq &req) const {
+    if (quarantined || req.is8K) return false;
+    unsigned activeCount = 0;
+    bool anyTenBit = req.tenBit;
+    uint64_t totalPixels = uint64_t(req.width) * uint64_t(req.height);
+    for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
+      if (slots[i].phase == Owner::Idle) continue;
+      ++activeCount;
+      if (slots[i].tenBit) anyTenBit = true;
+      totalPixels += slots[i].pixels;
+    }
+    unsigned softCap = 0u, hardCap = 0u;
+    sessionLimits(totalPixels, anyTenBit, softCap, hardCap);
+    (void)hardCap;
+    return activeCount >= softCap;
+  }
+
+  bool findSoftEvictVictim(const SessionBudgetReq &req, uint64_t nowUs, uint32_t *outVictimSid, unsigned *outVictimSlot) const {
+    if (!needsSoftEviction(req)) return false;
+    return findEvictVictim(req, nowUs, outVictimSid, outVictimSlot);
   }
 
   bool findEvictVictim(const SessionBudgetReq &req, uint64_t nowUs, uint32_t *outVictimSid, unsigned *outVictimSlot) const {

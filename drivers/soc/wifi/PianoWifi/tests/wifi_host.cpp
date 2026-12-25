@@ -605,6 +605,20 @@ int main()
     MhiM3State dst;
     CHECK(!mhiM3Enter(dst, dio, 0x200u, dops, 50u));
     CHECK(dst.status == kM3Failed && dst.error == kM3ErrDead && d.barWrites == 0);
+
+    // 5. WoW enable failure aborts M3 enter before writing MHI M3; WoW wakeup failure flags kM3ErrWowWake.
+    FakeM3 wf;
+    wf.wowEnRc = -1;
+    MhiIo wio{&wf, FakeM3::rd, FakeM3::wr};
+    MhiM3Ops wops{&wf, FakeM3::ready, FakeM3::clock, FakeM3::delay, FakeM3::irq, FakeM3::wowEn, FakeM3::wowWake};
+    MhiM3State wst;
+    CHECK(!mhiM3Enter(wst, wio, 0x200u, wops, 50u));
+    CHECK(wst.status == kM3Failed && wst.error == kM3ErrWowEnable && wf.wowEnCalls == 1 && wf.barWrites == 0 && wf.irqEnabled);
+    wf.wowEnRc = 0;
+    wf.wowWakeRc = -1;
+    CHECK(mhiM3Enter(wst, wio, 0x200u, wops, 50u));
+    CHECK(!mhiM3Leave(wst, wio, 0x200u, 0x1000u, wops, 50u));
+    CHECK(wst.status == kM3Failed && wst.error == kM3ErrWowWake && wf.wowWakeCalls == 1 && wf.irqEnabled);
   }
   if (failures) {
     std::printf("wifi_host: %d failures\n", failures);

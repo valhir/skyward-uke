@@ -9,7 +9,8 @@ namespace pianovideo { namespace codec { struct Config; } namespace native {
 struct Layout {
   uint32_t width = 320, height = 240, cropX = 0, cropY = 0, stride = 384, scanlines = 256;
   uint32_t yOffset = 0, uvOffset = 98304, bytes = 147456;
-  uint32_t format = 0x34323076, bitdepth = 8; // 420v, linear NV12
+  uint32_t format = 0x34323076, bitdepth = 8; // 420v/420f/x420/xf20
+  uint32_t colorInfo = 0; // HFI_PROP_SIGNAL_COLOR_INFO (0x03000155) from decoder PSC
 };
 struct Frame {
   IOMemoryDescriptor *memory = nullptr; // retained until frameRelease

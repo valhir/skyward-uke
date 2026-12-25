@@ -407,6 +407,11 @@ inline bool format(const vtwire::ImageDescription &d, FormatReport *report = nul
     if (!vp9::config(vpcAtom.body, vpcAtom.size, d.width, d.height, parsed->vp9)) return false;
     parsed->syncVp9InPlace();
   }
+  Atom colrAtom;
+  if (find(d.extensions, r.atomBytes, cc("colr"), colrAtom)) {
+    color::Cicp parsedColor;
+    if (color::parseColrAtom(colrAtom.body, colrAtom.size, parsedColor)) parsed->color = parsedColor;
+  }
   r.decision = "accept";
   return true;
 }
@@ -455,8 +460,8 @@ inline bool extent(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t wid
   return rows && width && stride >= width && offset <= size && width <= size-offset && rows-1 <= (size-offset-width)/stride;
 }
 inline bool layout(const native::Layout &l, uint64_t length, uint32_t expectW = 320, uint32_t expectH = 240) {
-  const uint32_t bpp = (l.bitdepth == 10 && l.format == vtwire::cc("x420")) ? 2u
-                     : (l.bitdepth == 8  && l.format == vtwire::cc("420v")) ? 1u : 0u;
+  const uint32_t bpp = (l.bitdepth == 10 && (l.format == vtwire::cc("x420") || l.format == vtwire::cc("xf20"))) ? 2u
+                     : (l.bitdepth == 8  && (l.format == vtwire::cc("420v") || l.format == vtwire::cc("420f"))) ? 1u : 0u;
   return bpp && l.width == expectW && l.height == expectH && !(l.cropX & 1) && !(l.cropY & 1) &&
     l.stride >= (l.cropX + l.width) * bpp && l.scanlines >= l.cropY + l.height &&
     l.yOffset == 0 && l.uvOffset >= uint64_t(l.stride) * l.scanlines && l.bytes <= length &&
@@ -468,7 +473,7 @@ struct Surface {
   uint64_t base = 0, size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[2];
 };
 inline bool surface(const Surface &s, uint32_t expectW = 320, uint32_t expectH = 240) {
-  const uint32_t bpp = (s.format == vtwire::cc("x420")) ? 2u
+  const uint32_t bpp = (s.format == vtwire::cc("x420") || s.format == vtwire::cc("xf20")) ? 2u
                      : ((s.format == vtwire::cc("420v") || s.format == vtwire::cc("420f")) ? 1u : 0u);
   return bpp && s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size && s.planes == 2 &&
     s.plane[0].width == expectW && s.plane[0].height == expectH &&

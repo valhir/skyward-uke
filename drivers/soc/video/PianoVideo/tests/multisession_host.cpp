@@ -41,7 +41,7 @@ stream::SessionBudgetReq makeReq(session::Codec c, uint32_t w, uint32_t h, unsig
   r.arenaBytes = plan.arenaSliceBytes;
   r.zcSlotStride = plan.is8K() ? vsmmu::kZcSlotStride8K
                  : (uint64_t(plan.codedW) * uint64_t(plan.codedH) > 1920ull * 1088ull ? vsmmu::kZcSlotStride4K
-                                                                                     : vsmmu::kZcSlotStride1080p);
+                    : (plan.tenBit ? vsmmu::kZcSlotStride1080p : vsmmu::kZcSlotStrideLight));
   r.tenBit = plan.tenBit;
   r.directOutput = direct;
   r.is4K = (uint64_t(plan.codedW) * uint64_t(plan.codedH) > 1920ull * 1088ull) && !plan.is8K();
@@ -90,16 +90,29 @@ void testSchedulerAdmissionAndEviction()
     CHECK(err == stream::AdmitError::OverBudget && int(err) == -12910);
   }
 
-  // 2. 4x1080p concurrent admitted; 5th 1080p rejected (-12910).
+  // 2. Dynamic Soft=5 / Hard=6 slot quota for lightweight 8-bit sessions (<=12 Mpx, e.g. 4-way AirPlay tiles),
+  //    dropping back to Soft=2 / Hard=3 when any session is 10-bit or total pixels exceed 12 Mpx.
   {
+    unsigned softCap = 0u, hardCap = 0u;
+    stream::sessionLimits(8294400ull, false, softCap, hardCap);
+    CHECK(softCap == 5u && hardCap == 6u);
+    stream::sessionLimits(12000000ull, false, softCap, hardCap);
+    CHECK(softCap == 5u && hardCap == 6u);
+    stream::sessionLimits(12000001ull, false, softCap, hardCap);
+    CHECK(softCap == 2u && hardCap == 3u);
+    stream::sessionLimits(2073600ull, true, softCap, hardCap);
+    CHECK(softCap == 2u && hardCap == 3u);
+
+    // 4-way AirPlay 1080p 8-bit (4x = 8.35 Mpx <= 12 Mpx) + 5th 1080p 8-bit (10.44 Mpx <= 12 Mpx) admitted;
+    // 6th 1080p 8-bit pushes pixels to 12.53 Mpx (>12 Mpx -> heavy Hard=3) -> rejected (-12910).
     stream::SessionScheduler sched;
     const auto req1080 = makeReq(session::Codec::Avc, 1920u, 1080u, 8u, 8u);
-    uint32_t s[5] = {};
-    for (unsigned i = 0; i < 4; ++i) {
+    uint32_t s[6] = {};
+    for (unsigned i = 0; i < 5u; ++i) {
       CHECK(sched.admit(req1080, 1000000ull + i * 1000ull, &s[i]) == stream::AdmitError::Ok && sched.start(s[i]));
     }
-    CHECK(sched.activeDecoderCount() == 4u);
-    CHECK(sched.admit(req1080, 2000000ull, &s[4]) == stream::AdmitError::OverBudget);
+    CHECK(sched.activeDecoderCount() == 5u);
+    CHECK(sched.admit(req1080, 2000000ull, &s[5]) == stream::AdmitError::OverBudget);
 
     // LRU eviction: busy / non-idle-drained slots must NOT be evicted.
     uint32_t vSid = 0;
@@ -125,9 +138,39 @@ void testSchedulerAdmissionAndEviction()
     CHECK(sched.findEvictVictim(req1080, 1820000ull, &vSid, &vSlot));
     CHECK(vSid == s[1]);
 
-    // Re-admit 5th 1080p into the slot released above.
-    CHECK(sched.admit(req1080, 2000000ull, &s[4]) == stream::AdmitError::Ok && sched.start(s[4]));
-    CHECK(sched.activeDecoderCount() == 4u);
+    // Re-admit 6th 1080p into the slot released above.
+    CHECK(sched.admit(req1080, 2000000ull, &s[5]) == stream::AdmitError::Ok && sched.start(s[5]));
+    CHECK(sched.activeDecoderCount() == 5u);
+
+    // 6x 720p 8-bit lightweight tiles (~5.53 Mpx <= 12 Mpx): Soft=5 triggers soft eviction when idle,
+    // Hard=6 admits all 6 concurrent busy tiles without overlapping ZC windows, 7th rejected!
+    stream::SessionScheduler lightSched;
+    const auto req720 = makeReq(session::Codec::Avc, 1280u, 720u, 8u, 8u);
+    uint32_t t[7] = {};
+    for (unsigned i = 0; i < 5u; ++i) {
+      CHECK(!lightSched.needsSoftEviction(req720));
+      CHECK(lightSched.admit(req720, 1000000ull + i * 1000ull, &t[i]) == stream::AdmitError::Ok && lightSched.start(t[i]));
+    }
+    CHECK(lightSched.needsSoftEviction(req720));
+    // Soft eviction picks an idle-drained session >= 500 ms old once at Soft=5.
+    lightSched.touch(t[0], 1000000ull, true);
+    CHECK(lightSched.findSoftEvictVictim(req720, 1500000ull, &vSid, &vSlot) && vSid == t[0]);
+    // If all 5 are busy (not idle), Hard=6 still admits the 6th tile directly; 7th is rejected.
+    lightSched.touch(t[0], 1500000ull, false);
+    CHECK(!lightSched.findSoftEvictVictim(req720, 2500000ull, &vSid, &vSlot));
+    CHECK(lightSched.admit(req720, 2500000ull, &t[5]) == stream::AdmitError::Ok && lightSched.start(t[5]));
+    CHECK(lightSched.activeDecoderCount() == 6u);
+    CHECK(lightSched.admit(req720, 2500000ull, &t[6]) == stream::AdmitError::OverBudget);
+
+    // Introducing a 10-bit session drops quota back to Soft=2 / Hard=3 (4th rejected).
+    stream::SessionScheduler tenBitSched;
+    const auto req720_10 = makeReq(session::Codec::Hevc, 1280u, 720u, 10u, 8u);
+    uint32_t tb[4] = {};
+    CHECK(tenBitSched.admit(req720_10, 1000000ull, &tb[0]) == stream::AdmitError::Ok && tenBitSched.start(tb[0]));
+    CHECK(tenBitSched.admit(req720, 1000000ull, &tb[1]) == stream::AdmitError::Ok && tenBitSched.start(tb[1]));
+    CHECK(tenBitSched.needsSoftEviction(req720)); // Soft=2 reached because slot 0 is 10-bit
+    CHECK(tenBitSched.admit(req720, 1000000ull, &tb[2]) == stream::AdmitError::Ok && tenBitSched.start(tb[2]));
+    CHECK(tenBitSched.admit(req720, 1000000ull, &tb[3]) == stream::AdmitError::OverBudget); // Hard=3 cap enforced
   }
 
   // 3. Dual 4K explicitly rejected with -12910 (pad8pro 874365c1 rule).
@@ -310,7 +353,7 @@ struct SharedMultiPeer {
   }
 
   static int findSlot(uint32_t sid) {
-    return (sid >= 0x56360001u && sid <= 0x56360004u) ? int(sid - 0x56360001u) : -1;
+    return (sid >= 0x56360001u && sid <= 0x56360000u + stream::kMaxDecoderSlots) ? int(sid - 0x56360001u) : -1;
   }
   void packetTrace(const char *, unsigned, const uint32_t *, unsigned) {}
   void drainDebug() {}
@@ -409,16 +452,10 @@ void testSharedDispatcherAndHfiProperties()
   CHECK(s1->property(0x03000101, 3u, 2, 9) == 0); // P010 = 3
   CHECK(s1->pair(0x03000104, ((session::p010Stride(1920u) / 2u) << 16) | 1088u,
                              ((session::p010Stride(1920u) / 2u) << 16) | 544u, 2) == 0);
-  {
-    const uint32_t tp10W = session::irisTp10Width(1920u);
-    const uint32_t uStride = session::alignUp(tp10W * 4u / 3u, 256u);
-    const uint32_t ubwc[4] = {(uStride << 16) | 1088u, (uStride << 16) | 544u, (64u << 16) | 272u, (64u << 16) | 144u};
-    CHECK(s1->quad(0x03000190, ubwc, 2) == 0);
-    CHECK(s1->property(0x03000193, 11u, 1) == 0);
-  }
+  CHECK(s1->property(0x03000193, 11u, 1) == 0);
   CHECK(peer->cap[1].colorFmt == 3u);
   CHECK((peer->cap[1].strideScan[0] >> 16) == 1920u); // pixel stride, NOT 3840 byte stride
-  CHECK(peer->cap[1].hasUbwcQuad && peer->cap[1].av1ComvCount == 11u);
+  CHECK(!peer->cap[1].hasUbwcQuad && peer->cap[1].av1ComvCount == 11u);
 
   // Verify VP9 persist size + only 2 scratch buffers (Bin + Line) in Layout and omission of 0x03000155.
   CHECK(session::persistBytes(session::Codec::Vp9, 1920u, 1080u) == 9268992u);
@@ -833,6 +870,119 @@ void testArenaOverflowBoundaries()
   }
 }
 
+void testAv1LinearNoUbwcStrideScanline()
+{
+  // End-to-end SelfTest::transaction() reconfigure check for AV1 linear NV12 (8-bit) and linear P010 (10-bit):
+  // MUST emit HFI_PROP_LINEAR_STRIDE_SCANLINE (0x03000104) and MUST NOT emit HFI_PROP_UBWC_STRIDE_SCANLINE (0x03000190).
+  for (unsigned bd : {8u, 10u}) {
+    struct Av1Peer {
+      struct Hw {
+        uint64_t clock = 1000000ull;
+        void barrier() {}
+        void stage(int, const char *) {}
+        void sleepMs(unsigned ms) { clock += uint64_t(ms) * 1000ull; }
+        uint64_t nowUs() { return clock; }
+        void note(const char *, ...) {}
+        void hashActive(const volatile uint8_t *, char h[65]) { std::memset(h, '0', 64); h[64] = 0; }
+        void hashActive(const volatile uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, char h[65]) {
+          std::memset(h, '0', 64); h[64] = 0;
+        }
+      } hw;
+      struct Ops { uint32_t rd(uint64_t) { return 0u; } } ops;
+      vsmmu::Plan plan;
+      hfi::Mem mem;
+      hfi::Ids ids;
+      uint32_t tx[hfi::kBufferWords] = {}, rx[hfi::kBufferWords] = {};
+      struct { volatile uint8_t *arena = nullptr; } dma;
+      struct { uint32_t fsr = 0; } rep;
+      unsigned watchdogSamples = 0, watchdogSeen = 0, rxEvents = 0;
+      std::vector<uint32_t> uc;
+      unsigned bitDepth = 8u;
+      bool sawLinearStride = false;
+      bool sawUbwcStride = false;
+      uint32_t reconfigColor = 0u;
+      bool pscSent = false;
+
+      explicit Av1Peer(unsigned depth) : uc(kUcBytes / 4u), bitDepth(depth) {
+        mem.uc = uc.data();
+        hfi::initQueues(mem);
+        plan.bank = 3;
+        plan.pages = vsmmu::kMaxSessionTablePages;
+      }
+      void packetTrace(const char *, unsigned, const uint32_t *, unsigned) {}
+      void drainDebug() {}
+      int send(unsigned bytes, const char *) {
+        CHECK(hfi::write(mem, hfi::kCmdq, tx, bytes, [] {}) == 0);
+        uint32_t data[hfi::kBufferWords] = {}, sz = 0;
+        CHECK(hfi::read(mem, hfi::kCmdq, data, sizeof data, &sz, [] {}) == 0);
+        const uint32_t sid = data[1];
+        for (unsigned at = 32u; at < sz; at += data[at / 4u]) {
+          const uint32_t *p = data + at / 4u;
+          const uint32_t type = p[1], port = p[4];
+          if (type == 0x03000101u && port == 2u) reconfigColor = p[8];
+          if (type == 0x03000104u && port == 2u) sawLinearStride = true;
+          if (type == 0x03000190u) sawUbwcStride = true;
+          // On first Bitstream buffer queued, emit downstream PSC on port 1.
+          if (type == 0x01000009u && port == 1u && p[8] == session::Bitstream && !pscSent) {
+            pscSent = true;
+            const uint32_t depthWord = (bitDepth == 10u) ? 0x000a000au : 0x00080008u;
+            const uint32_t colorWord = (bitDepth == 10u) ? 0x01091009u : 0x01010101u;
+            pushMsg(mem, sid, {
+                makePkt(0x03000103u, 0u, 1u, {(320u << 16) | 256u}),
+                makePkt(0x03000105u, 0u, 1u, {0u, 16u}), // cropRight=0, cropBottom=16 -> disp 320x240
+                makePkt(0x0300010fu, 0u, 1u, {depthWord}),
+                makePkt(0x03000124u, 0u, 1u, {4u}),
+                makePkt(0x03000107u, 0u, 1u, {0u}),
+                makePkt(0x03000108u, 0u, 1u, {4u}),
+                makePkt(0x03000155u, 0u, 1u, {colorWord}),
+                makePkt(0x03000109u, 0u, 1u, {0u}),
+                makePkt(0x03000180u, 0u, 1u, {0u}),
+                makePkt(0x03000181u, 0u, 1u, {0u}),
+                makePkt(session::Settings, 0u, 1u),
+            });
+          }
+          // Complete output port 2 Start -> immediately deliver 1 Raw frame with matching token=1.
+          if (type == 0x01000009u && port == 2u && p[8] == session::Raw && p[9] == 0u) {
+            std::vector<uint32_t> buf(16, 0);
+            for (unsigned k = 0; k < 16; ++k) buf[k] = p[8 + k];
+            buf[7] = (bitDepth == 10u) ? session::p010Bytes(320u, 256u) : session::nv12Bytes(320u, 256u);
+            buf[8] = 1u; buf[9] = 0u; // token = 1ull
+            pushMsg(mem, sid, {makePkt(0x01000009u, 0u, 2u, buf)});
+          }
+          if (type == 0x01000006u) pushMsg(mem, sid, {makePkt(0x01000006u, 1u, port)});
+          if (type == 0x01000004u) pushMsg(mem, sid, {makePkt(0x01000004u, 1u, 0u)});
+        }
+        return 0;
+      }
+    };
+
+    Av1Peer peer(bd);
+    session::Layout layout;
+    CHECK(layout.init(session::Codec::Av1, 320u, 256u, 4u, 0, 0, bd == 10u, false));
+    std::vector<uint8_t> arena(layout.arenaBytes, 0);
+    peer.dma.arena = arena.data();
+    auto s = std::make_unique<session::SelfTest<Av1Peer>>(peer, layout);
+    s->sessionId = 0x56360001u;
+    s->codec = session::Codec::Av1;
+    s->expectedBitDepth = bd;
+    s->expectedCodedW = 320u;
+    s->expectedCodedH = 256u;
+    s->streaming = true;
+    const uint8_t au[4] = {0x12u, 0x00u, 0x32u, 0x00u};
+    s->accessUnit = au;
+    s->accessUnitBytes = sizeof au;
+    s->token = 1ull;
+    s->checkGolden = false;
+    s->expectedWidth = 320u;
+    s->expectedHeight = 240u;
+    CHECK(s->transaction() == 0);
+    CHECK(peer.reconfigColor == (bd == 10u ? 3u : 1u));
+    CHECK(peer.sawLinearStride);
+    CHECK(!peer.sawUbwcStride); // CRITICAL: NEVER send 0x03000190 for linear NV12/P010 AV1 output!
+    CHECK(s->psc.color == (bd == 10u ? 0x01091009u : 0x01010101u));
+  }
+}
+
 }  // namespace
 
 int main()
@@ -845,6 +995,7 @@ int main()
   testNoshowRecyclingVp9AndAv1();
   testQuarantineRecovery();
   testArenaOverflowBoundaries();
+  testAv1LinearNoUbwcStrideScanline();
   if (gFailures) {
     std::printf("PianoVideo multi-session host tests: %d failed\n", gFailures);
     return 1;

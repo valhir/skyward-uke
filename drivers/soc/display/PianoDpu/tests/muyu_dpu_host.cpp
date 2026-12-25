@@ -1062,7 +1062,8 @@ static void testDpuCursorModuleAndFaultGrading() {
   CHECK(cursor::kBlendOpOpaque == 0x00000400u);
   CHECK(cursor::kBlendOpStraightAlpha == 0x00000602u);
   CHECK(cursor::kBlendOpPremulAlpha == 0x00000600u);
-  CHECK(cursor::kBlendOpPlaceholder == cursor::kBlendOpPremulAlpha);
+  CHECK(cursor::kBlendOpPlaceholder == cursor::kBlendOpStraightAlpha);
+  CHECK(cursor::kBlendOpPlaceholder == 0x00000602u);
   CHECK(cursor::kConstAlpha8BitFgFull == 0x00ff0000u);
   CHECK(cursor::kConstAlphaPlaceholder == 0x00ff0000u);
   CHECK(cursor::kQosLutVerified);

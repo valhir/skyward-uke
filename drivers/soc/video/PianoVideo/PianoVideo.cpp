@@ -1965,7 +1965,9 @@ extern "C" int piano_video_native_open_budget(uint32_t *sessionId, const codec::
   req.codedH = plan.codedH;
   req.wiredBytes = plan.peakWiredBytes;
   req.arenaBytes = plan.arenaSliceBytes;
-  req.zcSlotStride = is8K ? vsmmu::kZcSlotStride8K : (is4K ? vsmmu::kZcSlotStride4K : vsmmu::kZcSlotStride1080p);
+  req.zcSlotStride = is8K ? vsmmu::kZcSlotStride8K
+                   : is4K ? vsmmu::kZcSlotStride4K
+                   : (plan.tenBit ? vsmmu::kZcSlotStride1080p : vsmmu::kZcSlotStrideLight);
   req.tenBit = plan.tenBit;
   req.is4K = is4K;
   req.is8K = is8K;
@@ -1979,9 +1981,20 @@ extern "C" int piano_video_native_open_budget(uint32_t *sessionId, const codec::
   bool tryEvict = false;
 
   IOLockLock(gNativeLock);
-  stream::AdmitError err = gScheduler.admit(req, now, sessionId, &slot);
-  if (err == stream::AdmitError::OverBudget)
-    tryEvict = gScheduler.findEvictPlan(req, now, victimSids, victimSlots, &victimCount);
+  stream::AdmitError err = stream::AdmitError::OverBudget;
+  uint32_t softSid = 0;
+  unsigned softSlot = 0;
+  const bool softEvict = gScheduler.findSoftEvictVictim(req, now, &softSid, &softSlot);
+  if (softEvict) {
+    victimSids[0] = softSid;
+    victimSlots[0] = softSlot;
+    victimCount = 1u;
+    tryEvict = true;
+  } else {
+    err = gScheduler.admit(req, now, sessionId, &slot);
+    if (err == stream::AdmitError::OverBudget)
+      tryEvict = gScheduler.findEvictPlan(req, now, victimSids, victimSlots, &victimCount);
+  }
   const unsigned activeN = gScheduler.activeDecoderCount();
   const uint64_t activePx = gScheduler.activePixels();
   const uint64_t activeWired = gScheduler.activeWiredBytes();
@@ -2012,6 +2025,11 @@ extern "C" int piano_video_native_open_budget(uint32_t *sessionId, const codec::
       note("V6 budget evicting idle LRU session %08x (slot %u, %u/%u) for %ux%u",
            victimSid, victimSlot, vi + 1u, victimCount, req.width, req.height);
       (void)closeDecoderLocked(victimSid);
+      IOLockLock(gNativeLock);
+      err = gScheduler.admit(req, ::nowUs(), sessionId, &slot);
+      IOLockUnlock(gNativeLock);
+    }
+    if (err != stream::AdmitError::Ok && softEvict) {
       IOLockLock(gNativeLock);
       err = gScheduler.admit(req, ::nowUs(), sessionId, &slot);
       IOLockUnlock(gNativeLock);
@@ -2421,6 +2439,7 @@ extern "C" int piano_video_native_poll(uint32_t sid, native::Frame *frame)
   const session::Psc &psc = o.tx.psc;
   const uint32_t cw = psc.codedW(), ch = psc.codedH();
   const bool tenBit = (psc.depth == 0x000a000au) || (o.tx.expectedBitDepth == 10u);
+  const color::Cicp pscColor = color::unpackHfiSignalColorInfo(psc.color);
   frame->layout.width = psc.dispW(); frame->layout.height = psc.dispH();
   frame->layout.cropX = psc.cropLeft(); frame->layout.cropY = psc.cropTop();
   frame->layout.stride = tenBit ? session::p010Stride(cw) : session::nv12Stride(cw);
@@ -2428,7 +2447,9 @@ extern "C" int piano_video_native_poll(uint32_t sid, native::Frame *frame)
   frame->layout.yOffset = 0;
   frame->layout.uvOffset = tenBit ? session::p010UvOffset(cw, ch) : session::nv12UvOffset(cw, ch);
   frame->layout.bytes = tenBit ? session::p010Bytes(cw, ch) : session::nv12Bytes(cw, ch);
-  frame->layout.format = tenBit ? 0x78343230u : 0x34323076u; frame->layout.bitdepth = tenBit ? 10u : 8u;
+  frame->layout.format = color::applePixelFormat(tenBit, pscColor.fullRange);
+  frame->layout.bitdepth = tenBit ? 10u : 8u;
+  frame->layout.colorInfo = psc.color;
   return 0;
 }
 

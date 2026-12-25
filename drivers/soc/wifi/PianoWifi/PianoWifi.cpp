@@ -9057,13 +9057,110 @@ void m3SetIrqEnabled(void *, bool enabled)
   gM3SavedMbiMask = 0u;
 }
 
+// WCN7850 WMI WoW handshake for MHI M3 keepalive (SM8635 kprobe_cold_init.txt:128-135, WifiHw.h:647):
+//   - Enter M3: WMI_WOW_ENABLE_CMDID (0x13004, tag 0x077, 3 words: enable=1) -> HTC_MSG_SUSPEND_COMPLETE (6)
+//   - Leave M3: WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID (0x13005, tag 0x078, 1 word: 0) -> WMI_WOW_WAKEUP_HOST_EVENTID (0x13001)
+constexpr uint32_t kWmiCmdWowEnable = 0x13004u;
+constexpr uint32_t kWmiCmdWowHostWakeupFromSleep = 0x13005u;
+constexpr uint32_t kWmiEvtWowWakeupHost = 0x13001u;
+constexpr uint32_t kWmiTagWowEnableCmd = 0x077u;
+constexpr uint32_t kWmiTagWowHostWakeupFromSleepCmd = 0x078u;
+constexpr uint32_t kM3WowTimeoutMs = 2000u;
+
+int m3WowEnable(void *)
+{
+  if (!m3PcieReady(nullptr) || gLink.endpoint <= 0) return -1;
+  uint8_t buf[32] = {};
+  WmiWriter w;
+  wmiBegin(w, buf, sizeof buf, kWmiCmdWowEnable);
+  uint8_t *cmd = wmiStruct(w, kWmiTagWowEnableCmd, 3u);
+  wmiPut(cmd, 0u, 1u); // enable WoW
+  wmiPut(cmd, 1u, 0u); // pause_iface_config
+  wmiPut(cmd, 2u, 0u); // flags
+  const uint32_t len = wmiEnd(w);
+  if (!len) return -1;
+
+  gLink.htc.lastControl = 0u;
+  const uint64_t deadline = nowMs() + kM3WowTimeoutMs;
+  bool sent = false;
+  while (nowMs() < deadline) {
+    if (!m3PcieReady(nullptr) || mhiHealth(gMhiIo, gBoot.bhi).dead()) return -1;
+    if (!sent) {
+      const int rc = linkSendWmi(gLink, buf, len);
+      if (rc < 0) return -1;
+      if (rc == 1) sent = true;
+    }
+    linkPump(gLink, nowMs());
+    if (sent) {
+      if (gLink.htc.lastControl == kHtcMsgSuspendComplete) return 0;
+      if (gLink.htc.lastControl == kHtcMsgNackSuspend) return -1;
+    }
+    IOSleep(1);
+  }
+  return -1;
+}
+
+struct M3WowWakeCtx {
+  bool (*prevHook)(void *, uint32_t, const uint8_t *, uint32_t, uint64_t) = nullptr;
+  void *prevCtx = nullptr;
+  bool woke = false;
+};
+
+bool m3WowWakeHook(void *ctx, uint32_t id, const uint8_t *payload, uint32_t length, uint64_t now)
+{
+  auto *w = static_cast<M3WowWakeCtx *>(ctx);
+  if (id == kWmiEvtWowWakeupHost) {
+    w->woke = true;
+    return true;
+  }
+  return w->prevHook ? w->prevHook(w->prevCtx, id, payload, length, now) : false;
+}
+
+int m3WowWakeup(void *)
+{
+  if (!m3PcieReady(nullptr) || gLink.endpoint <= 0) return -1;
+  uint8_t buf[24] = {};
+  WmiWriter w;
+  wmiBegin(w, buf, sizeof buf, kWmiCmdWowHostWakeupFromSleep);
+  uint8_t *cmd = wmiStruct(w, kWmiTagWowHostWakeupFromSleepCmd, 1u);
+  wmiPut(cmd, 0u, 0u);
+  const uint32_t len = wmiEnd(w);
+  if (!len) return -1;
+
+  M3WowWakeCtx wakeCtx{gLink.hook, gLink.hookCtx, false};
+  gLink.hook = m3WowWakeHook;
+  gLink.hookCtx = &wakeCtx;
+  gLink.htc.lastControl = 0u;
+
+  const uint64_t deadline = nowMs() + kM3WowTimeoutMs;
+  bool sent = false;
+  int result = -1;
+  while (nowMs() < deadline) {
+    if (!m3PcieReady(nullptr) || mhiHealth(gMhiIo, gBoot.bhi).dead()) break;
+    if (!sent) {
+      const int rc = linkSendWmi(gLink, buf, len);
+      if (rc < 0) break;
+      if (rc == 1) sent = true;
+    }
+    linkPump(gLink, nowMs());
+    if (sent && (wakeCtx.woke || gLink.htc.lastControl == kHtcMsgWakeFromSuspend)) {
+      result = 0;
+      break;
+    }
+    IOSleep(1);
+  }
+  gLink.hook = wakeCtx.prevHook;
+  gLink.hookCtx = wakeCtx.prevCtx;
+  return result;
+}
+
 // Attempts an in-place MHI M3 suspend/wake cycle inside level 7 (owning thread for all WMI/MHI/DMA).
 // Returns true if firmware was kept alive and cleanly resumed in M0; false if the caller must fall
 // back to normal teardown + cold restart (with l2-sleep=1 PME_Turn_Off when enabled).
 bool m3ParkCycle(uint32_t &sleepsSeen, uint32_t &wakesSeen)
 {
   const uint32_t sleepNow = __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST);
-  const MhiM3Ops ops = {nullptr, m3PcieReady, m3NowMs, m3DelayMs, m3SetIrqEnabled, nullptr, nullptr};
+  const MhiM3Ops ops = {nullptr, m3PcieReady, m3NowMs, m3DelayMs, m3SetIrqEnabled, m3WowEnable, m3WowWakeup};
   const uint64_t enterAt = nowMs();
   if (!mhiM3Enter(gM3, gMhiIo, gBoot.bhi, ops, 500u)) {
     note("power: MHI M3 enter failed (%s); falling back to cold restart (l2-sleep=%u)",

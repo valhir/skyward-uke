@@ -13,9 +13,13 @@
 #include "VideoTiming.h"
 #include "VideoDecodeControls.h"
 #include "VideoStreamState.h"
+#include "VideoColor.h"
 #include "VideoDirectAttributes.h"
+#include "VideoDirect.h"
 #include "VideoBuffers.h"
 #include "VideoSmmu.h"
+#include "vt/PianoVideoVTWire.h"
+#include "vt/PianoVideoVTEnc.h"
 #include "vt/PianoVideoVTContract.h"
 #include "vt/PianoVideoHevcRandomAccess.h"
 #include "vt/PianoVideoCadence.h"
@@ -686,6 +690,169 @@ void testAv1Main10AndVp9Profiles()
   dupAuDiff.insert(dupAuDiff.end(), seqSuperres.begin(), seqSuperres.end());
   dupAuDiff.insert(dupAuDiff.end(), keyFrameObu.begin(), keyFrameObu.end());
   CHECK(!av1::accessUnit(dupAuDiff.data(), uint32_t(dupAuDiff.size()), ac10, &apic));
+
+  // AV1 §7.5 OBU order in normalize(): if AU starts with OBU_TEMPORAL_DELIMITER (type 2),
+  // insert av1C seqHdr AFTER the TD, NEVER before!
+  {
+    const std::vector<uint8_t> tdObu{0x12u, 0x00u}; // type=2 (TD), has_size=1, size=0
+    std::vector<uint8_t> auWithTd = tdObu;
+    auWithTd.insert(auWithTd.end(), keyFrameObu.begin(), keyFrameObu.end());
+    std::vector<uint8_t> normOut(256u, 0u);
+    const uint32_t normLen = av1::normalize(auWithTd.data(), uint32_t(auWithTd.size()),
+                                            normOut.data(), uint32_t(normOut.size()), ac10, true);
+    CHECK(normLen == tdObu.size() + seq10.size() + keyFrameObu.size());
+    // First OBU MUST remain TD (0x12, 0x00), followed by seq10, followed by keyFrameObu.
+    CHECK(std::memcmp(normOut.data(), tdObu.data(), tdObu.size()) == 0);
+    CHECK(std::memcmp(normOut.data() + tdObu.size(), seq10.data(), seq10.size()) == 0);
+    CHECK(std::memcmp(normOut.data() + tdObu.size() + seq10.size(), keyFrameObu.data(), keyFrameObu.size()) == 0);
+    CHECK(av1::normalized(normOut.data(), normLen, ac10, &apic) && apic.hasSeqHdr && apic.keyframe);
+
+    // Without leading TD, seqHdr is still prepended at byte 0.
+    const uint32_t noTdLen = av1::normalize(keyFrameObu.data(), uint32_t(keyFrameObu.size()),
+                                            normOut.data(), uint32_t(normOut.size()), ac10, true);
+    CHECK(noTdLen == seq10.size() + keyFrameObu.size());
+    CHECK(std::memcmp(normOut.data(), seq10.data(), seq10.size()) == 0);
+    CHECK(std::memcmp(normOut.data() + seq10.size(), keyFrameObu.data(), keyFrameObu.size()) == 0);
+
+    // AU that already contains [TD][seqHdr][frame] is copied verbatim without duplicating seqHdr.
+    std::vector<uint8_t> auAlready = tdObu;
+    auAlready.insert(auAlready.end(), seq10.begin(), seq10.end());
+    auAlready.insert(auAlready.end(), keyFrameObu.begin(), keyFrameObu.end());
+    const uint32_t keepLen = av1::normalize(auAlready.data(), uint32_t(auAlready.size()),
+                                            normOut.data(), uint32_t(normOut.size()), ac10, true);
+    CHECK(keepLen == auAlready.size() && std::memcmp(normOut.data(), auAlready.data(), keepLen) == 0);
+  }
+}
+
+void testHdr10CicpColorPassthrough()
+{
+  using namespace pianovideo;
+
+  // 1. HDR10 PQ (BT.2020 primaries=9, PQ transfer=16, BT.2020 matrix=9, limited range):
+  {
+    const color::Cicp pq{color::kCicpPrimBt2020, color::kCicpXferPq, color::kCicpMatrixBt2020, false, true};
+    const uint32_t packed = color::packHfiSignalColorInfo(pq);
+    CHECK(packed == 0x01091009u);
+    const color::Cicp unpacked = color::unpackHfiSignalColorInfo(packed);
+    CHECK(unpacked == pq && color::isHdrTransfer(unpacked.transfer));
+    const color::AppleColor ac = color::toAppleColor(unpacked);
+    CHECK(ac.valid && !ac.fullRange);
+    CHECK(ac.colorPrimaries && std::strcmp(ac.colorPrimaries, "ITU_R_2020") == 0);
+    CHECK(ac.transferFunction && std::strcmp(ac.transferFunction, "SMPTE_ST_2084_PQ") == 0);
+    CHECK(ac.ycbcrMatrix && std::strcmp(ac.ycbcrMatrix, "ITU_R_2020") == 0);
+
+    const auto attrs = direct::attributesFor(3840u, 2160u, 3840u, 2160u, 10u, &unpacked);
+    CHECK(attrs.pixelFormat == 0x78343230u /* 'x420' */);
+    CHECK(attrs.transferFunction && std::strcmp(attrs.transferFunction, "SMPTE_ST_2084_PQ") == 0);
+
+    // Verify Dpba IOSurfaceProperties binary plist serialization round-trip.
+    vtwire::Plist p;
+    const int dict = direct::buildIosurfacePropertiesDict(p, attrs);
+    uint8_t bp[512] = {};
+    const uint32_t bn = p.write(dict, bp, sizeof bp);
+    CHECK(bn > 40u);
+    vtenc::BplistReader br;
+    CHECK(br.parse(bp, bn));
+    bool sawMat = false, sawPrim = false, sawXfer = false;
+    CHECK(br.forEachDict(br.topObject, [&](const char *k, uint64_t vRef) {
+      char s[64] = {};
+      if (!std::strcmp(k, "IOSurfaceYCbCrMatrix") && br.asString(vRef, s, sizeof s))
+        sawMat = !std::strcmp(s, "ITU_R_2020");
+      else if (!std::strcmp(k, "IOSurfaceColorPrimaries") && br.asString(vRef, s, sizeof s))
+        sawPrim = !std::strcmp(s, "ITU_R_2020");
+      else if (!std::strcmp(k, "IOSurfaceTransferFunction") && br.asString(vRef, s, sizeof s))
+        sawXfer = !std::strcmp(s, "SMPTE_ST_2084_PQ");
+      return true;
+    }));
+    CHECK(sawMat && sawPrim && sawXfer);
+  }
+
+  // 2. HLG (BT.2020 primaries=9, HLG transfer=18, BT.2020 matrix=9, full range -> 'xf20'):
+  {
+    const color::Cicp hlg{color::kCicpPrimBt2020, color::kCicpXferHlg, color::kCicpMatrixBt2020, true, true};
+    const uint32_t packed = color::packHfiSignalColorInfo(hlg);
+    CHECK(packed == 0x03091209u);
+    const color::Cicp unpacked = color::unpackHfiSignalColorInfo(packed);
+    CHECK(unpacked == hlg && color::isHdrTransfer(unpacked.transfer));
+    const color::AppleColor ac = color::toAppleColor(unpacked);
+    CHECK(ac.valid && ac.fullRange);
+    CHECK(std::strcmp(ac.transferFunction, "ITU_R_2100_HLG") == 0);
+    const auto attrs = direct::attributesFor(3840u, 2160u, 3840u, 2160u, 10u, &unpacked);
+    CHECK(attrs.pixelFormat == 0x78663230u /* 'xf20' */);
+    // Zero-Copy direct requirements match 'xf20' for 10-bit full range.
+    const auto req = direct::requirementsFor(3840u, 2160u, 3840u, 2160u, 0u, 0u, 10u, &unpacked);
+    CHECK(req.format == 0x78663230u);
+  }
+
+  // 3. Display P3 (primaries=12, sRGB transfer=13, BT.709 matrix=1, full range 8-bit -> '420f'):
+  {
+    const uint8_t colrNclx[11] = {'n', 'c', 'l', 'x', 0, 12, 0, 13, 0, 1, 0x80u};
+    color::Cicp p3{};
+    CHECK(color::parseColrAtom(colrNclx, sizeof colrNclx, p3));
+    CHECK(p3.valid && p3.primaries == 12u && p3.transfer == 13u && p3.matrix == 1u && p3.fullRange);
+    const color::AppleColor ac = color::toAppleColor(p3);
+    CHECK(std::strcmp(ac.colorPrimaries, "P3_D65") == 0);
+    CHECK(std::strcmp(ac.transferFunction, "IEC_sRGB") == 0);
+    CHECK(std::strcmp(ac.ycbcrMatrix, "ITU_R_709_2") == 0);
+    const auto attrs = direct::attributesFor(1920u, 1080u, 1920u, 1088u, 8u, &p3);
+    CHECK(attrs.pixelFormat == 0x34323066u /* '420f' */);
+  }
+
+  // 4. nclc BT.601 limited range & mergeColor() fallback behavior:
+  {
+    const uint8_t colrNclc[10] = {'n', 'c', 'l', 'c', 0, 6, 0, 6, 0, 6};
+    color::Cicp c601{};
+    CHECK(color::parseColrAtom(colrNclc, sizeof colrNclc, c601) && !c601.fullRange);
+    const color::AppleColor ac601 = color::toAppleColor(c601);
+    CHECK(std::strcmp(ac601.colorPrimaries, "SMPTE_C") == 0);
+    CHECK(std::strcmp(ac601.ycbcrMatrix, "ITU_R_601_4") == 0);
+    CHECK(std::strcmp(ac601.transferFunction, "ITU_R_709_2") == 0);
+
+    // Unspecified bitstream keeps container PQ; described bitstream overrides container.
+    const color::Cicp contPq{color::kCicpPrimBt2020, color::kCicpXferPq, color::kCicpMatrixBt2020, false, true};
+    const color::Cicp bsUnspec = color::unpackHfiSignalColorInfo(0u);
+    CHECK(color::mergeColor(contPq, bsUnspec) == contPq);
+    const color::Cicp bsHlg = color::unpackHfiSignalColorInfo(0x01091209u);
+    CHECK(color::mergeColor(contPq, bsHlg) == bsHlg);
+  }
+
+  // 5. ImageDescription with 'colr' (nclx HDR10 PQ) parsed end-to-end by vtcontract::format():
+  {
+    const auto sps = makeHevcSps(3840u, 2160u, 153u, 2u, 10u);
+    const std::vector<uint8_t> pps{0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89};
+    std::vector<uint8_t> hvcc(23, 0);
+    hvcc[0] = 1u; hvcc[1] = 0x02u; hvcc[12] = 153u;
+    hvcc[16] = 0xfdu; hvcc[17] = 0xfau; hvcc[18] = 0xfau; hvcc[21] = 0x03u; hvcc[22] = 2u;
+    auto pushArr = [&](uint8_t nt, const std::vector<uint8_t> &nal) {
+      hvcc.push_back(uint8_t(0x80u | nt));
+      hvcc.push_back(0); hvcc.push_back(1);
+      hvcc.push_back(uint8_t(nal.size() >> 8)); hvcc.push_back(uint8_t(nal.size()));
+      hvcc.insert(hvcc.end(), nal.begin(), nal.end());
+    };
+    pushArr(33u, sps); pushArr(34u, pps);
+    std::vector<uint8_t> exts;
+    auto pushAtom = [&](uint32_t type, const uint8_t *body, uint32_t sz) {
+      const uint32_t total = sz + 8u;
+      uint8_t hdr[8] = {uint8_t(total >> 24), uint8_t(total >> 16), uint8_t(total >> 8), uint8_t(total),
+                        uint8_t(type >> 24), uint8_t(type >> 16), uint8_t(type >> 8), uint8_t(type)};
+      exts.insert(exts.end(), hdr, hdr + 8);
+      exts.insert(exts.end(), body, body + sz);
+    };
+    pushAtom(vtwire::cc("hvcC"), hvcc.data(), uint32_t(hvcc.size()));
+    const uint8_t colrPq[11] = {'n', 'c', 'l', 'x', 0, 9, 0, 16, 0, 9, 0x00u};
+    pushAtom(vtwire::cc("colr"), colrPq, sizeof colrPq);
+
+    vtwire::ImageDescription desc{};
+    desc.codec = vtwire::cc("hvc1");
+    desc.width = 3840u; desc.height = 2160u;
+    desc.extensions = exts.data(); desc.extensionsSize = uint32_t(exts.size());
+    vtcontract::FormatReport rep{};
+    codec::Config cfg{};
+    CHECK(vtcontract::format(desc, &rep, &cfg));
+    CHECK(cfg.bitDepth == 10u && cfg.color.valid);
+    CHECK(cfg.color.primaries == color::kCicpPrimBt2020 && cfg.color.transfer == color::kCicpXferPq &&
+          cfg.color.matrix == color::kCicpMatrixBt2020 && !cfg.color.fullRange);
+  }
 }
 
 }  // namespace
@@ -699,6 +866,7 @@ int main()
   testDecodeControlsAndVp9Fallback();
   test8KDecodeContracts();
   testAv1Main10AndVp9Profiles();
+  testHdr10CicpColorPassthrough();
   if (gFailures) {
     std::printf("PianoVideo VT 4K60 host tests: %d failed\n", gFailures);
     return 1;

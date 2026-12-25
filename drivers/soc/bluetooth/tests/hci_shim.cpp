@@ -1076,6 +1076,48 @@ static void testCoexClampCacheAndEventSwallow()
   assert(shim.coex.wifiCoex && !shim.coex.updatePending && shim.coex.swallowOpcode == 0u);
 }
 
+static void testMultiAdv0xfd48RandomAddrCaptureAndVscIntercept()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+
+  // 1. Send BCM_OP_CREATE_MULTI_ADV_INST (0xFD48, plen=7): subop=0x01, rand_addr={11,22,33,44,55,1a}.
+  //    MUST capture rand_addr with MSB clamped to static random (0x1a -> 0xda), AND MUST still be
+  //    intercepted by OGF 0x3f VSC handler (never forwarded to WCN7850) returning synthetic CC.
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  txIn.push({0x01, 0x48, 0xfd, 0x07, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0x1a});
+  // Also send an ordinary 0xFC00 VSC right after to confirm OGF 0x3f intercept is intact.
+  txIn.push({0x01, 0x00, 0xfc, 0x01, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+
+  assert(toCtrl.empty());
+  assert(toHost.size() == 14u); // two 7-byte synthetic Command Complete events
+  assert(toHost[0] == 0x04u && toHost[1] == 0x0eu && toHost[4] == 0x48u && toHost[5] == 0xfdu);
+  assert(toHost[7] == 0x04u && toHost[8] == 0x0eu && toHost[11] == 0x00u && toHost[12] == 0xfcu);
+  assert(shim.hasMultiAdvRandomAddr && shim.multiAdvRandCaptured == 1u);
+  assert(shim.multiAdvRandomAddr[0] == 0x11u && shim.multiAdvRandomAddr[1] == 0x22u &&
+         shim.multiAdvRandomAddr[2] == 0x33u && shim.multiAdvRandomAddr[3] == 0x44u &&
+         shim.multiAdvRandomAddr[4] == 0x55u && shim.multiAdvRandomAddr[5] == 0xdau);
+
+  uint8_t cmd2005[10] = {};
+  assert(shim.buildMultiAdvSetRandomAddrCmd(cmd2005));
+  assert(cmd2005[0] == 0x01u && cmd2005[1] == 0x05u && cmd2005[2] == 0x20u && cmd2005[3] == 0x06u);
+  assert(cmd2005[9] == 0xdau);
+
+  // 2. HCI_Reset (0x0c03) clears hasMultiAdvRandomAddr; short 0xFD48 (plen=6) does NOT capture.
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  txIn.push({0x01, 0x48, 0xfd, 0x06, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0xee});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x03u && toCtrl[0][2] == 0x0cu);
+  assert(toHost.size() == 7u && toHost[4] == 0x48u && toHost[5] == 0xfdu);
+  assert(!shim.hasMultiAdvRandomAddr && !shim.buildMultiAdvSetRandomAddrCmd(cmd2005));
+  assert(shim.multiAdvRandCaptured == 1u);
+}
+
 }  // namespace
 
 int main()
@@ -1089,6 +1131,7 @@ int main()
   testShimCountersAndLeEviction();
   testLeScanDedupOverride();
   testCoexClampCacheAndEventSwallow();
+  testMultiAdv0xfd48RandomAddrCaptureAndVscIntercept();
   std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, coex clamp/swallow, LE dedup, oversized drop and A2DP MTU PASS");
   return 0;
 }
