@@ -61,9 +61,18 @@ USERLAND_BOOT_PREFIXES = (
 # needed before PE_boot_args_extend() runs right after SecureDTInit().
 TAIL_ONLY_BOOT_PREFIXES = (
     "piano-dpu-",
+    "piano-wifi=",
     "piano-wifi-",
     "sheng-gpu-",
     "native-gop-display-",
+    "piano-video=",
+    "piano-video-",
+    "muyu-audio=",
+    "muyu-touch-irq=",
+    "muyu-power=",
+    "muyu-thermal-",
+    "piano-usbhost=",
+    "piano-usbhost-",
     "piano-reset-after=",
 )
 
