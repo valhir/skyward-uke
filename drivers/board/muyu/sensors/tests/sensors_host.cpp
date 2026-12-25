@@ -252,11 +252,23 @@ static void testQshAlsAndAccelAndHidAndS2idle() {
   uint32_t bf = 0, bw = 0;
   CHECK(qshpb_next_field(&badr, &bf, &bw) == QSHPB_E_GROUP);
 
-  // 2. IEEE-754 binary32 -> millilux (integer-only, zero FP).
+  // 2. IEEE-754 binary32 -> 32-bit HBM u32 + millilux (integer-only, zero FP).
+  uint32_t uval = 999u;
+  CHECK(qsh_f32_bits_to_u32(0x00000000u, &uval) == 1 && uval == 0u);               // +0.0
+  CHECK(qsh_f32_bits_to_u32(0x3f000000u, &uval) == 1 && uval == 1u);               // 0.5 -> 1
+  CHECK(qsh_f32_bits_to_u32(0x41480000u, &uval) == 1 && uval == 13u);              // 12.5 -> 13
+  CHECK(qsh_f32_bits_to_u32(0x48435000u, &uval) == 1 && uval == 200000u);          // 200k HBM lux preserved!
+  CHECK(qsh_f32_bits_to_u32(0x49b71b00u, &uval) == 1 && uval == 1500000u);         // 1.5M raw ADC / HBM preserved!
+  CHECK(qsh_f32_bits_to_u32(0x4f000000u, &uval) == 1 && uval == QSH_ALS_MAX_VALUE);// 2^31 -> 0x7fffffff
+  CHECK(qsh_f32_bits_to_u32(0xbf800000u, &uval) == 0);                             // -1.0 rejected
+  CHECK(qsh_f32_bits_to_u32(0x7fc00000u, &uval) == 0);                             // NaN rejected
+  CHECK(qsh_f32_bits_to_u32(0x7f800000u, &uval) == 0);                             // +Inf rejected
+
   uint32_t mlux = 999u;
   CHECK(qsh_f32_bits_to_millilux(0x00000000u, &mlux) == 1 && mlux == 0u);          // +0.0
   CHECK(qsh_f32_bits_to_millilux(0x41480000u, &mlux) == 1 && mlux == 12500u);      // 12.5 lux
-  CHECK(qsh_f32_bits_to_millilux(0x48435000u, &mlux) == 1 && mlux == 100000000u);  // clamp 200k -> 100k
+  CHECK(qsh_f32_bits_to_millilux(0x48435000u, &mlux) == 1 && mlux == 200000000u);  // 200k lux preserved (no 100k cap)
+  CHECK(qsh_f32_bits_to_millilux(0x4b000000u, &mlux) == 1 && mlux == QSH_ALS_MAX_MILLILUX); // 8.38M lux clamps to u32 ceiling
   CHECK(qsh_f32_bits_to_millilux(0xbf800000u, &mlux) == 0);                        // -1.0 rejected
   CHECK(qsh_f32_bits_to_millilux(0x7fc00000u, &mlux) == 0);                        // NaN rejected
   CHECK(qsh_f32_bits_to_millilux(0x7f800000u, &mlux) == 0);                        // +Inf rejected
@@ -328,27 +340,61 @@ static void testQshAlsAndAccelAndHidAndS2idle() {
   CHECK(muyu_orient_update(&of, ax, ay, az, 1300u, 0));
   CHECK(of.current == MUYU_ORIENT_TOP);
 
-  // 4. AppleVendor 0xFF00 / 0x04 ALS HID filter + s2idle pause/resume + UUID.
+  // 4. AppleVendor 0xFF00 / 0x04 CoreBrightness ALS properties, channels, 32-bit HBM lux, wake replay & UUID.
   CHECK(MUYU_ALS_HID_USAGE_PAGE_APPLE_VENDOR == 0xff00u);
   CHECK(MUYU_ALS_HID_USAGE_ALS == 0x0004u);
+  CHECK(MUYU_ALS_HID_EVENT_TYPE_ALS == 12u);
+  CHECK(MUYU_ALS_HID_SENSOR_TYPE == 8u);
+  CHECK(MUYU_ALS_HID_LOCATION_FRONT == 0x0101u);
+  CHECK(MUYU_ALS_HID_PLACEMENT_FRONT == 1u);
+  CHECK(MUYU_ALS_HID_ORIENTATION_NORTH == 1u);
+  CHECK(MUYU_ALS_HID_FAST_INTEGRATION_US == 100000u);
+  CHECK(MUYU_ALS_HID_SUPER_FAST_INTEGRATION_US == 99000u);
+  CHECK(MUYU_ALS_HID_SLOW_INTEGRATION_US == 250000u);
+  CHECK(MUYU_ALS_HID_SENSOR_PROP_REPORT_INT == 1u);
+  CHECK(MUYU_ALS_HID_MAX_VALUE == 0x7fffffffu);
+  CHECK(MUYU_ALS_HID_MAX_LUX == 0x7fffffffu);
+
+  CHECK(muyu_als_clamp_value(250000u) == 250000u);
+  CHECK(muyu_als_clamp_value(0xffffffffu) == 0x7fffffffu);
   CHECK(muyu_als_mlux_to_lux(12499u) == 12u);
   CHECK(muyu_als_mlux_to_lux(12500u) == 13u);
-  CHECK(muyu_als_mlux_to_lux(200000000u) == MUYU_ALS_HID_MAX_LUX);
+  CHECK(muyu_als_mlux_to_lux(200000000u) == 200000u); // full HBM lux preserved
+  CHECK(muyu_als_lux_to_mlux(200000u) == 200000000u);
+  CHECK(muyu_als_lux_to_mlux(0x7fffffffu) == 4294967000u);
   CHECK(muyu_als_clamp_report_interval_us(0u) == MUYU_ALS_HID_DEFAULT_INTERVAL_US);
   CHECK(muyu_als_clamp_report_interval_us(1000u) == MUYU_ALS_HID_MIN_INTERVAL_US);
   CHECK(muyu_als_clamp_report_interval_us(99999999u) == MUYU_ALS_HID_MAX_INTERVAL_US);
+
+  // ch0 = raw_adc when present, else calibrated lux; ch1..ch3 = 0; 32-bit clamp enforced.
+  MuyuAlsChannels ch{};
+  muyu_als_derive_channels(500u, 81920u, &ch);
+  CHECK(ch.ch0 == 81920u && ch.ch1 == 0u && ch.ch2 == 0u && ch.ch3 == 0u);
+  muyu_als_derive_channels(250000u, 0u, &ch);
+  CHECK(ch.ch0 == 250000u && ch.ch1 == 0u && ch.ch2 == 0u && ch.ch3 == 0u);
+  muyu_als_derive_channels(0u, 0u, &ch);
+  CHECK(ch.ch0 == 0u && ch.ch1 == 0u && ch.ch2 == 0u && ch.ch3 == 0u);
+  muyu_als_derive_channels(100u, 0x90000000u, &ch);
+  CHECK(ch.ch0 == 0x7fffffffu && ch.ch1 == 0u && ch.ch2 == 0u && ch.ch3 == 0u);
+
+  // copyMatchingEvent predicate.
+  CHECK(muyu_als_matching_accepts(0, 0u) == 1);
+  CHECK(muyu_als_matching_accepts(1, 12u) == 1);
+  CHECK(muyu_als_matching_accepts(1, 11u) == 0);
 
   MuyuAlsHidFilter hf;
   muyu_als_hid_filter_init(&hf, 250000u);
   CHECK(muyu_als_hid_filter_accept(&hf, 100u, 1000u) == 1); // first sample
   CHECK(muyu_als_hid_filter_accept(&hf, 100u, 1100u) == 0); // throttled
+  CHECK(muyu_als_hid_filter_accept_ex(&hf, 100u, 1100u, 1) == 1); // wake replay forces dispatch
   CHECK(muyu_als_hid_filter_accept(&hf, 105u, 1100u) == 1); // lux changed
-  CHECK(muyu_als_hid_filter_accept(&hf, 105u, 1400u) == 1); // interval elapsed
-  // s2idle suspend suppresses dispatch; resume forces next sample through.
+  CHECK(muyu_als_hid_filter_accept(&hf, 250000u, 1105u) == 1 && hf.last_lux == 250000u); // 32-bit HBM lux
+  CHECK(muyu_als_hid_filter_accept(&hf, 250000u, 1400u) == 1); // interval elapsed
+  // s2idle suspend suppresses dispatch (including force_replay); resume forces next sample through.
   muyu_als_hid_filter_set_suspended(&hf, 1);
-  CHECK(muyu_als_hid_filter_accept(&hf, 200u, 2000u) == 0);
+  CHECK(muyu_als_hid_filter_accept_ex(&hf, 200u, 2000u, 1) == 0);
   muyu_als_hid_filter_set_suspended(&hf, 0);
-  CHECK(muyu_als_hid_filter_accept(&hf, 105u, 2001u) == 1);
+  CHECK(muyu_als_hid_filter_accept(&hf, 250000u, 2001u) == 1);
 
   char uuid[37] = {};
   muyu_als_format_container_uuid(0x0123456789abcdefULL, uuid);

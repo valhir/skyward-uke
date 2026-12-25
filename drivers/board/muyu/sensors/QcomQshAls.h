@@ -38,7 +38,8 @@ extern "C" {
 #define QSH_DELIVERY_WAKEUP             0u
 #define QSH_DELIVERY_NO_WAKEUP          1u
 
-#define QSH_ALS_MAX_MILLILUX            100000000u  /* 100,000 lux */
+#define QSH_ALS_MAX_VALUE               0x7fffffffu /* 32-bit signed HBM ceiling */
+#define QSH_ALS_MAX_MILLILUX            4294967000u /* UINT32_MAX / 1000 * 1000 */
 #define QSH_ACCEL_MAX_ABS_MG            16000       /* +/-16 g clamp */
 #define QSH_ACCEL_5HZ_F32_BITS          0x40a00000u /* 5.0f IEEE-754 */
 
@@ -68,6 +69,38 @@ static inline int qsh_suid_eq(QshSuid a, QshSuid b)
     return a.low == b.low && a.high == b.high;
 }
 
+/* Convert IEEE-754 binary32 bits to non-negative rounded uint32_t (0..0x7fffffff)
+ * without FP instructions, preserving full 32-bit HBM lux and raw ADC dynamic range.
+ * Returns 1 on valid finite non-negative input, 0 on negative/NaN/Inf. */
+static inline int qsh_f32_bits_to_u32(uint32_t bits, uint32_t *out_val)
+{
+    const uint32_t sign = bits >> 31;
+    const uint32_t exp = (bits >> 23) & 0xFFu;
+    const uint32_t frac = bits & 0x7FFFFFu;
+    if (!out_val) return 0;
+    if (exp == 0xFFu) return 0;
+    if (exp == 0u && frac == 0u) { *out_val = 0u; return 1; }
+    if (sign) return 0;
+    if (exp == 0u) { *out_val = 0u; return 1; }
+
+    const int e = (int)exp - 127;
+    if (e < -1) { *out_val = 0u; return 1; }
+    if (e == -1) { *out_val = 1u; return 1; }
+    if (e >= 31) { *out_val = QSH_ALS_MAX_VALUE; return 1; }
+
+    const uint64_t sig = (uint64_t)(0x800000u | frac);
+    uint64_t val;
+    if (e >= 23) {
+        val = sig << (unsigned)(e - 23);
+    } else {
+        const unsigned rs = (unsigned)(23 - e);
+        val = (sig + (1ull << (rs - 1u))) >> rs;
+    }
+    if (val > (uint64_t)QSH_ALS_MAX_VALUE) val = QSH_ALS_MAX_VALUE;
+    *out_val = (uint32_t)val;
+    return 1;
+}
+
 /* Convert IEEE-754 binary32 bits to non-negative millilux without FP instructions.
  * Returns 1 on valid finite non-negative input, 0 on negative/NaN/Inf. */
 static inline int qsh_f32_bits_to_millilux(uint32_t bits, uint32_t *out_mlux)
@@ -83,7 +116,7 @@ static inline int qsh_f32_bits_to_millilux(uint32_t bits, uint32_t *out_mlux)
 
     const int e = (int)exp - 127;
     if (e < -10) { *out_mlux = 0u; return 1; }
-    if (e >= 17) { *out_mlux = QSH_ALS_MAX_MILLILUX; return 1; }
+    if (e >= 23) { *out_mlux = QSH_ALS_MAX_MILLILUX; return 1; }
 
     uint64_t sig = (uint64_t)(0x800000u | frac) * 1000ull;
     const int shift = e - 23;

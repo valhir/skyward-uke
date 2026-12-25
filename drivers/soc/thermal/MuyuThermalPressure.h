@@ -279,4 +279,112 @@ struct DispatcherUse {
     }
 };
 
+// Opt-in scheduler policy gate for keeping UTILITY/BACKGROUND thread groups off Prime-X4
+// via XNU's sched_perfcontrol_inherit_recommendation_from_tg(UTILITY/BACKGROUND, false).
+// When desired == 0 and never applied, leaves XNU's boot default untouched (zero side effects).
+struct BgOffPrimePolicy {
+    int applied = -1;  // -1 = unapplied, 0 = inherit=true (off), 1 = inherit=false (confined)
+
+    void reset() { applied = -1; }
+
+    bool evaluate(int desired, bool *inheritOut)
+    {
+        const int norm = (desired != 0) ? 1 : 0;
+        if (applied < 0 && norm == 0) {
+            applied = 0;
+            return false;
+        }
+        if (norm == applied) return false;
+        applied = norm;
+        if (inheritOut) *inheritOut = (norm == 0);
+        return true;
+    }
+};
+
+// Non-trapping IOPM Thermal_Level_Warning values (0/5/10) aligned with
+// yzddmr6/onepluspad-2pro-macos ThermalEnvelope.h: informs powerd/IOPMrootDomain
+// without triggering ThermalTrap popups (100/110) when muyu-thermal-level=0.
+static inline uint32_t iopmPassiveWarningLevel(uint32_t thermalState)
+{
+    switch (thermalState) {
+        case 0u:  return 0u;   // Nominal
+        case 1u:  return 5u;   // Fair
+        case 2u:  return 5u;   // Serious
+        default:  return 10u;  // Critical
+    }
+}
+
+// Transition-only gate for passive Thermal_Level_Warning (0/5/10).
+struct IopmPassiveWarningGate {
+    int32_t publishedVal = -1;
+
+    void reset() { publishedVal = -1; }
+
+    bool shouldEmit(uint32_t thermalState, uint32_t *warnOut) const
+    {
+        const uint32_t next = iopmPassiveWarningLevel(thermalState);
+        if (warnOut) *warnOut = next;
+        return static_cast<int32_t>(next) != publishedVal;
+    }
+
+    void commit(uint32_t warnVal)
+    {
+        publishedVal = static_cast<int32_t>(warnVal);
+    }
+};
+
+// kIOPMCPUPowerLimitProcessorSpeedKey: rounded percentage (1..100) of domain max kHz.
+static constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
+{
+    if (!maxKhz || ceilingKhz >= maxKhz) return 100u;
+    const uint32_t pct = static_cast<uint32_t>((uint64_t(ceilingKhz) * 100ull + maxKhz / 2ull) / maxKhz);
+    return pct ? pct : 1u;
+}
+
+// Fallback CPU speed limit percent when EPSS LUT kHz are not yet probed.
+static inline uint32_t domainSpeedLimitFromPct(const uint32_t domainPct[3], bool missingHot, bool emergency)
+{
+    if (missingHot || emergency) return 15u;
+    uint32_t minPct = 100u;
+    for (unsigned d = 0; d < 3u; ++d) {
+        if (domainPct[d] == 0u) continue;
+        const uint32_t clamped = domainPct[d] > 100u ? 100u : domainPct[d];
+        if (clamped < minPct) minPct = clamped;
+    }
+    return minPct ? minPct : 1u;
+}
+
+// Transition-only deduplication gate for IOPMrootDomain kIOPMCPUPowerLimitsKey
+// (CPU_Speed_Limit / CPU_Available_CPUs / CPU_Scheduler_Limit).
+struct IopmCpuLimitsGate {
+    bool published = false;
+    uint32_t lastSpeedPct = 0u;
+    uint32_t lastCpuCount = 0u;
+    uint32_t lastThermalState = 0u;
+
+    void reset()
+    {
+        published = false;
+        lastSpeedPct = 0u;
+        lastCpuCount = 0u;
+        lastThermalState = 0u;
+    }
+
+    bool shouldEmit(uint32_t speedPct, uint32_t cpuCount, uint32_t thermalState) const
+    {
+        return !published ||
+               speedPct != lastSpeedPct ||
+               cpuCount != lastCpuCount ||
+               thermalState != lastThermalState;
+    }
+
+    void commit(uint32_t speedPct, uint32_t cpuCount, uint32_t thermalState)
+    {
+        published = true;
+        lastSpeedPct = speedPct;
+        lastCpuCount = cpuCount;
+        lastThermalState = thermalState;
+    }
+};
+
 }  // namespace muyu_thermal::pressure
