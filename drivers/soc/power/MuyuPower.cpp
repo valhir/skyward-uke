@@ -17,6 +17,7 @@
 #include <LogLine.h>
 #include <MuyuConfig.h>
 #include <Sm8750Spmi.h>
+#include "../../common/platform/SmcChargeLimit.h"
 #include "../../common/privilege/CallerPrivilege.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -44,6 +45,7 @@ PmicGlinkUcsi gPmic;
 IOService *gService = nullptr;
 IOService *gHost = nullptr;
 uint32_t gStop = 0;
+uint8_t gSmcChlsFlags = 0u;
 muyupower::PowerStartup gStartup;
 struct PortListener { Sm8750PortClient client; void *context; };
 PortListener gPortListeners[SM8750_PORT_CLIENTS] = {};
@@ -460,6 +462,10 @@ void publishBatteryOutsideLock()
         snap.signLocked ? 1u : 0u, snap.signChargePositive ? 1u : 0u, snap.valid ? 1u : 0u);
   }
   muyupower::publishPowerSource(gService, snap, {gArgs.powerEmergency});
+  if (snap.valid) {
+    muyu_smc_update_gauge(snap.power.installed, snap.power.online,
+                          static_cast<int32_t>(snap.power.voltageMv));
+  }
 }
 
 void logPmicEvents(uint32_t events)
@@ -495,7 +501,10 @@ void pmicChannelState(void *, int up)
   IOLockLock(gStateLock);
   gPmic.onChannelState(up != 0, now);
   IOLockUnlock(gStateLock);
-  if (!up && gArgs.power > 0) muyupower::invalidatePowerSource();
+  if (!up && gArgs.power > 0) {
+    muyupower::invalidatePowerSource();
+    muyu_smc_update_gauge(false, false, 0);
+  }
 }
 
 void pmicChannelReceive(void *, const uint8_t *data, uint32_t length)
@@ -563,7 +572,13 @@ uint64_t deadline(void *, uint64_t now)
   return due;
 }
 
-void fatal(void *) { if (gArgs.power) muyupower::invalidatePowerSource(); }
+void fatal(void *)
+{
+  if (gArgs.power) {
+    muyupower::invalidatePowerSource();
+    muyu_smc_update_gauge(false, false, 0);
+  }
+}
 
 int beginStop(void *)
 {
@@ -655,6 +670,38 @@ void muyu_adsp_force_battery_refresh(void)
   gPmic.battmgr.forceRefresh(nowMs());
   IOLockUnlock(gStateLock);
   muyu_adsp_wake_pmic();
+}
+
+uint64_t smcReadChargeState(void)
+{
+  if (!gStateLock || stopping()) return muyu_smc::packSmcChargeState(0u, 0u, false);
+  IOLockLock(gStateLock);
+  const uint32_t limit = gPmic.battmgr.policy.cfg.chargeLimitPct;
+  IOLockUnlock(gStateLock);
+  const uint8_t flags = __atomic_load_n(&gSmcChlsFlags, __ATOMIC_ACQUIRE);
+  return muyu_smc::packSmcChargeState(limit, flags, true);
+}
+
+bool smcSetChargeLimit(uint32_t policyPct, uint8_t flags)
+{
+  if (!gStateLock || stopping() || !gStartup.registered() || gArgs.power < 2) return false;
+  if (!muyupower::MuyuChargePolicy::validLimitPct(policyPct)) return false;
+  __atomic_store_n(&gSmcChlsFlags, flags, __ATOMIC_RELEASE);
+  muyu_adsp_set_charge_limit(policyPct);
+  return true;
+}
+
+uint32_t smcReadGaugeSnapshot(void)
+{
+  if (!gStateLock || stopping()) return 0u;
+  IOLockLock(gStateLock);
+  const bool valid = gPmic.battmgr.latest.valid;
+  const bool installed = gPmic.battmgr.latest.power.installed;
+  const bool online = gPmic.battmgr.latest.power.online;
+  const int32_t voltageMv = static_cast<int32_t>(gPmic.battmgr.latest.power.voltageMv);
+  IOLockUnlock(gStateLock);
+  if (!valid) return 0u;
+  return muyu_smc::packSmcGaugeSnapshot(true, online, installed ? voltageMv : 0);
 }
 
 // Host levels 5/6 signal their original safe start point after the USB delay.
@@ -972,6 +1019,14 @@ bool MuyuPower::start(IOService *provider)
     gStateLock = nullptr;
     gService = nullptr;
     return false;
+  }
+  if (gArgs.power > 0) {
+    static constexpr MuyuSmcPowerHooks kSmcHooks = {
+        smcReadChargeState,
+        smcSetChargeLimit,
+        smcReadGaugeSnapshot,
+    };
+    muyu_smc_register_power_hooks(&kSmcHooks);
   }
   setProperty("muyu-power", gArgs.power, 32);
   setProperty("muyu-adc5-ntc", gArgs.adc5Ntc ? 1u : 0u, 32);

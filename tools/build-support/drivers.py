@@ -251,6 +251,7 @@ def platform_standin():
             platform / 'MinimalAppleSEPRegistry.c',
             platform / 'MinimalAppleSEPMuyuBridge.cpp',
             platform / 'MuyuAuthBridge.cpp',
+            platform / 'MuyuAppleSmc.cpp',
         ],
         includes=[INCLUDE, platform],
         defines=['MINIMAL_SEP_HAVE_PLATFORM_BRIDGE=1', 'MINIMAL_SEP_HAVE_QTEE_BRIDGE=1'],

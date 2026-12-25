@@ -76,6 +76,7 @@ KEXT_SPECS: dict[str, KextSpec] = {
             "drivers/common/platform/MinimalAppleSEPRegistry.c",
             "drivers/common/platform/MinimalAppleSEPMuyuBridge.cpp",
             "drivers/common/platform/MuyuAuthBridge.cpp",
+            "drivers/common/platform/MuyuAppleSmc.cpp",
         ),
         includes=("out:include", "project:drivers/common/platform"),
         defines=("MINIMAL_SEP_HAVE_PLATFORM_BRIDGE=1", "MINIMAL_SEP_HAVE_QTEE_BRIDGE=1"),
@@ -425,6 +426,7 @@ SHARED_PATH_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("drivers/common/include/MuyuFrameDeadline.h", ("MuyuThermal", "MuyuGpu")),
     ("drivers/soc/gpu/DisplayHold.h", ("MuyuGpu", "NativeGopDisplay")),
+    ("drivers/common/platform/SmcChargeLimit.h", ("ARMPlatformStandIn", "MuyuPower")),
     ("drivers/common/smmu/Sm8750SmmuLock.h", (
         "ARMPlatformStandIn", "NativeUfs", "PianoDpu", "MuyuTouch", "PianoVideo",
         "MuyuAudioBackend", "PianoDwc3", "PianoUsbHost", "PianoWifi",

@@ -274,6 +274,7 @@ globs = [
     "CONTRIBUTING.md",
     "LICENSE",
     "NOTICE",
+    "PROVENANCE.md",
     "README.md",
     "SECURITY.md",
     "VERSION",

@@ -16,6 +16,14 @@
       "IOProviderClass": "IOResources",
       "IOResourceMatch": "IOKit",
       "IOMatchCategory": "MuyuAuthBridge"
+    },
+    "AppleSMC": {
+      "CFBundleIdentifier": "com.unixnu.driver.ARMPlatformStandIn",
+      "IOClass": "AppleSMC",
+      "IOMatchCategory": "AppleSMC",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOUserClientClass": "AppleSMCClient"
     }
   }
 }

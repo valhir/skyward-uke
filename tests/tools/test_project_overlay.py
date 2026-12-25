@@ -1274,6 +1274,7 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
                 "PianoMicNS.driver",
                 "airplay-config",
                 "securetoken-disable",
+                "muyu-rotate",
             ],
         )
         self.assertEqual(
@@ -1282,6 +1283,16 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
         )
         paths = {e["path"] for e in manifest["entries"]}
         self.assertIn("Library/Application Support/Muyu/libexec/muyu-osk", paths)
+        self.assertIn("Library/Application Support/Muyu/libexec/muyu-rotate", paths)
+        self.assertIn("Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist", paths)
+        self.assertEqual(
+            manifest["runtime_links"]["/usr/local/libexec/muyu-rotate"],
+            "/Library/Application Support/Muyu/libexec/muyu-rotate",
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/LaunchAgents/org.muyu.rotate.plist"],
+            "/Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist",
+        )
         self.assertIn("Library/Application Support/Muyu/Applications/MuyuControl.app/Contents/MacOS/MuyuControl", paths)
         self.assertIn(
             "Library/Application Support/Muyu/Applications/MuyuControl.app/Contents/_CodeSignature/CodeResources",

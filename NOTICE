@@ -40,9 +40,12 @@ MIT
   drivers/soc/gpu/drivers/Adreno740
   drivers/soc/gpu/kits/ArmSmmu4K
   drivers/soc/gpu/kits/AdrenoPM4
-  drivers/soc/gpu/package (MIT files)
+  drivers/soc/gpu/package (MIT files, incl. MuyuGpuSuspend.h)
   drivers/soc/gpu/macos/tests (MIT files)
   drivers/common/include/PianoGpuQualificationDisplay.h
+  drivers/soc/display/NativeGopDisplay/GopRelatch.h
+  drivers/soc/usb/host/PianoUsbHost/HubResume.h
+  drivers/soc/usb/host/PianoUsbHost/tests/hub_resume_host.cpp
 
 GPL-2.0-only
   drivers/board/muyu/audio/capture/Wcd9395.cpp

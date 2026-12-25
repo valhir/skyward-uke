@@ -241,6 +241,32 @@ DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
             },
         ),
     },
+    {
+        "name": "muyu-rotate",
+        "source_dir": "userland/rotationsync",
+        "build_cmd": (
+            "env",
+            "PAGESIZE=16384",
+            "OUT_DIR=<out>/muyu-rotate",
+            "bash",
+            "userland/rotationsync/build.sh",
+        ),
+        "signed_macho": True,
+        "entries": (
+            {
+                "artifact": "muyu-rotate/install/usr/local/libexec/muyu-rotate",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/libexec/muyu-rotate",
+                "mode": "0755",
+                "runtime_link": "/usr/local/libexec/muyu-rotate",
+            },
+            {
+                "artifact": "muyu-rotate/install/Library/LaunchAgents/org.muyu.rotate.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchAgents/org.muyu.rotate.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/LaunchAgents/org.muyu.rotate.plist",
+            },
+        ),
+    },
 )
 
 # Mach-O and code-signing constants.
@@ -2094,12 +2120,12 @@ def build_daily_driver_overlay_manifest(
     extra_entries: Iterable[dict[str, object]] = (),
     extra_mounts: Iterable[str] = (),
 ) -> dict[str, object]:
-    """Build a validated Project Overlay manifest for the 5-component daily-driver suite.
+    """Build a validated Project Overlay manifest for the 7-component daily-driver suite.
 
     All Mach-O components are required to be signed with ``pagesize`` (default 16384 for
-    mixed16k). Target paths respect DISALLOWED_SHARED_DIRS: executables, LaunchAgents, and
-    AirPlay preferences stage under Library/Application Support/Muyu, while PianoMicNS.driver
-    mounts directly under Library/Audio/Plug-Ins/HAL.
+    mixed16k). Target paths respect DISALLOWED_SHARED_DIRS: executables, LaunchAgents,
+    LaunchDaemons, and AirPlay preferences stage under Library/Application Support/Muyu,
+    while PianoMicNS.driver mounts directly under Library/Audio/Plug-Ins/HAL.
     """
     validate_pagesize(pagesize)
     root = Path(artifact_root)
