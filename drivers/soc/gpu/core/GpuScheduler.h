@@ -78,6 +78,7 @@ public:
     bool complete();
     bool running() const {return laneRunning(High) || (dual_ && laneRunning(Low));}
     uint32_t seenFence() const {return __atomic_load_n(&seen_,__ATOMIC_ACQUIRE);}
+    uint64_t retiredCount() const {return __atomic_load_n(&retired_count_,__ATOMIC_ACQUIRE);}
     uint32_t lastSubmitted() const {return __atomic_load_n(&next_seq_,__ATOMIC_ACQUIRE);}
     GpuJob *takeDone();
     /* False when the timeline has moved on since. */
@@ -103,6 +104,7 @@ private:
     GpuJobList done_;                                  /* under completion_ */
     bool halted_=false;
     uint32_t seen_=0;                                  /* latest fence across lanes, for watchdog & trace */
+    uint64_t retired_count_=0;                         /* monotonic count of finished jobs across all lanes */
     uint32_t next_seq_=0;                              /* monotonic fence counter shared across lanes */
     uint32_t rest_on_ring_=0;                          /* in-flight Rest jobs across lanes */
     uint64_t desktop_at_=0;                            /* mach_absolute_time of last Desktop activity */

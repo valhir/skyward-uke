@@ -165,6 +165,7 @@ public:
     bool lost() const {return __atomic_load_n(&lost_,__ATOMIC_ACQUIRE);}
     bool running() const {return started_ && scheduler_.running();}
     uint32_t seenFence() const {return started_?scheduler_.seenFence():0u;}
+    uint64_t retiredCount() const {return started_?scheduler_.retiredCount():0ull;}
     uint32_t lastSubmitted() const {return started_?scheduler_.lastSubmitted():0u;}
     void faulted(uint64_t iova);
     /* The GPU's counter and mach_absolute_time at one instant; again after the GPU was off. */

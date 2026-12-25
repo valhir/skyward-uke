@@ -24,6 +24,7 @@ bool GpuScheduler::init(NativeAdrenoRing *high,NativeAdrenoRing *low,const GpuPr
     const uint32_t start_seq=int32_t(hi_seq-lo_seq)>=0?hi_seq:lo_seq;
     __atomic_store_n(&next_seq_,start_seq,__ATOMIC_RELEASE);
     __atomic_store_n(&seen_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&retired_count_,0ull,__ATOMIC_RELEASE);
     __atomic_store_n(&rest_on_ring_,0u,__ATOMIC_RELEASE);
     desktop_at_=0;
     return completion_.init();
@@ -188,11 +189,12 @@ IOReturn GpuScheduler::place(bool *placed)
         }
     }
     complete();                                        /* a short one may have passed before it was on running_ */
-    if(!status && dual_ && preempt_.turn) {
+    const bool ring_full=(status==kIOReturnBusy || status==kIOReturnNoResources);
+    if((!status || ring_full) && dual_ && preempt_.turn) {
         const IOReturn pst=preempt_.turn(preempt_.context,laneRunning(High),laneRunning(Low));
         if(pst)status=pst;
     }
-    return status==kIOReturnBusy?kIOReturnSuccess:status;   /* a full ring: its next completion places more */
+    return (status==kIOReturnBusy || status==kIOReturnNoResources)?kIOReturnSuccess:status;   /* a full ring: its next completion places more */
 }
 
 bool GpuScheduler::preemptComplete()
@@ -212,6 +214,7 @@ void GpuScheduler::finish(GpuJob *job,uint64_t busy_since)
     for(unsigned i=0;i<job->signals;++i)job->signal()[i].timeline->advance(job->signal()[i].value);
     __atomic_fetch_sub(&queue.on_ring,1,__ATOMIC_RELAXED);
     if(job->rank==GpuJob::Rest)__atomic_fetch_sub(&rest_on_ring_,1u,__ATOMIC_RELEASE);
+    __atomic_fetch_add(&retired_count_,1ull,__ATOMIC_RELEASE);
     done_.add(job);
 }
 

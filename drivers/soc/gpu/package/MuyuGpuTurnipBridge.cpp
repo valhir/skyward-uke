@@ -593,6 +593,7 @@ void turnipServiceThread(void *, wait_result_t)
     uint64_t next_tick_ns = start_ns + 1000000000ull;
     uint64_t next_watchdog_ns = start_ns + 500000000ull;
     uint32_t wd_fence = 0;
+    uint64_t wd_retired = 0;
     uint64_t wd_since_ns = 0;
     bool wd_armed = false;
 
@@ -695,13 +696,16 @@ void turnipServiceThread(void *, wait_result_t)
             if (gTurnip.device.running()) {
                 gTurnip.device.completed();
                 const uint32_t f = gTurnip.device.seenFence();
-                if (!wd_armed || f != wd_fence) {
+                const uint64_t rc = gTurnip.device.retiredCount();
+                if (!wd_armed || f != wd_fence || rc != wd_retired) {
                     wd_armed = true;
                     wd_fence = f;
+                    wd_retired = rc;
                     wd_since_ns = now;
                 } else if (now >= wd_since_ns && (now - wd_since_ns) >= hang_timeout_ns) {
-                    IOLog("MuyuGpu[turnip]: watchdog hang detected (fence=%u stalled >= %llums)\n",
-                          f, static_cast<unsigned long long>((now - wd_since_ns) / 1000000ull));
+                    IOLog("MuyuGpu[turnip]: watchdog hang detected (fence=%u retired=%llu stalled >= %llums)\n",
+                          f, static_cast<unsigned long long>(rc),
+                          static_cast<unsigned long long>((now - wd_since_ns) / 1000000ull));
                     need_hang_recovery = true;
                 }
             } else {

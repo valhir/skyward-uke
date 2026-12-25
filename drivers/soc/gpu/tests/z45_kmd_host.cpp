@@ -460,6 +460,7 @@ struct DualDeviceEnv {
     GpuSpace space;
     GpuDevice device;
     FakeSurf *surfs[4] = {};
+    uint32_t ring_failed_calls = 0;
     static DualDeviceEnv *gActive;
 
     static IOReturn svcAcquire(void *) { return kIOReturnSuccess; }
@@ -467,7 +468,7 @@ struct DualDeviceEnv {
     static bool svcAwake(void *) { return true; }
     static void svcPlaced(void *) {}
     static bool svcPolled(void *) { return false; }
-    static void svcRingFailed(void *) {}
+    static void svcRingFailed(void *c) { ++static_cast<DualDeviceEnv *>(c)->ring_failed_calls; }
     static void svcLog(const char *) {}
     static bool svcSurface(void *, uint32_t id, void **surf, IOMemoryDescriptor **md, uint64_t *off, uint64_t *bytes)
     {
@@ -737,6 +738,7 @@ static void testPrioritySchedulerDualRing()
     CHECK(env.device.rewind(true, &replayed) == 1u);
     CHECK(replayed == 1u); /* WS job replayed, App1 hung job skipped! */
     const uint32_t done_seq = env.device.lastSubmitted();
+    env.hw.loaded_ring = 0; /* GPU reset reloads ring 0 as active CP ring */
     CHECK(env.r0.restart(done_seq) == kIOReturnSuccess);
     CHECK(env.rings.restart(done_seq) == kIOReturnSuccess);
     env.device.halt(false);
@@ -745,6 +747,86 @@ static void testPrioritySchedulerDualRing()
     env.device.completed();
     env.device.retired();
     CHECK(p_ws->slots[qw.value_slot] == ws_val);
+
+    /* 6. Watchdog monotonic retiredCount() when Low retires a lower seqno than High's seenFence() (#289.2). */
+    gNowNs += 50000000ull; /* idle Desktop so Rest gets RingDepth=2 */
+    CHECK(env.device.submit(app1, &app1_job, sizeof(app1_job), &val) == kIOReturnSuccess);
+    const uint32_t low_seq1 = env.r1.lastSubmitted();
+    CHECK(env.device.submit(ws, &ws_job, sizeof(ws_job), &ws_val) == kIOReturnSuccess);
+    const uint32_t hi_seq = env.r0.lastSubmitted();
+    CHECK(hi_seq > low_seq1);
+    gNowNs += 50000000ull;
+    CHECK(env.device.submit(app1, &app1_job, sizeof(app1_job), &val) == kIOReturnSuccess);
+    const uint32_t low_seq2 = env.r1.lastSubmitted();
+    CHECK(low_seq2 > hi_seq);
+    const uint64_t retired_before = env.device.retiredCount();
+    /* High finishes hi_seq FIRST -> seenFence becomes hi_seq, retiredCount advances +1. */
+    env.hw.advanceFence(0, hi_seq);
+    env.device.completed();
+    CHECK(env.device.seenFence() == hi_seq);
+    CHECK(env.device.retiredCount() == retired_before + 1u);
+    /* Now Low finishes low_seq1 (< hi_seq!) -> seenFence stays hi_seq, retiredCount MUST advance +2! */
+    env.hw.advanceFence(1, low_seq1);
+    env.device.completed();
+    CHECK(env.device.seenFence() == hi_seq);
+    CHECK(env.device.retiredCount() == retired_before + 2u);
+    /* Drain low_seq2 cleanly. */
+    if (env.rings.inFlight()) { env.hw.finishSwitch(1); env.device.preemptCompleted(); }
+    env.hw.advanceFence(1, low_seq2);
+    env.device.completed();
+    env.device.retired();
+    CHECK(env.device.retiredCount() == retired_before + 3u);
+
+    /* 7. Full ring on High while Low is loaded MUST still invoke preempt_.turn() without ring_failed (#289.1). */
+    CHECK(env.rings.current() == MuyuGpuTurnipRings::Low || env.rings.current() == MuyuGpuTurnipRings::High);
+    if (env.rings.current() != MuyuGpuTurnipRings::Low) {
+        gNowNs += 50000000ull;
+        CHECK(env.device.submit(app1, &app1_job, sizeof(app1_job), &val) == kIOReturnSuccess);
+        CHECK(env.rings.inFlight());
+        env.hw.finishSwitch(1);
+        env.device.preemptCompleted();
+    }
+    CHECK(env.rings.current() == MuyuGpuTurnipRings::Low);
+    /* Freeze r0 RPTR so High ring fills up completely across multiple WS queues and hits kIOReturnNoResources. */
+    env.hw.auto_advance_rptr = false;
+    env.hw.memptrs[0][0] = env.r0.writePointer();
+    struct Submit100Ib { GpuSubmit h; GpuIb ib[100]; };
+    Submit100Ib big_ws{};
+    for (unsigned i = 0; i < 100u; ++i) big_ws.ib[i] = {ibw.iova, 4, 0};
+    env.device.halt(true);
+    /* Queue 16 separate WS queues x 2 jobs (32 jobs x ~450 dwords = ~14400 dwords > 8192-dword ring0!). */
+    for (unsigned q = 0; q < 16u; ++q) {
+        GpuQueueCreated qx{};
+        CHECK(env.device.createQueue(ws, &qx) == kIOReturnSuccess);
+        big_ws.h = {qx.handle, 100, 0, 0, 0};
+        CHECK(env.device.submit(ws, &big_ws, sizeof(big_ws), &ws_val) == kIOReturnSuccess);
+        CHECK(env.device.submit(ws, &big_ws, sizeof(big_ws), &ws_val) == kIOReturnSuccess);
+    }
+    const uint32_t switches_before = env.rings.stats().switches;
+    env.ring_failed_calls = 0;
+    env.device.halt(false);
+    env.device.retired(); /* place() fills High ring -> hits ring-full -> MUST still call turn() to switch to High! */
+    CHECK(env.ring_failed_calls == 0u);
+    CHECK(env.rings.stats().switches == switches_before + 1u);
+    CHECK(env.rings.inFlight());
+
+    /* Unfreeze and drain all queued jobs cleanly. */
+    env.hw.auto_advance_rptr = true;
+    env.hw.finishSwitch(0);
+    env.device.preemptCompleted();
+    for (int step = 0; step < 8 && env.device.running(); ++step) {
+        env.hw.memptrs[0][0] = env.r0.writePointer();
+        env.hw.advanceFence(0, env.r0.lastSubmitted());
+        env.hw.memptrs[1][0] = env.r1.writePointer();
+        env.hw.advanceFence(1, env.r1.lastSubmitted());
+        env.device.completed();
+        env.device.retired();
+        if (env.rings.inFlight()) {
+            env.hw.finishSwitch(env.rings.current() ^ 1u);
+            env.device.preemptCompleted();
+        }
+    }
+    CHECK(!env.device.running());
 
     /* describe() works cleanly. */
     char desc[1024] = {};
