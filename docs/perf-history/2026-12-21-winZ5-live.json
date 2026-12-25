@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "record_id": "winZ5-live-2026-12-21",
+  "label": "winZ5 live (USB-NCM + D2b ESP + MuyuTouch SE4 DMA IRQ + doze rearm)",
+  "date": "2026-12-21",
+  "phase": 1,
+  "source": "live USB-NCM 169.254.224.231 (up 14 min, load1=1.48)",
+  "build": {
+    "name": "winZ5",
+    "boot_bin_sha256": "7e52e7fce6fd01f106029fe6f0455754edf00ceaea63ef260e9f8284841ab7e0",
+    "prev_boot_bin_sha256": "0fddd48b4170eab3377fcda990299b11d94aa81a683a5ab34a89643e9ac8a5e3",
+    "git_commit": "3938f4e"
+  },
+  "workload": {
+    "display_mode": "3200x2136@120Hz",
+    "profile": "Performance",
+    "drag_rounds_fps": [119.877, 115.627, 119.281],
+    "drag_rounds_long_frame_pct": [0.101, 1.746, 0.400]
+  },
+  "metrics": {
+    "avg_fps": 118.262,
+    "long_frame_pct": 0.749,
+    "dpu_us": 11.0,
+    "timebase_traps": 0,
+    "idle_load_mw": 2748,
+    "idle_load_mw_note": "15% BL (4.65 nits) + combo_safe + doze_rearm=1, sign-corrected: SystemPowerIn=5559 - |batt|=2811; at 50% BL (139 nits) idle is ~4432 mW",
+    "idle_wakes_per_s": 1432.6,
+    "cpuidle_l3_off_pct": {
+      "E": 0.0,
+      "P": 0.0,
+      "X": 0.0
+    },
+    "cpuidle_rail_pc_pct": {
+      "E": 85.6,
+      "P": 72.6,
+      "X": 98.4
+    },
+    "soc_max_c": 42.0,
+    "drag_peak_soc_c": 65.8
+  },
+  "notes": "winZ5 MuyuTouch SE4 DMA IRQ (INTID 389): 33,932+ IRQs, 0 timeouts, 0 fallbacks, doze_mode=1 doze_rearms=6 (~0.8 Hz idle after drag). kernel_task idle CPU dropped 398 -> 45.3 ms/s (-88.6%). MuyuTouch vanished from spindump (0.754s/2s -> <0.003s/2s). winZ4 reference default drag was 119.997/119.996/119.880 (mean 119.958, long 0.033%)."
+}

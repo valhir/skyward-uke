@@ -1,0 +1,161 @@
+{
+  "id": "2026-12-22-winZ23-panel2-video-live",
+  "date": "2026-12-22",
+  "git_code_head": "a309f80",
+  "tag": "v-z23",
+  "previous_tag": "v-z22-final",
+  "previous_16k_lkg": "v-z22-final",
+  "previous_4k_lkg": "v-z18",
+  "boot_a_flashed": false,
+  "tracks": [
+    {
+      "track": "F1",
+      "worktree": "wt/wf1-dpu-panel2-unlock",
+      "commit": "4c4d4af",
+      "merge": "3a424a4",
+      "review": "f0e72efd SIGN-OFF",
+      "scope": "Unlocked kCliffsPllOffsetsVerified=true (0x0000/0x1000) and kCliffsGdscCfgVerified=true (0x9004), kept kCliffsAuxClocksVerified=false (fail-closed), fixed Run::pllEnable() USER_CTL restore mask, added QSEED 0x3003 constant (default-OFF), expanded read-only MuyuDispccProbe to 0x8000..0x84fc, 0xc000..0xc03c, 0xe000..0xe080, 0xf000, 11 PLL words, and VIG0 QSEED 0xa04..0xa9c"
+    },
+    {
+      "track": "F2",
+      "worktree": "wt/wf2-pianovideo-hw-match",
+      "commit": "2666641",
+      "merge": "a309f80",
+      "review": "320a1873 SIGN-OFF",
+      "scope": "Published 24 persistent piano-video-vt-* telemetry keys on AppleVideoToolboxParavirtualizationDriver, fixed decode->encode PAS 9/SMMU handoff race (cancelIdleOff + idle core teardown), upgraded video-vt-bench to query AppleVideoToolboxParavirtualizationDriver with HW codec specs and VP9/AV1 probes"
+    }
+  ],
+  "artifacts": {
+    "BOOT-winZ23-16k.BIN": "ee2a843d506d25d673c9feb1d489f3331d7a3a9c24e4841d009a0e5ac61dfe90",
+    "BOOT.PREV.BIN (winZ22-16k)": "3e64b83ee621a99d6b143b7d2e2ecead5d4b9a8c77237dcfecdc5e97d925605a",
+    "w22-daily-probe.plist (on tablet)": "afe8baa1dee3a127a5543c3631d352f17c434bb1602171e1beb070f70c7c8976",
+    "delta_w22_to_w23_bytes": 572344,
+    "delta_changed_blocks_4k": 411,
+    "delta_ratio": 0.002983,
+    "video-vt-bench-16k": "bf6a266814e2a831306f21a0b0a01f9992916a40e4d7ab94fe227e7c3b20aa80",
+    "ufs-raw-bench-16k": "470fe3379a41768ab8367d9400efd4217150a33d808fcf4efc8051ccd1359f97",
+    "s2idle_soak_script": "<tablet>/s2idle-soak.sh (7322 B)"
+  },
+  "checks": {
+    "pr_check_quick": "14 passed, 0 failed, 1 skipped (5.04s)",
+    "pr_check_preflash": "15 passed, 0 failed, 1 skipped (5.29s)"
+  },
+  "live_results": {
+    "expanded_dispcc_probe": {
+      "MuyuDispccProbe": "gdsc9=9000:f822f800,9004:04070000,9008:0002022a,900c:02f00000,9010:00222222,9014:00000000,9018:00000000,901c:00000000;gdscB=b000:0022f801,b004:04088000,b008:0002022a,b00c:04f00000,b010:00222222,b014:00000000,b018:00000000,b01c:00000000;pll@0000=e0000005/00000001/0044005d/0000c000/00000001/00000005/20485699/00182261/82aa299c/00000000/00000003;pll@1000=00000100/00000000/00000000/00000000/00000001/00000805/20485699/00182261/82aa299c/00000000/00000000;ahb80a4=00000001;miscf000=00000000;mdp=80d8:00000000,80dc:00000105,80e0:00000000,80e4:00000000,80e8:00000000,80ec:00000000;rcg=8004:00000001,8008:00000001,800c:00000001,8010:00010c00,8014:03c82020,801c:00010c00,8020:03c82020,8024:00000001,8028:00000001,802c:00000001,8030:00000001,8034:00000001,8038:00000001,803c:00000001,8040:80000000,8044:80000000,8048:80000000,804c:80000000,8050:80000000,8054:80000000,8058:80000000,805c:80000000,8060:80000000,8064:80000000,8068:80000000,806c:80000000,8070:80000000,8074:80000000,8078:80000000,807c:80000000,8080:80000000,8084:80000000,8088:80000000,808c:80000000,8090:80000000,8094:80000000,8098:80000000,809c:80000000,80a0:80000000,80a4:00000001,80ac:00002100,80b0:00000002,80b4:000000fe,80b8:000000fd,80c4:00002100,80c8:00000002,80cc:000000fe,80d0:000000fd,80dc:00000105,80f4:00000001,810c:00000201,8120:00000001;rcg_nz=52/73;rcg2=8128:00000201,813c:00000001,8170:80000000,8188:00000003,818c:80000000,81a4:80000000,81bc:80000000,81d4:80000000,81ec:80000000,8204:80000000,821c:00000003,8220:80000000,8238:80000000,8250:00000003,8254:80000000,826c:80000000,8284:80000000,829c:80000000,82b4:80000000,82cc:00000003,82d0:80000000,82ec:00000001;rcg2_nz=22/247;c000=c008:00000001,c00c:00000001;c000_nz=2/16;e000=e004:80000000,e008:80000000,e00c:80000000,e010:80000000,e014:80000000,e018:80000000,e01c:80000000,e020:00000002,e024:00000002,e028:00000002,e02c:00000002,e030:00000003,e034:00000003,e038:00000003,e040:00000001,e054:00000001,e058:80000000,e074:00000001;e000_nz=18/33;qseed=00003003,00003003",
+      "MuyuQseedVer": "vig0=00003003 vig1=00003003 v0=a04:00000000,a10:00200000,a14:00200000,a18:00200000,a1c:00200000,a20:03070307,a40:00000000,a44:00000000,a48:00000000,a4c:80000000,a90:00000000,a94:00000000,a98:00000000,a9c:00000000"
+    },
+    "video_vt_bench": {
+      "root_cause": "video-vt-bench previously queried unregistered PianoVideo instead of registered AppleVideoToolboxParavirtualizationDriver",
+      "pianovideo_present": false,
+      "vtpv_service_present": true,
+      "h264_1080p_8f": {
+        "decode_ok": true,
+        "hw_decoder_used": true,
+        "decoded_frames": 8,
+        "decode_fps": 14.038547063585012,
+        "decode_seconds": 0.569859542,
+        "encode_ok": true,
+        "hw_encoder_used": false,
+        "encoded_frames": 8,
+        "encode_fps": 2.6301342120502147,
+        "max_keyframe_bytes": 12256,
+        "total_encoded_bytes": 222450,
+        "dropped_frames": 0,
+        "vtpv_delta": "msgs=+50 opens=+2 dec=+8 dec_sess=+2 enc=+0 enc_sess=+0 err=+0 drop=+0 irq_active=1"
+      },
+      "hevc_1080p_8f": {
+        "decode_ok": true,
+        "hw_decoder_used": true,
+        "decoded_frames": 8,
+        "decode_fps": 7.4159895819510915,
+        "decode_seconds": 1.0787501669999999,
+        "encode_ok": true,
+        "hw_encoder_used": false,
+        "encoded_frames": 8,
+        "encode_fps": 0.90622095202900299,
+        "max_keyframe_bytes": 15025,
+        "total_encoded_bytes": 54533,
+        "dropped_frames": 0,
+        "vtpv_delta": "msgs=+40 opens=+2 dec=+8 dec_sess=+1 enc=+0 enc_sess=+0 err=+0 drop=+0 irq_active=1"
+      },
+      "h264_4k_6f": {
+        "decode_ok": true,
+        "hw_decoder_used": true,
+        "decoded_frames": 6,
+        "decode_fps": 5.2279760601600698,
+        "decode_seconds": 1.147671667,
+        "encode_ok": true,
+        "hw_encoder_used": false,
+        "encoded_frames": 6,
+        "encode_fps": 0.75399567434742543,
+        "max_keyframe_bytes": 37745,
+        "total_encoded_bytes": 446962,
+        "dropped_frames": 0,
+        "vtpv_delta": "msgs=+34 opens=+2 dec=+6 dec_sess=+1 enc=+0 enc_sess=+0 err=+0 drop=+0 irq_active=1"
+      },
+      "av1_probe": {
+        "av1_hw_decode": true,
+        "session_ok": true,
+        "session_status": 0,
+        "hw_decoder_used": true
+      },
+      "vp9_probe": {
+        "vp9_hw_decode": false,
+        "session_ok": false,
+        "session_status": -12906,
+        "note": "kVTCouldNotFindVideoDecoderErr; kernel vp9-enabled=1, guest VT plugin not yet advertising VP9"
+      },
+      "vtpv_final_cumulative": {
+        "opens": 9,
+        "closes": 8,
+        "messages": 207,
+        "sent": 189,
+        "dec_sessions": 23,
+        "dec_frames": 32,
+        "dec_frames_in": 32,
+        "enc_sessions": 0,
+        "enc_frames": 0,
+        "errors": 0,
+        "dropped": 0,
+        "refused": 0,
+        "quarantine": 0,
+        "irq_active": 1,
+        "ready": 1,
+        "direct_mode": 1,
+        "enc_enabled": 1,
+        "vp9_enabled": 1,
+        "av1_enabled": 1,
+        "hevc10_enabled": 1
+      }
+    },
+    "daily_2x45s_s2idle": {
+      "boottime_unchanged": 1797917480,
+      "pagesize": 16384,
+      "memsize": 12067356672,
+      "suspends": 2,
+      "aborted": 0,
+      "last_ms": 45001,
+      "total_ms": 90002,
+      "states": "wfi=0 pc=0 rail-pc=28 l3-off=30 (pd_resumes=58, err=0, denied=0)",
+      "llcc_live": "178 reads, 177 reserved, last 0x1fff/0",
+      "flush": "2 (s:19 w:13 busy:0 err:0)",
+      "pdc": "v0x30200 (v3.2+, spi hall:0 spmi:1, irqs hall:0 pon:0 rtc:8 foreign:0)",
+      "adsp_smem": "5206/243.507s*",
+      "gpu_suspend_stats": "en=1 st=0 sus=2 res=2 fail=0 abort=0 cold=2 cxcol=2 mask=0 err=0 ms=70 hst=0 herr=0 br=0 bd=0 fs=0 pst=0",
+      "windowserver_pid_2_of_2": "167 -> 167 -> 167 (0 new .ips crash reports after 13:31)",
+      "battery_c": "31.6 (R1) -> 31.2 (R2)",
+      "soc_c": "50.3 (R1) -> 42.4 (R2)",
+      "muyu_touch_stats": "spi_irq_on=1 spi_irqs=310 spi_timeouts=0 spi_fallbacks=0 doze_mode=0 doze_rearms=0 idle_skips=0 frames=79 peeks=0 direct_reads=233 page_writes=39",
+      "wifi_mbi": "spi=768 intid=800 irqs=1358 empty=0 storm_fallback=0 msi_mode=2 wdt_ms=250",
+      "panel_state": "awake, level=1 (kCliffsAuxClocksVerified=false pending 0x8124..0x84fc RCG mapping decode)",
+      "rpmh_aosd_cxsd_ddr": "0/0/0 [@0x48/0x68/0x88]"
+    }
+  },
+  "pending_followups": [
+    "Decode newly captured MuyuDispccProbe 0x8000..0x84fc to verify exact 9 RCG offsets and flip kCliffsAuxClocksVerified=true for real piano-dpu-panel=2 (MDSS_GDSC/MMCX cold off)",
+    "Wire guest VT plugin plist/rating for HW encode (enc_sessions=0) and VP9 HW decode (-12906)",
+    "Optional ac=0 unplugged 60s s2idle test: sh <tablet>/s2idle-soak.sh --delay-sec 15 --duration-sec 60 --out <tablet>/ac0-s2idle.log",
+    "Explicit user authorization required before flashing boot_a (/dev/block/sde11)"
+  ]
+}

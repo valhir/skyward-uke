@@ -1,0 +1,128 @@
+{
+  "id": "2026-12-22-winZ22-waveE-live",
+  "date": "2026-12-22",
+  "git_code_head": "ebcf1a1",
+  "tag": "v-z22-final",
+  "previous_tag": "v-z21",
+  "previous_16k_lkg": "v-z19-16k",
+  "previous_4k_lkg": "v-z18",
+  "boot_a_flashed": false,
+  "phase0_forensics": {
+    "windowserver_crashes": [
+      "WindowServer-2026-12-22-123546.ips (pid 167, SIGABRT, powerd voucher -> reconcile_panel_connection_power_states -> WSCompositeDestinationCreateWithMetalTexture + 1036 -> __assert_rtn + 284)",
+      "WindowServer-2026-12-22-124540.ips (pid 167, SIGABRT, identical stack)"
+    ],
+    "dispcc_probe_iorg": "gdsc9=9000:f822f800,9004:04070000,9008:0002022a,900c:02f00000,9010:00222222,9014:00000000,9018:00000000,901c:00000000;gdscB=b000:0022f801,b004:04088000,b008:0002022a,b00c:04f00000,b010:00222222,b014:00000000,b018:00000000,b01c:00000000;pll@0000=e0000005/00000001/0044005d/0000c000/00000001/20485699/00182261/82aa299c;pll@1000=00000100/00000000/00000000/00000000/00000001/20485699/00182261/82aa299c;ahb80a4=00000001;mdp=80d8:00000000,80dc:00000105,80e0:00000000,80e4:00000000,80e8:00000000,80ec:00000000;c000=c000:00000000,c004:00000000,c008:00000001,c00c:00000001;nz=52/73;qseed=00003003,00003003",
+    "muyu_qseed_ver": "vig0=00003003 vig1=00003003"
+  },
+  "tracks": [
+    {
+      "track": "E1",
+      "worktree": "wt/we1-dpu-panel2-unlock",
+      "commit": "ea26157",
+      "merge": "ebcf1a1",
+      "review": "a0963493 SIGN-OFF",
+      "scope": "Persistent IORegistry MuyuDispccProbe + MuyuQseedVer read-only probe + 4 DpuCold.h Level 2 cold-off/wake bug fixes"
+    },
+    {
+      "track": "E2",
+      "worktree": "wt/we2-ws-wake-fix",
+      "commit": "be3112a",
+      "merge": "3788bf8",
+      "review": "55fabf6f SIGN-OFF",
+      "scope": "NativeAdrenoSuspendGate bounded 5000 ms wake wait + set_failed broadcast wakeup fixing WindowServer SIGABRT wake race"
+    },
+    {
+      "track": "E3",
+      "worktree": "wt/we3-bench-video-ufs-suite",
+      "commits": ["818cad8", "9f4a95e"],
+      "merge": "108e943",
+      "review": "aada9231 SIGN-OFF",
+      "scope": "Headless 16K bench suite: ufs-raw-bench.c (F_NOCACHE random), video-vt-bench.m, s2idle-soak.sh (machdep.piano_sleep)"
+    },
+    {
+      "track": "E4",
+      "worktree": "wt/we4-final-profiles-docs",
+      "commit": "33804ca",
+      "merge": "03312f7",
+      "review": "dc5a363e SIGN-OFF",
+      "scope": "winZ22-16k-daily.plist, winZ22-16k-safe-nosleep.plist, WAVE-E-RELEASE-REPORT.md"
+    }
+  ],
+  "artifacts": {
+    "BOOT-winZ22-16k.BIN": "3e64b83ee621a99d6b143b7d2e2ecead5d4b9a8c77237dcfecdc5e97d925605a",
+    "BOOT.PREV.BIN (winZ21-16k)": "c19ecafadd5a513ec8b0dce89f7cdd9be8bc947fb9313a59fec92b138aa129e0",
+    "BOOT-winZ20-16k.BIN": "e03de3c02b981790a5c690939d72703be82430308debb828d327e6e03cf90dd5",
+    "BOOT-winZ19-16k-r2.BIN": "958f42cb8685d211d831e440f4aa8fd26f70d812af5a7a4ea51b8a0b32f75636",
+    "muyu-esp.fd (RELEASE, NOT flashed to boot_a)": "fef1afce7bdf882186d1da1b429491532f9dfd8cfe1e5143e7c8fe9d3ca722ec",
+    "w22-daily-probe.plist (on tablet)": "afe8baa1dee3a127a5543c3631d352f17c434bb1602171e1beb070f70c7c8976",
+    "w22-daily.plist": "a5d165967895e08d87cd59e091053091fc2e7ee6dc461007e3d95474ccb68568",
+    "w22-safe-probe.plist": "75886e467035c96bfa33e5cac7e951b6945a7afa6d80b5f1b195253b85ccd10a",
+    "w22-safe.plist": "d68d18ab77eaa82e7a3e8ee43e200383e53226c57c1cb6639bff1afe73d147f3",
+    "delta_w21_to_w22_bytes": 533163,
+    "delta_changed_blocks_4k": 386,
+    "ufs-raw-bench-16k": "470fe3379a41768ab8367d9400efd4217150a33d808fcf4efc8051ccd1359f97",
+    "video-vt-bench-16k": "6fdde4d0804973ec5900ae87743070655bb8fb86982e6283f9bb60bc7b41d604"
+  },
+  "checks": {
+    "pr_check_quick": "14 passed, 0 failed, 1 skipped (5.06s)",
+    "pr_check_preflash": "15 passed, 0 failed, 1 skipped (5.12s)"
+  },
+  "live_results": {
+    "ufs_raw_nocache_256m_coherent0_winZ21": {
+      "seq_write_mb_s": 665.33,
+      "seq_read_mb_s": 765.67,
+      "rand_read_4k_iops": 3889.3,
+      "rand_read_p50_us": 244.38,
+      "rand_write_4k_iops": 2656.9,
+      "rand_write_p50_us": 367.08,
+      "checksum": "0xa30dee9c4087df0c"
+    },
+    "ufs_raw_nocache_256m_coherent1_winZ22": {
+      "seq_write_mb_s": 702.27,
+      "seq_read_mb_s": 904.90,
+      "rand_read_4k_iops": 3994.6,
+      "rand_read_p50_us": 236.42,
+      "rand_write_4k_iops": 2725.0,
+      "rand_write_p50_us": 358.08,
+      "checksum": "0xa30dee9c4087df0c"
+    },
+    "aspm_park_power_ac1": {
+      "aspm0_waveD_stage0_mW": 2893,
+      "aspm0_waveD_soc_c": 42.4,
+      "aspm1_waveE_mW_samples": [2633, 2725, 2294],
+      "aspm1_waveE_best_mW": 2294,
+      "aspm1_waveE_best_soc_c": 40.0,
+      "delta_mW": -599
+    },
+    "video_vt_bench": {
+      "1080p_h264": "enc=OK(10/10,drop=0,kf=2,max_kf=13303B,2.52fps) dec=OK(10/10,16.25fps)",
+      "4k_h264": "enc=OK(6/6,drop=0,kf=2,max_kf=37745B,0.76fps) dec=OK(6/6,5.38fps)",
+      "pianovideo_service_present": false,
+      "note": "PianoVideo shows !registered/!matched in ioreg; VideoToolbox round-trip passed with 0 drops/errors (likely SW fallback)"
+    },
+    "daily_3x45s_s2idle": {
+      "boottime_unchanged": 1797916038,
+      "suspends": 3,
+      "aborted": 0,
+      "last_ms": 45001,
+      "total_ms": 135003,
+      "states": "wfi=0 pc=0 rail-pc=42 l3-off=44 (pd_resumes=86, err=0, denied=0)",
+      "llcc_live": "364 reads, 363 reserved",
+      "flush": "3 (s:19 w:13 busy:0 err:0)",
+      "pdc": "v0x30200 (spmi:1, rtc:12 foreign:0)",
+      "gpu_suspend_stats": "en=1 st=0 sus=3 res=3 fail=0 abort=0 cold=3 cxcol=3 mask=0 err=0 ms=67 hst=0 herr=0 br=0 bd=0 fs=0 pst=0",
+      "windowserver_pid_3_of_3": "167 -> 167 -> 167 -> 167 (0 new .ips crash reports)",
+      "battery_c": "33.7 -> 32.4 -> 31.8 -> 31.5 (-2.2 C)",
+      "muyu_touch_stats": "spi_irq_on=1 spi_irqs=404 frames=109 peeks=0 direct_reads=324 page_writes=41",
+      "wifi_mbi": "irqs=1155 empty=0 storm_fallback=0",
+      "panel_state": "awake, level=1 (3 dispcc gates remain fail-closed pending decode of MuyuDispccProbe)",
+      "rpmh_aosd_cxsd_ddr": "0/0/0 [@0x48/0x68/0x88]"
+    }
+  },
+  "pending_user_decisions": [
+    "Optional: unplug USB for 60s test via `sh /tmp/s2idle-soak.sh --delay-sec 15 --duration-sec 60 --out /tmp/ac0-s2idle.log` (once panel=2 dispcc offsets are decoded/flipped, or to check ac=0 baseline)",
+    "Optional: unlock screen (IOConsoleLocked=No) to run post-wake 3R drag bench, 144 Hz, and 2xViG HiDPI A/B",
+    "Explicit authorization required to flash boot_a (/dev/block/sde11) with offline RELEASE muyu-esp.fd (fef1afce...)"
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "id": "2026-12-22-winZ32-deep-sleep-eco-live",
+  "date": "2026-12-22",
+  "git_head": "6419890",
+  "local_tag": "v-z32",
+  "note": "Wave 2 (winZ32-16k): all 5 tracks independently Helium-High SIGN-OFF merged, full mixed16k XNU kernel rebuilt (198 patches), 6 kexts rebuilt, v124-z31 NativeAdrenoMetalV2 preserved inside project-z31-16k.img, pr-check --preflash 16/16 PASS; safe config.prev.plist (8827ca07...) restored on tablet (native-ufs-suspend=1 bisected to reset on s2idle).",
+  "artifacts": {
+    "BOOT-winZ32-16k.BIN": {
+      "sha256": "f82e4d44d2f51c0dc5bebe2664832a3d25ecfb7026d20cc4f06e3e442c8d8f17",
+      "bytes": 187396208
+    },
+    "BOOT.PREV.BIN (v-z31)": {
+      "sha256": "bce84203f790d0016b8ff0f6a4c3f658f70631a2bc487a51f3f370c0e0509d59"
+    },
+    "config.plist_restored (safe)": {
+      "sha256": "8827ca07cf077d10ffcb7f6227baaccceaae1821ae8dd438de10249d762c39fa"
+    },
+    "NativeAdrenoMetalV2": {
+      "sha256": "c225de4b67eb5b845b5f56a2541ac0b761d826320e54b3f3841218589cf50dc5",
+      "compiler_revision": "air-to-nir-v124-z31-ns2-ir3opt1-tc"
+    }
+  },
+  "merges": [
+    "1a4a8ff (W2-E userland-ux, fcc1e97, review adb25df5 SIGN-OFF)",
+    "0bc9e5a (W2-D xnu-ecosync, 2682afe, review 20738125 SIGN-OFF)",
+    "de85a8d (W2-B epss-thermal, ab8e65e, review 19f8fba9 SIGN-OFF)",
+    "3997e31 (W2-C wifi-mhi-lqm, 52b3b11, review 2b22de62 SIGN-OFF)",
+    "d3009c9 (W2-A s2idle-collapse, 277a6e3, review 5da480a0 SIGN-OFF)",
+    "c18ef89 (glue: series entry + PianoDpu display quiesced hook)",
+    "6419890 (git-am mailbox header for native-wifi-association-event.patch)"
+  ],
+  "live_verification": {
+    "kernel_version": "Darwin Kernel Version 25.5.0: Tue Dec 22 14:14:33 UTC 2026; muyu:xiaomipad7pro-macos-0.1.0/xnu-12377.121.6",
+    "epss_thermal": {
+      "Cpu0CommitFail": 0,
+      "Cpu1CommitFail": 0,
+      "Cpu2CommitFail": 0,
+      "Cpu0CommitSkip": 2474,
+      "Cpu1CommitSkip": 2382,
+      "Cpu2CommitSkip": 2362,
+      "Cpu0LowLiveSamples": 3,
+      "Cpu1LowLiveSamples": 3,
+      "Cpu2LowLiveSamples": 0,
+      "Cpu0TransientLowSamples": 1,
+      "Cpu1TransientLowSamples": 0,
+      "Cpu2TransientLowSamples": 0,
+      "park_live_MHz": "787/941/787",
+      "park_request_MHz": "787/941/787",
+      "pmic": "n/a",
+      "PmicTempValid": false,
+      "timer_registry": 1,
+      "gov_loop_fires": 2638,
+      "gov_loop_act": 1
+    },
+    "s2idle_bisection": {
+      "z32_s2idle_test_with_ufs_suspend": "reset on pmset sleepnow (captured mmcx_rel=1(d=1,v=1) & cold sleep ok rscDropped=1 prior to reset)",
+      "z32_daily_with_ufs_suspend_only": "reset on pmset sleepnow -> isolated native-ufs-suspend=1 as culprit",
+      "config_prev_no_ufs_suspend": {
+        "suspends": 1,
+        "aborted": 0,
+        "last_ms": 45001,
+        "rail_pc": 14,
+        "l3_off": 17,
+        "pd_resumes": 31,
+        "err": 0,
+        "flush": "s:19 w:13 busy:0 err:0",
+        "cold_sleeps": 1,
+        "cold_wakes": 1,
+        "cold_failures": 0,
+        "cold_mismatch": "",
+        "aosd_cxsd_ddr": "0/0/0 (ac=1)"
+      },
+      "mmcx_release_only_45s": {
+        "suspends": 1,
+        "aborted": 0,
+        "last_ms": 45002,
+        "rail_pc": 14,
+        "l3_off": 18,
+        "pd_resumes": 32,
+        "err": 0,
+        "flush": "s:20 w:14 busy:0 err:0",
+        "cold_sleeps": 1,
+        "cold_wakes": 1,
+        "cold_failures": 0,
+        "cold_mismatch": "",
+        "aosd_cxsd_ddr": "0/0/0 (ac=1)"
+      },
+      "mmcx_release_plus_disp_rsc_45s": {
+        "suspends": 1,
+        "aborted": 0,
+        "last_ms": 45001,
+        "disp_rsc_drv": "id=0x30200 ver=3.2 cfg=0x80000002 (tcs=2 ncpt=12) irq=0x0/0x0 gdsc=0xf822f800 ahb=0x1",
+        "disp_rsc_slots": "0: none",
+        "sleep_tcs_19": "MC0/SH1/SN3/MM0/CN0/QUP1/CO0/ACV=0x40000000, SH0/SN0/QUP0=0, cx/mx/ebi/gfx/mss/nsp/nsp2/xo=0",
+        "preserved_rails": "ldob5+0x8=0x7, smpe3=0x3ac, ldoe4=0x708, mmcx=0x6 (panel was awake on race)",
+        "ddr_stats_delta": "lpm0xd4:+0 lpm0xd3:+0 lpm0x11:+0 lpm0xd0:+0",
+        "aosd_cxsd_ddr": "0/0/0 (ac=1)"
+      }
+    },
+    "graphics_and_wifi": {
+      "windowserver_pid": 167,
+      "windowserver_cpu_pct": 3.9,
+      "new_ips_crashes": 0,
+      "muyugpu_faults": 0,
+      "ubwc_flips": 1435,
+      "wifi_beacons_db": -25,
+      "wifi_sent_dropped": 0,
+      "wifi_rx_errors": 0,
+      "wifi_m3_sleep_tested": false,
+      "wifi_m3_note": "piano-wifi-m3-sleep defaults to 0 (opt-in pending next test)",
+      "apfs_keybag_init_count": 2
+    },
+    "open_items": [
+      "Fix native-ufs-suspend=1 reset on s2idle (kept OFF in restored config.plist)",
+      "Test aosd/cxsd/ddr on pure battery (ac=0) with mmcx_rel=1(d=1,v=1) once USB-C unplugged (all 19 APPS DRV2 sleep TCS votes and DISP_RSC slots are already clean!)",
+      "Opt-in test piano-wifi-m3-sleep=1 for <500 ms Wi-Fi reconnect",
+      "Wire userland/{airplay-config,storage-appex,osk,battery-limit} into image/overlay staging when ready"
+    ]
+  }
+}

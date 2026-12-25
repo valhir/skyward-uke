@@ -1,0 +1,176 @@
+{
+  "id": "2026-12-22-winZ21-waveD-live",
+  "date": "2026-12-22",
+  "git_head": "eb526cf",
+  "tag": "v-z21",
+  "previous_tag": "v-z20-s2idle",
+  "previous_16k_lkg": "v-z19-16k",
+  "previous_4k_lkg": "v-z18",
+  "boot_a_flashed": false,
+  "tracks": [
+    {
+      "track": "D1",
+      "worktree": "wt/wd1-gpu-slumber-perf",
+      "commits": ["49c50f3", "3e78a0c"],
+      "merge": "e65f95f",
+      "review": "dbfc6560 SIGN-OFF",
+      "scope": "Fix gSuspendPaused deadlock + Phase::Failed clobber + CM3_FAULT cold-restart clear + HFI/Busy diag + WaitFence isSuspendBlocked + resume cxPowerDown + PERF-9/10/7/4 audit"
+    },
+    {
+      "track": "D2",
+      "worktree": "wt/wd2-dpu-panel2-144hz-qseed",
+      "commits": ["833beec", "151db26"],
+      "merge": "fdeb569",
+      "review": "cd098808 SIGN-OFF",
+      "scope": "O81 DTS init table (kO81InitCommandsVerified=true; 3 dispcc gates remain fail-closed), 2xViG QSEED + UBWC->linear-scaled kSrcXy/kOpMode fix, CleanPool, 144 Hz opt-in & vfp=26 window fix"
+    },
+    {
+      "track": "D3",
+      "worktree": "wt/wd3-wifi-fullspeed-aspm",
+      "commits": ["e48e48a", "4d17e18"],
+      "merge": "0c7248b",
+      "review": "d1c4f21f SIGN-OFF",
+      "scope": "Batched RX, Skywalk TX bytes fix, HW TCP/UDP csum (default 1, EAPOL forced 0), TSO fail-closed, lock-free TX copy + coalesced doorbell, CTTW coherent opt-in, ASPM L1/L1SS opt-in (linkUp guard), on-demand scan fix, AWDL scaffolding"
+    },
+    {
+      "track": "D4",
+      "worktree": "wt/wd4-ufs-fullspeed",
+      "commits": ["9b888e1"],
+      "merge": "ef03cc3",
+      "review": "de186001 SIGN-OFF",
+      "scope": "Always-on UFS Gear/WB telemetry + opt-in gear5/wb, NativeRamBlock SyncCoalesce + concurrent multi-desc UNMAP + gSlotDiag race fix + async retry thread_call + trySubmitDirectAsync leak fix"
+    },
+    {
+      "track": "D5",
+      "worktree": "wt/wd5-touch-bt-usb-fixes",
+      "commits": ["3dda57d", "8cee046"],
+      "merge": "e8e4cec",
+      "review": "8c7b1cfa SIGN-OFF",
+      "scope": "MuyuTouch IRQ-first single-DMA + page cache (0 redundant peeks, 6->1 xfer/frame), BT TX IRQ + SCO 0x13 credit leak fix, USB-NCM IOBasicOutputQueue 256 KiB rings + 1 ms busy + UAF/lost-resume/link-bounce fixes, QMP pipe clock cleanup"
+    },
+    {
+      "track": "D6",
+      "worktree": "wt/wd6-video-enc-vp9",
+      "commits": ["08aac65"],
+      "merge": "5c925db",
+      "review": "21095a06 SIGN-OFF",
+      "scope": "4K encode 8 MiB IOSharedDataQueue + ReusableBuffer + SPI 174 IRQ wait + non-coherent CIVAC, coherent ZC decode skips redundant CIVAC/WIMG override, VP9/AV1 NOSHOW recycling, quarantine recovery"
+    },
+    {
+      "track": "D7",
+      "worktree": "wt/wd7-sched-power-profiles",
+      "commits": ["1c36f35"],
+      "merge": "6fb16a2",
+      "review": "3cf5aec4 SIGN-OFF",
+      "scope": "A3/A4 opt-in sysctls (default 0, wired=sysctl_only), SchedulerCallbacks.inc honest audit, winZ21-16k-s{0,1,2} profiles (-v kept, 512B head priority)"
+    }
+  ],
+  "followup_commits": [
+    "eb526cf test(display): read MUYU_O81_DTS env var instead of hardcoded path"
+  ],
+  "artifacts": {
+    "BOOT-winZ21-16k.BIN": "c19ecafadd5a513ec8b0dce89f7cdd9be8bc947fb9313a59fec92b138aa129e0",
+    "BOOT.PREV.BIN (winZ20-16k)": "e03de3c02b981790a5c690939d72703be82430308debb828d327e6e03cf90dd5",
+    "BOOT-winZ19-16k-r2.BIN (v-z19-16k)": "958f42cb8685d211d831e440f4aa8fd26f70d812af5a7a4ea51b8a0b32f75636",
+    "boot-esp-16k-persistent.img": "8a9bb0f194bcc85a26f6b913144f3874b3f01bcf45e60b7374adc33b274cb40d",
+    "muyu-esp.fd (RELEASE, NOT flashed to boot_a)": "fef1afce7bdf882186d1da1b429491532f9dfd8cfe1e5143e7c8fe9d3ca722ec",
+    "w21-s0.plist": "b98d1152d46f560207992df27339fbe63b27fe08061bae277d9ce1e47e5ce601",
+    "w21-s1-20s.plist": "bb92bcd7403d95dfe14d029e9d382c7a94ca281c8d58d72d8aff93acdbcee1d1",
+    "w21-s1-45s.plist": "60d81dfc48bfd61e0d94e90fbfe9f3ff83c08130587c3b667e5fa72852b97165",
+    "w21-s2.plist": "202baeed78726489a9e20a801eff0e8b9cd5489de91b6565f679f83c8a5950ee",
+    "delta_w20_to_w21_bytes": 1765315,
+    "delta_changed_blocks_4k": 1038
+  },
+  "checks": {
+    "pr_check_quick": "14 passed, 0 failed, 1 skipped (4.95s)",
+    "pr_check_preflash": "15 passed, 0 failed, 1 skipped (5.07s)"
+  },
+  "live_results": {
+    "stage0_io_base": {
+      "hw_pagesize": 16384,
+      "hw_memsize": 12067356672,
+      "kern_maxvnodes": 98304,
+      "soc_c_idle": 42.4,
+      "load_mW_ac1_park": 2893,
+      "windowserver_pid": 167,
+      "muyu_gpu_llcc_mode": 3,
+      "muyu_touch_stats": "spi_irq_on=1 spi_irqs=201 frames=45 peeks=0 direct_reads=130 page_writes=35",
+      "muyu_touch_idle_delta": "0 IRQs across bench window (201->201)",
+      "ufs_link": "HS-G5/5 L2(2)/2(2) pm=11 s=2 maxG=5/5 wb=sup:on avail=100% type=1 cur=6144 FlushDuringHibernate=Yes",
+      "ufs_coherent_dma": false,
+      "ufs_seq_write_256m_fsync_MBs": 1261.36,
+      "ufs_seq_read_256m_cached_MBs": 3041.35,
+      "ramblock_sync": "sync 932/0",
+      "bt_tx_irq_waits": 92,
+      "wifi_options": "403<RXCSUM,TXCSUM,CHANNEL_IO>",
+      "wifi_mbi": "irqs=1120 empty=0 storm_fallback=0 msi_rings=13",
+      "usb_ncm_tx_32m_ssh_MBs": 8.27,
+      "usb_ncm_txflow": "stalls 0 resumes 0, NTB errors 0"
+    },
+    "stage1_20s": {
+      "boottime_unchanged": 1797914014,
+      "suspends": 1,
+      "aborted": 0,
+      "last_ms": 20002,
+      "states": "wfi=0 pc=0 rail-pc=14 l3-off=8 (pd_resumes=22, err=0, denied=0)",
+      "flush": "1 (s:19 w:13 busy:0 err:0)",
+      "pdc": "v0x30200 (spmi:1, rtc:1 foreign:0)",
+      "gpu_suspend_stats": "en=1 st=0 sus=1 res=1 fail=0 abort=0 cold=1 cxcol=1 mask=0 err=0 ms=67 hst=0 herr=0 br=0 bd=0 fs=0 pst=0",
+      "panel_level": 1,
+      "rpmh_aosd_cxsd_ddr": "0/0/0 [@0x48/0x68/0x88]"
+    },
+    "stage1_45s_x2": {
+      "boottime_unchanged": 1797914257,
+      "suspends": 2,
+      "aborted": 0,
+      "last_ms": 45001,
+      "total_ms": 90003,
+      "states": "wfi=0 pc=0 rail-pc=28 l3-off=34 (pd_resumes=62, err=0, denied=0)",
+      "llcc_live": "820 reads, 819 reserved",
+      "flush": "2 (s:19 w:13 busy:0 err:0)",
+      "pdc": "v0x30200 (spmi:1, rtc:8 foreign:0)",
+      "gpu_suspend_stats": "en=1 st=0 sus=2 res=2 fail=0 abort=0 cold=2 cxcol=2 mask=0 err=0 ms=67 hst=0 herr=0 br=0 bd=0 fs=0 pst=0",
+      "windowserver_pid_unchanged": 167,
+      "battery_c": "34.9 -> 33.1 -> 32.0 (-2.9 C)",
+      "wifi_mbi": "irqs=1353 empty=0 storm_fallback=0",
+      "rpmh_aosd_cxsd_ddr": "0/0/0 [@0x48/0x68/0x88]"
+    },
+    "stage2_full_turbo": {
+      "boottime_unchanged": 1797914569,
+      "suspends": 1,
+      "aborted": 0,
+      "last_ms": 45001,
+      "states": "wfi=0 pc=0 rail-pc=14 l3-off=17 (pd_resumes=31, err=0, denied=0)",
+      "llcc_live": "19 reads, 18 reserved",
+      "flush": "1 (s:19 w:13 busy:0 err:0)",
+      "pdc": "v0x30200 (spmi:1, rtc:4 foreign:0)",
+      "gpu_suspend_stats": "en=1 st=0 sus=1 res=1 fail=0 abort=0 cold=1 cxcol=1 mask=0 err=0 ms=67 hst=0 herr=0 br=0 bd=0 fs=0 pst=0",
+      "ufs_coherent_dma": true,
+      "ufs_seq_write_256m_fsync_MBs": 3247.31,
+      "ufs_seq_read_256m_cached_MBs": 7599.67,
+      "ufs_bench_note": "Same dd /dev/zero conv=fsync command as Stage 0 (1261.36 MB/s); read hits RAM page cache",
+      "ramblock_sync": "sync 950/0",
+      "muyu_touch_stats": "spi_irq_on=1 spi_irqs=471 frames=134 peeks=0 direct_reads=397 page_writes=37",
+      "wifi_mbi": "irqs=3611 empty=0 storm_fallback=0",
+      "windowserver_pid_post_wake": 772,
+      "windowserver_note": "PID changed 167->772 at 12:45PM without gSuspendPaused or clientClose timeout (pst=0, fail=0)",
+      "soc_c_post_wake_perf": 64.2,
+      "load_mW_ac1_perf": 6281,
+      "rpmh_aosd_cxsd_ddr": "0/0/0 [@0x48/0x68/0x88]"
+    }
+  },
+  "skipped_due_to_env": [
+    "Wi-Fi AP throughput & <1s fast rejoin (en0 inactive, no lab AP)",
+    "Unlocked 3R drag bench & 144 Hz / HiDPI A/B (IOConsoleLocked=Yes)",
+    "ASPM=1 steady park-mode mW comparison (Stage 2 auto-slept before park idle read; post-wake stayed in performance 6281 mW at 64.2C)",
+    "4K hardware encode & VP9 live playback fixture test",
+    "RAM-only fastboot boot of C7 muyu-esp.fd /chosen/piano-extra-ram"
+  ],
+  "open_wave_e": [
+    "Silicon-read SM8635 dispcc@0af00000 PLL/aux RCG/CFG_GDSCR offsets (via muyu-devproxy=1) to flip remaining 3 DpuCold.h gates and unlock piano-dpu-panel=2 (MDSS_GDSC/MMCX cold off)",
+    "Re-test aosd/cxsd/ddr on battery (ac=0) once piano-dpu-panel=2 drops MMCX",
+    "Investigate WindowServer PID 167->772 restart observed once on Stage 2 wake (and Stage 1 20s wake) despite pst=0/fail=0",
+    "Decide boot_a update (to activate C7 MuyuCore 512B head priority for piano-last-reset/panic & /chosen/piano-extra-ram 1630 MiB)",
+    "Run live AP Wi-Fi throughput/ASPM ac=0 power delta, unlocked 3R drag/144Hz/HiDPI A/B, and 4K encode/VP9 playback tests"
+  ]
+}

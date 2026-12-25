@@ -1,0 +1,94 @@
+{
+  "build": "winZ35d-16k",
+  "date": "2026-12-23",
+  "git_head": "794cbbe",
+  "tag": null,
+  "tag_note": "v-z35 held per user request to skip Gate 3 (Safari/4K video 3m soak) and Gate 4 (power key 2-3x visual check) for now",
+  "boot_bin": {
+    "winZ35": "85c5f72a300b2c0154d00277ee6f4b038cb1b3d663f26494b1ca03e04dc2990d",
+    "winZ35b": "a8b340b69026038d70daadcd3aac4ba9a824bb1cff1f1534966b1048be902aad",
+    "winZ35c": "5449ae6c1df490ed35ae0d31d3f5f25de8c9a5cd2a9d641a5502bbd2213f03f7",
+    "winZ35d": "1b7e8d7dd4d0b536992751bd33b5061ab1f1a2cf2617d45b9ed01e2cd90d38bb",
+    "boot_prev_lkg": "45bb06290587bf7de50f9ce499d0a51fcdbcb06511e71c8aa5b8e3a04c1b82e7",
+    "config_plist": "fd1370b774f3f73e4a78a7f806d4355ba2832a518b846f0e34a9d71d045fb59d",
+    "nmv2_bundle": "20e1e40ea9c0d37ce0e93d852d9cef5eb43e76d9d2360e5888df4b65d6643be9",
+    "nmv2_cdhash": "8b03311d6976f98d446371b297c3fa5e1ded1503",
+    "supplicant": "5f52e49ffe69ed21fb37bf6a2e9816310f3d05a0ac9c4e93499454e8ad1a4a91",
+    "supplicant_cdhash": "2afd21886736eee99b7bde68b2252a6796f2cbd1"
+  },
+  "merged_commits": [
+    "7a3d6b4 (W35-A 65afb24 + W35-D 0ae27e8)",
+    "eea7462 (Z35-B cold-restart prereq/retry, first_err preservation, postRecovery gating, winZ35-16k-longsleep.plist)",
+    "a27047f (Z35-C 4d9dcbe + ed98aa0: GPB_CC_SMMU_VOTE_CLK in gpb_gmu_clocks_on, NativeAdrenoGmuContext::reprogramAfterCollapse, fail-closed SMMU diag)",
+    "794cbbe (Z35-D 286baca: drop HOST2GMU_INTR_SET gmuClearOobPerf/gmuClearOobGpuSet before CM3 cold reset)"
+  ],
+  "root_causes_fixed": {
+    "winZ35b_live": "pm cold-restart ShengGmuColdStart failed try=0/1 st=6 proto=1 stage=0 fwerr=0 lph=5 ao=0 cm3=0x8000 hfi=0",
+    "winZ35c_silicon_truth": "pm cold-restart ShengGmuColdStart failed try=0/1 st=6 fwinit=0 lph=5 ao=0 cm3=0x8000 scr0=0x2f0406 gfsr=0 gmu_sctlr=0x167 cx_hw=0x80000202 smmu_clk=0x1 pll1=0xe0000005",
+    "winZ35d_root_cause": "eea7462 wrote write-only HOST2GMU_INTR_SET (0x1f994) bits 29/31 via gmuClearOobPerf()/gmuClearOobGpuSet() right before CM3_SYSRESET=1 without clearing HOST2GMU_INTR; removing those two writes restored 80ms cold-restart recovery (3/3 PASS)",
+    "nmv2_stalegen": "z35b_line2.patch decoupled permanent device-fault blacklisting from as_generation cache purges, added _asGenPurgeLock + _asGen stamps + 3-try create_view retry across shader/SDS/small-buffer allocators"
+  },
+  "gates": {
+    "gate1_s2idle_3x45s": {
+      "status": "PASS",
+      "muyu_gpu_suspend_stats": "en=1 st=0 sus=3 res=3 fail=0 abort=0 cold=3 cxcol=3 mask=0 err=0 ms=81 hst=0 herr=0 hpois=0 hctrl=0 hpend=0 hskip=0 hskc=0 q0=0x1c401c4 q1=0xcc00cc g2h=0 aob=0 gxs=0 ahbf=0x10 oobi=0x5 br=0 bd=0 fs=0 pst=0 ferr=0 ffs=0 fbr=0",
+      "piano_sleep": "suspends=3 aborted=0 last=45001ms total=135003ms rail-pc=42 l3-off=49 pd_resumes=90 err=0 denied=0 LLCC=509/508 flush=3(s:20 w:14 busy:0 err:0) rtc=12 foreign=0",
+      "piano_dpu_cold": "cold_sleeps=3 cold_wakes=3 cold_failures=0 mismatch=\"\" (later 4/4 at final snapshot)",
+      "display_hold": "wm 3756/3753/0 err=0, dh ok req=7500 ok=7500 rej=0",
+      "window_server_pid": 167,
+      "new_ws_ips": 0,
+      "wifi_ip": "172.19.30.29",
+      "soc_c_after": 46.0,
+      "battery_c_after": 33.3
+    },
+    "gate2_real_finger_drag": {
+      "status": "PARTIAL_OBSERVED",
+      "window_394_to_404s_holds": 870,
+      "window_394_to_404s_avg_fps": 87.0,
+      "window_394_to_404s_fence_wait_us_mean": 2385,
+      "window_394_to_404s_fence_wait_us_max": 3321,
+      "window_404_to_414s_holds": 793,
+      "window_404_to_414s_avg_fps": 79.3,
+      "window_404_to_414s_fence_wait_us_mean": 2467,
+      "window_404_to_414s_fence_wait_us_max": 3788,
+      "ws_sample_total": 864,
+      "ws_finish_external_update_samples": 15,
+      "ws_finish_external_update_pct": 1.7,
+      "ws_gestures_samples": 85,
+      "ws_gestures_pct": 9.8,
+      "display_hold": "wm 6924/6921/0 err=0, dh ok req=13836 ok=13836 rej=0",
+      "coherence_note": "m0 -> m1 at C124 (c70e30001 u0 v70e30001), flat through C173; later m2 at C188..C197",
+      "soc_c_range": "67.0-74.9",
+      "gpu_c_range": "56.4-61.6",
+      "prev_winZ35_baseline_note": "winZ35 achieved 98.0-102.4 fps (peak 118.3 fps) in prior session"
+    },
+    "gate3_safari_4k_soak": {
+      "status": "DEFERRED_BY_USER"
+    },
+    "gate4_power_key_2_3x": {
+      "status": "DEFERRED_BY_USER"
+    }
+  },
+  "final_snapshot": {
+    "uptime": "11 mins",
+    "load": "1.49 10.30 9.73",
+    "window_server_pid": 167,
+    "new_ws_ips": 0,
+    "soc_c": 52.7,
+    "battery_c": 33.5,
+    "ac": 1,
+    "percent": 18,
+    "load_mW": 3382,
+    "battery_mW": 2176,
+    "llcc": "11793/11792",
+    "piano_dpu_cold": "4/4 failures=0 mismatch=\"\"",
+    "display_hold": "wm 8997/8993/0 err=0, dh ok req=17978 ok=17978 rej=0",
+    "muyu_gpu_coherence": "C197 m2 c70e30001 u0 v70e30001"
+  },
+  "open_follow_ups": [
+    "Investigate coherence m0->m1 (C124) -> m2 (C188) during winZ35d drag",
+    "Run Gate 3 (Safari/4K video 3m soak for StaleGeneration/UBWC) and Gate 4 (power key 2-3x visual check), then tag local v-z35",
+    "Optional: switch ESP config.plist to boards/muyu/profiles/winZ35-16k-longsleep.plist (piano-sleep-max=3600) once Gates 3/4 pass",
+    "Note: MuyuGpuSuspend.h recoverFromPoisoned() still calls ops.releaseOobVotes() (HOST2GMU_INTR_SET) before coldRestart() on poisoned-suspend path"
+  ]
+}

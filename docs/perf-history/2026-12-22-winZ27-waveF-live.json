@@ -1,0 +1,125 @@
+{
+  "id": "2026-12-22-winZ27-waveF-live",
+  "date": "2026-12-22",
+  "git_code_head": "101360d",
+  "tag": "v-z27",
+  "previous_tag": "v-z26",
+  "boot_a_flashed": false,
+  "boot_a_status": "PHASE0_RAM_BOOT_4_OF_4_PASS_NO_MAILBOX_SO_NOT_FLASHED",
+  "boot_switch_status": "built 16K signed (8b91df1e...), ErhaiBootMailbox not registered in KC",
+  "tracks": [
+    {
+      "track": "K1",
+      "worktree": "wt/wk1-ufs-2gbps",
+      "commit": "713d542",
+      "merge_commit": "c56bd43",
+      "review": "6bedf35d SIGN-OFF: APPROVED",
+      "scope": "UfsAsyncEngine::submitBatch single-doorbell UTRLDBR, hostReadSegmentsBatch/hostWriteSegments/hostTransferBatch4k (up to 8x1MiB zero-copy PRD), NativeRamBlock native-ufs-maxio + segment keys, ufs-raw-bench --qd N with per-4K checksum verification"
+    },
+    {
+      "track": "K2",
+      "worktree": "wt/wk2-cpu-100pct-turbo",
+      "commit": "0503e99",
+      "merge_commit": "f0e24f9",
+      "review": "893b03bd SIGN-OFF: APPROVED",
+      "scope": "Raised all CPU caps 95->100 (E 2016 / P 2803.2 / X4 3014.4 MHz), added machdep.muyu_cpu_cap_eff, preserved idle=15%, Park={25,20,15}, and SmoothThermalState/ThermalGuardState hysteresis"
+    },
+    {
+      "track": "K3",
+      "worktree": "wt/wk3-video-8k-vp9-av1-enc",
+      "commits": ["3fa0da9", "321b0ae"],
+      "merge_commit": "101360d",
+      "review": "1c1945df SIGN-OFF: APPROVED",
+      "scope": "Adaptive encode kPropPipe (4K HEVC=2, others=1), fixed 4K encode OPP5 533MHz, HEVC 10-bit P010 encode path, video-vt-bench --8k-decode / --vp9-4k / --av1-4k / --hevc-10bit-enc with embedded validated VP9/AV1 IVF GOPs"
+    },
+    {
+      "track": "K4",
+      "worktree": "wt/wk4-bootswitch-profiles",
+      "commits": ["24a090b", "cfe6708"],
+      "merge_commit": "f0be95f",
+      "review": "6bf28f72 SIGN-OFF: APPROVED",
+      "scope": "Added winZ27-16k-daily.plist (UFS async=8/bounce=1024/maxio=4096, CPU 100%, panel=2, no enc-pipe override), Darwin 16K signing + bounds checks in tools/boot-switch/build.py"
+    }
+  ],
+  "artifacts": {
+    "BOOT-winZ27-16k.BIN": "4ccd532345663548b51bb735fed3421d5edb76052f8b1fc89f536a89b52f2197",
+    "BOOT.PREV.BIN (winZ26c-16k)": "c6329be3c5963cc992bc6389746d95265b63da7c6bc905b16e57268961f0ed08",
+    "config.plist (winZ27-16k-daily.plist)": "a692a43f3efe8cbe76e919c8a5dcc2818bb7b3855dab86d5c3c25b2116350e6e",
+    "ufs-raw-bench-z27-16k": "3918943f0bf7d9113703ad55222b7bc30863a5281b39bed85a4e6130c8eec332",
+    "video-vt-bench-z27-16k": "1e9974918ced836b42d74f86f98075908d363fd6d65531567b008f126aabd7d9",
+    "boot-switch-macos-16k": "8b91df1e35328a46fb5205c290e0964a5d95c417539b8a59d0a5c5b8a2d7aa13",
+    "delta_w26c_to_w27_bytes": 669130,
+    "delta_w26c_to_w27_blocks": 398
+  },
+  "checks": {
+    "pr_check_preflash": "15 passed, 0 failed, 1 skipped (5.20s)"
+  },
+  "stock_android_baseline_live": {
+    "model": "24091RPADC (muyu, SM8635, Android 17, kernel 6.1.157)",
+    "ufs_256m_odirect_read_gb_s": "1.8 (512M: 2.3, 1G: 1.2)",
+    "ufs_256m_odirect_write_gb_s": "1.2 (1G: 1.1)",
+    "cpu_max_mhz": { "E": 2016.0, "P": 2803.2, "X4": 3014.4 },
+    "media_codecs_xml": {
+      "hevc_avc_dec_max": "7680x7680 (3,916,800 blocks/s = 8K30 / 4K120)",
+      "hevc_4k_dec_measured_fps": "85-188",
+      "hevc_4k_enc_measured_fps": "17-38",
+      "hevc_1080p_enc_measured_fps": "31-69",
+      "hevc_720p_enc_measured_fps": "45-100",
+      "avc_1080p_enc_measured_fps": "30-66",
+      "avc_720p_enc_measured_fps": "45-100",
+      "vp9_4k_dec_measured_fps": "81-179",
+      "av1_4k_dec_measured_fps": "67-505 (LL: 67-240)"
+    }
+  },
+  "live_results": {
+    "phase0_release_ram_boot": {
+      "fastboot_boot_s": 2.522,
+      "macos_up_s": 82,
+      "gates_passed": "4/4 (16K/12GB/USB-NCM, 512B head + extra-ram, last_reset/panic=off, WS PID 167/panel=2/Touch peeks=0/GPU en=1)"
+    },
+    "ufs_4_0_256m_nocache_verify": {
+      "qd1": { "seq_write_mb_s": 1002.22, "seq_read_mb_s": 961.08, "rr4k_iops": 5867.8, "rw4k_iops": 3905.9, "verify_errors": 0, "verified_rndw_blocks": 1013 },
+      "qd4": { "seq_write_mb_s": 1458.51, "seq_read_mb_s": 4084.37, "rr4k_iops": 28197.3, "rw4k_iops": 15198.3, "verify_errors": 0, "verified_rndw_blocks": 1014 },
+      "qd8": { "seq_write_mb_s": 1713.32, "seq_read_mb_s": 3634.83, "rr4k_iops": 28549.9, "rw4k_iops": 19722.9, "verify_errors": 0, "verified_rndw_blocks": 1015 }
+    },
+    "cpu_100pct_turbo": {
+      "E_mhz_cap_eff_100": { "live": 2016, "request": 2016 },
+      "P_mhz": { "live": 2803, "request": 2803 },
+      "X4_mhz": { "live": 2918, "request": 3014 },
+      "thermal_guard_burst_8t": "soc=836 deciC -> band=2 (1344/2074/2304) -> soc=816 band=1 (1344/1594/1766); cool idle 420 deciC"
+    },
+    "video_suite": {
+      "hevc_720p_30f": { "enc_fps": 72.45, "dec_fps": 333.32, "drop": 0, "err": 0 },
+      "hevc_1080p_30f": { "enc_fps": 64.70, "dec_fps": 200.61, "drop": 0, "err": 0 },
+      "hevc_4k_30f_auto_pipe2": { "enc_fps": 40.10, "dec_fps": 74.35, "drop": 0, "err": 0 },
+      "h264_720p_30f": { "enc_fps": 100.83, "dec_fps": 84.53, "dec_hw": true, "drop": 0, "err": 0 },
+      "h264_1080p_30f": { "enc_fps": 43.03, "dec_fps": 68.07, "dec_hw": true, "drop": 0, "err": 0 },
+      "h264_4k_15f_opp5": { "enc_fps": 13.01, "dec_fps": 24.82, "dec_hw": true, "drop": 0, "err": 0 },
+      "decode_ceiling_4k120_hevc_8bit": { "fps": 167.46, "p50_ms": 5.97, "p95_ms": 6.47, "max_ms": 6.77, "zc": "300/0", "opp_mhz": 533, "avg_ack_us": 967, "drop": 0, "err": 0 },
+      "av1_4k_180f": { "decoded": "178/180", "p50_ms": 4.32, "p95_ms": 5.31, "max_ms": 5.72, "zc": "178/0", "opp_mhz": 533, "last_err": "cb=-20 on last 2f" },
+      "vp9_4k_180f": { "decoded": "0/180", "err": "cb=-19 (needs follow-up)" },
+      "hevc_10bit_enc_1080p": { "err": "-12903 (needs follow-up)" },
+      "decode_8k30_hevc": { "decoded": "0/30", "err": "cb=-19 stage 70 (needs follow-up)" }
+    },
+    "s2idle_panel2_2x45s": {
+      "boottime": 1797928057,
+      "windowserver_pid": 167,
+      "ws_ips_before": 24,
+      "ws_ips_after": 24,
+      "new_ws_ips": 0,
+      "ws_cumulative_intact_across_z22_z27": "13/13",
+      "panel_level": 2,
+      "cold_sleeps": 2,
+      "cold_wakes": 1,
+      "cold_failures": 1,
+      "cold_mismatch": "",
+      "display_off_transient_skip": "mmcx held by another client (immediately after av1-4k exit; stayed level=2)",
+      "gpu_suspend_stats": "en=1 st=0 sus=2 res=2 fail=0 abort=0 cold=2 cxcol=2 mask=0 err=0 ms=89 pst=0",
+      "piano_sleep": "90002 ms, rail-pc=28 l3-off=32 (pd_resumes=60, err=0, denied=0), LLCC 448/447, flush 2 (s:20 w:14 busy:0 err:0), pdc v0x30200 (spmi:1, rtc:8), adsp 9962/543.672s*, aosd/cxsd/ddr=0/0/0 [@0x48/0x68/0x88]",
+      "park_power_record_mW_ac1": 1495,
+      "park_soc_c": 40.8,
+      "park_battery_c": 32.4,
+      "muyu_touch_stats": "spi_irq_on=1 spi_irqs=17713 spi_timeouts=1 spi_fallbacks=0 frames=17133 peeks=0"
+    }
+  }
+}

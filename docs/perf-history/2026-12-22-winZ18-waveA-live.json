@@ -1,0 +1,49 @@
+{
+  "build": "winZ18-waveA-12g",
+  "commit": "0488cb6",
+  "tag": "v-z18",
+  "boot_bin_sha256": "75c475549960d16a85e6f01b714b7b144f1f60f656d7e3a3904964c8709d8183",
+  "prev_boot_bin_sha256": "36e75cbffb42e0b375a56a092aefd8b10dae650ebe15fd6564d505347f999c35",
+  "config_plist_sha256": "d321e7750250afb771e8c52c81538edbf6866f7ada09e875bbb0e0cc2073570c",
+  "muyu_esp_fd_sha256": "c654e248870381d3480820a3bf5cebcf73f61cb89aa01dfde2d676bfd2a24f8d",
+  "boot_a_flashed": false,
+  "native_metal_v2_sha256": "b1003217336db57156fcbaf485297ad29fe175e124ac755c7fefc84df2ad7846",
+  "cold_boot_s": 58.2,
+  "hw_memsize": 12067454976,
+  "isa": {
+    "FEAT_PAuth": 1,
+    "FEAT_PAuth2": 1,
+    "FEAT_FPAC": 1,
+    "FEAT_FPACCOMBINE": 1,
+    "FEAT_ECV": 0,
+    "FEAT_MTE": 0,
+    "FEAT_MTE2": 0,
+    "shared_region_common_auth_mappings": 8
+  },
+  "muyu_kfeat_mask": 63,
+  "muyu_power_mode_rw_ok": true,
+  "vfs_find_frameworks_s": 0.044,
+  "compressor_bytes_used": 61379668,
+  "nmir3_count": 2103,
+  "wifi_mbi": { "spi": 768, "intid": 800, "irqs": 744, "empty": 0, "storm_fallback": 0 },
+  "drag_3r": {
+    "rounds": [
+      { "avg_fps": 120.000, "long_frames": 0, "long_frame_pct": 0.000, "max_ms": 8.982, "dpu_work_p50_us": 16.0, "gpu_render_p50_ms": 1.352 },
+      { "avg_fps": 119.996, "long_frames": 0, "long_frame_pct": 0.000, "max_ms": 8.903, "dpu_work_p50_us": 15.0, "gpu_render_p50_ms": 1.329 },
+      { "avg_fps": 119.999, "long_frames": 0, "long_frame_pct": 0.000, "max_ms": 8.798, "dpu_work_p50_us": 17.0, "gpu_render_p50_ms": 1.396 }
+    ],
+    "mean_fps": 119.998,
+    "total_long_frames": 0,
+    "total_frames": 3016,
+    "long_frame_pct": 0.000,
+    "worst_frame_ms": 8.982,
+    "dpu_swaps_flipped": 6545,
+    "dpu_ubwc": 6545,
+    "dpu_copied": 0,
+    "dpu_failed": 0,
+    "dpu_alias_failed": 0,
+    "clean_skip": 6537,
+    "clean_full": 0,
+    "peak_soc_c": 54.7
+  }
+}

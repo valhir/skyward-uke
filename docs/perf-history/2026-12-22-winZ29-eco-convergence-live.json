@@ -1,0 +1,171 @@
+{
+  "id": "2026-12-22-winZ29-eco-convergence-live",
+  "date": "2026-12-22",
+  "git_code_head": "3c72980",
+  "tag": "v-z29",
+  "previous_tag": "v-z27",
+  "boot_a_flashed": false,
+  "boot_a_status": "UNTOUCHED_AUTO_BOOTS_EFI_DARWIN_BOOT_BIN",
+  "tracks": [
+    {
+      "track": "M1",
+      "worktree": "wt/wm-nativemetal-pr95-96-ir3",
+      "commits": ["d4a1424", "19a1944"],
+      "merge_commit": "7704b4e",
+      "review": "d588cc7f SIGN-OFF",
+      "scope": "NativeMetal 24d1597 -> 7b8620c (PR #95/#96, 21/21 patches), DPU_UBWC_MODE_SHIFT=10, 3 MIT Mesa ir3 patches (0004/0005/0006), 0020 FramePacing atomic sInitState, 0021 air-to-nir-v123"
+    },
+    {
+      "track": "M2",
+      "worktree": "wt/wm-bootargs-diet-docs",
+      "commits": ["ca5702c", "24cba20"],
+      "merge_commit": "981419d",
+      "review": "2ce6b10a SIGN-OFF",
+      "scope": "check-bootargs-len.py wired into pr-check, winZ29-16k-daily.plist (895/1023 B) & safe (766/1023 B), archived 14 legacy plists, org.unixnu.spotlight-off.plist, apfsprogs b9c4cb40"
+    },
+    {
+      "track": "M3",
+      "worktree": "wt/wm-display-qseed-nightshift-vblank",
+      "commits": ["a88b34d"],
+      "merge_commit": "1d997b8",
+      "review": "c60e27eb SIGN-OFF",
+      "scope": "15 display defaults sunk, QSEED4 split-pipe continuity, multi-LM Night Shift PCC + DisplayFollow wake replay, GopEarlyDone.h (default 0), lockless swapBrightness()"
+    },
+    {
+      "track": "M4",
+      "worktree": "wt/wm-wifi-erhai-pad8-ath12k",
+      "commits": ["85d09ed", "87af7c6"],
+      "merge_commit": "8a15911",
+      "review": "750c5a15 SIGN-OFF",
+      "scope": "23 Wi-Fi defaults sunk, rejoin DHCP grace fix, peer HE80 cap fix, multi-SKU board-header.py, PTK+GTK ACK epoch fix"
+    },
+    {
+      "track": "M5",
+      "worktree": "wt/wm-usb-roleswap-defaults",
+      "commits": ["8e73cb6"],
+      "merge_commit": "507b985",
+      "review": "e2b7161a SIGN-OFF",
+      "scope": "ControllerLoan::endReason + loanEndBars, 7 USB defaults sunk (piano-usb=2, smmu=2, ncm=1, sleep-clk=1, usbhost=6, delay=5, period=500)"
+    },
+    {
+      "track": "M6",
+      "worktree": "wt/wm-ufs-sheng-cx-hardening",
+      "commits": ["46f780a", "e57d5f4"],
+      "merge_commit": "f616f8a",
+      "review": "5a0cd4c5 SIGN-OFF",
+      "scope": "P0 CX-collapse hardening, ShengUfs PR #18/#22 (coherence probe ref read cache maint, direct PRDT), 7 UFS defaults sunk"
+    },
+    {
+      "track": "M7",
+      "worktree": "wt/wm-power-keybag-platform",
+      "commits": ["5705b3c", "6f1f593", "27bd933", "bc38ee9", "3154bcd"],
+      "merge_commit": "ebb6378",
+      "review": "282d750a SIGN-OFF",
+      "scope": "ChargeThermalController, KeyStoreStandIn, ClockFloor.h + SmcStandIn.h, 12 thermal/power defaults sunk (84/89/94 C burst, 92/99/105 C hard limits)"
+    },
+    {
+      "track": "M8",
+      "worktree": "wt/wm-rnnoise-mic-hal",
+      "commits": ["507fe7b", "736b536"],
+      "merge_commit": "9c58612",
+      "review": "6e8bcf17 SIGN-OFF",
+      "scope": "Clean-room BSD-2-Clause-Patent rewrite of AudioTap/PianoAudioTap/MicNsCore, RNNoise v0.1.1 BSD-3-Clause retained, 16K-signed PianoMicNS.driver (CDHash 52fdb18dcd37c17ba4289e8647f2955057506a67)"
+    },
+    {
+      "track": "M9",
+      "worktree": "wt/wm-pogo-keyboard-and-sensors",
+      "commits": ["87a8aeb", "5113c11", "c0ad972", "63530c6"],
+      "merge_commit": "2d70065",
+      "review": "fce7fdec SIGN-OFF",
+      "scope": "MuyuKeyboard (default 0 inert), MuyuSensors (SM8635 adsp_pas/cb12, default 0 inert, zero-poll kern.unixnu_als_diag), MuyuTouch irq=1 default (doze-rearm=0)"
+    },
+    {
+      "track": "M10",
+      "worktree": "wt/wm-xnu-amfi-darwinboot",
+      "commits": ["7e0fae3"],
+      "merge_commit": "42936de",
+      "review": "2c48eaac SIGN-OFF",
+      "scope": "launch_constraint_data static asserts, DarwinFlush dc civac + dsb sy, GetMap/ExitBootServices 16 attempts + 256 headroom"
+    },
+    {
+      "track": "M11",
+      "worktree": "wt/wm-video-bt-defaults",
+      "commits": ["ce4172d"],
+      "merge_commit": "2dbca81",
+      "review": "1920781f SIGN-OFF",
+      "scope": "9 Video/BT defaults sunk (piano-video-vp9=1, sm8750-bt-sleep-off=1), 3 arena overflow/atomicity fixes, -12903 diagnostic"
+    },
+    {
+      "track": "Phase2-Glue",
+      "commits": ["6c0f789"],
+      "scope": "NOTICE RNNoise entry, wired MuyuKeyboard/MuyuSensors in drivers.py & collection.py, finalized winZ29-16k-daily/safe profiles, fixed 3 doc links"
+    },
+    {
+      "track": "Hotfix-winZ29b",
+      "worktree": "wt/winz29b-hotfix",
+      "commits": ["2e584c4"],
+      "merge_commit": "3c72980",
+      "review": "30b64594 SIGN-OFF",
+      "scope": "Aligned MuyuPower.cpp:84 piano-usb default 0->2 (fixes hostCoordinated(6,0) adsp=0 deadlock) and Sample.plist/boot-args-golden.toml piano-video-vp9=0->1"
+    }
+  ],
+  "artifacts": {
+    "BOOT-winZ29-16k.BIN": "1b754b5bd2ec28568d4c54ccf40b2a6800c42c80b580e99583a1d8250d6f8ee0",
+    "BOOT-winZ29b-16k.BIN": "e03d6fd10a8ec6be07b7b905088299c75a69435d3bcf924e6d010b274e8936d2",
+    "BOOT.PREV.BIN (winZ29-16k)": "1b754b5bd2ec28568d4c54ccf40b2a6800c42c80b580e99583a1d8250d6f8ee0",
+    "config.plist (winZ29-16k-daily.plist)": "8a904ef55dad27125861ffde12724a12a88a220660a80ff526fb4593332773f3",
+    "config.plist (winZ29-16k-safe.plist)": "88b00a91ee1997c54ffe21d45d25a7e9afc2b2f745899cb3b358ddb8eba7f318",
+    "PianoMicNS.driver_CDHash": "52fdb18dcd37c17ba4289e8647f2955057506a67",
+    "winZ29-delta.gz_bytes": 1552622,
+    "winZ29b-delta.gz_bytes": 3675,
+    "winZ29b-delta.gz_blocks": 3
+  },
+  "checks": {
+    "pr_check_quick_winZ29": "15 passed, 0 failed (5.20s)",
+    "pr_check_preflash_winZ29": "16 passed, 0 failed (6.05s)",
+    "pr_check_preflash_winZ29b": "16 passed, 0 failed, 1 skipped (5.83s)"
+  },
+  "live_results": {
+    "boot_args": {
+      "plist_bytes": 895,
+      "kern_bootargs_bytes": 1009,
+      "limit_bytes": 1023,
+      "chosen_vp9": "piano-video-vp9=1"
+    },
+    "ufs_4_0_256m_nocache_verify_winZ29": {
+      "qd4": { "seq_write_mb_s": 1490.82, "seq_read_mb_s": 3646.01, "rr4k_iops": 27371.7, "rw4k_iops": 14438.6, "verify_errors": 0 },
+      "qd8": { "seq_write_mb_s": 1791.34, "seq_read_mb_s": 3706.50, "rr4k_iops": 39963.0, "rw4k_iops": 16302.1, "verify_errors": 0 }
+    },
+    "video_winZ29_peak": {
+      "hevc_4k_auto_pipe2": { "enc_fps": 49.44, "dec_fps": 50.70, "bytes": 648122, "drops": 0, "err": 0 },
+      "h264_1080p": { "enc_fps": 78.77, "dec_fps": 65.96, "bytes": 429144 },
+      "hevc_1080p": { "enc_fps": 44.39, "dec_fps": 154.06, "bytes": 342915 },
+      "decode_4k120_hevc": { "decoded": "300/300", "zc": "300/0", "opp_mhz": 533, "p50_ms": 9.53, "max_ms": 11.72, "avg_ack_us": 1483, "drops": 0, "err": 0 }
+    },
+    "video_winZ29b_vp9_fix": {
+      "vp9_hw_decode": true,
+      "av1_hw_decode": true,
+      "h264_4k_30f_bootload": { "enc_fps": 25.73, "dec_fps": 22.62, "enc_hw": true, "dec_hw": true, "drops": 0, "err": 0 },
+      "hevc_4k_30f_bootload": { "enc_fps": 21.66, "dec_fps": 22.87, "enc_hw": true, "drops": 0, "err": 0 },
+      "zc": "30/0",
+      "quarantine": 0
+    },
+    "power_audio_winZ29b": {
+      "muyu_power_status": "power mode=2 soc=100% v=4456mV i=495mA ac adap=PD(5089mV/1200mA) lim=0 hold=0 cap=0mA susp=0 sign=dp",
+      "adsp": 1,
+      "smem_adsp": "4769/218.315s*",
+      "cycle_count": 73,
+      "system_load_mw_telemetry": 1453,
+      "audio_devices": ["Speaker (2ch 48kHz, Default Output)", "Mic (2ch 48kHz, Default Input)", "Mic (noise reduced) (PianoMicNS.driver, 1ch 48kHz)"]
+    },
+    "s2idle_panel2": {
+      "winZ29_2x45s": "cold_sleeps=3 cold_wakes=2 cold_failures=0 mismatch=\"\" cxcol=2/2 err=0 ms=79 rail-pc=28 l3-off=18 rtc=8 foreign=0 LLCC=1856/1855 WS_PID=168 new_ips=0",
+      "winZ29b_1x45s": "cold_sleeps=2 cold_wakes=1 cold_failures=0 mismatch=\"\" cxcol=1/1 err=0 ms=79 rail-pc=14 l3-off=16 rtc=4 foreign=0 LLCC=1757/1756 adsp=1 WS_PID=167 new_ips=0"
+    },
+    "inactive_by_default": {
+      "MuyuKeyboard": "disabled",
+      "MuyuSensors": "disabled (kern.unixnu_als_diag ro=1 zero-poll)",
+      "apfs_keybag_init_err2": "still present at boot (dual-slot persistence not yet vendored)"
+    }
+  }
+}
