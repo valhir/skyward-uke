@@ -37,10 +37,12 @@ struct MergePassInfo {
     uint32_t width = 0, height = 0, layers = 1, samples = 1, colors = 0;
     bool promotesDepth16 = false;
     bool hasResolveProblem = false;
-    bool hasVisibility = false;
+    const void *visibilityBuffer = nullptr;
     bool hasQueries = false;
     bool hasFenceUpdates = false;
     bool hasFenceWaits = false;
+    bool hasCopies = false;
+    bool hasIndirectWrites = false;
     MergeAttachment color[8] = {};
     MergeAttachment depth = {};
     MergeAttachment stencil = {};
@@ -61,15 +63,20 @@ inline bool attachmentMergeable(const MergeAttachment &a1, const MergeAttachment
     return false;
 }
 
-template <typename AccessCheck>
-inline bool canMergePasses(const MergePassInfo &p1, const MergePassInfo &p2, AccessCheck &&p2ReadsAttachment) {
+template <typename AttachmentAccessCheck, typename CrossPassHazardCheck>
+inline bool canMergePasses(const MergePassInfo &p1, const MergePassInfo &p2,
+                           AttachmentAccessCheck &&p2ReadsAttachment,
+                           CrossPassHazardCheck &&hasCrossPassResourceHazard) {
     if (p1.width != p2.width || p1.height != p2.height || p1.layers != p2.layers ||
         p1.samples != p2.samples || p1.colors != p2.colors || p1.colors > 8)
         return false;
     if (p1.promotesDepth16 || p2.promotesDepth16) return false;
     if (p1.hasResolveProblem || p2.hasResolveProblem) return false;
-    if (p1.hasQueries || p2.hasQueries || p1.hasVisibility != p2.hasVisibility) return false;
+    if (p1.hasQueries || p2.hasQueries || p1.visibilityBuffer != p2.visibilityBuffer) return false;
     if (p1.hasFenceUpdates || p2.hasFenceWaits) return false;
+    if (p1.hasCopies || p2.hasCopies) return false;
+    if (p1.hasIndirectWrites || p2.hasIndirectWrites) return false;
+    if (hasCrossPassResourceHazard()) return false;
 
     auto check = [&](const MergeAttachment &a1, const MergeAttachment &a2) {
         if (!attachmentMergeable(a1, a2)) return false;

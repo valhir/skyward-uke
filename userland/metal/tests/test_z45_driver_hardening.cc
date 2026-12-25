@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../driver/CodedVariants.h"
+#include "../driver/Hazards.h"
 #include "../driver/RenderPassMerge.h"
 #include "../driver/Retirement.h"
 #include "../driver/SurfaceCache.h"
@@ -85,7 +86,7 @@ void testSurfaceLruCache() {
 
 void testRenderPassMerging() {
     using namespace renderpass;
-    int texColor = 1, texColor2 = 2, texDepth = 3, texResolve = 4;
+    int texColor = 1, texColor2 = 2, texDepth = 3, texResolve = 4, visBuf1 = 5, visBuf2 = 6;
 
     auto makePass = [&]() {
         MergePassInfo p;
@@ -100,6 +101,7 @@ void testRenderPassMerging() {
     };
 
     const auto noRead = [](const void *) { return false; };
+    const auto noHazard = [] { return false; };
 
     // Valid: Clear+Store -> Load+Store.
     {
@@ -107,7 +109,7 @@ void testRenderPassMerging() {
         auto p2 = makePass();
         p2.color[0].load = LoadOp::Load;
         p2.depth.load = LoadOp::Load;
-        assert(canMergePasses(p1, p2, noRead));
+        assert(canMergePasses(p1, p2, noRead, noHazard));
     }
     // Valid: DontCare+DontCare -> DontCare+DontCare.
     {
@@ -117,7 +119,7 @@ void testRenderPassMerging() {
         p2.color[0].load = LoadOp::Load;
         p2.depth.load = LoadOp::DontCare;
         p2.depth.store = StoreOp::DontCare;
-        assert(canMergePasses(p1, p2, noRead));
+        assert(canMergePasses(p1, p2, noRead, noHazard));
     }
     // Valid: Clear+Store -> Load+StoreAndMultisampleResolve (resolve happens at end of P2).
     {
@@ -129,14 +131,14 @@ void testRenderPassMerging() {
         p2.color[0].store = StoreOp::StoreAndMultisampleResolve;
         p2.color[0].resolveTexture = &texResolve;
         p2.depth.load = LoadOp::Load;
-        assert(canMergePasses(p1, p2, noRead));
+        assert(canMergePasses(p1, p2, noRead, noHazard));
     }
     // Reject: P2 clears attachment.
     {
         auto p1 = makePass();
         auto p2 = makePass();
         p2.depth.load = LoadOp::Load;
-        assert(!canMergePasses(p1, p2, noRead));
+        assert(!canMergePasses(p1, p2, noRead, noHazard));
     }
     // Reject: P1 already resolved.
     {
@@ -146,7 +148,7 @@ void testRenderPassMerging() {
         p1.color[0].resolveTexture = &texResolve;
         p2.color[0].load = LoadOp::Load;
         p2.depth.load = LoadOp::Load;
-        assert(!canMergePasses(p1, p2, noRead));
+        assert(!canMergePasses(p1, p2, noRead, noHazard));
     }
     // Reject: P1 Store -> P2 DontCare+DontCare (would lose P1's Store!).
     {
@@ -155,7 +157,7 @@ void testRenderPassMerging() {
         p2.color[0].load = LoadOp::DontCare;
         p2.color[0].store = StoreOp::DontCare;
         p2.depth.load = LoadOp::Load;
-        assert(!canMergePasses(p1, p2, noRead));
+        assert(!canMergePasses(p1, p2, noRead, noHazard));
     }
     // Reject: P1 DontCare -> P2 Load.
     {
@@ -164,7 +166,7 @@ void testRenderPassMerging() {
         p1.color[0].store = StoreOp::DontCare;
         p2.color[0].load = LoadOp::Load;
         p2.depth.load = LoadOp::Load;
-        assert(!canMergePasses(p1, p2, noRead));
+        assert(!canMergePasses(p1, p2, noRead, noHazard));
     }
     // Reject: P2 samples/reads P1's color or depth attachment!
     {
@@ -172,11 +174,64 @@ void testRenderPassMerging() {
         auto p2 = makePass();
         p2.color[0].load = LoadOp::Load;
         p2.depth.load = LoadOp::Load;
-        assert(!canMergePasses(p1, p2, [&](const void *t) { return t == &texColor; }));
-        assert(!canMergePasses(p1, p2, [&](const void *t) { return t == &texDepth; }));
-        assert(canMergePasses(p1, p2, [&](const void *t) { return t == &texColor2; }));
+        assert(!canMergePasses(p1, p2, [&](const void *t) { return t == &texColor; }, noHazard));
+        assert(!canMergePasses(p1, p2, [&](const void *t) { return t == &texDepth; }, noHazard));
+        assert(canMergePasses(p1, p2, [&](const void *t) { return t == &texColor2; }, noHazard));
     }
-    // Reject: promotesDepth16, copied attachment, fence update/wait, queries, visibility mismatch, dimension/texture mismatch.
+    // Non-attachment RAW / WAW / WAR hazards between P1 and P2 MUST refuse merge; pure RAR is safe!
+    {
+        struct FakeMem {
+            bool _tracked = true;
+            std::atomic<uint64_t> _place{0};
+        };
+        FakeMem ssbo, uniformBuf;
+        auto p1 = makePass();
+        auto p2 = makePass();
+        p2.color[0].load = LoadOp::Load;
+        p2.depth.load = LoadOp::Load;
+
+        auto checkTables = [&](const AccessTable<FakeMem> &t1, const AccessTable<FakeMem> &t2) {
+            auto hazard = [&] {
+                for (const auto &e1 : t1.entries()) {
+                    const Access *a2 = t2.lookup(e1.memory);
+                    if (a2 && (e1.state.writes || a2->writes)) return true;
+                }
+                return false;
+            };
+            return canMergePasses(p1, p2, noRead, hazard);
+        };
+
+        // Pure RAR (both read uniformBuf) -> merge allowed.
+        {
+            AccessTable<FakeMem> t1, t2;
+            t1[&uniformBuf].reads = bit(UnitFragment);
+            t2[&uniformBuf].reads = bit(UnitVertex);
+            assert(checkTables(t1, t2));
+        }
+        // RAW (P1 writes ssbo, P2 reads ssbo) -> merge MUST be refused!
+        {
+            AccessTable<FakeMem> t1, t2;
+            t1[&ssbo].writes = bit(UnitFragment);
+            t2[&ssbo].reads = bit(UnitFragment);
+            assert(!checkTables(t1, t2));
+        }
+        // WAW (P1 writes ssbo, P2 writes ssbo) -> merge MUST be refused!
+        {
+            AccessTable<FakeMem> t1, t2;
+            t1[&ssbo].writes = bit(UnitFragment);
+            t2[&ssbo].writes = bit(UnitVertex);
+            assert(!checkTables(t1, t2));
+        }
+        // WAR (P1 reads ssbo, P2 writes ssbo) -> merge MUST be refused!
+        {
+            AccessTable<FakeMem> t1, t2;
+            t1[&ssbo].reads = bit(UnitVertex);
+            t2[&ssbo].writes = bit(UnitFragment);
+            assert(!checkTables(t1, t2));
+        }
+    }
+    // Reject: promotesDepth16, copied attachment, fence update/wait, queries, visibilityBuffer mismatch,
+    // PassPart::copies non-empty, indirect writes, dimension/texture mismatch.
     {
         auto p1 = makePass();
         auto p2 = makePass();
@@ -185,35 +240,56 @@ void testRenderPassMerging() {
 
         auto bad = p2;
         bad.promotesDepth16 = true;
-        assert(!canMergePasses(p1, bad, noRead));
+        assert(!canMergePasses(p1, bad, noRead, noHazard));
 
         bad = p2;
         bad.color[0].copied = true;
-        assert(!canMergePasses(p1, bad, noRead));
+        assert(!canMergePasses(p1, bad, noRead, noHazard));
 
         bad = p2;
         bad.hasFenceWaits = true;
-        assert(!canMergePasses(p1, bad, noRead));
+        assert(!canMergePasses(p1, bad, noRead, noHazard));
 
         auto bad1 = p1;
         bad1.hasFenceUpdates = true;
-        assert(!canMergePasses(bad1, p2, noRead));
+        assert(!canMergePasses(bad1, p2, noRead, noHazard));
 
         bad = p2;
         bad.hasQueries = true;
-        assert(!canMergePasses(p1, bad, noRead));
+        assert(!canMergePasses(p1, bad, noRead, noHazard));
 
+        // Distinct non-null visibility buffers refused; identical visibility buffers (no queries) allowed.
+        bad1 = p1;
+        bad1.visibilityBuffer = &visBuf1;
         bad = p2;
-        bad.hasVisibility = true;
-        assert(!canMergePasses(p1, bad, noRead));
+        bad.visibilityBuffer = &visBuf2;
+        assert(!canMergePasses(bad1, bad, noRead, noHazard));
+        bad.visibilityBuffer = &visBuf1;
+        assert(canMergePasses(bad1, bad, noRead, noHazard));
+
+        // PassPart::copies non-empty refused (prevents hoisting P2 copies before P1 draws).
+        bad = p2;
+        bad.hasCopies = true;
+        assert(!canMergePasses(p1, bad, noRead, noHazard));
+        bad1 = p1;
+        bad1.hasCopies = true;
+        assert(!canMergePasses(bad1, p2, noRead, noHazard));
+
+        // Bindless / indirect writes refused (preserves inter-pass barrier).
+        bad = p2;
+        bad.hasIndirectWrites = true;
+        assert(!canMergePasses(p1, bad, noRead, noHazard));
+        bad1 = p1;
+        bad1.hasIndirectWrites = true;
+        assert(!canMergePasses(bad1, p2, noRead, noHazard));
 
         bad = p2;
         bad.width = 1280;
-        assert(!canMergePasses(p1, bad, noRead));
+        assert(!canMergePasses(p1, bad, noRead, noHazard));
 
         bad = p2;
         bad.color[0].texture = &texColor2;
-        assert(!canMergePasses(p1, bad, noRead));
+        assert(!canMergePasses(p1, bad, noRead, noHazard));
     }
 }
 

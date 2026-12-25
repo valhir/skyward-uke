@@ -209,6 +209,9 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
 - (uint64_t)newestValueUsing:(AdrenoMemory *)memory {
     return _retirement->newest([&](const Submitted &one) { return one.commandBuffer->_hazards.accessed(memory); });
 }
+- (bool)hasResidencySets {
+    @synchronized(_residencySets) { return _residencySets.count > 0; }
+}
 
 // ---- what a queue is asked besides
 

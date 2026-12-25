@@ -113,7 +113,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
         _pendingPass.reset();
         return;
     }
-    if (_pendingPass && _pendingPass->pass->canMergeWith(*pass, _pendingPass->parts, parts)) {
+    const bool hasIndirect = _hasIndirectWrites || [(AdrenoQueue *)self.commandQueue hasResidencySets];
+    if (_pendingPass && _pendingPass->pass->canMergeWith(*pass, _pendingPass->parts, parts, hasIndirect)) {
         _pendingPass->pass->mergeWith(*pass);
         for (auto &part : parts) _pendingPass->parts.push_back(std::move(part));
         return;

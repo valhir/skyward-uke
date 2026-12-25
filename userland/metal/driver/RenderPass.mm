@@ -213,8 +213,8 @@ static renderpass::MergeAttachment mergeAttachmentOf(const Attachment &a) {
 }
 
 bool RenderPass::canMergeWith(const RenderPass &next, std::span<const std::unique_ptr<PassPart>> ownParts,
-                              std::span<const std::unique_ptr<PassPart>> nextParts) const {
-    auto buildInfo = [](const RenderPass &rp, std::span<const std::unique_ptr<PassPart>> parts) {
+                              std::span<const std::unique_ptr<PassPart>> nextParts, bool cbHasIndirectWrites) const {
+    auto buildInfo = [&](const RenderPass &rp, std::span<const std::unique_ptr<PassPart>> parts) {
         renderpass::MergePassInfo info;
         info.width = rp._width;
         info.height = rp._height;
@@ -223,11 +223,14 @@ bool RenderPass::canMergeWith(const RenderPass &next, std::span<const std::uniqu
         info.colors = rp._colors;
         info.promotesDepth16 = rp.promotesDepth16();
         info.hasResolveProblem = rp.problemWithResolves() != nil;
-        info.hasVisibility = rp._visibility != nil;
+        info.visibilityBuffer = (__bridge const void *)rp._visibility;
+        info.hasIndirectWrites = cbHasIndirectWrites;
         for (const auto &part : parts) {
             if (!part->queries.empty()) info.hasQueries = true;
             if (!part->updates.empty()) info.hasFenceUpdates = true;
             if (!part->waits.empty()) info.hasFenceWaits = true;
+            if (!part->copies.empty()) info.hasCopies = true;
+            if (part->hasIndirectWrites) info.hasIndirectWrites = true;
         }
         for (uint32_t i = 0; i < rp._colors && i < 8; i++) info.color[i] = mergeAttachmentOf(rp._color[i]);
         info.depth = mergeAttachmentOf(rp._depth);
@@ -236,13 +239,28 @@ bool RenderPass::canMergeWith(const RenderPass &next, std::span<const std::uniqu
     };
     const renderpass::MergePassInfo p1 = buildInfo(*this, ownParts);
     const renderpass::MergePassInfo p2 = buildInfo(next, nextParts);
-    return renderpass::canMergePasses(p1, p2, [&](const void *rawTex) {
-        AdrenoTexture *tex = (__bridge AdrenoTexture *)rawTex;
-        if (!tex || !tex->_memory) return false;
-        for (const auto &part : nextParts)
-            if (part->accesses.contains(tex->_memory)) return true;
+    // Reject merge on any RAW, WAW, or WAR resource hazard between P1 and P2 (pure read-read is safe).
+    auto hasCrossPassHazard = [&] {
+        for (const auto &part1 : ownParts) {
+            for (const auto &entry1 : part1->accesses.entries()) {
+                for (const auto &part2 : nextParts) {
+                    const Access *acc2 = part2->accesses.lookup(entry1.memory);
+                    if (acc2 && (entry1.state.writes || acc2->writes)) return true;
+                }
+            }
+        }
         return false;
-    });
+    };
+    return renderpass::canMergePasses(
+        p1, p2,
+        [&](const void *rawTex) {
+            AdrenoTexture *tex = (__bridge AdrenoTexture *)rawTex;
+            if (!tex || !tex->_memory) return false;
+            for (const auto &part : nextParts)
+                if (part->accesses.contains(tex->_memory)) return true;
+            return false;
+        },
+        hasCrossPassHazard);
 }
 
 void RenderPass::mergeWith(const RenderPass &next) {

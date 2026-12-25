@@ -62,6 +62,11 @@ public:
         return place >> indexBits == _serial ? _entries[place & maxIndex].state : find(memory);
     }
     bool contains(const Memory *memory) const { return !_index.empty() && _index[slotOf(memory)]; }
+    const State *lookup(const Memory *memory) const {
+        if (_index.empty()) return nullptr;
+        const uint32_t entry = _index[slotOf(memory)];
+        return entry ? &_entries[entry - 1].state : nullptr;
+    }
     const std::vector<Entry> &entries() const { return _entries; }
     void clear() {
         _entries.clear();

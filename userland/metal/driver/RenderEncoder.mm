@@ -245,6 +245,7 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
         AdrenoBuffer *bound = (AdrenoBuffer *)buffer;                                                                                 \
         _upkeep->retain(bound);                                                                                                       \
         if (bound && bound->_argumentBuffer) {                                                                                        \
+            _part->hasIndirectWrites = true;                                                                                          \
             _owner->_hasIndirectWrites = true;                                                                                        \
             _owner->_hazards.markIndirectWrites(bit(STAGE_UNIT));                                                                     \
         }                                                                                                                             \
@@ -310,6 +311,7 @@ STAGE(Fragment, _fragment, UnitFragment)
     AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
     _upkeep->retain(bound);
     if (bound && bound->_argumentBuffer) {
+        _part->hasIndirectWrites = true;
         _owner->_hasIndirectWrites = true;
         _owner->_hazards.markIndirectWrites(bit(UnitVertex));
     }
@@ -598,6 +600,7 @@ STAGE(Fragment, _fragment, UnitFragment)
     access.reads |= unitsOf(stages);
     if (usage & MTLResourceUsageWrite) {
         access.writes |= unitsOf(stages);
+        _part->hasIndirectWrites = true;
         _owner->_hasIndirectWrites = true;
         _owner->_hazards.markIndirectWrites(unitsOf(stages));
     }
@@ -605,6 +608,7 @@ STAGE(Fragment, _fragment, UnitFragment)
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     if (!resource) return;
     if (usage & MTLResourceUsageWrite) {
+        _part->hasIndirectWrites = true;
         _owner->_hasIndirectWrites = true;
         _owner->_hazards.markIndirectWrites(unitsOf(stages));
     }
@@ -630,6 +634,7 @@ STAGE(Fragment, _fragment, UnitFragment)
     if (!heap) return;
     AdrenoHeap *used = (AdrenoHeap *)heap;
     _upkeep->retain(used, used->_retainer);
+    _part->hasIndirectWrites = true;
     _owner->_hasIndirectWrites = true;
     _owner->_hazards.markIndirectWrites(unitsOf(stages));
     [self useMemory:used->_memory usage:MTLResourceUsageRead stages:stages];
@@ -640,7 +645,10 @@ STAGE(Fragment, _fragment, UnitFragment)
 }
 - (void)useHeap:(id<MTLHeap>)heap { [self useHeap:heap stages:drawStages]; }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heaps count:(NSUInteger)count { [self useHeaps:heaps count:count stages:drawStages]; }
-- (void)useResidencySet:(id<MTLResidencySet>)set { [_owner useResidencySet:set]; }
+- (void)useResidencySet:(id<MTLResidencySet>)set {
+    if (set) _part->hasIndirectWrites = true;
+    [_owner useResidencySet:set];
+}
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
     [_owner useResidencySets:sets count:count];
 }
