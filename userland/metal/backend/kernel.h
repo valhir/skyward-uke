@@ -10,6 +10,18 @@ bool connect(io_service_t accelerator);
 const GpuInfo &info();
 const GpuPage *page();
 
+// Maps Turnip methods whose legacy selector numbers (1, 3, 4) trigger Seatbelt (with report)
+// telemetry in arm64 WebKit.GPU onto silent-allowlisted IOAccelerator/AGXDeviceUserClient
+// selectors (10, 14, 15). Older kernels fall back automatically to legacy selectors.
+constexpr uint32_t wireSelector(GpuMethod method) {
+    switch (method) {
+    case GpuMethodBoCreate: return 10;
+    case GpuMethodQueueCreate: return 14;
+    case GpuMethodEventCreate: return 15;
+    default: return uint32_t(method);
+    }
+}
+
 kern_return_t call(GpuMethod, const void *in, size_t inBytes, void *out, size_t outBytes);
 
 template <class In>

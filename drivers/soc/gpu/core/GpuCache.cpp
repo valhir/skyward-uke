@@ -72,6 +72,9 @@ IOReturn GpuCacheMaintain(void *mapping,size_t bytes,GpuCacheOperation op)
 IOReturn GpuCacheMaintainPhysical(const GpuSpan *spans,size_t count,GpuCacheOperation op)
 {
     if(!spans || !count)return kIOReturnBadArgument;
+    const size_t cpu_page=GpuCpuPageBytes();
+    const bool cpu_multi=(cpu_page==16384u);
+    const uint64_t cpu_mask=uint64_t(cpu_page-1);
     for(size_t i=0;i<count;++i) {
         const GpuSpan &s=spans[i];
         if(!s.physical || !s.bytes || ((s.physical|s.bytes)%GpuPageSize) || s.physical>UINT64_MAX-s.bytes)
@@ -84,8 +87,11 @@ IOReturn GpuCacheMaintainPhysical(const GpuSpan *spans,size_t count,GpuCacheOper
             const size_t line=size_t(4)<<((ctr>>16)&15);
             __asm__ volatile("dsb sy" ::: "memory");
 #endif
-            for(unsigned run=0;run<64u && at<s.bytes;++run,at+=GpuPageSize) {
+            const uint64_t batch_limit=s.bytes-at>64u*GpuPageSize?at+64u*GpuPageSize:s.bytes;
+            while(at<batch_limit) {
                 const uint64_t page=s.physical+at;
+                const size_t step=(cpu_multi && (page&cpu_mask)==0 && batch_limit-at>=cpu_page)?cpu_page:GpuPageSize;
+                at+=step;
                 if(!pmap_valid_address(page))continue;
                 const vm_offset_t alias=phystokv(page);
                 if(!alias) {
@@ -96,9 +102,9 @@ IOReturn GpuCacheMaintainPhysical(const GpuSpan *spans,size_t count,GpuCacheOper
                     return kIOReturnUnsupported;
                 }
 #if defined(ADRENO830_HOST_TEST) || defined(MUYU_GPU_CORE_HOST_TEST)
-                gpuHostCacheLineOp(uintptr_t(alias),GpuPageSize,op);
+                gpuHostCacheLineOp(uintptr_t(alias),step,op);
 #else
-                for(uintptr_t va=alias,stop=alias+GpuPageSize;va<stop;va+=line) {
+                for(uintptr_t va=alias,stop=alias+step;va<stop;va+=line) {
                     if(op==GpuCacheClean)__asm__ volatile("dc cvac, %0" :: "r"(va) : "memory");
                     else if(op==GpuCacheCleanInvalidate)__asm__ volatile("dc civac, %0" :: "r"(va) : "memory");
                     else __asm__ volatile("dc ivac, %0" :: "r"(va) : "memory");
@@ -117,11 +123,19 @@ IOReturn GpuCacheMaintainPhysical(const GpuSpan *spans,size_t count,GpuCacheOper
 static bool gpuSpansValidManaged(const GpuSpan *spans,size_t count)
 {
     if(!spans || !count)return false;
+    const size_t cpu_page=GpuCpuPageBytes();
+    const size_t step=(cpu_page==4096u || cpu_page==16384u)?cpu_page:GpuPageSize;
+    const uint64_t mask=uint64_t(step-1);
     for(size_t i=0;i<count;++i) {
-        if(!spans[i].bytes || ((spans[i].physical|spans[i].bytes)%GpuPageSize) || spans[i].physical>UINT64_MAX-spans[i].bytes)
+        const uint64_t start=spans[i].physical,bytes=spans[i].bytes;
+        if(!bytes || ((start|bytes)%GpuPageSize) || start>UINT64_MAX-bytes)
             return false;
-        for(uint64_t at=0;at<spans[i].bytes;at+=GpuPageSize)
-            if(!pmap_valid_address(spans[i].physical+at))return false;
+        const uint64_t end=start+bytes;
+        for(uint64_t page=start&~mask;;page+=step) {
+            const uint64_t check_pa=page<start?start:page;
+            if(!pmap_valid_address(check_pa))return false;
+            if(end-page<=step)break;
+        }
     }
     return true;
 }
@@ -224,11 +238,23 @@ IOReturn GpuCacheRestoreDefault(const GpuSpan *spans,size_t count,bool spans_uni
 bool GpuPagesUncached(const GpuSpan *spans,size_t count)
 {
     if(!spans || !count)return false;
+    const size_t cpu_page=GpuCpuPageBytes();
+    const size_t step=(cpu_page==4096u || cpu_page==16384u)?cpu_page:GpuPageSize;
+    const uint64_t mask=uint64_t(step-1);
+    ppnum_t last=0;
+    bool any=false;
     for(size_t i=0;i<count;++i) {
-        for(uint64_t at=0;at<spans[i].bytes;at+=GpuPageSize) {
-            const uint64_t page=spans[i].physical+at;
-            if(!pmap_valid_address(page))continue;
-            if(!(pmap_cache_attributes(gpuCpuPageNumber(page))&VM_MEM_NOT_CACHEABLE))return false;
+        const uint64_t start=spans[i].physical,bytes=spans[i].bytes;
+        if(!bytes || ((start|bytes)%GpuPageSize) || start>UINT64_MAX-bytes)return false;
+        const uint64_t end=start+bytes;
+        for(uint64_t page=start&~mask;;page+=step) {
+            const ppnum_t pn=gpuCpuPageNumber(page);
+            if(!any || pn!=last) {
+                any=true;last=pn;
+                const uint64_t check_pa=page<start?start:page;
+                if(pmap_valid_address(check_pa) && !(pmap_cache_attributes(pn)&VM_MEM_NOT_CACHEABLE))return false;
+            }
+            if(end-page<=step)break;
         }
     }
     return true;

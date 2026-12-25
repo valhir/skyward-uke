@@ -25,7 +25,7 @@ using Clock = std::chrono::steady_clock;
 // A screen of RGBA16F is 65 MB, and a pass that renders outside tile memory has the kernel find and clear that.
 constexpr size_t memorylessKept = 4;
 constexpr std::chrono::seconds memorylessIdle(2);
-constexpr std::chrono::seconds surfaceLruIdle(2);
+constexpr std::chrono::seconds surfaceLruIdle = SurfaceLruCache<AdrenoMemory *, Clock>::defaultIdleTimeout;
 
 bool appUbwcEnabled() {
     const char *env = std::getenv("TURNIP_METAL_APP_UBWC");

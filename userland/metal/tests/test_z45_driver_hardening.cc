@@ -28,7 +28,7 @@ struct FakeClock {
 };
 
 void testSurfaceLruCache() {
-    SurfaceLruCache<std::shared_ptr<int>, FakeClock> cache;
+    SurfaceLruCache<std::shared_ptr<int>, FakeClock> cache(64, 128ull << 20, std::chrono::milliseconds(2000));
     const auto t0 = FakeClock::time_point(std::chrono::milliseconds(0));
 
     // Local/unshared surfaces (id == 0) MUST bypass cache completely.

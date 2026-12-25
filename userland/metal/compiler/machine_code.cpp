@@ -201,10 +201,15 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
 
     struct CloneGuard {
         nir_shader *clones[MESA_SHADER_STAGES]{};
-        ~CloneGuard() {
-            for (auto *&c : clones)
-                if (c) ralloc_free(c);
+        void release() {
+            for (auto *&c : clones) {
+                if (c) {
+                    ralloc_free(c);
+                    c = nullptr;
+                }
+            }
         }
+        ~CloneGuard() { release(); }
     } saved;
 
     auto prepareStage = [&](nir_shader *s, tu_shader_key &k, shader::CompiledStage &outStage) {
@@ -234,7 +239,7 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
             k.read_only_input_attachments = uint16_t(~BITFIELD_MASK(TU_DYN_INPUT_ATT_OFFSET + MAX_RTS));
         }
         tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
-        if (allowRollback) saved.clones[which] = nir_shader_clone(nullptr, s);
+        if (allowRollback && k.real_wavesize != IR3_SINGLE_ONLY) saved.clones[which] = nir_shader_clone(nullptr, s);
         prepareStage(s, k, stage);
     }
 
@@ -291,6 +296,8 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
             }
         }
     }
+    // Release any unconsumed NIR clones before allocating output blobs to keep peak RSS bounded inside MTLCompilerService.
+    saved.release();
 
     unsigned written = 0;
     for (auto *s : compiled) {

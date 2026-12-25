@@ -1941,10 +1941,23 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
     return connection->run(arguments->selector,arguments->structureInput,arguments->structureInputSize,
         arguments->structureOutput,arguments->structureOutputSize);
 }
+/* Seatbelt's arm64 IOAccelerator/AGXDeviceUserClient message filter (com.apple.WebKit.GPUProcess.sb)
+ * silently allows selectors {0, 2, 5, 6, 7, 8, 9, 10, 14, 15, ...} while selectors {1, 3, 4} fall
+ * through to (allow (with report) (with telemetry)), spamming dmesg on every BO/IOSurface creation.
+ * Accept silent-allowlisted aliases 10/14/15 alongside legacy 1/3/4 for full backward compatibility. */
+static inline uint32_t normalizeTurnipSelector(uint32_t selector)
+{
+    switch(selector) {
+    case 10u: return GpuMethodBoCreate;
+    case 14u: return GpuMethodQueueCreate;
+    case 15u: return GpuMethodEventCreate;
+    default: return selector;
+    }
+}
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
     IOExternalMethodDispatch *,OSObject *target,void *reference)
 {
-    if(turnip_)return turnip_->externalMethod(selector,arguments);
+    if(turnip_)return turnip_->externalMethod(normalizeTurnipSelector(selector),arguments);
     if(glSurfaceOnly_)return handleGlSurfaceMethod(selector,arguments);
     if(selector==NativeGpuTraceMethod && arguments)
         return run(selector,arguments->structureInput,arguments->structureInputSize,

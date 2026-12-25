@@ -5,6 +5,7 @@
 
 namespace {
 enum : uint64_t {PoolAlign=0x10000,BlockAlign=ARM_SMMU_4K_BLOCK_SIZE,Line=UINT64_C(1)<<32};
+enum : size_t {TlbPageThreshold=16};                   /* <= 64 KiB uses per-page TLBIVAL; larger ranges use 1x TLBIASID */
 enum : unsigned {SyncBudget=262144};                   /* TLBSTATUS reads before the SMMU is given up */
 constexpr uint64_t alignUp(uint64_t v,uint64_t a) {return (v+a-1)&~(a-1);}
 
@@ -95,7 +96,7 @@ IOReturn GpuSpace::prepare(const GpuSpaceConfig &config,uint64_t *root)
     if(chunks_)return kIOReturnBusy;
     if(!root)return kIOReturnBadArgument;
     if(!lock_.init() || !grow_.init() || !tlbi_lock_.init() || !(chunks_=new Chunk[MaxChunks]{}))return kIOReturnNoMemory;
-    config_=config;hint_=config.pool_start;
+    config_=config;hint_=config.pool_start;block_hint_=alignUp(config.pool_start,BlockAlign);
     __atomic_store_n(&walk_coherent_,config.walk_coherent,__ATOMIC_RELEASE);
     IOReturn status=grow(1);
     if(status)return status;
@@ -146,8 +147,10 @@ IOReturn GpuSpace::reserve(GpuRange *range,uint64_t bytes,uint64_t kept)
     if(range->bytes || !bytes || bytes%GpuPageSize || bytes>GpuMemoryMaxBytes)return kIOReturnBadArgument;
     GpuHeld held(lock_);
     if(taken_+bytes+kept>config_.pool_end-config_.pool_start)return kIOReturnNoResources;
-    const uint64_t align=bytes>=BlockAlign?BlockAlign:PoolAlign;
+    const bool want_block=bytes>=BlockAlign;
+    const uint64_t align=want_block?BlockAlign:PoolAlign;
     uint64_t iova=alignUp(hint_,align);
+    if(want_block && block_hint_>iova)iova=block_hint_;
     size_t at=after(iova);
     for(;;) {
         if((iova^(iova+bytes-1))>=Line) {iova=alignUp(iova+1,Line);at=after(iova);}
@@ -161,6 +164,7 @@ IOReturn GpuSpace::reserve(GpuRange *range,uint64_t bytes,uint64_t kept)
     if(status)return status;
     range->iova=iova;range->bytes=bytes;taken_+=bytes;
     if(iova==hint_)hint_=alignUp(iova+bytes,PoolAlign);
+    if(want_block && iova==block_hint_)block_hint_=alignUp(iova+bytes,BlockAlign);
     return kIOReturnSuccess;
 }
 IOReturn GpuSpace::reserveAt(GpuRange *range,uint64_t iova,uint64_t bytes)
@@ -183,6 +187,12 @@ void GpuSpace::release(GpuRange *range)
     memmove(ranges_+at,ranges_+at+1,(count_-at-1)*sizeof *ranges_);
     --count_;taken_-=range->bytes;
     if(range->iova>=config_.pool_start && range->iova<hint_)hint_=range->iova&~(PoolAlign-1);
+    if(range->iova>=config_.pool_start) {
+        const uint64_t blk=range->iova&~(BlockAlign-1);
+        const uint64_t min_blk=alignUp(config_.pool_start,BlockAlign);
+        const uint64_t clamped=blk<min_blk?min_blk:blk;
+        if(clamped<block_hint_)block_hint_=clamped;
+    }
     *range=GpuRange{};
 }
 
@@ -216,7 +226,16 @@ IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAcc
         {
             GpuHeld held(lock_);
             if(!attached_ || dead())return kIOReturnNotReady;
-            if(ArmSmmu4KPagedNeed(&space_,range->iova,range->bytes,&need)) {fail();return kIOReturnIOError;}
+            /* Fast path: when enough free table pages cover the O(1) worst-case table depth,
+             * skip the redundant ArmSmmu4KPagedNeed page-table walk (ArmSmmu4KPagedMap already
+             * validates and walks once, and Cancel returns unused reserved table pages in O(tables)). */
+            const size_t worst=ArmSmmu4KPagedWorstCase(&space_,range->iova,range->bytes);
+            if(worst && worst<=free_pages_) {
+                need=worst;
+            } else if(ArmSmmu4KPagedNeed(&space_,range->iova,range->bytes,&need)) {
+                fail();
+                return kIOReturnIOError;
+            }
             ArmSmmu4KPagedReservation tables{};
             if(need<=free_pages_ && !ArmSmmu4KPagedReserve(&space_,need,&tables)) {
                 range->attrs={access.permissions,access.cached?1u:0u,access.cached?3u:2u};   /* inner or outer shareable */
@@ -239,7 +258,7 @@ void GpuSpace::invalidate(const GpuRange *range,bool full_asid)
     if(dead())return;
     ArmSmmu4KProgramResult res{};
     ArmSmmu4KStatus status;
-    if(!full_asid && range && range->bytes<=size_t(ArmSmmu4KTlbPageLimitLegacy)*GpuPageSize) {
+    if(!full_asid && range && range->bytes<=size_t(TlbPageThreshold)*GpuPageSize) {
         const ArmSmmu4KRange r={range->iova,0,range->bytes,ArmSmmu4KRead,0,2};
         status=ArmSmmu4KSyncContextTlbPages(ops_.io,context_offset_,asid_,&r,1,SyncBudget,&res);
     } else {

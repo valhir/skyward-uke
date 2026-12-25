@@ -91,3 +91,20 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$GPU_DIR/core/GpuMemory.cpp" \
   -o "$TMP/z45_gpu_cache_host"
 "$TMP/z45_gpu_cache_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
+  -DMUYU_GPU_CORE_HOST_TEST=1 \
+  -I "$GPU_DIR/macos/tests/stubs_turnip" \
+  -I "$GPU_DIR/macos/tests/stubs_mem" \
+  -I "$GPU_DIR" \
+  -I "$GPU_DIR/core" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  "$TESTS_DIR/z46_sandbox_pin_host.cpp" \
+  "$GPU_DIR/core/GpuCache.cpp" \
+  "$GPU_DIR/core/GpuMemory.cpp" \
+  "$GPU_DIR/core/GpuSpace.cpp" \
+  "$TMP/ArmSmmu4KPaged.o" \
+  "$TMP/ArmSmmu4KProgram.o" \
+  "$TMP/ArmSmmu4KContext.o" \
+  -o "$TMP/z46_sandbox_pin_host"
+"$TMP/z46_sandbox_pin_host"
