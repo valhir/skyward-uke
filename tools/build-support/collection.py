@@ -19,6 +19,10 @@ INPUTS = Path('/build/driver-inputs')
 OBJECTS = Path('/build/native-kexts')
 KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
 KC_PAGE_SIZE = 0x4000
+NATIVE_HEADER_RESERVE = 0x1000
+NATIVE_RODATA_SEGMENT = '__NATIVE_RODATA'
+NATIVE_DATA_SEGMENT = '__NATIVE_DATA'
+EXEC_SECTION_FLAGS = 0x80000000 | 0x00000400  # S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
 LC_SEGMENT_64 = 0x19
 LC_SYMTAB = 0x2
 LC_FUNCTION_STARTS = 0x26
@@ -617,6 +621,526 @@ def extra_rebinds(path, fileset_kc):
     return [(sandbox_sysctlbyname_slot(kc), SANDBOX_SYSCTLBYNAME)]
 
 
+def _align_up(value, align=KC_PAGE_SIZE):
+    return (value + align - 1) // align * align
+
+
+def validate_rodata_split_sections(sections):
+    """Ensure non-header __TEXT sections moved to __NATIVE_RODATA contain no executable code."""
+    non_empty = [s for s in sections if s.get('size', 0)]
+    if not non_empty:
+        raise ValueError('Cannot split native __TEXT without non-empty sections')
+    for sec in non_empty:
+        if sec.get('flags', 0) & EXEC_SECTION_FLAGS:
+            raise ValueError(
+                f'Refusing to move executable __TEXT section {sec.get("name", "?")} to {NATIVE_RODATA_SEGMENT}')
+    return non_empty
+
+
+def _gaps_in_region(region, taken):
+    low, high = region
+    out, at = [], low
+    for start, end in sorted(taken) + [(high, high)]:
+        start, end = min(max(start, low), high), min(max(end, low), high)
+        if start > at:
+            out.append((at, start))
+        at = max(at, end)
+    return out
+
+
+def _best_fit_gap(region, taken, size, align):
+    best = None
+    for start, end in _gaps_in_region(region, taken):
+        at = _align_up(start, align)
+        if at + size <= end and (best is None or end - at < best[0]):
+            best = (end - at, at)
+    return None if best is None else best[1]
+
+
+def plan_native_segment_expansion(natives_sizes, regions, used, data_start, *,
+                                  page_size=KC_PAGE_SIZE, header_reserve=NATIVE_HEADER_RESERVE,
+                                  segment_order=('__TEXT', '__TEXT_EXEC', '__DATA_CONST', '__DATA')):
+    """Largest-first best-fit native segment planner with XnuPrelink-style expansion.
+
+    Implements:
+      1. __DATA hole fill across all free holes in root __DATA (regions['__DATA'] starting at data_start).
+      2. __NATIVE_DATA overflow fallback: PAGE-aligned RW root segment allocated downward from data_start
+         when a native __DATA segment does not fit any hole in root __DATA.
+      3. __NATIVE_RODATA overflow split: when a native __TEXT segment does not fit any hole in __PRELINK_TEXT,
+         keep its header_reserve bytes in __PRELINK_TEXT and place its non-header read-only sections into a
+         PAGE-aligned RO root segment __NATIVE_RODATA allocated downward below __NATIVE_DATA (or data_start).
+         Refuses to split any __TEXT containing executable sections.
+    """
+    taken = list(used)
+    plan = {}
+    rodata_splits = {}
+    data_overflow = []
+    rodata_overflow = []
+
+    for segment in segment_order:
+        ranked = sorted(enumerate(natives_sizes), key=lambda item: (-item[1][1][segment][0], item[0]))
+        for _, (key, seg_map) in ranked:
+            entry = seg_map[segment]
+            size, align = entry[0], entry[1]
+            meta = entry[2] if len(entry) > 2 else None
+            at = _best_fit_gap(regions[segment], taken, size, align)
+            if at is not None:
+                plan[(key, segment)] = (at, size)
+                taken.append((at, at + size))
+                continue
+            if segment == '__DATA':
+                data_overflow.append((key, size, align))
+                continue
+            if segment == '__TEXT':
+                if size <= header_reserve:
+                    raise ValueError(f'{key}: no room for {size:#x}-byte native __TEXT header in __PRELINK_TEXT')
+                if meta is not None:
+                    validate_rodata_split_sections(meta)
+                hdr_at = _best_fit_gap(regions['__TEXT'], taken, header_reserve, align)
+                if hdr_at is None:
+                    raise ValueError(f'{key}: no room for {header_reserve:#x}-byte split __TEXT header in __PRELINK_TEXT')
+                taken.append((hdr_at, hdr_at + header_reserve))
+                ro_size = _align_up(size, page_size)
+                rodata_overflow.append((key, hdr_at, size, ro_size))
+                continue
+            free = [e - s for s, e in _gaps_in_region(regions[segment], taken)]
+            raise ValueError(
+                f'{key}: no room for {size:#x}-byte native {segment} '
+                f'(largest gap {max(free, default=0):#x}, {sum(free):#x} free in {len(free)} gaps)')
+
+    overflow_cursor = data_start
+    overflow_roots = {}
+
+    if data_overflow:
+        rel_offsets = []
+        cursor = 0
+        for key, size, align in data_overflow:
+            cursor = _align_up(cursor, align)
+            rel_offsets.append((key, cursor, size))
+            cursor += size
+        nd_size = _align_up(cursor, page_size)
+        nd_start = overflow_cursor - nd_size
+        if nd_start < 0:
+            raise ValueError(f'{NATIVE_DATA_SEGMENT} overflow ({nd_size:#x} bytes) exceeds space before {data_start:#x}')
+        for key, rel, size in rel_offsets:
+            plan[(key, '__DATA')] = (nd_start + rel, size)
+        overflow_roots[NATIVE_DATA_SEGMENT] = {
+            'start': nd_start, 'size': nd_size, 'maxprot': 3, 'initprot': 3,
+        }
+        overflow_cursor = nd_start
+
+    if rodata_overflow:
+        rel_offsets = []
+        cursor = 0
+        for key, hdr_at, orig_size, ro_size in rodata_overflow:
+            cursor = _align_up(cursor, page_size)
+            rel_offsets.append((key, hdr_at, orig_size, cursor, ro_size))
+            cursor += ro_size
+        nr_size = _align_up(cursor, page_size)
+        nr_start = overflow_cursor - nr_size
+        if nr_start < 0:
+            raise ValueError(f'{NATIVE_RODATA_SEGMENT} overflow ({nr_size:#x} bytes) exceeds space before {overflow_cursor:#x}')
+        for key, hdr_at, orig_size, rel, ro_size in rel_offsets:
+            ro_at = nr_start + rel
+            plan[(key, '__TEXT')] = ((hdr_at, ro_at), orig_size)
+            rodata_splits[key] = {'hdr_at': hdr_at, 'ro_at': ro_at, 'orig_size': orig_size, 'ro_size': ro_size}
+        overflow_roots[NATIVE_RODATA_SEGMENT] = {
+            'start': nr_start, 'size': nr_size, 'maxprot': 1, 'initprot': 1,
+        }
+        overflow_cursor = nr_start
+
+    # Order overflow roots strictly by ascending VA (__NATIVE_RODATA before __NATIVE_DATA).
+    ordered_roots = dict(sorted(overflow_roots.items(), key=lambda kv: kv[1]['start']))
+    return {
+        'plan': plan,
+        'overflow_roots': ordered_roots,
+        'overflow_floor': overflow_cursor,
+        'rodata_splits': rodata_splits,
+        'taken': taken,
+    }
+
+
+def patch_kc_native_for_rodata_split(source):
+    """Patch builder/scripts/kc_native.py to support splitting overflowing __TEXT into __NATIVE_RODATA."""
+    exec_guard_marker = "SEGMENT_ORDER = ['__TEXT', '__TEXT_EXEC', '__DATA_CONST', '__DATA']"
+    if source.count(exec_guard_marker) != 1:
+        raise ValueError('Unsupported kc_native.py SEGMENT_ORDER definition')
+    source = source.replace(
+        exec_guard_marker,
+        exec_guard_marker + "\nEXEC_SECTION_FLAGS = 0x80000000 | 0x00000400  # S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS\n"
+        "NATIVE_RODATA_SEGMENT = '__NATIVE_RODATA'\n\n\n"
+        "def text_sections_meta(objects):\n"
+        "    objs = [Object(p) for p in objects]\n"
+        "    return [{'name': sect['name'], 'size': sect['size'], 'flags': sect['flags']}\n"
+        "            for obj in objs for sect in obj.placed() if kext_section(sect)[0] == '__TEXT' and sect['size']]",
+    )
+
+    alloc_marker = (
+        "        size = (cursor + 15) // 16 * 16\n"
+        "        base = allocate(seg, size, 16)\n"
+        "        segments[seg] = {'va': base, 'data': bytearray(size), 'sections': [], 'got_at': got_at}\n"
+        "        for obj, sect, at in order:\n"
+        "            placement[(id(obj), sect['index'])] = base + at\n"
+        "            if not sect['flags'] & 0xff in (1, 0xc, 0x12):\n"
+        "                segments[seg]['data'][at:at + sect['size']] = obj.data[sect['offset']:sect['offset'] + sect['size']]\n"
+        "        segments[seg]['sections'] = [(name, base + start, size, flags) for name, start, size, flags in spans if size]"
+    )
+    alloc_replacement = (
+        "        size = (cursor + 15) // 16 * 16\n"
+        "        base = allocate(seg, size, 16)\n"
+        "        if seg == '__TEXT' and isinstance(base, tuple):\n"
+        "            hdr_va, ro_va = base\n"
+        "            non_empty = [sect for _, sect, _ in order if sect['size']]\n"
+        "            if not non_empty:\n"
+        "                raise LinkError('cannot split native __TEXT without non-empty sections')\n"
+        "            for sect in non_empty:\n"
+        "                if sect['flags'] & EXEC_SECTION_FLAGS:\n"
+        "                    raise LinkError(f'refusing to move executable __TEXT section {sect[\"name\"]} to {NATIVE_RODATA_SEGMENT}')\n"
+        "            ro_size = (size + 0x3fff) // 0x4000 * 0x4000\n"
+        "            segments['__TEXT'] = {'va': hdr_va, 'data': bytearray(header_reserve), 'sections': [], 'got_at': None}\n"
+        "            segments[NATIVE_RODATA_SEGMENT] = {'va': ro_va, 'data': bytearray(ro_size), 'sections': [], 'got_at': None}\n"
+        "            for obj, sect, at in order:\n"
+        "                placement[(id(obj), sect['index'])] = ro_va + at\n"
+        "                if not sect['flags'] & 0xff in (1, 0xc, 0x12):\n"
+        "                    segments[NATIVE_RODATA_SEGMENT]['data'][at:at + sect['size']] = obj.data[sect['offset']:sect['offset'] + sect['size']]\n"
+        "            segments[NATIVE_RODATA_SEGMENT]['sections'] = [(name, ro_va + start, ssz, flags) for name, start, ssz, flags in spans if ssz]\n"
+        "        else:\n"
+        "            segments[seg] = {'va': base, 'data': bytearray(size), 'sections': [], 'got_at': got_at}\n"
+        "            for obj, sect, at in order:\n"
+        "                placement[(id(obj), sect['index'])] = base + at\n"
+        "                if not sect['flags'] & 0xff in (1, 0xc, 0x12):\n"
+        "                    segments[seg]['data'][at:at + sect['size']] = obj.data[sect['offset']:sect['offset'] + sect['size']]\n"
+        "            segments[seg]['sections'] = [(name, base + start, ssz, flags) for name, start, ssz, flags in spans if ssz]"
+    )
+    if source.count(alloc_marker) != 1:
+        raise ValueError('Unsupported kc_native.py segment allocation block')
+    source = source.replace(alloc_marker, alloc_replacement)
+
+    reloc_marker = (
+        "        for sect in obj.placed():\n"
+        "            seg, name = kext_section(sect)\n"
+        "            info = segments[seg]"
+    )
+    reloc_replacement = (
+        "        for sect in obj.placed():\n"
+        "            seg, name = kext_section(sect)\n"
+        "            info = segments[NATIVE_RODATA_SEGMENT] if seg == '__TEXT' and NATIVE_RODATA_SEGMENT in segments else segments[seg]"
+    )
+    if source.count(reloc_marker) != 1:
+        raise ValueError('Unsupported kc_native.py relocation segment lookup')
+    source = source.replace(reloc_marker, reloc_replacement)
+    return source
+
+
+def patch_kc_builder_for_segment_expansion(source):
+    """Patch builder/scripts/kc-build.py for __DATA hole fill, __NATIVE_DATA overflow, and __NATIVE_RODATA split."""
+    # 1. Expand __DATA region to start at DATA_START so native __DATA fills holes across root __DATA.
+    region_marker = "'__DATA': (new_off(kernel.segment('__PRELINK_DATA')['va']), seg_end_of(kc, '__DATA', old_off))}"
+    region_replacement = "'__DATA': (DATA_START, seg_end_of(kc, '__DATA', old_off))}"
+    if source.count(region_marker) != 1:
+        raise ValueError('Unsupported kc-build.py __DATA region definition')
+    source = source.replace(region_marker, region_replacement)
+
+    # 2. Replace best-fit placement + allocate with overflow-aware planner (__NATIVE_DATA + __NATIVE_RODATA).
+    best_fit_marker = (
+        "        plan = {}\n"
+        "        if placement == 'best-fit':\n"
+        "            class Sized(Exception):\n"
+        "                pass\n"
+        "\n"
+        "            sizes = {}\n"
+        "            for spec in natives:\n"
+        "                got = sizes[id(spec)] = {}\n"
+        "\n"
+        "                def measure(segment, size, align, got=got):\n"
+        "                    got[segment] = (size, align)\n"
+        "                    if len(got) == len(kc_native.SEGMENT_ORDER):\n"
+        "                        raise Sized()\n"
+        "                    return NEW_BASE\n"
+        "\n"
+        "                try:\n"
+        "                    kc_native.link(json.loads(Path(spec['objects']).read_text()), lambda name: None, measure, NATIVE_HEADER_RESERVE, 0xd0,\n"
+        "                                   spec['start'], spec['stop'])\n"
+        "                except Sized:\n"
+        "                    pass\n"
+        "                except kc_native.LinkError as problem:\n"
+        "                    raise SystemExit(f'{spec[\"bundle\"]}: {problem}')\n"
+        "            taken = list(used)\n"
+        "            for segment in kc_native.SEGMENT_ORDER:\n"
+        "                for _, spec in sorted(enumerate(natives), key=lambda item: (-sizes[id(item[1])][segment][0], item[0])):\n"
+        "                    size, align = sizes[id(spec)][segment]\n"
+        "                    best = None\n"
+        "                    for start, end in gaps_of(segment, taken):\n"
+        "                        at = (start + align - 1) // align * align\n"
+        "                        if at + size <= end and (best is None or end - at < best[0]):\n"
+        "                            best = (end - at, at)\n"
+        "                    if best is None:\n"
+        "                        raise SystemExit(f'{spec[\"bundle\"]}: no room for its {size:#x}-byte native {segment} ({room(segment, taken)})')\n"
+        "                    plan[(id(spec), segment)] = (best[1], size)\n"
+        "                    taken.append((best[1], best[1] + size))\n"
+        "\n"
+        "        def allocate(segment, size, align):\n"
+        "            if (id(current), segment) in plan:\n"
+        "                at, planned = plan[(id(current), segment)]\n"
+        "                if size != planned:\n"
+        "                    raise SystemExit(f'{current[\"bundle\"]}: its {segment} is {size:#x} bytes, the dry link gave {planned:#x}')\n"
+        "                used.append((at, at + size))\n"
+        "                return NEW_BASE + at\n"
+        "            low, high = regions[segment]\n"
+        "            cursor = low\n"
+        "            for start, end in sorted(used):\n"
+        "                if end <= cursor:\n"
+        "                    continue\n"
+        "                if start >= cursor + size:\n"
+        "                    break\n"
+        "                cursor = (max(cursor, end) + align - 1) // align * align\n"
+        "            if cursor + size > high:\n"
+        "                raise SystemExit(f'{current[\"bundle\"]}: no room for its {size:#x}-byte native {segment} ({room(segment, used)})')\n"
+        "            used.append((cursor, cursor + size))\n"
+        "            return NEW_BASE + cursor"
+    )
+    best_fit_replacement = (
+        "        plan = {}\n"
+        "        overflow_roots = {}\n"
+        "        overflow_floor = DATA_START\n"
+        "        if placement == 'best-fit':\n"
+        "            class Sized(Exception):\n"
+        "                pass\n"
+        "\n"
+        "            sizes = {}\n"
+        "            natives_sizes = []\n"
+        "            for spec in natives:\n"
+        "                got = sizes[id(spec)] = {}\n"
+        "                spec_objs = json.loads(Path(spec['objects']).read_text())\n"
+        "\n"
+        "                def measure(segment, size, align, got=got):\n"
+        "                    got[segment] = (size, align)\n"
+        "                    if len(got) == len(kc_native.SEGMENT_ORDER):\n"
+        "                        raise Sized()\n"
+        "                    return NEW_BASE\n"
+        "\n"
+        "                try:\n"
+        "                    kc_native.link(spec_objs, lambda name: None, measure, NATIVE_HEADER_RESERVE, 0xd0,\n"
+        "                                   spec['start'], spec['stop'])\n"
+        "                except Sized:\n"
+        "                    pass\n"
+        "                except kc_native.LinkError as problem:\n"
+        "                    raise SystemExit(f'{spec[\"bundle\"]}: {problem}')\n"
+        "                text_meta = kc_native.text_sections_meta(spec_objs) if hasattr(kc_native, 'text_sections_meta') else None\n"
+        "                seg_map = dict(got)\n"
+        "                seg_map['__TEXT'] = (got['__TEXT'][0], got['__TEXT'][1], text_meta)\n"
+        "                natives_sizes.append((id(spec), seg_map))\n"
+        "            taken = list(used)\n"
+        "            data_overflow = []\n"
+        "            rodata_overflow = []\n"
+        "            for segment in kc_native.SEGMENT_ORDER:\n"
+        "                for _, (key, seg_map) in sorted(enumerate(natives_sizes), key=lambda item: (-item[1][1][segment][0], item[0])):\n"
+        "                    entry = seg_map[segment]\n"
+        "                    size, align = entry[0], entry[1]\n"
+        "                    meta = entry[2] if len(entry) > 2 else None\n"
+        "                    best = None\n"
+        "                    for start, end in gaps_of(segment, taken):\n"
+        "                        at = (start + align - 1) // align * align\n"
+        "                        if at + size <= end and (best is None or end - at < best[0]):\n"
+        "                            best = (end - at, at)\n"
+        "                    if best is not None:\n"
+        "                        plan[(key, segment)] = (best[1], size)\n"
+        "                        taken.append((best[1], best[1] + size))\n"
+        "                        continue\n"
+        "                    spec = next(s for s in natives if id(s) == key)\n"
+        "                    if segment == '__DATA':\n"
+        "                        data_overflow.append((key, size, align))\n"
+        "                        continue\n"
+        "                    if segment == '__TEXT':\n"
+        "                        if size <= NATIVE_HEADER_RESERVE:\n"
+        "                            raise SystemExit(f'{spec[\"bundle\"]}: no room for its {size:#x}-byte native __TEXT header ({room(segment, taken)})')\n"
+        "                        if meta is not None:\n"
+        "                            exec_flags = getattr(kc_native, 'EXEC_SECTION_FLAGS', 0x80000400)\n"
+        "                            if not meta:\n"
+        "                                raise SystemExit(f'{spec[\"bundle\"]}: cannot split native __TEXT without non-empty sections')\n"
+        "                            for sec in meta:\n"
+        "                                if sec['flags'] & exec_flags:\n"
+        "                                    raise SystemExit(f'{spec[\"bundle\"]}: refusing to move executable __TEXT section {sec[\"name\"]} to __NATIVE_RODATA')\n"
+        "                        hdr_best = None\n"
+        "                        for start, end in gaps_of('__TEXT', taken):\n"
+        "                            at = (start + align - 1) // align * align\n"
+        "                            if at + NATIVE_HEADER_RESERVE <= end and (hdr_best is None or end - at < hdr_best[0]):\n"
+        "                                hdr_best = (end - at, at)\n"
+        "                        if hdr_best is None:\n"
+        "                            raise SystemExit(f'{spec[\"bundle\"]}: no room for {NATIVE_HEADER_RESERVE:#x}-byte split __TEXT header ({room(segment, taken)})')\n"
+        "                        taken.append((hdr_best[1], hdr_best[1] + NATIVE_HEADER_RESERVE))\n"
+        "                        rodata_overflow.append((key, hdr_best[1], size, up(size, PAGE)))\n"
+        "                        continue\n"
+        "                    raise SystemExit(f'{spec[\"bundle\"]}: no room for its {size:#x}-byte native {segment} ({room(segment, taken)})')\n"
+        "            if data_overflow:\n"
+        "                rel_offsets, cur = [], 0\n"
+        "                for key, size, align in data_overflow:\n"
+        "                    cur = (cur + align - 1) // align * align\n"
+        "                    rel_offsets.append((key, cur, size))\n"
+        "                    cur += size\n"
+        "                nd_size = up(cur, PAGE)\n"
+        "                nd_start = overflow_floor - nd_size\n"
+        "                if nd_start < 0:\n"
+        "                    raise SystemExit(f'__NATIVE_DATA overflow ({nd_size:#x} bytes) exceeds space before __DATA')\n"
+        "                for key, rel, size in rel_offsets:\n"
+        "                    plan[(key, '__DATA')] = (nd_start + rel, size)\n"
+        "                overflow_roots['__NATIVE_DATA'] = {'start': nd_start, 'size': nd_size, 'maxprot': 3, 'initprot': 3}\n"
+        "                overflow_floor = nd_start\n"
+        "                print(f'native overflow __NATIVE_DATA: {nd_start:#x}+{nd_size:#x} ({len(data_overflow)} kext(s))')\n"
+        "            if rodata_overflow:\n"
+        "                rel_offsets, cur = [], 0\n"
+        "                for key, hdr_at, orig_size, ro_size in rodata_overflow:\n"
+        "                    cur = up(cur, PAGE)\n"
+        "                    rel_offsets.append((key, hdr_at, orig_size, cur, ro_size))\n"
+        "                    cur += ro_size\n"
+        "                nr_size = up(cur, PAGE)\n"
+        "                nr_start = overflow_floor - nr_size\n"
+        "                if nr_start < 0:\n"
+        "                    raise SystemExit(f'__NATIVE_RODATA overflow ({nr_size:#x} bytes) exceeds space before {overflow_floor:#x}')\n"
+        "                for key, hdr_at, orig_size, rel, ro_size in rel_offsets:\n"
+        "                    plan[(key, '__TEXT')] = ((hdr_at, nr_start + rel), orig_size)\n"
+        "                overflow_roots['__NATIVE_RODATA'] = {'start': nr_start, 'size': nr_size, 'maxprot': 1, 'initprot': 1}\n"
+        "                overflow_floor = nr_start\n"
+        "                print(f'native overflow __NATIVE_RODATA: {nr_start:#x}+{nr_size:#x} ({len(rodata_overflow)} kext(s))')\n"
+        "\n"
+        "        def allocate(segment, size, align):\n"
+        "            if (id(current), segment) in plan:\n"
+        "                at, planned = plan[(id(current), segment)]\n"
+        "                if size != planned:\n"
+        "                    raise SystemExit(f'{current[\"bundle\"]}: its {segment} is {size:#x} bytes, the dry link gave {planned:#x}')\n"
+        "                if isinstance(at, tuple):\n"
+        "                    hdr_at, ro_at = at\n"
+        "                    used.append((hdr_at, hdr_at + NATIVE_HEADER_RESERVE))\n"
+        "                    used.append((ro_at, ro_at + up(size, PAGE)))\n"
+        "                    return (NEW_BASE + hdr_at, NEW_BASE + ro_at)\n"
+        "                used.append((at, at + size))\n"
+        "                return NEW_BASE + at\n"
+        "            low, high = regions[segment]\n"
+        "            cursor = low\n"
+        "            for start, end in sorted(used):\n"
+        "                if end <= cursor:\n"
+        "                    continue\n"
+        "                if start >= cursor + size:\n"
+        "                    break\n"
+        "                cursor = (max(cursor, end) + align - 1) // align * align\n"
+        "            if cursor + size > high:\n"
+        "                raise SystemExit(f'{current[\"bundle\"]}: no room for its {size:#x}-byte native {segment} ({room(segment, used)})')\n"
+        "            used.append((cursor, cursor + size))\n"
+        "            return NEW_BASE + cursor"
+    )
+    if source.count(best_fit_marker) != 1:
+        raise ValueError('Unsupported kc-build.py best-fit placement block')
+    source = source.replace(best_fit_marker, best_fit_replacement)
+
+    # 3. Ensure overflow_roots/overflow_floor exist even when natives is empty.
+    natives_init_marker = "    native_entries, native_commands = [], []"
+    if source.count(natives_init_marker) != 1:
+        raise ValueError('Unsupported kc-build.py native_entries init')
+    source = source.replace(
+        natives_init_marker,
+        "    native_entries, native_commands = [], []\n    overflow_roots, overflow_floor = {}, DATA_START",
+    )
+
+    # 4. Guard __PRELINK_INFO against overflow_floor and emit overflow roots before __DATA.
+    prelink_fit_marker = (
+        "    if info_start + info_size > data_start:\n"
+        "        raise SystemExit('pruned prelink info does not fit before __DATA')\n"
+        "    image[info_start:info_start + len(blob)] = blob\n"
+        "    data_end = seg_end['__DATA']\n"
+        "    top += [('__PRELINK_INFO', info_start, info_size), ('__DATA', data_start, data_end - data_start)]"
+    )
+    prelink_fit_replacement = (
+        "    if info_start + info_size > overflow_floor:\n"
+        "        raise SystemExit(f'pruned prelink info ({info_start + info_size:#x}) collides with overflow floor {overflow_floor:#x}')\n"
+        "    image[info_start:info_start + len(blob)] = blob\n"
+        "    data_end = seg_end['__DATA']\n"
+        "    overflow_names = [n for n, _ in sorted(overflow_roots.items(), key=lambda kv: kv[1]['start'])]\n"
+        "    top += [('__PRELINK_INFO', info_start, info_size)]\n"
+        "    top += [(n, overflow_roots[n]['start'], overflow_roots[n]['size']) for n in overflow_names]\n"
+        "    top += [('__DATA', data_start, data_end - data_start)]"
+    )
+    if source.count(prelink_fit_marker) != 1:
+        raise ValueError('Unsupported kc-build.py __PRELINK_INFO fit check')
+    source = source.replace(prelink_fit_marker, prelink_fit_replacement)
+
+    # 5. Include overflow roots in LC_DYLD_CHAINED_FIXUPS segment order and fixup routing.
+    fixup_order_marker = (
+        "    order = ['__TEXT', '__PRELINK_TEXT', '__DATA_CONST', '__TEXT_EXEC', '__PRELINK_INFO', '__DATA', '__LINKEDIT']\n"
+        "    layout = {name: (start, size) for name, start, size in top}\n"
+        "    per_seg = {}\n"
+        "    for va, (target, auth, diversity, addr_div, key) in sites.items():\n"
+        "        flat = new_off(va)\n"
+        "        for name in ('__DATA_CONST', '__DATA'):\n"
+        "            start, size = layout[name]\n"
+        "            if start <= flat < start + size:\n"
+        "                per_seg.setdefault(name, {})[flat] = (target, auth, diversity, addr_div, key)\n"
+        "                break\n"
+        "        else:\n"
+        "            raise SystemExit(f'pointer at {va:#x} is outside __DATA_CONST/__DATA')"
+    )
+    fixup_order_replacement = (
+        "    order = ['__TEXT', '__PRELINK_TEXT', '__DATA_CONST', '__TEXT_EXEC', '__PRELINK_INFO', *overflow_names, '__DATA', '__LINKEDIT']\n"
+        "    layout = {name: (start, size) for name, start, size in top}\n"
+        "    fixup_segs = tuple(n for n in ('__DATA_CONST', '__DATA', '__NATIVE_DATA') if n in layout)\n"
+        "    per_seg = {}\n"
+        "    for va, (target, auth, diversity, addr_div, key) in sites.items():\n"
+        "        flat = new_off(va)\n"
+        "        for name in fixup_segs:\n"
+        "            start, size = layout[name]\n"
+        "            if start <= flat < start + size:\n"
+        "                per_seg.setdefault(name, {})[flat] = (target, auth, diversity, addr_div, key)\n"
+        "                break\n"
+        "        else:\n"
+        "            raise SystemExit(f'pointer at {va:#x} is outside {fixup_segs}')"
+    )
+    if source.count(fixup_order_marker) != 1:
+        raise ValueError('Unsupported kc-build.py chained fixups segment table')
+    source = source.replace(fixup_order_marker, fixup_order_replacement)
+
+    # 6. Emit root LC_SEGMENT_64 commands for overflow roots right before __DATA (exact match to `order`).
+    root_seg_marker = (
+        "            else:\n"
+        "                start, size = layout[name]\n"
+        "                raw = segment_command(name, NEW_BASE + start, size, start, size, raw)\n"
+        "                raw = patch_sections(raw, lambda sec: dict(sec, addr=sec['addr'] + shift, size=info_size if name == '__PRELINK_INFO' else sec['size']))"
+    )
+    root_seg_replacement = (
+        "            else:\n"
+        "                if name == '__DATA':\n"
+        "                    for ov_name in overflow_names:\n"
+        "                        ov = overflow_roots[ov_name]\n"
+        "                        commands.append(struct.pack('<II16s4Q4I', LC_SEGMENT_64, 72, ov_name.encode().ljust(16, b'\\0'),\n"
+        "                                                    NEW_BASE + ov['start'], ov['size'], ov['start'], ov['size'],\n"
+        "                                                    ov['maxprot'], ov['initprot'], 0, 0))\n"
+        "                start, size = layout[name]\n"
+        "                raw = segment_command(name, NEW_BASE + start, size, start, size, raw)\n"
+        "                raw = patch_sections(raw, lambda sec: dict(sec, addr=sec['addr'] + shift, size=info_size if name == '__PRELINK_INFO' else sec['size']))"
+    )
+    if source.count(root_seg_marker) != 1:
+        raise ValueError('Unsupported kc-build.py root LC_SEGMENT_64 emitter')
+    source = source.replace(root_seg_marker, root_seg_replacement)
+
+    # 7. Emit inner LC_SEGMENT_64("__NATIVE_RODATA") inside kext_header() when split.
+    kext_hdr_marker = (
+        "    prot = {'__TEXT': 1, '__TEXT_EXEC': 5, '__DATA': 3, '__DATA_CONST': 3}\n"
+        "    commands = []\n"
+        "    for name in ('__TEXT', '__TEXT_EXEC', '__DATA', '__DATA_CONST'):\n"
+        "        seg = segs[name]"
+    )
+    kext_hdr_replacement = (
+        "    prot = {'__TEXT': 1, '__NATIVE_RODATA': 1, '__TEXT_EXEC': 5, '__DATA': 3, '__DATA_CONST': 3}\n"
+        "    commands = []\n"
+        "    for name in ('__TEXT', '__NATIVE_RODATA', '__TEXT_EXEC', '__DATA', '__DATA_CONST'):\n"
+        "        if name not in segs:\n"
+        "            continue\n"
+        "        seg = segs[name]"
+    )
+    if source.count(kext_hdr_marker) != 1:
+        raise ValueError('Unsupported kc-build.py kext_header() segment list')
+    source = source.replace(kext_hdr_marker, kext_hdr_replacement)
+    return source
+
+
 def readback(path, expected, codeless):
     sys.path.insert(0, str(WORK / 'scripts'))
     from fileset_kc import Kernelcache
@@ -736,8 +1260,14 @@ def main(argv=None):
             for patch in sorted((tools / 'k27/patches' / group).glob('*.patch')):
                 subprocess.run(['git', '-C', builder, 'apply', patch], check=True)
         (builder / 'configs/kc-keep.txt').write_text(KEEP.read_text())
+        routed = staging / 'desktop_collection.routed.bin'
+        subprocess.run(
+            ['python3', Path('/project/drivers/soc/usb/host/tooling/k27/xhci-abi.py'), 'route-ir0', base, routed],
+            env=dict(os.environ, PIANO_K27_TREE=str(builder)),
+            check=True,
+        )
         normalized = staging / 'desktop_collection.normalized.bin'
-        subprocess.run(['python3', tools / 'k27/normalize-bluetooth-codeless.py', base, normalized], check=True)
+        subprocess.run(['python3', tools / 'k27/normalize-bluetooth-codeless.py', routed, normalized], check=True)
         index = MODULES.index('Sm8750Bluetooth')
         bluetooth = json.loads(specs[index].read_text())
         bluetooth['patch_personalities'].pop('com.apple.iokit.IOUSBHostFamily', None)
@@ -755,8 +1285,10 @@ def main(argv=None):
                     spec['libraries'][dependency] = identity['version']()
             specs[index] = staging / (spec['name'] + '.json')
             specs[index].write_text(json.dumps(spec))
+        native_linker = builder / 'scripts/kc_native.py'
+        native_linker.write_text(patch_kc_native_for_rodata_split(native_linker.read_text()))
         linker = builder / 'scripts/kc-build.py'
-        source = linker.read_text()
+        source = patch_kc_builder_for_segment_expansion(linker.read_text())
         clear_marker = (
             "    for name in kc.entries:\n"
             "        if name in keep:\n"

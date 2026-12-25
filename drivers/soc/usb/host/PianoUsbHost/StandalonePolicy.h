@@ -21,6 +21,14 @@ constexpr bool defaultUtmiAsPipe(bool standalone) { return !standalone; }
 constexpr bool defaultUseA2(bool standalone) { return standalone; }
 constexpr bool defaultQmpMux(bool standalone) { return standalone; }
 
+/// With xhci-abi.py route-ir0 routing all TRBs to interrupter 0 (SPI 133) and PianoXhciHost slot 395 draining
+/// isochronous completions, secondary interrupter 1/2 polling is disabled by default (opt-in via piano-usbhost-ir12=1).
+constexpr bool defaultIr12Poll(bool standalone)
+{
+  (void)standalone;
+  return false;
+}
+
 /// Stage 4a/4b/4c bisect on SM8635 (muyu) proved direct EE0 SPMI writes to SCHG_TYPE_C@2b00 (APID 601)
 /// trigger a hard reset because ADSP pmic_glink owns PM7550BA Type-C policy; keep direct DRP off by default.
 constexpr bool defaultHostDrp(bool standalone)

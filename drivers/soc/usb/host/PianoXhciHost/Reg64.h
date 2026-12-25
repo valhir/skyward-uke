@@ -37,4 +37,58 @@ template <class Regs> void write64(Regs &r, uint64_t offset, uint64_t value)
   r.barrier();
 }
 
+// Root hub PORTSC offsets (CAPLENGTH 0x20 + 0x400 + port * 0x10) modulo a 4 KiB page.
+// Works identically on both 4k and mixed16k page profiles because the DWC3 xHCI window is 64 KiB aligned.
+constexpr uint32_t kPortSc1Rel = 0x420u;
+constexpr uint32_t kPortSc2Rel = 0x430u;
+constexpr uint32_t kPortScActiveMask = 0x3u;       // CCS (bit 0) | PED (bit 1)
+constexpr uint32_t kPortScPlsShift = 5u;
+constexpr uint32_t kPortScPlsMask = 0xfu;
+constexpr uint32_t kPortScPlsU3 = 3u;
+constexpr uint32_t kPortScPp = 1u << 9;            // Port Power
+constexpr uint32_t kPortScLws = 1u << 16;          // Port Link State Write Strobe
+
+constexpr bool isRootPortScOffset(uint64_t baseAddr, uint32_t offset)
+{
+  const uint32_t rel = static_cast<uint32_t>((baseAddr + offset) & 0xfffu);
+  return rel == kPortSc1Rel || rel == kPortSc2Rel;
+}
+
+// Guard against AppleUSBXHCIPort putting an active root port (CCS=1 && PED=1) into U3 suspend,
+// which becomes a dead-end on Qualcomm DWC3 without Apple Type-C PM wake plumbing. Clearing only
+// LWS preserves PP and any W1C change bits in the same write.
+constexpr bool isActiveU3SuspendRequest(uint32_t oldVal, uint32_t newVal)
+{
+  return (oldVal & kPortScActiveMask) == kPortScActiveMask && (newVal & kPortScPp) != 0u &&
+         (newVal & kPortScLws) != 0u && (((newVal >> kPortScPlsShift) & kPortScPlsMask) == kPortScPlsU3);
+}
+
+template <class Regs>
+uint32_t write32(Regs &r, uint64_t baseAddr, uint32_t offset, uint32_t value, bool *blockedOut = nullptr)
+{
+  uint32_t finalVal = value;
+  bool blocked = false;
+  if (isRootPortScOffset(baseAddr, offset)) {
+    const uint32_t oldVal = r.load(offset);
+    if (isActiveU3SuspendRequest(oldVal, value)) {
+      finalVal = value & ~kPortScLws;
+      blocked = true;
+    }
+  }
+  r.store(offset, finalVal);
+  r.barrier();
+  if (blockedOut) *blockedOut = blocked;
+  return finalVal;
+}
+
+// Primary interrupt helper when all TRBs are routed to interrupter 0: run the base primary handler
+// first, then atomically set bit 0 of the isochronous drain word and invoke isochronousInterrupt().
+template <class BasePrimary, class MarkWork, class IsoDrain>
+void primaryInterruptDrain(BasePrimary &&basePrimary, MarkWork &&markWork, IsoDrain &&isoDrain)
+{
+  basePrimary();
+  markWork();
+  isoDrain();
+}
+
 }   // namespace pianoxhci

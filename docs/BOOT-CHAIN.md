@@ -70,3 +70,26 @@ pair before handing off `STAGE0_ID_FASTBOOT` in the DRAM mailbox (`+0x40`).
 on `STAGE0_HF_REQ_CLEAR_ERR` or a held volume key) and invokes
 `ErhaiEnterFastboot()`; on failure it stays in the menu with the localized
 `"Fastboot request failed"` notice.
+
+## Firmware Volume Capacity Errata (`FVMAIN` vs. `FVMAIN_COMPACT`)
+
+> [!NOTE]
+> Earlier sprint/release reports noted `FVMAIN 99%Full` with only `504`–`3,064 B`
+> free (for example, the prior `2,552 B` / `1,528 B` / `504 B` free readings)
+> and treated that as an imminent DXE space ceiling. That was a misread of the
+> inner uncompressed volume rather than the flashable FD budget.
+
+- **`FVMAIN` (inner uncompressed volume)**: EDK2 auto-sizes `FVMAIN` tightly to
+  its FFS contents rounded up to the block size (`EFI_FV_TOTAL_SIZE = 0x92000`
+  / `598,016 B`, `EFI_FV_TAKEN_SIZE = 0x91408` / `594,952 B`, leaving `3,064 B`
+  of block-alignment slack on `RELEASE_CLANGPDB`). Because `FVMAIN` has no fixed
+  flash ceiling of its own, its `99%` fill percentage simply reflects tight
+  auto-sizing and expands automatically when DXE modules grow.
+- **`FVMAIN_COMPACT` (actual compressed FD container)**: `FVMAIN` is
+  LZMA-compressed inside `FVMAIN_COMPACT`, which is the real `muyu-esp.fd`
+  capacity budget (`EFI_FV_TOTAL_SIZE = 0x300000` / `3.00 MiB`,
+  `EFI_FV_TAKEN_SIZE = 0x412e8` / `~261 KiB`, `~8.5%` used). The real remaining
+  compressed headroom is **`0x2bed18` (`2,878,744 B`, `~2.75 MiB` / `~2.88 MB`,
+  `~91.5%` free; ~`2.81 MiB` on leaner DXE builds)** — more than enough room
+  for additional UEFI drivers and diagnostic code without risking volume
+  overflow.

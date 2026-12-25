@@ -5,8 +5,8 @@
 
 [linux-apfs-rw]
 git = "https://github.com/linux-apfs/linux-apfs-rw"
-commit = "03187127cd2e62cf78321cdb942eb3a7b17981f9"
-archive_sha256 = "8e320bddadcab2153cf4ab577953a35470384659d23a24719c0873b9894357c0"
+commit = "9b5630a00531b96db73a3fee9dcae1011ed24ff6"
+archive_sha256 = "55c7cdb7ac2e4dea560f50089ef5fb983f3a50d780001d81705a5c8b95430d7a"
 archive_env = "LINUX_APFS_RW_ARCHIVE"
 patches = ["patches/linux-apfs-rw-user-data-block-counters.patch", "patches/linux-apfs-rw-archive-flags.patch"]
 patch_sha256 = { "patches/linux-apfs-rw-user-data-block-counters.patch" = "ee27dd9df90a22920d68b1d94d90465978e4537100561fa0e7f2ff28c95774da", "patches/linux-apfs-rw-archive-flags.patch" = "288aed78457b25d60d39824744ce2c56da4236ebddc8e6b9cf6ee69332a5b414" }

@@ -28,6 +28,7 @@ struct MuyuDwc3Model {
   uint32_t gsts = 0x7e800000u;      // CURMOD=0 (device)
   uint32_t guctl = 0x0d014802u;
   uint32_t guctl1 = 0x00000000u;
+  uint32_t grxthrcfg = 0x04f30000u;
   uint32_t gusb2 = 0x00102400u;
   uint32_t gusb3 = 0x0b081402u;
   uint32_t gevntsiz = 0x00001000u;
@@ -49,6 +50,7 @@ struct MuyuDwc3Model {
         return (gsts & ~kGstsCurmodMask) | (prtcap(gctl) == kPrtcapHost ? 1u : 0u);
       case kDwc3 + kGuctl: return guctl;
       case kDwc3 + kGuctl1: return guctl1;
+      case kDwc3 + kGrxThrCfg: return grxthrcfg;
       case kDwc3 + kGusb2PhyCfg: return gusb2;
       case kDwc3 + kGusb3PipeCtl: return gusb3;
       case kDwc3 + kGevntSiz: return gevntsiz;
@@ -70,6 +72,7 @@ struct MuyuDwc3Model {
       case kDwc3 + kGctl: gctl = v; break;
       case kDwc3 + kGuctl: guctl = v; break;
       case kDwc3 + kGuctl1: guctl1 = v; break;
+      case kDwc3 + kGrxThrCfg: grxthrcfg = v; break;
       case kDwc3 + kGusb2PhyCfg: gusb2 = v; break;
       case kDwc3 + kGusb3PipeCtl: gusb3 = v; break;
       case kDwc3 + kGevntSiz: gevntsiz = v; break;
@@ -120,6 +123,8 @@ int main()
   CHECK(!standalone::defaultUseA2(false));
   CHECK(standalone::defaultQmpMux(true));
   CHECK(!standalone::defaultQmpMux(false));
+  CHECK(!standalone::defaultIr12Poll(true));
+  CHECK(!standalone::defaultIr12Poll(false));
   CHECK(!standalone::defaultHostDrp(true));
   CHECK(!standalone::defaultHostDrp(false));
   CHECK(standalone::repeaterForceByte(0x00u, true) == 0x40u);
@@ -249,6 +254,9 @@ int main()
   CHECK(!sw.gctlReset);
   CHECK(prtcap(sw.now.gctl) == kPrtcapHost);
   CHECK((sw.now.gsts & kGstsCurmodMask) == 1u);
+  CHECK((m.guctl1 & (kGuctl1ResumeOpmodeHsHost | kGuctl1ParkmodeDisable)) ==
+        (kGuctl1ResumeOpmodeHsHost | kGuctl1ParkmodeDisable));
+  CHECK(sw.rxThrCleared && m.grxthrcfg == 0x00f30000u);
   CHECK(m.qsGeneral == 0x00000004u);
   for (const auto &s : m.stores) {
     CHECK(s.first != kQscratch + kQsGeneralCfg);
@@ -260,6 +268,8 @@ int main()
   CHECK(b.ok);
   CHECK(b.glueStores == 0);
   CHECK(prtcap(b.now.gctl) == kPrtcapDevice);
+  CHECK(m.grxthrcfg == 0x04f30000u);
+  CHECK(m.guctl1 == 0x00000000u);
   CHECK(m.qsGeneral == 0x00000004u);
 
   // 4. Standalone ADSP mode & multi-witness orientation resolution

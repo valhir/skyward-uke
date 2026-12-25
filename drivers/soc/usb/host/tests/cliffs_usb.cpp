@@ -45,9 +45,15 @@ int main() {
   assert(!replayHostGlue(wake) && !wake.writes);
   wake.regs[kDwc3+kGctl] = kPrtcapHost << kGctlPrtcapShift;
   wake.regs[kDwc3+kGsts] = 1;
+  wake.regs[kDwc3+kGsnpsid] = 0x33313130u;
+  wake.regs[kDwc3+kGuctl1] = 0u;
+  wake.regs[kDwc3+kGrxThrCfg] = 0x04f30000u;
   wake.regs[kQscratch+kQsHsPhyCtrl] = kQsUtmiOtgVbusValid | kQsSwSessvldSel | 2;
   wake.regs[kQscratch+kQsSsPhyCtrl] = kQsLane0PwrPresent;
   assert(replayHostGlue(wake) && wake.rd(kQscratch+kQsHsPhyCtrl)==2 && !wake.rd(kQscratch+kQsSsPhyCtrl));
+  assert((wake.rd(kDwc3+kGuctl1) & (kGuctl1ResumeOpmodeHsHost | kGuctl1ParkmodeDisable)) ==
+         (kGuctl1ResumeOpmodeHsHost | kGuctl1ParkmodeDisable));
+  assert(wake.rd(kDwc3+kGrxThrCfg) == 0x00f30000u);
   Mock m;
   m.regs[kQmp+kDpComTypec] = kTypecInvertCc;
   for (unsigned cc : {1u,2u}) {

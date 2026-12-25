@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoXhciHost: the smallest subclass of this kernel collection's generic Apple xHCI driver that a Qualcomm DWC3 controller needs
 // (path **A2** of docs/drivers/usb-host.md §5.4; the owner approved the binary analysis behind it on 2026-11-14). It adds no
-// instance field and exactly three behavioural overrides of the 427 virtual slots:
+// instance field and five behavioural overrides of the 427 virtual slots:
 //
 //   slot 292  the desired/default power state: always on (3) for a bounded host session. Once the root ports exist, Apple's family
 //             leaves the controller's power to them, and an idle port would let it fall to off; what wakes it on Apple's hardware
 //             is the Type-C transport's cable report, which this provider does not have. Our role manager only creates this
 //             controller while a peripheral is on the cable (docs/drivers/usb-host.md §6.1).
+//   slot 395  the primary interrupt: the original primary handler, then OSBitOrAtomic(1, isochronousWork()) +
+//             isochronousInterrupt(nullptr, 0). Only interrupter 0 is wired to GIC SPI 133 on this SoC, so with route-ir0
+//             isochronous transfer events arrive on interrupter 0 and require an explicit drain to finish UAC1/UAC2 requests.
 //   slot 419  the 64-bit register read: two 32-bit loads, low half first.
+//   slot 420  the 32-bit register write: U3 suspend guard on active root ports (PORTSC[1]/PORTSC[2], clearing LWS when an active
+//             CCS&&PED port is asked to enter PLS=3) so hubs and peripherals do not stall in U3 without Apple Type-C wake plumbing.
 //   slot 421  the 64-bit register write: the high half first, then the low half, each followed by a barrier - Linux's
 //             `write-64-hi-lo-quirk`, which every DWC3 host carries. The base class of this collection reaches a **4-byte** write
 //             helper for 64-bit registers (private/host-checks/20261114-xhci/REPORT.md §1), so a ring above 4 GiB would be latched
@@ -29,6 +34,7 @@
 #include "OriginalUsbXhciABI.h"
 #include "Reg64.h"
 #include <IOKit/IOLib.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
 
@@ -50,7 +56,7 @@ struct Window {
 // that matter (the rings are programmed once: DCBAAP, CRCR, ERSTBA, ERDP, in Apple's start() on its work loop). Start may make
 // fewer than eight of a kind, so an access is logged only with interrupts unmasked (interruptsOn below); later accesses (an ERDP
 // update per event batch) log nothing. The totals go out in the module's stop line.
-uint64_t gReads, gWrites;
+uint64_t gReads, gWrites, gU3Blocked;
 constexpr uint64_t kLogFirst = 8;
 
 // Never with interrupts masked: Apple's interrupt filter reaches these accessors in primary interrupt context (and from the nub's
@@ -72,6 +78,15 @@ public:
   // Slot 292: the power state this controller asks for while it exists.
   uint32_t XHCI_DESIRED_POWER() override { return 3; }
 
+  // Slot 395: primary interrupt with isochronous drain (all TRBs target interrupter 0 via route-ir0).
+  void XHCI_PRIMARY_INTERRUPT(IOInterruptEventSource *source, int count) override
+  {
+    pianoxhci::primaryInterruptDrain(
+        [&]() { AppleUSBXHCI::XHCI_PRIMARY_INTERRUPT(source, count); },
+        [&]() { OSBitOrAtomic(1, isochronousWork()); },
+        [&]() { isochronousInterrupt(nullptr, 0); });
+  }
+
   // Slot 419: a 64-bit register as two 32-bit loads, low half first.
   uint64_t XHCI_READ64(void *base, uint32_t offset) override
   {
@@ -82,6 +97,20 @@ public:
       IOLog("PianoXhciHost: read64 #%llu base %#llx +%#x = %#llx (low %#x, high %#x)\n", (unsigned long long)count,
             (unsigned long long)base, offset, (unsigned long long)value, uint32_t(value), uint32_t(value >> 32));
     return value;
+  }
+
+  // Slot 420: 32-bit register write with active root-port U3 suspend guard.
+  void XHCI_WRITE32(uint64_t base, uint32_t offset, uint32_t value) override
+  {
+    Window w = {reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base))};
+    bool blocked = false;
+    const uint32_t written = pianoxhci::write32(w, base, offset, value, &blocked);
+    if (blocked) {
+      const uint64_t count = __atomic_add_fetch(&gU3Blocked, 1u, __ATOMIC_RELAXED);
+      if (logging(count))
+        IOLog("PianoXhciHost: blocked U3 suspend #%llu base %#llx +%#x orig %#x -> %#x\n", (unsigned long long)count,
+              (unsigned long long)base, offset, value, written);
+    }
   }
 
   // Slot 421: a 64-bit register as two 32-bit stores, the high half first (the DWC3 write-64-hi-lo quirk).
@@ -104,14 +133,16 @@ extern "C" {
 // instance size is the original's (a size the static_assert of the generated header already proved at compile time).
 kern_return_t piano_xhcihost_start(kmod_info_t *, void *)
 {
-  IOLog("PianoXhciHost: linked (AppleUSBXHCI subclass, 3 overrides: desired power, read64, write64; instance size %u bytes, the "
-        "original's); it matches only PianoUsbHostNub (piano-usbhost=6 piano-usbhost-a2=1)\n", unsigned(sizeof(PianoXhciHost)));
+  IOLog("PianoXhciHost: linked (AppleUSBXHCI subclass, 5 overrides: desired power, primary interrupt, read64, write32 U3 guard, "
+        "write64; instance size %u bytes, the original's); it matches only PianoUsbHostNub (piano-usbhost=6 piano-usbhost-a2=1)\n",
+        unsigned(sizeof(PianoXhciHost)));
   return KERN_SUCCESS;
 }
 
 kern_return_t piano_xhcihost_stop(kmod_info_t *, void *)
 {
-  IOLog("PianoXhciHost: stop (%llu read64, %llu write64)\n", (unsigned long long)gReads, (unsigned long long)gWrites);
+  IOLog("PianoXhciHost: stop (%llu read64, %llu write64, %llu U3 blocked)\n", (unsigned long long)gReads,
+        (unsigned long long)gWrites, (unsigned long long)gU3Blocked);
   return KERN_SUCCESS;
 }
 

@@ -65,6 +65,8 @@ struct HostPolicy {
   unsigned coreSoftReset = 2;   // GCTL.CORESOFTRESET on the role change: 0 never, 1 always, 2 as Linux (DWC_usb3, DWC_usb31 < 1.90a)
   bool utmiAsPipe = true;       // QSCRATCH: the UTMI clock as the PIPE clock (high speed only; the QMP PHY stays off: H7)
   bool autoRetry = true;        // GUCTL.HSTINAUTORETRY (SUN's host session, after mainline dwc3's host/OTG init)
+  bool parkmodeDisable = true;  // GUCTL1[17:15] PARKMODE_DISABLE_{FSLS,HS,SS} (prevents HS hub 0x1b transaction errors)
+  bool rxThrClearPktCntSel = true;   // DWC_usb31/32 GRXTHRCFG[26] PKTCNTSEL clear (fixes 3 KiB/125 us SS bulk IN throttle)
 };
 inline bool needsGctlSoftReset(uint32_t gsnpsid, uint32_t gversion)
 {
@@ -76,14 +78,35 @@ inline bool needsClockGatingOff(uint32_t gsnpsid, uint32_t gversion)
 {
   return gsnpsid >> 16 == kIpDwc31 && gversion == kDwc31Version200a;
 }
+inline bool hasDwc31RxThrPktCntSel(uint32_t gsnpsid)
+{
+  const uint32_t ip = gsnpsid >> 16;
+  return ip == kIpDwc31 || ip == kIpDwc32;
+}
 inline bool knownIp(uint32_t gsnpsid)
 {
   const uint32_t ip = gsnpsid >> 16;
   return ip == kIpDwc3 || ip == kIpDwc31 || ip == kIpDwc32;
 }
 
+// Clear GRXTHRCFG.PKTCNTSEL (bit 26) on DWC_usb31/32 while preserving every other field.
+// Returns true if the bit was set and confirmed cleared on readback.
+template <class Hal> bool clearRxPktCntSel(Hal &h, uint32_t gsnpsid, unsigned &stores)
+{
+  if (!hasDwc31RxThrPktCntSel(gsnpsid)) return false;
+  const uint64_t reg = pianohw::kDwc3 + kGrxThrCfg;
+  const uint32_t before = h.rd(reg);
+  if (before == ~0u || !(before & kGrxThrCfgPktCntSel)) return false;
+  const uint32_t want = before & ~kGrxThrCfgPktCntSel;
+  h.wr(reg, want);
+  ++stores;
+  const uint32_t after = h.rd(reg);
+  return after == want && (after ^ before) == kGrxThrCfgPktCntSel;
+}
+
 struct CoreWords {
-  uint32_t gctl = 0, gsts = 0, guctl = 0, guctl1 = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0;
+  uint32_t gctl = 0, gsts = 0, guctl = 0, guctl1 = 0, grxthrcfg = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0,
+           qsGeneral = 0, qsHs = 0, qsSs = 0;
 };
 template <class Hal> CoreWords readCoreWords(Hal &h)
 {
@@ -93,6 +116,7 @@ template <class Hal> CoreWords readCoreWords(Hal &h)
   w.gsts = h.rd(kDwc3 + kGsts);
   w.guctl = h.rd(kDwc3 + kGuctl);
   w.guctl1 = h.rd(kDwc3 + kGuctl1);
+  w.grxthrcfg = h.rd(kDwc3 + kGrxThrCfg);
   w.gusb2 = h.rd(kDwc3 + kGusb2PhyCfg);
   w.gusb3 = h.rd(kDwc3 + kGusb3PipeCtl);
   w.gevntsiz = h.rd(kDwc3 + kGevntSiz);
@@ -111,7 +135,7 @@ struct SwitchResult {
   uint32_t gsnpsid = 0, gversion = 0;
   CoreWords found, now;
   bool wasRunning = false, devHalted = false, csftrst = false, gctlReset = false, overrideCleared = false, utmiSelected = false,
-       hostMode = false, clockGatingOff = false;   // clockGatingOff: GCTL.DSBLCLKGTNG set by the switch (it was found clear)
+       hostMode = false, clockGatingOff = false, rxThrCleared = false;   // clockGatingOff: GCTL.DSBLCLKGTNG set by the switch
   uint32_t haltUs = 0, csftrstUs = 0, curmodUs = 0;
   unsigned stores = 0, glueStores = 0;
 };
@@ -219,7 +243,9 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
   r.clockGatingOff = gating && !(rd(kGctl) & kGctlDsblClkGtng);
   wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift | gating);
   if (policy.autoRetry) wr(kGuctl, rd(kGuctl) | kGuctlHstInAutoRetry);
-  wr(kGuctl1, rd(kGuctl1) | kGuctl1ResumeOpmodeHsHost);
+  const uint32_t guctl1Bits = kGuctl1ResumeOpmodeHsHost | (policy.parkmodeDisable ? kGuctl1ParkmodeDisable : 0u);
+  wr(kGuctl1, rd(kGuctl1) | guctl1Bits);
+  if (policy.rxThrClearPktCntSel) r.rxThrCleared = clearRxPktCntSel(h, r.gsnpsid, r.stores);
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
   r.now = readCoreWords(h);
   if (prtcap(r.now.gctl) != kPrtcapHost) {
@@ -269,6 +295,7 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
   wr(kGusb3PipeCtl, sw.found.gusb3);
   wr(kGuctl, sw.found.guctl);
   wr(kGuctl1, sw.found.guctl1);
+  if (sw.rxThrCleared) wr(kGrxThrCfg, sw.found.grxthrcfg);
   if (sw.clockGatingOff) wr(kGctl, rd(kGctl) & ~kGctlDsblClkGtng);   // as found, once the core no longer reads host
   if (sw.overrideCleared) {
     if (!glueStore(h, kQsSsPhyCtrl, h.rd(kQscratch + kQsSsPhyCtrl) | (sw.found.qsSs & kOverrideSs), b.stores, b.glueStores) ||

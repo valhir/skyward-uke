@@ -889,6 +889,10 @@ class TestEviction(unittest.TestCase):
         self.assertIn("reserved_bundles=stand_ins | {'com.apple.kernel'}", source)
         self.assertIn("def _clear_unkept(start, end):", source)
         self.assertIn("Unsupported KC Step 1 clear loop", source)
+        self.assertIn("'route-ir0'", source)
+        self.assertIn("patch_kc_builder_for_segment_expansion", source)
+        self.assertIn("patch_kc_native_for_rodata_split", source)
+        self.assertLess(source.index("'route-ir0'"), source.index("normalize-bluetooth-codeless.py"))
         self.assertLess(source.index("evict(normalized,"), source.index("kc27-layout.py"))
         self.assertLess(source.index("evict(normalized,"), source.index("readback(candidate,"))
         self.assertLess(
@@ -903,10 +907,16 @@ class TestEviction(unittest.TestCase):
             "com.apple.filesystems.autofs",
             "com.apple.kec.Compression",
             "com.apple.kext.triggers",
+            "com.apple.driver.AppleUSBAudio",
+            "com.apple.driver.usb.AppleUSBHostiOSDevice",
+            "com.apple.driver.usb.cdc.acm",
+            "com.apple.driver.AppleUSBTopCaseDriver",
+            "com.apple.driver.AppleHIDKeyboard",
         ):
             self.assertIn(bundle, keep)
-        # Excluded until AppleAudioClockLibs::getUSBAudioAlignmentEv is provided by ARMPlatformStandIn
-        self.assertNotIn("com.apple.driver.AppleUSBAudio", keep)
+        import json
+        standin = json.loads((REPO / "tools/k27/kext/ARMPlatformStandIn.json").read_text(encoding="utf-8"))
+        self.assertNotIn("com.apple.driver.AppleAudioClockLibs", standin.get("stands_in_for", []))
 
     def test_step1_clear_unkept_preserves_evicted_ranges(self) -> None:
         # Extract and execute the exact clear_replacement snippet injected into kc-build.py Step 1

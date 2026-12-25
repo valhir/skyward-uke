@@ -70,6 +70,8 @@ run_cxx_test usbhost_host "$HOST_DIR/PianoUsbHost/tests/usbhost_host.cpp" \
   "${COMMON_CXX_INCS[@]}"
 run_cxx_test xhcihost_host "$HOST_DIR/PianoUsbHost/tests/xhcihost_host.cpp" \
   "${COMMON_CXX_INCS[@]}"
+run_cxx_test hub_resume_host "$HOST_DIR/PianoUsbHost/tests/hub_resume_host.cpp" \
+  "${COMMON_CXX_INCS[@]}"
 
 run_cxx_test reg64_host "$HOST_DIR/PianoXhciHost/tests/reg64_host.cpp" \
   -I"$HOST_DIR/PianoXhciHost"
@@ -85,5 +87,6 @@ run_cxx_test nub_interrupt "$HOST_DIR/tests/nub_interrupt.cpp" \
   "${COMMON_CXX_INCS[@]}"
 
 python3 "$HOST_DIR/tooling/k27/xhci-abi.py" self-test
+python3 "$HOST_DIR/tests/isochronous_completion.py" --self-test
 
-echo "13 C++ host tests + xhci-abi self-test PASSED"
+echo "14 C++ host tests + xhci-abi self-test + isochronous_completion self-test PASSED"
