@@ -1644,6 +1644,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             wrapTag,
             wrapStream,
             aksRandomBytes,
+            native_aks_keybag_alloc_scratch,
+            native_aks_keybag_free_scratch,
         };
         unixnu::aks_refkey::DerBuf outBuf{outRaw, kRefBufBytes};
         const int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(args->scalarInput[0]));

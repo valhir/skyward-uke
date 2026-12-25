@@ -34,6 +34,12 @@
 #include "MinimalAppleACMAbi.h"
 #include "MinimalAppleACMRegistry.h"
 
+static void acmWipeMemory(void *ptr, size_t len) {
+    if (!ptr || len == 0u) return;
+    volatile uint8_t *vp = static_cast<volatile uint8_t *>(ptr);
+    for (size_t i = 0; i < len; ++i) vp[i] = 0u;
+}
+
 static uint64_t acm_uptime_sec(void) {
     uint64_t abstime = 0u, ns = 0u;
     clock_get_uptime(&abstime);
@@ -146,6 +152,9 @@ bool AppleCredentialManager::start(IOService *provider) {
 }
 
 void AppleCredentialManager::stop(IOService *provider) {
+    if (gMinimalAcmInstance == this) {
+        gMinimalAcmInstance = nullptr;
+    }
     if (fRegistry) {
         IOLog("UKE ACM: AppleCredentialManager stopping (cmds=%u unique=%u dbl=%u loglvl=%u)\n",
               (unsigned)fRegistry->totalPerformCommands,
@@ -158,8 +167,7 @@ void AppleCredentialManager::stop(IOService *provider) {
 
 void AppleCredentialManager::free(void) {
     if (fRegistry) {
-        volatile uint8_t *vp = reinterpret_cast<volatile uint8_t *>(fRegistry);
-        for (size_t i = 0; i < sizeof(MinimalACMRegistry); ++i) vp[i] = 0u;
+        acmWipeMemory(fRegistry, sizeof(MinimalACMRegistry));
         IOFree(fRegistry, sizeof(MinimalACMRegistry));
         fRegistry = nullptr;
     }
@@ -172,11 +180,13 @@ void AppleCredentialManager::free(void) {
 
 void AppleCredentialManager::publishAuditProperties(void) {
     if (!fRegistry || !fLock) return;
-    char auditBuf[2048];
+    constexpr size_t kAuditBufSize = 2048u;
+    char *auditBuf = static_cast<char *>(IOMalloc(kAuditBufSize));
+    if (!auditBuf) return;
     char statsBuf[128];
 
     IOLockLock(fLock);
-    minimal_acm_registry_format_audit(fRegistry, auditBuf, sizeof(auditBuf));
+    minimal_acm_registry_format_audit(fRegistry, auditBuf, kAuditBufSize);
     snprintf(statsBuf, sizeof(statsBuf),
              "cmds=%u unique=%u ctx=%u clients=%d dbl=%u loglvl=%u",
              (unsigned)fRegistry->totalPerformCommands,
@@ -189,6 +199,7 @@ void AppleCredentialManager::publishAuditProperties(void) {
 
     setProperty("MinimalACMAudit", auditBuf);
     setProperty("MinimalACMStats", statsBuf);
+    IOFree(auditBuf, kAuditBufSize);
 }
 
 IOReturn AppleCredentialManager::performCommand(const void *inBuf,
@@ -347,12 +358,14 @@ IOReturn AppleCredentialManagerUserClient::externalMethod(uint32_t selector,
             if (!tmpIn) return kIOReturnNoMemory;
             IOReturn prepKr = arguments->structureInputDescriptor->prepare(kIODirectionOut);
             if (prepKr != kIOReturnSuccess) {
+                acmWipeMemory(tmpIn, inSize);
                 IOFree(tmpIn, inSize);
                 return prepKr;
             }
             IOByteCount got = arguments->structureInputDescriptor->readBytes(0, tmpIn, inSize);
             arguments->structureInputDescriptor->complete(kIODirectionOut);
             if (got != inSize) {
+                acmWipeMemory(tmpIn, inSize);
                 IOFree(tmpIn, inSize);
                 return kIOReturnVMError;
             }
@@ -362,7 +375,10 @@ IOReturn AppleCredentialManagerUserClient::externalMethod(uint32_t selector,
         }
 
         if (inSize < MINIMAL_ACM_MIN_COMMAND_SIZE) {
-            if (tmpIn) IOFree(tmpIn, inSize);
+            if (tmpIn) {
+                acmWipeMemory(tmpIn, inSize);
+                IOFree(tmpIn, inSize);
+            }
             return kIOReturnBadArgument;
         }
 
@@ -383,7 +399,10 @@ IOReturn AppleCredentialManagerUserClient::externalMethod(uint32_t selector,
                                       : descLen);
                 tmpOut = IOMalloc(outCap);
                 if (!tmpOut) {
-                    if (tmpIn) IOFree(tmpIn, inSize);
+                    if (tmpIn) {
+                        acmWipeMemory(tmpIn, inSize);
+                        IOFree(tmpIn, inSize);
+                    }
                     return kIOReturnNoMemory;
                 }
                 bzero(tmpOut, outCap);
@@ -403,12 +422,16 @@ IOReturn AppleCredentialManagerUserClient::externalMethod(uint32_t selector,
             }
             arguments->structureOutputDescriptorSize = (uint32_t)outSize;
             arguments->structureOutputSize = (uint32_t)outSize;
+            acmWipeMemory(tmpOut, outCap);
             IOFree(tmpOut, outCap);
         } else if (arguments->structureOutput) {
             arguments->structureOutputSize = (uint32_t)outSize;
         }
 
-        if (tmpIn) IOFree(tmpIn, inSize);
+        if (tmpIn) {
+            acmWipeMemory(tmpIn, inSize);
+            IOFree(tmpIn, inSize);
+        }
         return kr;
     }
 

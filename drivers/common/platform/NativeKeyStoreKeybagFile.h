@@ -133,13 +133,14 @@ inline int writeSlot(dev_t expectedDev, uint32_t slotIndex,
     uint64_t sz = 0;
     err = checkVnode(vp, ctx, expectedDev, true, sz);
     if (!err && sz == 0u) {
-        uint8_t zeros[unixnu::aks_keybag::kSlotSize];
+        constexpr size_t kZeroChunkBytes = 512u;
+        uint8_t zeros[kZeroChunkBytes];
         memset(zeros, 0, sizeof zeros);
         int resid = 0;
-        for (uint32_t s = 0; s < 2u && !err; ++s) {
+        for (size_t off = 0u; off < kExpectedKeybagBytes && !err; off += kZeroChunkBytes) {
             err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),
-                          static_cast<int>(sizeof zeros),
-                          static_cast<off_t>(s) * static_cast<off_t>(sizeof zeros),
+                          static_cast<int>(kZeroChunkBytes),
+                          static_cast<off_t>(off),
                           UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
             if (!err && resid != 0) err = EIO;
         }

@@ -346,56 +346,78 @@ static inline int32_t minimal_sep_qtee_rpmb_attest(const MinimalSepQteeOps *ops,
         return kMinimalSepStatusNotFound;
     }
 
-    /* 2. Read real UFS Device, Geometry, RPMB Unit, and optional Serial descriptors. */
-    uint8_t dev[0x40];
-    uint8_t geo[0x48];
-    uint8_t unit[0x23];
-    uint8_t serial[0x80];
-    memset(dev, 0, sizeof(dev));
-    memset(geo, 0, sizeof(geo));
-    memset(unit, 0, sizeof(unit));
-    memset(serial, 0, sizeof(serial));
-    uint32_t devLen = 0u, geoLen = 0u, unitLen = 0u, serialLen = 0u;
+    /* 2. Read real UFS Device, Geometry, RPMB Unit, and optional Serial descriptors.
+     *    Hash deterministic descriptors incrementally into ctx1 using one 128 B stack buffer
+     *    so kernel stack usage stays well under 2 KiB on arm64e. */
+    static const uint8_t kQteePrefix[] = "MinimalAppleSEP-SM8635-Muyu-QteeRpmb-v1|";
+    static const uint8_t kQteeSuffix[] = "|qtee-rpmb-root-v1";
+    MinimalSepBridgeSha256 ctx1;
+    minimal_sep_qtee_sha256_init(&ctx1);
+    minimal_sep_qtee_sha256_update(&ctx1, kQteePrefix, sizeof(kQteePrefix) - 1u);
+    minimal_sep_qtee_sha256_update(&ctx1, chipId, chipIdLen);
 
+    uint8_t desc[0x80];
+    uint32_t devLen = 0u, geoLen = 0u, unitLen = 0u, serialLen = 0u;
+    uint8_t serialIdx = 0u;
+
+    memset(desc, 0, sizeof(desc));
     if (ops->ufsQueryDesc(ops->ctx, MINIMAL_SEP_UFS_DESC_DEV, 0x00u,
-                          dev, sizeof(dev), &devLen) != 0 ||
-        devLen < 0x18u || devLen > sizeof(dev)) {
+                          desc, 0x40u, &devLen) != 0 ||
+        devLen < 0x18u || devLen > 0x40u) {
         minimal_sep_qtee_set_diag(rep.diag, "fail:ufs-dev");
         rep.status = kMinimalSepStatusNotFound;
+        minimal_sep_qtee_zero(desc, sizeof(desc));
+        minimal_sep_qtee_zero(&ctx1, sizeof(ctx1));
         minimal_sep_qtee_zero(chipId, sizeof(chipId));
         if (reportOut) *reportOut = rep;
         return kMinimalSepStatusNotFound;
     }
+    serialIdx = desc[0x16];
+    minimal_sep_qtee_sha256_update(&ctx1, desc, devLen);
+
+    memset(desc, 0, sizeof(desc));
     if (ops->ufsQueryDesc(ops->ctx, MINIMAL_SEP_UFS_DESC_GEO, 0x00u,
-                          geo, sizeof(geo), &geoLen) != 0 ||
-        geoLen < 0x18u || geoLen > sizeof(geo) || geo[23] == 0u) {
+                          desc, 0x48u, &geoLen) != 0 ||
+        geoLen < 0x18u || geoLen > 0x48u || desc[23] == 0u) {
         minimal_sep_qtee_set_diag(rep.diag, "fail:ufs-geo");
         rep.status = kMinimalSepStatusNotFound;
+        minimal_sep_qtee_zero(desc, sizeof(desc));
+        minimal_sep_qtee_zero(&ctx1, sizeof(ctx1));
         minimal_sep_qtee_zero(chipId, sizeof(chipId));
         if (reportOut) *reportOut = rep;
         return kMinimalSepStatusNotFound;
     }
+    rep.relWrSecC = desc[23];
+
+    memset(desc, 0, sizeof(desc));
     if (ops->ufsQueryDesc(ops->ctx, MINIMAL_SEP_UFS_DESC_UNIT, MINIMAL_SEP_UFS_WLUN_RPMB,
-                          unit, sizeof(unit), &unitLen) != 0 ||
-        unitLen < 0x14u || unitLen > sizeof(unit)) {
+                          desc, 0x23u, &unitLen) != 0 ||
+        unitLen < 0x14u || unitLen > 0x23u) {
         minimal_sep_qtee_set_diag(rep.diag, "fail:ufs-unit");
         rep.status = kMinimalSepStatusNotFound;
+        minimal_sep_qtee_zero(desc, sizeof(desc));
+        minimal_sep_qtee_zero(&ctx1, sizeof(ctx1));
         minimal_sep_qtee_zero(chipId, sizeof(chipId));
         if (reportOut) *reportOut = rep;
         return kMinimalSepStatusNotFound;
     }
-    if (dev[0x16] != 0u) {
-        if (ops->ufsQueryDesc(ops->ctx, MINIMAL_SEP_UFS_DESC_STRING, dev[0x16],
-                              serial, sizeof(serial), &serialLen) != 0 ||
-            serialLen > sizeof(serial)) {
+    minimal_sep_qtee_sha256_update(&ctx1, desc, unitLen);
+
+    if (serialIdx != 0u) {
+        memset(desc, 0, sizeof(desc));
+        if (ops->ufsQueryDesc(ops->ctx, MINIMAL_SEP_UFS_DESC_STRING, serialIdx,
+                              desc, sizeof(desc), &serialLen) != 0 ||
+            serialLen > sizeof(desc)) {
             serialLen = 0u;
+        } else if (serialLen > 0u) {
+            minimal_sep_qtee_sha256_update(&ctx1, desc, serialLen);
         }
     }
+    minimal_sep_qtee_zero(desc, sizeof(desc));
 
     rep.devLen = devLen;
     rep.unitLen = unitLen;
     rep.serialLen = serialLen;
-    rep.relWrSecC = geo[23];
 
     /* 3. Clear initial Unit Attention on UFS Well-Known LUN 0xC4 (RPMB). */
     const uint8_t tur[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
@@ -406,79 +428,93 @@ static inline int32_t minimal_sep_qtee_rpmb_attest(const MinimalSepQteeOps *ops,
         }
     }
 
-    /* 4. Execute READ-ONLY JEDEC RPMB READ_WRITE_COUNTER (0x0002). */
-    uint8_t reqFrame[MINIMAL_SEP_RPMB_FRAME_BYTES];
-    uint8_t rspFrame[MINIMAL_SEP_RPMB_FRAME_BYTES];
-    minimal_sep_build_rpmb_read_wc_frame(chipId, chipIdLen, reqFrame);
-    memset(rspFrame, 0, sizeof(rspFrame));
+    /* 4. Execute READ-ONLY JEDEC RPMB READ_WRITE_COUNTER (0x0002).
+     *    Reuse one 512 B frame buffer across request/response after saving the 16 B nonce. */
+    uint8_t frame[MINIMAL_SEP_RPMB_FRAME_BYTES];
+    uint8_t reqNonce[MINIMAL_SEP_RPMB_NONCE_LEN];
+    minimal_sep_build_rpmb_read_wc_frame(chipId, chipIdLen, frame);
+    memcpy(reqNonce, frame + MINIMAL_SEP_RPMB_NONCE_OFF, sizeof(reqNonce));
 
     const uint8_t cdbOut[12] = { 0xb5u, 0xecu, 0x00u, 0x01u, 0u, 0u, 0u, 0u, 0x02u, 0x00u, 0u, 0u };
     const uint8_t cdbIn[12]  = { 0xa2u, 0xecu, 0x00u, 0x01u, 0u, 0u, 0u, 0u, 0x02u, 0x00u, 0u, 0u };
     uint32_t scsi = 0xffffu;
 
     if (ops->ufsRpmbScsi(ops->ctx, cdbOut, sizeof(cdbOut), 1,
-                         reqFrame, sizeof(reqFrame), &scsi) != 0 || scsi != 0u) {
+                         frame, sizeof(frame), &scsi) != 0 || scsi != 0u) {
         minimal_sep_qtee_set_diag(rep.diag, "fail:rpmb-out");
         rep.status = kMinimalSepStatusNotFound;
-        minimal_sep_qtee_zero(reqFrame, sizeof(reqFrame));
+        minimal_sep_qtee_zero(frame, sizeof(frame));
+        minimal_sep_qtee_zero(reqNonce, sizeof(reqNonce));
+        minimal_sep_qtee_zero(&ctx1, sizeof(ctx1));
         minimal_sep_qtee_zero(chipId, sizeof(chipId));
         if (reportOut) *reportOut = rep;
         return kMinimalSepStatusNotFound;
     }
+    memset(frame, 0, sizeof(frame));
     scsi = 0xffffu;
     if (ops->ufsRpmbScsi(ops->ctx, cdbIn, sizeof(cdbIn), 2,
-                         rspFrame, sizeof(rspFrame), &scsi) != 0 || scsi != 0u) {
+                         frame, sizeof(frame), &scsi) != 0 || scsi != 0u) {
         minimal_sep_qtee_set_diag(rep.diag, "fail:rpmb-in");
         rep.status = kMinimalSepStatusNotFound;
-        minimal_sep_qtee_zero(reqFrame, sizeof(reqFrame));
-        minimal_sep_qtee_zero(rspFrame, sizeof(rspFrame));
+        minimal_sep_qtee_zero(frame, sizeof(frame));
+        minimal_sep_qtee_zero(reqNonce, sizeof(reqNonce));
+        minimal_sep_qtee_zero(&ctx1, sizeof(ctx1));
         minimal_sep_qtee_zero(chipId, sizeof(chipId));
         if (reportOut) *reportOut = rep;
         return kMinimalSepStatusNotFound;
     }
 
-    if (!minimal_sep_validate_rpmb_read_wc_rsp(reqFrame, rspFrame,
-                                               &rep.rspType, &rep.rspResult,
-                                               &rep.writeCounter,
-                                               &rep.nonceMatched, &rep.macNonZero)) {
+    const uint16_t rspType = (uint16_t)(((uint16_t)frame[MINIMAL_SEP_RPMB_TYPE_OFF] << 8) |
+                                        frame[MINIMAL_SEP_RPMB_TYPE_OFF + 1u]);
+    const uint16_t rspRes = (uint16_t)(((uint16_t)frame[MINIMAL_SEP_RPMB_RESULT_OFF] << 8) |
+                                       frame[MINIMAL_SEP_RPMB_RESULT_OFF + 1u]);
+    const uint32_t writeCounter =
+        ((uint32_t)frame[MINIMAL_SEP_RPMB_WC_OFF + 0u] << 24) |
+        ((uint32_t)frame[MINIMAL_SEP_RPMB_WC_OFF + 1u] << 16) |
+        ((uint32_t)frame[MINIMAL_SEP_RPMB_WC_OFF + 2u] << 8) |
+        (uint32_t)frame[MINIMAL_SEP_RPMB_WC_OFF + 3u];
+    uint8_t macOr = 0u;
+    for (unsigned i = 0u; i < MINIMAL_SEP_RPMB_MAC_LEN; ++i) {
+        macOr |= frame[MINIMAL_SEP_RPMB_MAC_OFF + i];
+    }
+    uint8_t nonceDiff = 0u;
+    for (unsigned i = 0u; i < MINIMAL_SEP_RPMB_NONCE_LEN; ++i) {
+        nonceDiff |= (uint8_t)(frame[MINIMAL_SEP_RPMB_NONCE_OFF + i] ^ reqNonce[i]);
+    }
+    rep.rspType = rspType;
+    rep.rspResult = rspRes;
+    rep.writeCounter = writeCounter;
+    rep.nonceMatched = (nonceDiff == 0u) ? 1u : 0u;
+    rep.macNonZero = (macOr != 0u) ? 1u : 0u;
+    if (!(rspType == MINIMAL_SEP_RPMB_RSP_READ_WC &&
+          rspRes == MINIMAL_SEP_RPMB_RES_OK &&
+          rep.nonceMatched != 0u && rep.macNonZero != 0u)) {
         minimal_sep_qtee_set_diag(rep.diag, "fail:rpmb-rsp");
         rep.status = kMinimalSepStatusNotFound;
-        minimal_sep_qtee_zero(reqFrame, sizeof(reqFrame));
-        minimal_sep_qtee_zero(rspFrame, sizeof(rspFrame));
+        minimal_sep_qtee_zero(frame, sizeof(frame));
+        minimal_sep_qtee_zero(reqNonce, sizeof(reqNonce));
+        minimal_sep_qtee_zero(&ctx1, sizeof(ctx1));
         minimal_sep_qtee_zero(chipId, sizeof(chipId));
         if (reportOut) *reportOut = rep;
         return kMinimalSepStatusNotFound;
     }
 
     /* 5. Derive deterministic 32-byte hardware-bound root key (never mixes mutable writeCounter). */
-    static const uint8_t kQteePrefix[] = "MinimalAppleSEP-SM8635-Muyu-QteeRpmb-v1|";
-    static const uint8_t kQteeSuffix[] = "|qtee-rpmb-root-v1";
-    MinimalSepBridgeSha256 ctx1, ctx2;
-    minimal_sep_qtee_sha256_init(&ctx1);
-    minimal_sep_qtee_sha256_update(&ctx1, kQteePrefix, sizeof(kQteePrefix) - 1u);
-    minimal_sep_qtee_sha256_update(&ctx1, chipId, chipIdLen);
-    minimal_sep_qtee_sha256_update(&ctx1, dev, devLen);
-    minimal_sep_qtee_sha256_update(&ctx1, unit, unitLen);
-    if (serialLen > 0u) {
-        minimal_sep_qtee_sha256_update(&ctx1, serial, serialLen);
-    }
     uint8_t d1[32];
     minimal_sep_qtee_sha256_final(&ctx1, d1);
 
-    minimal_sep_qtee_sha256_init(&ctx2);
-    minimal_sep_qtee_sha256_update(&ctx2, d1, sizeof(d1));
-    minimal_sep_qtee_sha256_update(&ctx2, kQteeSuffix, sizeof(kQteeSuffix) - 1u);
-    minimal_sep_qtee_sha256_final(&ctx2, keyOut);
+    minimal_sep_qtee_sha256_init(&ctx1);
+    minimal_sep_qtee_sha256_update(&ctx1, d1, sizeof(d1));
+    minimal_sep_qtee_sha256_update(&ctx1, kQteeSuffix, sizeof(kQteeSuffix) - 1u);
+    minimal_sep_qtee_sha256_final(&ctx1, keyOut);
 
     minimal_sep_qtee_set_diag(rep.diag, "ok");
     rep.status = kMinimalSepStatusSuccess;
 
     minimal_sep_qtee_zero(d1, sizeof(d1));
     minimal_sep_qtee_zero(&ctx1, sizeof(ctx1));
-    minimal_sep_qtee_zero(&ctx2, sizeof(ctx2));
-    minimal_sep_qtee_zero(reqFrame, sizeof(reqFrame));
-    minimal_sep_qtee_zero(rspFrame, sizeof(rspFrame));
-    minimal_sep_qtee_zero(serial, sizeof(serial));
+    minimal_sep_qtee_zero(frame, sizeof(frame));
+    minimal_sep_qtee_zero(reqNonce, sizeof(reqNonce));
     minimal_sep_qtee_zero(chipId, sizeof(chipId));
     if (reportOut) *reportOut = rep;
     return kMinimalSepStatusSuccess;

@@ -78,6 +78,18 @@ const char *minimal_sep_board_qtee_diag(void)
     __attribute__((weak));
 
 /*
+ * Optional runtime UFS RPMB transport registration (NativeUfs -> ARMPlatformStandIn).
+ * Registered dynamically at runtime because ARMPlatformStandIn links before NativeUfs
+ * in the static kernel collection (zero reverse link dependency, fails closed if unset).
+ */
+typedef struct MinimalSepUfsOps {
+    int (*queryDesc)(uint8_t idn, uint8_t index, void *dst, uint32_t maxBytes, uint32_t *actualBytes);
+    int (*rpmbScsi)(const uint8_t *cdb, uint32_t cdbLen, int direction, void *buf, uint32_t bytes, uint32_t *scsiStatus);
+} MinimalSepUfsOps;
+
+void minimal_sep_register_ufs_ops(const MinimalSepUfsOps *ops);
+
+/*
  * Optional runtime bridge to MinimalAppleACM (deep link with automatic fallback).
  * Registered dynamically at runtime so MinimalAppleSEP has zero compile/link-time
  * dependency on MinimalAppleACM (safe on static arm64e kernels without weak_import).

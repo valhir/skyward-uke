@@ -26,14 +26,18 @@
 #include "MinimalAppleSEPBackend.h"
 #include "MinimalAppleSEPQteeRpmb.h"
 
-extern "C" {
-int native_ufs_query_desc(uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes)
-    __attribute__((weak_import));
-int native_ufs_rpmb_scsi(const uint8_t *cdb, uint32_t cdb_len, int direction, void *buf, uint32_t bytes, uint32_t *scsi_status)
-    __attribute__((weak_import));
-}
-
 namespace {
+
+using UfsQueryDescFn = int (*)(uint8_t, uint8_t, void *, uint32_t, uint32_t *);
+using UfsRpmbScsiFn = int (*)(const uint8_t *, uint32_t, int, void *, uint32_t, uint32_t *);
+
+struct UfsOpsSnapshot {
+    UfsQueryDescFn queryDesc;
+    UfsRpmbScsiFn rpmbScsi;
+};
+
+UfsQueryDescFn gUfsQueryDesc = nullptr;
+UfsRpmbScsiFn gUfsRpmbScsi = nullptr;
 
 constexpr uint32_t kSepScmTag = 0x53455031u;  // "SEP1"
 SM8750_SCM_KERNEL_LOCK(gSepScmLock, kSepScmTag, "MinimalSEP");
@@ -118,25 +122,38 @@ int runQteeShmCheck(void *, MinimalSepQteeScmResult *outRes)
 #endif
 }
 
-int runUfsQueryDesc(void *, uint8_t idn, uint8_t index, void *dst,
+int runUfsQueryDesc(void *ctx, uint8_t idn, uint8_t index, void *dst,
                     uint32_t maxBytes, uint32_t *actualBytes)
 {
-    if (!&native_ufs_query_desc) {
+    const auto *snap = static_cast<const UfsOpsSnapshot *>(ctx);
+    if (!snap || !snap->queryDesc) {
         return -1;
     }
-    return native_ufs_query_desc(idn, index, dst, maxBytes, actualBytes);
+    return snap->queryDesc(idn, index, dst, maxBytes, actualBytes);
 }
 
-int runUfsRpmbScsi(void *, const uint8_t *cdb, uint32_t cdbLen, int direction,
+int runUfsRpmbScsi(void *ctx, const uint8_t *cdb, uint32_t cdbLen, int direction,
                    void *buf, uint32_t bytes, uint32_t *scsiStatus)
 {
-    if (!&native_ufs_rpmb_scsi) {
+    const auto *snap = static_cast<const UfsOpsSnapshot *>(ctx);
+    if (!snap || !snap->rpmbScsi) {
         return -1;
     }
-    return native_ufs_rpmb_scsi(cdb, cdbLen, direction, buf, bytes, scsiStatus);
+    return snap->rpmbScsi(cdb, cdbLen, direction, buf, bytes, scsiStatus);
 }
 
 }  // namespace
+
+extern "C" void minimal_sep_register_ufs_ops(const MinimalSepUfsOps *ops)
+{
+    if (ops && ops->queryDesc && ops->rpmbScsi) {
+        __atomic_store_n(&gUfsQueryDesc, ops->queryDesc, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUfsRpmbScsi, ops->rpmbScsi, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gUfsRpmbScsi, static_cast<UfsRpmbScsiFn>(nullptr), __ATOMIC_RELEASE);
+        __atomic_store_n(&gUfsQueryDesc, static_cast<UfsQueryDescFn>(nullptr), __ATOMIC_RELEASE);
+    }
+}
 
 extern "C" const char *minimal_sep_board_qtee_diag(void)
 {
@@ -170,13 +187,17 @@ extern "C" int32_t minimal_sep_board_qtee_derive_key(uint8_t keyOut[MINIMAL_SEP_
         snprintf(gQteeDiag, sizeof(gQteeDiag), "disabled:sep-qtee=0");
         return kMinimalSepStatusUnsupported;
     }
-    if (!&native_ufs_query_desc || !&native_ufs_rpmb_scsi) {
+    UfsOpsSnapshot ufsSnap = {
+        __atomic_load_n(&gUfsQueryDesc, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gUfsRpmbScsi, __ATOMIC_ACQUIRE),
+    };
+    if (!ufsSnap.queryDesc || !ufsSnap.rpmbScsi) {
         snprintf(gQteeDiag, sizeof(gQteeDiag), "fail:no-ufs-symbols");
         return kMinimalSepStatusUnsupported;
     }
 
     const MinimalSepQteeOps ops = {
-        nullptr,
+        &ufsSnap,
         readChosenChipId,
         runQteeShmCheck,
         runUfsQueryDesc,

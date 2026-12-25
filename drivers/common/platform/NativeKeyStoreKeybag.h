@@ -320,13 +320,16 @@ class KeybagEngine {
         aks_crypto::wipeMemory(masterKey_, sizeof masterKey_);
     }
 
+    __attribute__((noinline))
     bool persistLocked(const KeybagCallbacks &cb, const SlotImage &next, uint32_t &targetSlot) const {
-        if (!cb.writeSlot) return false;
+        if (!cb.writeSlot || !cb.allocScratch || !cb.freeScratch) return false;
         targetSlot = (generation_ == 0u) ? 0u : (1u - activeSlot_);
-        uint8_t raw[kSlotSize];
+        uint8_t *raw = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));
+        if (!raw) return false;
         next.encode(raw);
         const bool ok = cb.writeSlot(cb.ctx, targetSlot, raw);
-        aks_crypto::wipeMemory(raw, sizeof raw);
+        aks_crypto::wipeMemory(raw, kSlotSize);
+        cb.freeScratch(cb.ctx, raw, kSlotSize);
         return ok;
     }
 
@@ -507,15 +510,19 @@ public:
     }
 
     // Wipes both slots and returns to clean passwordless state (passcode_reset=1 recovery).
+    __attribute__((noinline))
     int32_t reset(const KeybagCallbacks &cb) {
         clearSecretsLocked();
         slot_.clear();
         if (cb.writeSlot) {
-            uint8_t zeros[kSlotSize];
-            memset(zeros, 0, sizeof zeros);
-            if (!cb.writeSlot(cb.ctx, 0u, zeros) || !cb.writeSlot(cb.ctx, 1u, zeros)) {
-                return kStatusError;
-            }
+            if (!cb.allocScratch || !cb.freeScratch) return kStatusNoMemory;
+            uint8_t *zeros = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));
+            if (!zeros) return kStatusNoMemory;
+            memset(zeros, 0, kSlotSize);
+            const bool ok = cb.writeSlot(cb.ctx, 0u, zeros) && cb.writeSlot(cb.ctx, 1u, zeros);
+            aks_crypto::wipeMemory(zeros, kSlotSize);
+            cb.freeScratch(cb.ctx, zeros, kSlotSize);
+            if (!ok) return kStatusError;
         }
         initialized_ = true;
         corrupted_ = false;

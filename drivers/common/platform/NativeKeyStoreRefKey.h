@@ -19,6 +19,7 @@ constexpr int32_t kReturnSuccess = 0;
 constexpr int32_t kReturnError = static_cast<int32_t>(0xe00002bc);
 constexpr int32_t kReturnBadArgument = static_cast<int32_t>(0xe00002c2);
 constexpr int32_t kReturnUnsupported = static_cast<int32_t>(0xe00002c7);
+constexpr int32_t kReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kReturnNoSpace = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kReturnNotFound = static_cast<int32_t>(0xe00002f0);
 constexpr int32_t kReturnPolicyError = static_cast<int32_t>(0xe007c008);
@@ -414,6 +415,9 @@ struct CryptoOps {
                        const uint8_t *in, uint8_t *out, size_t n);
     // Random bytes for 16-byte ref-key identifiers.
     bool (*randomBytes)(uint8_t *dst, size_t len);
+    // Optional heap scratch allocator so ocwe/ocww stays under 2 KiB kernel stack frames.
+    void *(*allocScratch)(size_t bytes);
+    void (*freeScratch)(void *ptr, size_t bytes);
 };
 
 inline bool deriveRefKeySubkey(const CryptoOps &crypto, uint32_t keyClass,
@@ -690,15 +694,26 @@ inline int32_t handleRefKeyMethod(const CryptoOps &crypto, int32_t /*keybagHandl
         if (int32_t r = checkKeyClass(keyClass, kReturnBadArgument)) return r;
         if (int32_t r = checkAcl(edDer, "oe")) return r;
 
+        if (!crypto.allocScratch || !crypto.freeScratch) return kReturnNoMemory;
+        constexpr size_t kBlobCap = 1024u;
+        constexpr size_t kCipherCap = kMaxPlaintextSize + 64u;
+        constexpr size_t kScratchTotal = kBlobCap + kCipherCap;
+        uint8_t *scratch = static_cast<uint8_t *>(crypto.allocScratch(kScratchTotal));
+        if (!scratch) return kReturnNoMemory;
+        uint8_t *blobRaw = scratch;
+        uint8_t *cipherRaw = scratch + kBlobCap;
+
         uint8_t keyId[kRefKeyIdSize];
-        uint8_t blobRaw[1024];
-        uint8_t cipherRaw[kMaxPlaintextSize + 64];
-        DerBuf blobDer{blobRaw, sizeof blobRaw};
-        DerBuf cipherDer{cipherRaw, sizeof cipherRaw};
+        DerBuf blobDer{blobRaw, kBlobCap};
+        DerBuf cipherDer{cipherRaw, kCipherCap};
         int32_t r = buildRefKeyBlob(crypto, keyClass, keyType, edDer, keyId, blobDer);
         if (!r) r = sealPayload(crypto, keyClass, keyId, plain, cipherDer);
         wipeBytes(keyId, sizeof keyId);
-        if (r) return r;
+        if (r) {
+            wipeBytes(scratch, kScratchTotal);
+            crypto.freeScratch(scratch, kScratchTotal);
+            return r;
+        }
 
         // aks_ref_key_create_and_{encrypt,wrap} expects SEQUENCE { OCTET(cipher_der), OCTET(blob_der) }.
         const size_t bodyLen = (1 + derLengthBytes(cipherDer.len) + cipherDer.len) +
@@ -708,6 +723,8 @@ inline int32_t handleRefKeyMethod(const CryptoOps &crypto, int32_t /*keybagHandl
         writeLen(out, bodyLen);
         writeOctet(out, cipherDer.data, cipherDer.len);
         writeOctet(out, blobDer.data, blobDer.len);
+        wipeBytes(scratch, kScratchTotal);
+        crypto.freeScratch(scratch, kScratchTotal);
         return out.ok ? kReturnSuccess : kReturnNoSpace;
     }
 

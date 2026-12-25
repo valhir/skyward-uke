@@ -687,9 +687,8 @@ inline void argon2Permute16(uint64_t *v) {
     argon2GB(v[3], v[4], v[9], v[14]);
 }
 
-inline void argon2FillBlock(const uint64_t *prev, const uint64_t *ref, uint64_t *next, bool withXor) {
-    uint64_t r[kArgon2BlockWords];
-    uint64_t z[kArgon2BlockWords];
+inline void argon2FillBlock(const uint64_t *prev, const uint64_t *ref, uint64_t *next,
+                            uint64_t *r, uint64_t *z, bool withXor) {
     for (uint32_t i = 0; i < kArgon2BlockWords; ++i) {
         r[i] = ref[i] ^ prev[i];
         z[i] = r[i];
@@ -716,26 +715,32 @@ inline void argon2FillBlock(const uint64_t *prev, const uint64_t *ref, uint64_t 
     } else {
         for (uint32_t i = 0; i < kArgon2BlockWords; ++i) next[i] = r[i] ^ z[i];
     }
-    wipeMemory(r, sizeof r);
-    wipeMemory(z, sizeof z);
+    wipeMemory(r, kArgon2BlockBytes);
+    wipeMemory(z, kArgon2BlockBytes);
 }
 
-inline void argon2NextAddresses(uint64_t inputBlock[kArgon2BlockWords],
-                                uint64_t addressBlock[kArgon2BlockWords]) {
-    uint64_t zeroBlock[kArgon2BlockWords] = {};
+inline void argon2NextAddresses(uint64_t *inputBlock,
+                                uint64_t *addressBlock,
+                                uint64_t *zeroBlock,
+                                uint64_t *workR,
+                                uint64_t *workZ) {
+    memset(zeroBlock, 0, kArgon2BlockBytes);
     inputBlock[6] += 1u;
-    argon2FillBlock(zeroBlock, inputBlock, addressBlock, false);
-    argon2FillBlock(zeroBlock, addressBlock, addressBlock, false);
+    argon2FillBlock(zeroBlock, inputBlock, addressBlock, workR, workZ, false);
+    argon2FillBlock(zeroBlock, addressBlock, addressBlock, workR, workZ, false);
 }
 
 // Single-lane (p=1) Argon2id v1.3 matching RFC 9106.
-// Caller supplies scratch buffer of at least (memBlocks * 1024) bytes where
-// memBlocks = (memKiB / 4) * 4. Optional `ad` and `secret` may be nullptr with len 0.
+// Caller supplies heap scratch buffer of at least argon2idScratchBytes(memKiB) bytes,
+// which includes (memBlocks + 6) 1 KiB blocks so zero 1 KiB working blocks live on the
+// kernel stack (prevents >4 KiB stack frames on arm64e XNU 16 KiB stacks).
+constexpr uint32_t kArgon2WorkBlocks = 6u;
+
 inline size_t argon2idScratchBytes(uint32_t memKiB) {
     if (memKiB < 8u) memKiB = 8u;
     if (memKiB > kArgon2MaxMemKiB) memKiB = kArgon2MaxMemKiB;
     const uint32_t memBlocks = (memKiB / kArgon2SyncPoints) * kArgon2SyncPoints;
-    return static_cast<size_t>(memBlocks) * kArgon2BlockBytes;
+    return static_cast<size_t>(memBlocks + kArgon2WorkBlocks) * kArgon2BlockBytes;
 }
 
 inline bool argon2id(const uint8_t *password, size_t passwordLen,
@@ -753,10 +758,17 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
 
     const uint32_t segLen = memKiB / kArgon2SyncPoints;
     const uint32_t memBlocks = segLen * kArgon2SyncPoints;
-    const size_t needed = static_cast<size_t>(memBlocks) * kArgon2BlockBytes;
+    const size_t needed = static_cast<size_t>(memBlocks + kArgon2WorkBlocks) * kArgon2BlockBytes;
     if (!scratch || scratchLen < needed) return false;
 
     uint64_t *mem = reinterpret_cast<uint64_t *>(scratch);
+    uint64_t *work = mem + static_cast<size_t>(memBlocks) * kArgon2BlockWords;
+    uint8_t *blockRaw = reinterpret_cast<uint8_t *>(work + 0u * kArgon2BlockWords);
+    uint64_t *inputBlock = work + 1u * kArgon2BlockWords;
+    uint64_t *addressBlock = work + 2u * kArgon2BlockWords;
+    uint64_t *zeroBlock = work + 3u * kArgon2BlockWords;
+    uint64_t *workR = work + 4u * kArgon2BlockWords;
+    uint64_t *workZ = work + 5u * kArgon2BlockWords;
 
     // H0 = BLAKE2b-64(p, T, m, t, v, y, |P|, P, |S|, S, |K|, K, |X|, X)
     uint8_t h0[72];
@@ -780,7 +792,6 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
     }
 
     // Initial two blocks B[0], B[1] for lane 0.
-    uint8_t blockRaw[kArgon2BlockBytes];
     storeLe32(h0 + 64, 0u);
     storeLe32(h0 + 68, 0u);
     argon2Blake2bLong(h0, 72, blockRaw, kArgon2BlockBytes);
@@ -793,14 +804,14 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
         mem[kArgon2BlockWords + i] = loadLe64(blockRaw + i * 8u);
     }
 
-    uint64_t inputBlock[kArgon2BlockWords] = {};
-    uint64_t addressBlock[kArgon2BlockWords] = {};
+    memset(inputBlock, 0, kArgon2BlockBytes);
+    memset(addressBlock, 0, kArgon2BlockBytes);
 
     for (uint32_t pass = 0; pass < passes; ++pass) {
         for (uint32_t slice = 0; slice < kArgon2SyncPoints; ++slice) {
             const bool dataIndependent = (pass == 0u && slice < 2u);
             if (dataIndependent) {
-                memset(inputBlock, 0, sizeof inputBlock);
+                memset(inputBlock, 0, kArgon2BlockBytes);
                 inputBlock[0] = pass;
                 inputBlock[1] = 0u;  // lane 0
                 inputBlock[2] = slice;
@@ -808,7 +819,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
                 inputBlock[4] = passes;
                 inputBlock[5] = kArgon2TypeId;
                 inputBlock[6] = 0u;
-                argon2NextAddresses(inputBlock, addressBlock);
+                argon2NextAddresses(inputBlock, addressBlock, zeroBlock, workR, workZ);
             }
             const uint32_t startIdx = (pass == 0u && slice == 0u) ? 2u : 0u;
             for (uint32_t idx = startIdx; idx < segLen; ++idx) {
@@ -818,7 +829,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
                 if (dataIndependent) {
                     const uint32_t addrIdx = idx % kArgon2BlockWords;
                     if (addrIdx == 0u && idx != 0u) {
-                        argon2NextAddresses(inputBlock, addressBlock);
+                        argon2NextAddresses(inputBlock, addressBlock, zeroBlock, workR, workZ);
                     }
                     pseudoRand = addressBlock[addrIdx];
                 } else {
@@ -847,7 +858,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
                 argon2FillBlock(mem + static_cast<size_t>(prev) * kArgon2BlockWords,
                                 mem + static_cast<size_t>(refIdx) * kArgon2BlockWords,
                                 mem + static_cast<size_t>(cur) * kArgon2BlockWords,
-                                pass != 0u);
+                                workR, workZ, pass != 0u);
             }
         }
     }
@@ -858,9 +869,6 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
     argon2Blake2bLong(blockRaw, kArgon2BlockBytes, out, outLen);
 
     wipeMemory(h0, sizeof h0);
-    wipeMemory(blockRaw, sizeof blockRaw);
-    wipeMemory(inputBlock, sizeof inputBlock);
-    wipeMemory(addressBlock, sizeof addressBlock);
     wipeMemory(scratch, needed);
     return true;
 }
