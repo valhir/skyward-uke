@@ -96,7 +96,12 @@ def run(path, tmp, sanitize, timeout):
             env = {**os.environ, "TEST_ONLY": "1", "OUT_DIR": str(tmp / "piano-micns")}
             execute(["bash", str(path)], env=env)
             return
-        flags = ["--sanitize"] if sanitize and path == Path("drivers/soc/gpu/include/tests/run.sh") else []
+        if sanitize and path == Path("drivers/soc/gpu/include/tests/run.sh"):
+            flags = ["--sanitize"]
+        elif not sanitize and path == Path("drivers/soc/gpu/macos/tests/run-host-tests.sh"):
+            flags = ["--no-sanitize"]
+        else:
+            flags = []
         execute(["bash", str(path), *flags])
         return
     src = path.parent.parent
@@ -126,6 +131,9 @@ def run(path, tmp, sanitize, timeout):
         sys.path.insert(0, str(ROOT / "tools/build-support"))
         import dpu_board
         dpu_board.write_header(ROOT, tmp)
+        cmd += ["-I", str(ROOT / "drivers/soc/gpu")]
+    if src.name == "NativeGopDisplay":
+        cmd += ["-I", str(ROOT / "drivers/soc/gpu")]
     if src.name == "PianoWifi":
         if not (tmp / "MuyuWifiBoard.h").exists():
             execute([sys.executable, src.parent / "board-header.py",

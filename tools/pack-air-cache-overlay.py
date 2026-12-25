@@ -57,6 +57,15 @@ DISALLOWED_NON_UNION_DATA_DIRS = ("Library/Preferences",)
 ALLOWED_PAGESIZES = (4096, 16384)
 BUNDLE_NAME = "NativeAdrenoMetalV2.bundle"
 PUBLISH_MARKER_NAME = "NativeAdrenoMetalV2.publish"
+TURNIP_STAGE_DIR = "System/Library/Extensions"
+TURNIP_BUNDLE_NAME = "TurnipMetal.bundle"
+TURNIP_BUNDLE_REQUIRED_MODES: dict[str, int] = {
+    "Contents/MacOS/TurnipMetal": 0o755,
+    "Contents/Resources/libAdrenoCompiler.dylib": 0o755,
+    "Contents/Resources/compiler.identity": 0o644,
+    "Contents/Info.plist": 0o644,
+    "Contents/_CodeSignature/CodeResources": 0o644,
+}
 DEFAULT_DISABLED_JOBS_SRC = REPO_ROOT / "image" / "disabled-jobs"
 DEFAULT_PROJECT_LINKS_SCRIPT_SRC = REPO_ROOT / "image" / "bringup" / "project-links.sh"
 DEFAULT_PROJECT_LINKS_PLIST_SRC = REPO_ROOT / "image" / "bringup" / "org.muyu.project-links.plist"
@@ -405,17 +414,81 @@ def stage_extra_entries(
     return sorted(mounts)
 
 
+def stage_turnip_bundle(
+    turnip_bundle: Path,
+    overlay_root: Path,
+    *,
+    stage_dir: str = TURNIP_STAGE_DIR,
+) -> str:
+    """Validate and stage TurnipMetal.bundle into overlay_root/System/Library/Extensions/TurnipMetal.bundle.
+
+    Enforces that all required TurnipMetal bundle files exist as regular non-symlink files,
+    that compiler.identity is non-empty, and preserves exact executable/data permissions
+    (0755 for TurnipMetal and libAdrenoCompiler.dylib; 0644 for compiler.identity,
+    Info.plist, and CodeResources).
+    """
+    if stage_dir != TURNIP_STAGE_DIR:
+        raise ValueError(f"Unsupported turnip stage_dir {stage_dir!r}; expected {TURNIP_STAGE_DIR!r}")
+    if not turnip_bundle.is_dir() or turnip_bundle.is_symlink():
+        raise ValueError(f"--turnip-bundle source must be a real directory: {turnip_bundle}")
+
+    for rel_req in TURNIP_BUNDLE_REQUIRED_MODES:
+        req_path = turnip_bundle / rel_req
+        if req_path.is_symlink() or not req_path.is_file():
+            raise ValueError(f"TurnipMetal.bundle missing required regular file: {rel_req}")
+    identity_bytes = (turnip_bundle / "Contents/Resources/compiler.identity").read_bytes()
+    if not identity_bytes.strip():
+        raise ValueError("TurnipMetal.bundle Contents/Resources/compiler.identity must not be empty")
+
+    dest_rel_root = f"{stage_dir}/{TURNIP_BUNDLE_NAME}"
+    dst_bundle = overlay_root / dest_rel_root
+    if dst_bundle.exists() or dst_bundle.is_symlink():
+        if dst_bundle.is_dir() and not dst_bundle.is_symlink():
+            shutil.rmtree(dst_bundle)
+        else:
+            dst_bundle.unlink()
+    dst_bundle.mkdir(parents=True, exist_ok=True)
+
+    for item in sorted(turnip_bundle.rglob("*")):
+        rel_sub = item.relative_to(turnip_bundle).as_posix()
+        target_rel = project_overlay.normalize_rel_path(
+            f"{dest_rel_root}/{rel_sub}", label="turnip-bundle entry"
+        )
+        dst = overlay_root / target_rel
+        if item.is_dir() and not item.is_symlink():
+            dst.mkdir(parents=True, exist_ok=True)
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if item.is_symlink():
+            link_target = os.readlink(item)
+            project_overlay.validate_symlink_target(link_target, target_rel)
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            os.symlink(link_target, dst)
+        elif item.is_file():
+            shutil.copyfile(item, dst)
+            mode = TURNIP_BUNDLE_REQUIRED_MODES.get(
+                rel_sub, stat.S_IMODE(item.stat().st_mode) & 0o777
+            )
+            os.chmod(dst, mode)
+        else:
+            raise ValueError(f"Unsupported special file in --turnip-bundle: {item}")
+
+    return dest_rel_root
+
+
 def stage_bundle_overlay_dir(
     bundle_src: Path,
     overlay_root: Path,
     *,
     stage_dir: str = "System/Library/Extensions",
+    turnip_bundle: Path | None = None,
     air_cache_dir: Path | None = None,
     air_cache_pack: Path | None = None,
     provenance_json: Path | None = None,
     keep_revision: str | None = None,
 ) -> tuple[str, int]:
-    """Populate overlay_root with the bundle, optional air-cache.nmpack, and .publish marker.
+    """Populate overlay_root with the bundle, optional TurnipMetal.bundle, optional air-cache.nmpack, and .publish marker.
 
     When keep_revision is set (e.g. "-v124-z31"), stale entries from air_cache_dir or
     air_cache_pack whose embedded compiler revision does not match are dropped.
@@ -462,6 +535,10 @@ def stage_bundle_overlay_dir(
     marker = parent / PUBLISH_MARKER_NAME
     marker.write_bytes(b"")
     os.chmod(marker, 0o644)
+
+    if turnip_bundle is not None:
+        stage_turnip_bundle(turnip_bundle, overlay_root)
+
     return f"{stage_dir}/{PUBLISH_MARKER_NAME}", shader_count
 
 
@@ -526,6 +603,15 @@ def _no_sudo_apfs_builder(req: project_overlay.ApfsBuildRequest) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bundle", type=Path, default=None)
+    ap.add_argument(
+        "--turnip-bundle",
+        type=Path,
+        default=None,
+        help=(
+            "Optional TurnipMetal.bundle directory to stage side-by-side at "
+            "System/Library/Extensions/TurnipMetal.bundle"
+        ),
+    )
     ap.add_argument("--build-id", default=None)
     ap.add_argument("--seed", type=Path, default=None)
     ap.add_argument("--base-trustcache", type=Path, default=None)
@@ -655,6 +741,7 @@ def main() -> int:
         args.bundle,
         src_dir,
         stage_dir=args.stage_dir,
+        turnip_bundle=args.turnip_bundle,
         air_cache_dir=args.air_cache_dir,
         air_cache_pack=args.air_cache_pack,
         provenance_json=args.provenance_json,
@@ -663,13 +750,18 @@ def main() -> int:
     extra_files = list(args.extra_file)
     if args.sync_disabled_jobs or args.disabled_jobs is not None:
         extra_files.extend(build_disabled_jobs_extra_files(args.disabled_jobs))
+    reserved_paths = {f"{args.stage_dir}/{BUNDLE_NAME}", marker_rel}
+    base_mounts = [args.stage_dir]
+    if args.turnip_bundle is not None:
+        reserved_paths.add(f"{TURNIP_STAGE_DIR}/{TURNIP_BUNDLE_NAME}")
+        base_mounts.append(TURNIP_STAGE_DIR)
     extra_mounts = stage_extra_entries(
         src_dir,
         extra_files=extra_files,
         extra_dirs=args.extra_dir,
-        reserved_paths={f"{args.stage_dir}/{BUNDLE_NAME}", marker_rel},
+        reserved_paths=reserved_paths,
     )
-    all_mounts = sorted(set([args.stage_dir, *extra_mounts]))
+    all_mounts = sorted(set([*base_mounts, *extra_mounts]))
 
     res = project_overlay.pack_project_dbdisk(
         src_dir,
@@ -698,6 +790,8 @@ def main() -> int:
     assert parts[0] == seed_bytes, "Seed bytes mutated!"
     l0, e0 = packed_ramdisk.regions(parts[0])
     print(f"stageDir={args.stage_dir}")
+    if args.turnip_bundle is not None:
+        print(f"turnipBundle={TURNIP_STAGE_DIR}/{TURNIP_BUNDLE_NAME}")
     print(f"mounts={','.join(all_mounts)}")
     print(f"pagesize={args.pagesize}")
     print(f"airCacheEntries={shader_count}")

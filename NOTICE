@@ -17,6 +17,10 @@ BSD-2-Clause-Patent
   drivers/soc/usb/host/PianoXhciHost
   drivers/soc/video/PianoVideo/vt
   drivers/soc/wifi/PianoWifi
+  drivers/soc/gpu/gpu_abi.h, GpuFrame.h
+  drivers/common/include/SurfacePixels.h
+  pins/mesa.lock.toml, metal-compiler.lock.toml
+  userland/metal (shader_abi.h, build-macos.py, backend, compiler, driver, mesa/series)
 
 BSD-2-Clause-Patent with MIT exceptions identified by the component LICENSE
   drivers/soc/adsp
@@ -38,10 +42,12 @@ Sources recorded by component ORIGIN.toml files (BSD-2-Clause-Patent)
 
 MIT
   drivers/soc/gpu/drivers/Adreno740
-  drivers/soc/gpu/kits/ArmSmmu4K
+  drivers/soc/gpu/core (ported from yzddmr6/onepluspad-2pro-macos Sm8750Gpu/core @ c5dee36fa8637bc6b558168fc0609f5ae8750547; upstream Shad0w23333/Adreno830)
+  drivers/soc/gpu/kits/ArmSmmu4K (incl. ArmSmmu4KPaged.{h,c}; upstream UniXNU/ArmSmmu4K via erhai c5dee36fa8637bc6b558168fc0609f5ae8750547)
   drivers/soc/gpu/kits/AdrenoPM4
-  drivers/soc/gpu/package (MIT files, incl. MuyuGpuSuspend.h)
-  drivers/soc/gpu/macos/tests (MIT files)
+  drivers/soc/gpu/package (MIT files, incl. MuyuGpuSuspend.h, MuyuGpuGovernor.h from A830Governor.h, MuyuGpuTurnipBridge.{h,cpp})
+  drivers/soc/gpu/macos/tests (MIT files, incl. muyu_turnip_*_host.cpp and stubs_turnip/)
+  userland/metal/mesa (0001..0019*.patch for Mesa 410402205e4a54f6b596f30afbfa48903b2a574b)
   drivers/common/include/PianoGpuQualificationDisplay.h
   drivers/soc/display/NativeGopDisplay/GopRelatch.h
   drivers/soc/usb/host/PianoUsbHost/HubResume.h
@@ -62,3 +68,7 @@ APSL-1.1
 
 Apache-2.0, MIT, and BSD-2-Clause-Patent components
   drivers/board/muyu/touch (see per-file SPDX headers)
+
+External build-time inputs (pinned in pins/, not vendored in-tree)
+  Mesa 410402205e4a54f6b596f30afbfa48903b2a574b (MIT, pins/mesa.lock.toml)
+  LLVM 21.1.8 (Apache-2.0 WITH LLVM-exception, pins/metal-compiler.lock.toml)

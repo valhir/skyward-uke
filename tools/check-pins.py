@@ -47,6 +47,25 @@ def patch_manifest(image_tools, actual):
     return expected
 
 
+def validate_turnip_locks(locks):
+    if "mesa" in locks:
+        source = locks["mesa"].get("source")
+        if not isinstance(source, dict) or not isinstance(source.get("url"), str) or not source["url"]:
+            raise ValueError("mesa lock missing [source].url")
+        if not isinstance(source.get("commit"), str):
+            raise ValueError("mesa lock missing [source].commit")
+    if "metal-compiler" in locks:
+        llvm = locks["metal-compiler"].get("llvm")
+        if (not isinstance(llvm, dict)
+                or not isinstance(llvm.get("version"), str) or not llvm["version"]
+                or not isinstance(llvm.get("url"), str) or not llvm["url"]):
+            raise ValueError("metal-compiler lock missing [llvm].version or [llvm].url")
+        digests = llvm.get("sha256")
+        required = {"llvm", "cmake", "third-party"}
+        if not isinstance(digests, dict) or not required.issubset(digests.keys()):
+            raise ValueError(f"metal-compiler lock [llvm.sha256] must include {sorted(required)}")
+
+
 def check():
     locks = {}
     for name in ("apple", "firmware", "image-tools", "kernel", "kernel-build", "native-metal-v2"):
@@ -55,6 +74,15 @@ def check():
             raise ValueError(f"empty {name} lock")
         validate(data)
         locks[name] = data
+    for name in ("mesa", "metal-compiler"):
+        lock_path = ROOT / f"pins/{name}.lock.toml"
+        if lock_path.is_file():
+            data = tomllib.loads(lock_path.read_text())
+            if not data:
+                raise ValueError(f"empty {name} lock")
+            validate(data)
+            locks[name] = data
+    validate_turnip_locks(locks)
     image = locks["kernel-build"]["container"]["image"]
     if image.rpartition(":")[2] != hashlib.sha256((ROOT / "tools/build-support/Dockerfile").read_bytes()).hexdigest()[:16]:
         raise ValueError("container recipe tag mismatch")
@@ -135,6 +163,27 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError("invalid APFS manifest accepted")
+    valid_turnip = {
+        "mesa": {"source": {"url": "https://gitlab.freedesktop.org/mesa/mesa.git", "commit": "a" * 40}},
+        "metal-compiler": {
+            "llvm": {
+                "version": "21.1.8",
+                "url": "https://example.invalid/{name}-21.1.8.src.tar.xz",
+                "sha256": {"llvm": "b" * 64, "cmake": "c" * 64, "third-party": "d" * 64},
+            }
+        },
+    }
+    validate(valid_turnip)
+    validate_turnip_locks(valid_turnip)
+    for bad_turnip in (
+        {"mesa": {"source": {"url": "https://example.invalid/mesa.git"}}},
+        {"metal-compiler": {"llvm": {"version": "21.1.8", "url": "https://example.invalid/{name}", "sha256": {"llvm": "b" * 64}}}},
+    ):
+        try:
+            validate_turnip_locks(bad_turnip)
+        except ValueError:
+            continue
+        raise AssertionError("malformed turnip lock accepted")
     print("pin validation tests passed")
 
 

@@ -172,6 +172,38 @@ upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
 notes = "Frozen TurnipMetal GPU/display shared contract headers ported from erhai v0.15.0 c5dee36 (BSD-2-Clause-Patent)."
 
 [[rules]]
+id = "l0-erhai-turnip-gpu-core"
+layer = "L0"
+globs = [
+    "drivers/soc/gpu/kits/ArmSmmu4K/**",
+    "drivers/soc/gpu/core/**",
+    "drivers/soc/gpu/package/MuyuGpuGovernor.h",
+]
+upstream = "erhai"
+upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
+notes = "ArmSmmu4KPaged, Sm8750Gpu/core, and A830Governor (MuyuGpuGovernor.h) ported from erhai v0.15.0 c5dee36 (MIT)."
+
+[[rules]]
+id = "l0-erhai-turnip-userland"
+layer = "L0"
+globs = ["userland/metal/**"]
+upstream = "erhai"
+upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
+patch_queue = "userland/metal/mesa"
+notes = "TurnipMetal userland driver, backend, compiler, native macOS builder, and 19 MIT Mesa 410402205e patches ported from erhai v0.15.0 c5dee36 for SM8635 Adreno A735 (BSD-2-Clause-Patent + MIT)."
+
+[[rules]]
+id = "l0-erhai-turnip-pins"
+layer = "L0"
+globs = [
+    "pins/mesa.lock.toml",
+    "pins/metal-compiler.lock.toml",
+]
+upstream = "erhai"
+upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
+notes = "TurnipMetal Mesa 410402205e and LLVM 21.1.8 compiler pin lockfiles ported from erhai v0.15.0 c5dee36 (BSD-2-Clause-Patent)."
+
+[[rules]]
 id = "l0-common-core"
 layer = "L0"
 globs = [
