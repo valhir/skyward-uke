@@ -255,11 +255,32 @@ struct MuyuGpuTurnipFaultDiag {
     uint64_t ttbr0;
 };
 
+/* Lock-free Turnip preemption observability snapshot (safe for sysctl & describe()). */
+struct MuyuGpuTurnipPreemptStats {
+    uint32_t turnip_active;
+    uint32_t preempt_active;
+    uint32_t ring;
+    uint32_t in_flight;
+    uint32_t preempt_sw;
+    uint32_t ok;
+    uint32_t hi;
+    uint32_t ulow;
+    uint32_t clow;
+    uint32_t nudge;
+    uint32_t to;
+    uint32_t fail;
+};
+
 /* Called from deferred CP_SW thread_call when preemption context switch finishes (outside hardirq). */
 void muyu_gpu_turnip_preempt_irq(void);
 
 /* Lock-free Turnip fault diagnostic snapshot (safe from thread_call/recovery contexts). */
 void muyu_gpu_turnip_fault_diag(MuyuGpuTurnipFaultDiag *out);
+
+/* Lock-free Turnip preemption stats snapshot & formatting (safe from sysctl & describe()). */
+void muyu_gpu_turnip_preempt_stats(MuyuGpuTurnipPreemptStats *out);
+int muyu_gpu_turnip_preempt_stats_string(char *buf,size_t size);
+size_t muyu_gpu_turnip_describe_append_preempt(char *buf,size_t used,size_t capacity);
 
 /* Highest monotonic fence issued across active Turnip rings (for cold restart preservation). */
 uint32_t muyu_gpu_turnip_last_submitted(void);
@@ -279,5 +300,85 @@ void muyu_gpu_turnip_pm_set_timers_paused(bool paused);
 bool muyu_gpu_turnip_pm_wait_timers_idle(uint32_t timeout_us);
 IOReturn muyu_gpu_turnip_reprogram_smmu_after_collapse(void);
 IOReturn muyu_gpu_turnip_after_cold_restart(void);
+}
+
+/* Pure freestanding preemption stats formatters (zero IOKit/stdio deps; tested directly on host). */
+namespace muyu_gpu_turnip_fmt {
+
+inline void appendStr(char *buf,size_t size,size_t &pos,const char *s)
+{
+    if(!buf || !size || !s)return;
+    while(*s && pos+1u<size)buf[pos++]=*s++;
+}
+
+inline void appendU32(char *buf,size_t size,size_t &pos,uint32_t v)
+{
+    if(!buf || !size)return;
+    char tmp[10];
+    unsigned n=0u;
+    if(!v) {
+        tmp[n++]='0';
+    } else {
+        while(v) {
+            tmp[n++]=char('0'+(v%10u));
+            v/=10u;
+        }
+    }
+    while(n && pos+1u<size)buf[pos++]=tmp[--n];
+}
+
+inline void appendKv(char *buf,size_t size,size_t &pos,const char *key,uint32_t v,bool leadingSpace)
+{
+    if(leadingSpace)appendStr(buf,size,pos," ");
+    appendStr(buf,size,pos,key);
+    appendStr(buf,size,pos,"=");
+    appendU32(buf,size,pos,v);
+}
+
+} // namespace muyu_gpu_turnip_fmt
+
+/* Formats machdep.muyu_gpu_turnip_preempt_stats line (returns bytes written excluding NUL). */
+inline size_t muyuGpuTurnipFormatPreemptStats(const MuyuGpuTurnipPreemptStats &s,char *buf,size_t size)
+{
+    if(!buf || !size)return 0u;
+    size_t pos=0u;
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"turnip",s.turnip_active?1u:0u,false);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"preempt",s.preempt_active?1u:0u,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"ring",s.ring,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"in_flight",s.in_flight,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"preempt_sw",s.preempt_sw,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"ok",s.ok,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"hi",s.hi,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"ulow",s.ulow,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"clow",s.clow,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"nudge",s.nudge,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"to",s.to,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"fail",s.fail,true);
+    buf[pos]='\0';
+    return pos;
+}
+
+/* Appends compact preempt summary line to GpuDevice::describe() output (returns new used length excluding NUL). */
+inline size_t muyuGpuTurnipAppendDescribePreempt(char *buf,size_t used,size_t capacity,
+                                                 const MuyuGpuTurnipPreemptStats &s)
+{
+    if(!buf || !capacity)return 0u;
+    size_t pos=used<capacity?used:capacity-1u;
+    if(pos>0u && buf[pos-1u]!='\n' && pos+1u<capacity)buf[pos++]='\n';
+    muyu_gpu_turnip_fmt::appendStr(buf,capacity,pos,"preempt: ");
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"active",s.preempt_active?1u:0u,false);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"ring",s.ring,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"in_flight",s.in_flight,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"preempt_sw",s.preempt_sw,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"ok",s.ok,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"hi",s.hi,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"ulow",s.ulow,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"clow",s.clow,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"nudge",s.nudge,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"to",s.to,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,capacity,pos,"fail",s.fail,true);
+    muyu_gpu_turnip_fmt::appendStr(buf,capacity,pos,"\n");
+    buf[pos]='\0';
+    return pos;
 }
 #endif

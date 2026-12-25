@@ -42,6 +42,20 @@ struct MuyuGpuTurnipRingsStats {
     uint32_t trigger_failures = 0;
 };
 
+struct MuyuGpuTurnipRingsSnapshot {
+    uint32_t active = 0;
+    uint32_t ring = 0;
+    uint32_t in_flight = 0;
+    uint32_t switches = 0;
+    uint32_t completed = 0;
+    uint32_t high_preempts = 0;
+    uint32_t uncontested_low = 0;
+    uint32_t contested_low = 0;
+    uint32_t nudges = 0;
+    uint32_t timeouts = 0;
+    uint32_t trigger_failures = 0;
+};
+
 class MuyuGpuTurnipRings final {
 public:
     enum : unsigned { High = 0, Low = 1, Count = 2 };
@@ -94,11 +108,7 @@ public:
         switch_contested_ = false;
         switch_timed_out_ = false;
         stats_ = {};
-        __atomic_store_n(&current_atomic_, High, __ATOMIC_RELEASE);
-        __atomic_store_n(&in_flight_, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&switches_atomic_, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&completed_atomic_, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&timeouts_atomic_, 0u, __ATOMIC_RELEASE);
+        publishStats();
         __atomic_store_n(&active_, true, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
@@ -119,8 +129,8 @@ public:
                         (void)cfg_.ring[High]->progressState(progress);
                         preempt_.noteTimeout(progress);
                         ++stats_.timeouts;
-                        __atomic_store_n(&timeouts_atomic_, stats_.timeouts, __ATOMIC_RELEASE);
                         switch_timed_out_ = true;
+                        publishStats();
                     }
                     return kIOReturnTimeout;
                 }
@@ -134,8 +144,10 @@ public:
                         static constexpr uint32_t kRearmCntl[4] = {0x341u, 0x101u, 0x001u, 0x341u};
                         const uint32_t attempt = nudges_++;
                         if (preempt_.rearm(kRearmCntl[attempt & 3u]) &&
-                            cfg_.ring[current_]->nudgePreemptYield(hw_wptr) == kIOReturnSuccess)
+                            cfg_.ring[current_]->nudgePreemptYield(hw_wptr) == kIOReturnSuccess) {
                             ++stats_.nudges;
+                            publishStats();
+                        }
                     }
                 }
                 if (cfg_.schedule_poll)
@@ -225,8 +237,7 @@ public:
         nudges_ = 0;
         switch_contested_ = false;
         switch_timed_out_ = false;
-        __atomic_store_n(&current_atomic_, High, __ATOMIC_RELEASE);
-        __atomic_store_n(&in_flight_, 0u, __ATOMIC_RELEASE);
+        publishStats();
         return kIOReturnSuccess;
     }
 
@@ -371,6 +382,54 @@ public:
         if (ok_out) *ok_out = __atomic_load_n(&completed_atomic_, __ATOMIC_ACQUIRE);
         if (to_out) *to_out = __atomic_load_n(&timeouts_atomic_, __ATOMIC_ACQUIRE);
     }
+    /* Lock-free, torn-free point-in-time snapshot of preemption state & counters (safe from sysctl). */
+    void statsSnapshot(MuyuGpuTurnipRingsSnapshot *out) const
+    {
+        if (!out)
+            return;
+        *out = {};
+        if (!__atomic_load_n(&active_, __ATOMIC_ACQUIRE))
+            return;
+        for (unsigned attempt = 0; attempt < 64u; ++attempt) {
+            const uint32_t s1 = __atomic_load_n(&stats_seq_, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) {
+#if defined(__aarch64__) || defined(__arm64__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+                continue;
+            }
+            MuyuGpuTurnipRingsSnapshot snap{};
+            snap.active = 1u;
+            snap.ring = __atomic_load_n(&current_atomic_, __ATOMIC_RELAXED);
+            snap.in_flight = __atomic_load_n(&in_flight_, __ATOMIC_RELAXED);
+            snap.switches = __atomic_load_n(&switches_atomic_, __ATOMIC_RELAXED);
+            snap.completed = __atomic_load_n(&completed_atomic_, __ATOMIC_RELAXED);
+            snap.high_preempts = __atomic_load_n(&high_preempts_atomic_, __ATOMIC_RELAXED);
+            snap.uncontested_low = __atomic_load_n(&uncontested_low_atomic_, __ATOMIC_RELAXED);
+            snap.contested_low = __atomic_load_n(&contested_low_atomic_, __ATOMIC_RELAXED);
+            snap.nudges = __atomic_load_n(&nudges_atomic_, __ATOMIC_RELAXED);
+            snap.timeouts = __atomic_load_n(&timeouts_atomic_, __ATOMIC_RELAXED);
+            snap.trigger_failures = __atomic_load_n(&trigger_failures_atomic_, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s2 = __atomic_load_n(&stats_seq_, __ATOMIC_ACQUIRE);
+            if (s1 == s2) {
+                *out = snap;
+                return;
+            }
+        }
+        /* Bounded wait-free fallback if the writer was continuously preempted. */
+        out->active = __atomic_load_n(&active_, __ATOMIC_ACQUIRE) ? 1u : 0u;
+        out->ring = __atomic_load_n(&current_atomic_, __ATOMIC_ACQUIRE);
+        out->in_flight = __atomic_load_n(&in_flight_, __ATOMIC_ACQUIRE);
+        out->switches = __atomic_load_n(&switches_atomic_, __ATOMIC_ACQUIRE);
+        out->completed = __atomic_load_n(&completed_atomic_, __ATOMIC_ACQUIRE);
+        out->high_preempts = __atomic_load_n(&high_preempts_atomic_, __ATOMIC_ACQUIRE);
+        out->uncontested_low = __atomic_load_n(&uncontested_low_atomic_, __ATOMIC_ACQUIRE);
+        out->contested_low = __atomic_load_n(&contested_low_atomic_, __ATOMIC_ACQUIRE);
+        out->nudges = __atomic_load_n(&nudges_atomic_, __ATOMIC_ACQUIRE);
+        out->timeouts = __atomic_load_n(&timeouts_atomic_, __ATOMIC_ACQUIRE);
+        out->trigger_failures = __atomic_load_n(&trigger_failures_atomic_, __ATOMIC_ACQUIRE);
+    }
     uint64_t lowUntilNs() const { return low_until_; }
     uint64_t lowWaitedSinceNs() const { return low_waited_since_; }
     MuyuGpuTurnipRingsStats stats() const { return stats_; }
@@ -387,11 +446,35 @@ private:
     bool switch_contested_ = false;
     bool switch_timed_out_ = false;
     bool active_ = false;
+    volatile uint32_t stats_seq_ = 0u;
     volatile uint32_t current_atomic_ = High;
     volatile uint32_t in_flight_ = 0u;
     volatile uint32_t switches_atomic_ = 0u;
     volatile uint32_t completed_atomic_ = 0u;
+    volatile uint32_t high_preempts_atomic_ = 0u;
+    volatile uint32_t uncontested_low_atomic_ = 0u;
+    volatile uint32_t contested_low_atomic_ = 0u;
+    volatile uint32_t nudges_atomic_ = 0u;
     volatile uint32_t timeouts_atomic_ = 0u;
+    volatile uint32_t trigger_failures_atomic_ = 0u;
+
+    void publishStats()
+    {
+        const uint32_t s = __atomic_load_n(&stats_seq_, __ATOMIC_RELAXED);
+        __atomic_store_n(&stats_seq_, s + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&current_atomic_, current_, __ATOMIC_RELEASE);
+        __atomic_store_n(&in_flight_, preempt_.inFlight() ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&switches_atomic_, stats_.switches, __ATOMIC_RELEASE);
+        __atomic_store_n(&completed_atomic_, stats_.completed, __ATOMIC_RELEASE);
+        __atomic_store_n(&high_preempts_atomic_, stats_.high_preempts, __ATOMIC_RELAXED);
+        __atomic_store_n(&uncontested_low_atomic_, stats_.uncontested_low, __ATOMIC_RELAXED);
+        __atomic_store_n(&contested_low_atomic_, stats_.contested_low, __ATOMIC_RELAXED);
+        __atomic_store_n(&nudges_atomic_, stats_.nudges, __ATOMIC_RELAXED);
+        __atomic_store_n(&timeouts_atomic_, stats_.timeouts, __ATOMIC_RELEASE);
+        __atomic_store_n(&trigger_failures_atomic_, stats_.trigger_failures, __ATOMIC_RELAXED);
+        __atomic_store_n(&stats_seq_, s + 2u, __ATOMIC_RELEASE);
+    }
 
     uint64_t nowNs() const
     {
@@ -406,6 +489,7 @@ private:
         if (!preempt_.trigger(target, true)) {
             preempt_.noteSkipped();
             ++stats_.trigger_failures;
+            publishStats();
             return kIOReturnIOError;
         }
         incoming->clearRestoreWptr();
@@ -415,8 +499,7 @@ private:
         switch_contested_ = (target == Low) && contested;
         switch_timed_out_ = false;
         ++stats_.switches;
-        __atomic_store_n(&switches_atomic_, stats_.switches, __ATOMIC_RELEASE);
-        __atomic_store_n(&in_flight_, 1u, __ATOMIC_RELEASE);
+        publishStats();
         /* Arm a 1 ms poll immediately so A7XX idle-stuck switches nudge at 1 ms instead of
          * waiting up to 16 ms for the DCVS service thread tick. */
         if (cfg_.schedule_poll)
@@ -432,9 +515,6 @@ private:
         nudges_ = 0;
         switch_timed_out_ = false;
         ++stats_.completed;
-        __atomic_store_n(&current_atomic_, current_, __ATOMIC_RELEASE);
-        __atomic_store_n(&completed_atomic_, stats_.completed, __ATOMIC_RELEASE);
-        __atomic_store_n(&in_flight_, 0u, __ATOMIC_RELEASE);
         NativeAdrenoRing *const loaded = cfg_.ring[current_];
         const bool restored = loaded->restorePending();
         if (loaded->restoreWptr() == kIOReturnSuccess && restored)
@@ -456,6 +536,7 @@ private:
             low_until_ = 0;
         }
         switch_contested_ = false;
+        publishStats();
         if (cfg_.cancel_poll && low_until_ == 0 && !(current_ == High && high_busy && low_busy))
             cfg_.cancel_poll(cfg_.poll_cookie);
     }

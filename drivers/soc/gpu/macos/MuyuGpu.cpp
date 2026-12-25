@@ -50,6 +50,7 @@ static struct sysctl_oid gMuyuGpuFrameDcvsOid;
 static struct sysctl_oid gMuyuGpuFrameDcvsHitsOid;
 static struct sysctl_oid gMuyuGpuTurnipFrameDcvsHitsOid;
 static struct sysctl_oid gMuyuGpuTurnipDescribeOid;
+static struct sysctl_oid gMuyuGpuTurnipPreemptStatsOid;
 static struct sysctl_oid gMuyuGpuRingBudgetOid;
 static struct sysctl_oid gMuyuGpuRingBudgetSliceOid;
 static struct sysctl_oid gMuyuGpuRingBudgetDeferOid;
@@ -507,7 +508,8 @@ bool MuyuGpu::start(IOService *provider)
             }
             char *buf = static_cast<char *>(IOMallocData(kDescBytes));
             if (!buf) return ENOMEM;
-            const size_t len = dev->describe(buf, kDescBytes);
+            const size_t baseLen = dev->describe(buf, kDescBytes);
+            const size_t len = muyu_gpu_turnip_describe_append_preempt(buf, baseLen, kDescBytes);
             const size_t outLen = len < kDescBytes ? len + 1u : kDescBytes;
             buf[outLen - 1u] = '\0';
             const int err = SYSCTL_OUT(req, buf, outLen);
@@ -518,6 +520,24 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuTurnipDescribeOid.oid_descr = "Read-only Turnip GpuDevice::describe() status snapshot";
         gMuyuGpuTurnipDescribeOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuTurnipDescribeOid);
+
+        bzero(&gMuyuGpuTurnipPreemptStatsOid, sizeof gMuyuGpuTurnipPreemptStatsOid);
+        gMuyuGpuTurnipPreemptStatsOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuTurnipPreemptStatsOid.oid_number = OID_AUTO;
+        gMuyuGpuTurnipPreemptStatsOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuTurnipPreemptStatsOid.oid_name = "muyu_gpu_turnip_preempt_stats";
+        gMuyuGpuTurnipPreemptStatsOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr)
+                return EPERM;
+            char buf[256] = {};
+            const int n = muyu_gpu_turnip_preempt_stats_string(buf, sizeof buf);
+            const size_t len = (n > 0 && static_cast<size_t>(n) < sizeof buf) ? static_cast<size_t>(n) + 1u : 1u;
+            return SYSCTL_OUT(req, buf, len);
+        };
+        gMuyuGpuTurnipPreemptStatsOid.oid_fmt = "A";
+        gMuyuGpuTurnipPreemptStatsOid.oid_descr = "Lock-free Turnip A735 dual-ring preemption counters (preempt_sw, ok, hi, ulow, clow, nudge, to, fail)";
+        gMuyuGpuTurnipPreemptStatsOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuTurnipPreemptStatsOid);
 
         bzero(&gMuyuGpuRingBudgetOid, sizeof gMuyuGpuRingBudgetOid);
         gMuyuGpuRingBudgetOid.oid_parent = &sysctl__machdep_children;
@@ -769,6 +789,9 @@ void MuyuGpu::stop(IOService *provider)
         sysctl_unregister_oid(&gMuyuGpuRingBudgetDeferOid);
         sysctl_unregister_oid(&gMuyuGpuRingBudgetSliceOid);
         sysctl_unregister_oid(&gMuyuGpuRingBudgetOid);
+        sysctl_unregister_oid(&gMuyuGpuTurnipPreemptStatsOid);
+        sysctl_unregister_oid(&gMuyuGpuTurnipDescribeOid);
+        sysctl_unregister_oid(&gMuyuGpuTurnipFrameDcvsHitsOid);
         sysctl_unregister_oid(&gMuyuGpuFrameDcvsHitsOid);
         sysctl_unregister_oid(&gMuyuGpuFrameDcvsOid);
         sysctl_unregister_oid(&gMuyuGpuTurboBusyOid);
