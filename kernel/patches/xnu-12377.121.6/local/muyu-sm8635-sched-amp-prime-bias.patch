@@ -183,7 +183,7 @@ index 66658b1..91d8c04 100644
  #include <os/log.h>
 +#include <kern/sched_amp_prime_bias.h>
  
-@@ -147,5 +148,58 @@ uint64_t piano_preempt_ipi_skipped = 0;
+@@ -147,5 +148,60 @@ uint64_t piano_preempt_ipi_skipped = 0;
  static uint64_t muyu_preempt_cd_abs = 0;
  static uint64_t muyu_last_preempt_ipi_abs[MAX_CPUS];
  
@@ -212,7 +212,9 @@ index 66658b1..91d8c04 100644
 +			}
 +		}
 +		cached = sched_amp_prime_auto_mask(die_ids, n);
-+		os_atomic_store(&muyu_amp_prime_auto_mask_cached, cached, relaxed);
++		if (n > 0u) {
++			os_atomic_store(&muyu_amp_prime_auto_mask_cached, cached, relaxed);
++		}
 +	}
 +	return cached;
 +}
@@ -242,7 +244,7 @@ index 66658b1..91d8c04 100644
 +
  TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
  
-@@ -5215,6 +5269,15 @@ choose_processor(
+@@ -5215,6 +5271,15 @@ choose_processor(
  					 * that needn't be avoided, don't continue running on the same core.
  					 */
  					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
@@ -258,7 +260,7 @@ index 66658b1..91d8c04 100644
  						return processor;
  					}
  				}
-@@ -5287,7 +5350,13 @@ choose_processor(
+@@ -5287,7 +5352,13 @@ choose_processor(
  		/*
  		 * Look at the preferred cores first.
  		 */
@@ -273,7 +275,7 @@ index 66658b1..91d8c04 100644
  		if (cpuid < 0) {
  			cpuid = lsb_first(preferred_idle_map);
  		}
-@@ -5304,7 +5373,12 @@ choose_processor(
+@@ -5304,7 +5375,12 @@ choose_processor(
  		 */
  		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
  			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
@@ -287,7 +289,7 @@ index 66658b1..91d8c04 100644
  			if (cpuid < 0) {
  				cpuid = lsb_first(non_avoided_idle_map);
  			}
-@@ -5318,7 +5392,12 @@ choose_processor(
+@@ -5318,7 +5394,12 @@ choose_processor(
  		/*
  		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
  		 */
