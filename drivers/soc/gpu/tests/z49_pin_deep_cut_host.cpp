@@ -724,6 +724,28 @@ static void testSmmuGranularityAndReserveHints()
         if (i != 2) space.release(&blks[i]);
     space.release(&permSmall);
     CHECK(space.rangeCount() == 0u && !space.dead());
+
+    /* 3E: Line-crossing (4 GiB boundary) first_gap preservation with stale `at` cursor:
+     * r1=[0xFFC10000,0xFFC20000), r2=[0xFFC20000,0xFFC30000), [0xFFE00000,0x100000000) free (2 MiB).
+     * reserve(4 MiB) must jump across 4 GiB to 0x100000000 while recording first_gap=0xFFE00000
+     * so a subsequent reserve(2 MiB) still reuses 0xFFE00000 first-fit! */
+    GpuSpace lineSpace;
+    GpuSpaceConfig lineCfg{39, 40, UINT64_C(1) << 39, 0xFFC00000ull, UINT64_C(1) << 39, true};
+    uint64_t lineRoot = 0;
+    CHECK(lineSpace.prepare(lineCfg, &lineRoot) == kIOReturnSuccess);
+    CHECK(lineSpace.attach(bind) == kIOReturnSuccess);
+    GpuRange r1{}, r2{}, r4M{}, r2M{};
+    CHECK(lineSpace.reserveAt(&r1, 0xFFC10000ull, 0x10000ull) == kIOReturnSuccess);
+    CHECK(lineSpace.reserveAt(&r2, 0xFFC20000ull, 0x10000ull) == kIOReturnSuccess);
+    CHECK(lineSpace.reserve(&r4M, 4ull << 20) == kIOReturnSuccess);
+    CHECK(r4M.iova == 0x100000000ull);
+    CHECK(lineSpace.reserve(&r2M, 2ull << 20) == kIOReturnSuccess);
+    CHECK(r2M.iova == 0xFFE00000ull);
+    lineSpace.release(&r2M);
+    lineSpace.release(&r4M);
+    lineSpace.release(&r2);
+    lineSpace.release(&r1);
+    CHECK(lineSpace.rangeCount() == 0u && !lineSpace.dead());
 }
 
 /* ---- Group 4: Multi-threaded concurrency stress (ASan/UBSan) ---- */

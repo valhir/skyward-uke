@@ -155,6 +155,7 @@ IOReturn GpuSpace::reserve(GpuRange *range,uint64_t bytes,uint64_t kept)
     size_t at=after(iova);
     for(;;) {
         if((iova^(iova+bytes-1))>=Line) {
+            while(at<count_ && ranges_[at]->iova+ranges_[at]->bytes<=iova)++at;
             if(first_gap==UINT64_MAX && (iova^(iova+align-1))<Line &&
                 iova<config_.pool_end && align<=config_.pool_end-iova &&
                 (at==count_ || ranges_[at]->iova>=iova+align))
