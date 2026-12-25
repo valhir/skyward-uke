@@ -1244,9 +1244,9 @@ duplicate_check = "与 #165-#167 互补（保留默认 fasttrap 路径）"
 
 [patches."local/darwin27-posix-spawnattr-layout.patch"]
 classification = "generic_k27"
-summary = "[PATCH] bsd: align _posix_spawnattr to Darwin 27 8-byte ABI and restore kqworkloop limits"
-risk = "洁净室 APSL-2.0；修正 Darwin 27 _posix_spawnattr 8 字节偏移（psa_task_security_policy@0xac、psa_use_sanitizers@0xb0、psa_ports@0xc8），copyin 后清零 psa_sec_flags，并撤回 droidvm/0011 的 proc_set_kqworkloop_limits 绕过"
-duplicate_check = "替代 #11（不修改已导入 droidvm/0011 文件，在 series 尾部洁净撤回其 #ifdef BCM2837 分支）"
+summary = "[PATCH] bsd: align _posix_spawnattr to Darwin 27 8-byte ABI and preserve BCM2837 kqworkloop no-op"
+risk = "洁净室 APSL-2.0；修正 Darwin 27 _posix_spawnattr 8 字节偏移（psa_task_security_policy@0xac、psa_use_sanitizers@0xb0、psa_ports@0xc8），copyin 后清零 psa_sec_flags，并保留 droidvm/0011 在 proc_set_kqworkloop_limits() 的 #ifdef BCM2837 无操作旁路以匹配 stock macOS 26C5035r（CONFIG_PROC_RESOURCE_LIMITS=0）"
+duplicate_check = "与 #11 互补（不修改已导入 droidvm/0011 文件；保留其 #ifdef BCM2837 无操作旁路并更新注释说明 CONFIG_PROC_RESOURCE_LIMITS 配置差异）"
 
 [patches."local/pmap-batch-wimg-flush.patch"]
 classification = "sm8635_cliffs"

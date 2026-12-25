@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  *
  * Host unit tests for Wave Z42 Track C kernel ABI and power-management patches:
- *  - local/darwin27-posix-spawnattr-layout.patch (_posix_spawnattr 0xc8 layout & psa_sec_flags clear)
+ *  - local/darwin27-posix-spawnattr-layout.patch (_posix_spawnattr 0xc8 layout,
+ *    psa_sec_flags clear, and preserved BCM2837 proc_set_kqworkloop_limits no-op)
  *  - local/ntstat-tcp-v26-abi.patch (360-byte nstat_tcp_descriptor layout)
  *  - local/droidvm-io-throttle-overflow.patch (24.9-day signed 32-bit delay clamp)
  *  - local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch
@@ -150,7 +151,7 @@ test_darwin27_spawnattr(void)
 	assert(px_sa.psa_kqworkloop_hard_limit == 0u);
 	assert(px_sa.psa_conclave_mem_limit == 512u);
 
-	/* Explicit non-zero kqworkloop limits are now read cleanly at 0xbc / 0xc0. */
+	/* Explicit non-zero kqworkloop limits are decoded cleanly at 0xbc / 0xc0. */
 	uint32_t explicit_soft = 128u;
 	uint32_t explicit_hard = 256u;
 	memcpy(raw + 0xbc, &explicit_soft, sizeof(explicit_soft));
@@ -159,6 +160,126 @@ test_darwin27_spawnattr(void)
 	px_sa.psa_sec_flags = 0;
 	assert(px_sa.psa_kqworkloop_soft_limit == 128u);
 	assert(px_sa.psa_kqworkloop_hard_limit == 256u);
+	assert(px_sa.psa_conclave_mem_limit == 512u);
+}
+
+/* ---- 1b. Preserved droidvm/0011 BCM2837 proc_set_kqworkloop_limits no-op ---- */
+
+#define TEST_KQWL_LIMIT_SENTINEL   ((int)(-1))
+#define TEST_KQWL_ABOVE_SOFT_LIMIT (1u << 0)
+#define TEST_KQWL_ABOVE_HARD_LIMIT (1u << 1)
+
+struct test_filedesc_kqwl {
+	int      num_kqwls;
+	int      kqwl_dyn_soft_limit;
+	int      kqwl_dyn_hard_limit;
+	uint32_t fd_flags;
+	bool     ast_proc_resource;
+};
+
+static void
+test_kqworkloop_check_limit_exceeded(struct test_filedesc_kqwl *fdp)
+{
+	int num_kqwls = fdp->num_kqwls;
+	if ((fdp->fd_flags & TEST_KQWL_ABOVE_SOFT_LIMIT) == 0 &&
+	    fdp->kqwl_dyn_soft_limit > 0 &&
+	    num_kqwls > fdp->kqwl_dyn_soft_limit) {
+		fdp->fd_flags |= TEST_KQWL_ABOVE_SOFT_LIMIT;
+		fdp->ast_proc_resource = true;
+	} else if ((fdp->fd_flags & TEST_KQWL_ABOVE_HARD_LIMIT) == 0 &&
+	    fdp->kqwl_dyn_hard_limit > 0 &&
+	    num_kqwls > fdp->kqwl_dyn_hard_limit) {
+		fdp->fd_flags |= TEST_KQWL_ABOVE_HARD_LIMIT;
+		fdp->ast_proc_resource = true;
+	}
+}
+
+/* Mirrors bsd/kern/kern_proc.c:proc_set_kqworkloop_limits() with droidvm/0011's
+ * #ifdef BCM2837 bypass preserved (matching stock macOS 26C5035r's
+ * CONFIG_PROC_RESOURCE_LIMITS=0). */
+static int
+test_proc_set_kqworkloop_limits(struct test_filedesc_kqwl *fdp,
+    int soft_limit, int hard_limit, bool bcm2837_build)
+{
+	if (bcm2837_build) {
+		(void)soft_limit;
+		(void)hard_limit;
+		fdp->kqwl_dyn_soft_limit = TEST_KQWL_LIMIT_SENTINEL;
+		fdp->kqwl_dyn_hard_limit = TEST_KQWL_LIMIT_SENTINEL;
+	} else {
+		fdp->kqwl_dyn_soft_limit = soft_limit;
+		fdp->kqwl_dyn_hard_limit = hard_limit;
+	}
+	test_kqworkloop_check_limit_exceeded(fdp);
+	return 0;
+}
+
+static void
+test_bcm2837_kqworkloop_limits_noop(void)
+{
+	/* End-to-end: Darwin 27 launchd buffer carrying non-zero 0xbc/0xc0 limits
+	 * (ignored on stock macOS 26C5035r where CONFIG_PROC_RESOURCE_LIMITS=0). */
+	uint8_t raw[0xc8];
+	memset(raw, 0, sizeof(raw));
+	uint32_t launchd_soft = 3u;
+	uint32_t launchd_hard = 10u;
+	uint32_t conclave_limit = 256u;
+	memcpy(raw + 0xbc, &launchd_soft, sizeof(launchd_soft));
+	memcpy(raw + 0xc0, &launchd_hard, sizeof(launchd_hard));
+	memcpy(raw + 0xc4, &conclave_limit, sizeof(conclave_limit));
+
+	struct test_posix_spawnattr_d27 px_sa;
+	memset(&px_sa, 0, sizeof(px_sa));
+	memcpy(&px_sa, raw, offsetof(struct test_posix_spawnattr_d27, psa_ports));
+	px_sa.psa_sec_flags = 0;
+	assert(px_sa.psa_kqworkloop_soft_limit == 3u);
+	assert(px_sa.psa_kqworkloop_hard_limit == 10u);
+	assert(px_sa.psa_conclave_mem_limit == 256u);
+
+	/* Under BCM2837 (CONFIG_PROC_RESOURCE_LIMITS=1), proc_set_kqworkloop_limits()
+	 * installs KQWL_LIMIT_SENTINEL (-1) and never fires soft/hard ASTs. */
+	struct test_filedesc_kqwl bcm_fd = { .num_kqwls = 64 };
+	assert(test_proc_set_kqworkloop_limits(&bcm_fd,
+	    (int)px_sa.psa_kqworkloop_soft_limit,
+	    (int)px_sa.psa_kqworkloop_hard_limit, true) == 0);
+	assert(bcm_fd.kqwl_dyn_soft_limit == TEST_KQWL_LIMIT_SENTINEL);
+	assert(bcm_fd.kqwl_dyn_hard_limit == TEST_KQWL_LIMIT_SENTINEL);
+	assert(bcm_fd.fd_flags == 0u);
+	assert(!bcm_fd.ast_proc_resource);
+
+	/* Subsequent daemon workloop growth (mDNSResponder/sshd/opendirectoryd)
+	 * must remain exempt from SIGKILL AST. */
+	bcm_fd.num_kqwls = 4096;
+	test_kqworkloop_check_limit_exceeded(&bcm_fd);
+	assert(bcm_fd.fd_flags == 0u);
+	assert(!bcm_fd.ast_proc_resource);
+
+	/* Also verify higher limits (128/256) remain KQWL_LIMIT_SENTINEL under BCM2837. */
+	assert(test_proc_set_kqworkloop_limits(&bcm_fd, 128, 256, true) == 0);
+	assert(bcm_fd.kqwl_dyn_soft_limit == TEST_KQWL_LIMIT_SENTINEL);
+	assert(bcm_fd.kqwl_dyn_hard_limit == TEST_KQWL_LIMIT_SENTINEL);
+	assert(bcm_fd.fd_flags == 0u);
+	assert(!bcm_fd.ast_proc_resource);
+
+	/* Control check: non-BCM2837 path enforces limits and raises soft/hard ASTs. */
+	struct test_filedesc_kqwl std_fd = { .num_kqwls = 128 };
+	assert(test_proc_set_kqworkloop_limits(&std_fd, 128, 256, false) == 0);
+	assert(std_fd.kqwl_dyn_soft_limit == 128);
+	assert(std_fd.kqwl_dyn_hard_limit == 256);
+	assert(std_fd.fd_flags == 0u);
+	assert(!std_fd.ast_proc_resource);
+
+	std_fd.num_kqwls = 129;
+	test_kqworkloop_check_limit_exceeded(&std_fd);
+	assert((std_fd.fd_flags & TEST_KQWL_ABOVE_SOFT_LIMIT) != 0u);
+	assert((std_fd.fd_flags & TEST_KQWL_ABOVE_HARD_LIMIT) == 0u);
+	assert(std_fd.ast_proc_resource);
+
+	std_fd.ast_proc_resource = false;
+	std_fd.num_kqwls = 257;
+	test_kqworkloop_check_limit_exceeded(&std_fd);
+	assert((std_fd.fd_flags & TEST_KQWL_ABOVE_HARD_LIMIT) != 0u);
+	assert(std_fd.ast_proc_resource);
 }
 
 /* ---- 2. Darwin 26/27 nstat_tcp_descriptor 360-byte ABI (bsd/net/ntstat.h) ---- */
@@ -300,6 +421,7 @@ int
 main(void)
 {
 	test_darwin27_spawnattr();
+	test_bcm2837_kqworkloop_limits_noop();
 	test_io_throttle_overflow();
 	test_cpuidle_level_off_and_spi_ipi();
 	test_32k_stack_amfi_compat();
