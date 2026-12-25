@@ -396,6 +396,8 @@ static bool hostSuspend (void)
     linkTouched = true;
     goto relink;
   }
+  // Re-assert IE=0 and clear any non-fatal IS latched by an ISR that drained during hostPowerSetIrqEnabled(false).
+  hostPowerMaskIrqController ();
   __atomic_store_n (&gPanicClockBlocked, true, __ATOMIC_SEQ_CST);
   if (!hostPowerGateClocks (&why, &gPower.clocksGated)) {
     if (!hostPowerClocksUp ()) { gPower.lastStep = step; gPower.lastWhy = why; hostLinkLost (number, "suspend clock rollback"); return false; }
@@ -546,6 +548,7 @@ static bool hostResume (void)
         __atomic_store_n (&gPower.irqDisabled, true, __ATOMIC_RELEASE);
         hostPowerMaskIrqController ();
         (void) hostPowerSetIrqEnabled (false);
+        hostPowerMaskIrqController ();
         const uint32_t db = read32 (gHost.hc, 0x58);
         const uint32_t is = read32 (gHost.hc, 0x20);
         const bool controllerHealthy = ieOk && db == 0 && !(is & hostFatalStatusMask ());
@@ -585,6 +588,7 @@ static bool hostResume (void)
             __atomic_store_n (&gPower.irqDisabled, true, __ATOMIC_RELEASE);
             hostPowerMaskIrqController ();
             (void) hostPowerSetIrqEnabled (false);
+            hostPowerMaskIrqController ();
           }
         }
         if (!irqNopOk) {

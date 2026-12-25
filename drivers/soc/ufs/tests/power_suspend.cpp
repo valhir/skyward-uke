@@ -82,6 +82,7 @@ struct MockState {
   uint32_t observedIeAtGateClocks = 0xffffffffU;
   uint32_t observedIeAtDmeExit = 0xffffffffU;
   bool observedClockBlockedAtIrqEnable = false;
+  bool simulateRacingIsrDuringDisable = false;
   std::string lastPanic;
 
   void reset () { *this = MockState {}; }
@@ -231,6 +232,11 @@ bool hostPowerSetIrqEnabled (bool on)
   if (!on) {
     gMock.observedClockBlockedAtIrqDisable = gPanicClockBlocked;
     gMock.observedIeAtIrqDisable = gMock.regs[0x24 >> 2];
+    if (gMock.simulateRacingIsrDuringDisable) {
+      // Simulate a racing ISR/HW event touching IE or latching non-fatal IS right before GIC disable finishes.
+      gMock.regs[0x24 >> 2] = kUfsIrqEnableMask;
+      gMock.regs[0x20 >> 2] |= kUfsIrqUtrcs;
+    }
     if (gMock.failIrqDisable) return false;
     gMock.gicSpiEnabled = false;
     return true;
@@ -397,10 +403,11 @@ void testSuspendResumeIrqOrdering ()
   assert (gMock.mmioWritesWhileUnclocked == 0);
 
   const int idxEnter = indexOf (Event::DmeHibern8Enter);
-  const int idxMask = indexOf (Event::IeMask);
+  const int idxMask1 = indexOf (Event::IeMask);
   const int idxDis = indexOf (Event::IrqDisable);
+  const int idxMask2 = indexOf (Event::IeMask, static_cast<size_t> (idxDis));
   const int idxGate = indexOf (Event::GateClocks);
-  assert (idxEnter >= 0 && idxMask > idxEnter && idxDis > idxMask && idxGate > idxDis);
+  assert (idxEnter >= 0 && idxMask1 > idxEnter && idxDis > idxMask1 && idxMask2 > idxDis && idxGate > idxMask2);
   assert (!gMock.observedClockBlockedAtIrqDisable);
   assert (gMock.observedIeAtIrqDisable == 0U);
   assert (gMock.observedIeAtGateClocks == 0U);
@@ -857,6 +864,21 @@ void testResumeLatchedFatalIsEscalatesToColdRebuild ()
   assert (indexOf (Event::ColdRebuild) >= 0);
 }
 
+// 18. Racing ISR/event between first hostPowerMaskIrqController() and hostPowerSetIrqEnabled(false):
+//     post-disable hostPowerMaskIrqController() guarantees IE==0 and non-fatal IS==0 before GateClocks.
+void testSuspendIrqRaceAfterIeMaskStaysMaskedBeforeClockGate ()
+{
+  initHealthyController ();
+  gMock.simulateRacingIsrDuringDisable = true;
+  assert (hostSuspend ());
+  assert (gMock.observedIeAtIrqDisable == 0U);
+  assert (gMock.observedIeAtGateClocks == 0U);
+  assert (gMock.regs[0x24 >> 2] == 0U);
+  assert ((gMock.regs[0x20 >> 2] & kUfsIrqNonFatalMask) == 0U);
+  assert (!gMock.gicSpiEnabled);
+  assert (gPanicClockBlocked);
+}
+
 }  // namespace
 
 int main ()
@@ -878,6 +900,7 @@ int main ()
   testSpuriousBlockedIrqMasksGicSpiWithoutMmio ();
   testResumeClearsStaleNonFatalIsAndUtriacrBeforeUnmask ();
   testResumeLatchedFatalIsEscalatesToColdRebuild ();
-  std::puts ("power_suspend: PASS (17 tests)");
+  testSuspendIrqRaceAfterIeMaskStaysMaskedBeforeClockGate ();
+  std::puts ("power_suspend: PASS (18 tests)");
   return 0;
 }

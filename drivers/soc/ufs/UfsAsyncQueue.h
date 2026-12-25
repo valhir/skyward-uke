@@ -119,6 +119,7 @@ struct UfsSdbQueue {
   void submit (uint32_t entry) { mmio.write32 (0x58, 1U << entry); }
   void submitMask (uint32_t mask) { if (mask) mmio.write32 (0x58, mask); }
   uint32_t readInterruptStatus () { return mmio.read32 (0x20); }
+  uint32_t readInterruptEnable () { return mmio.read32 (0x24); }
   void ackTransferCompletion () { mmio.write32 (0x20, kUfsIrqUtrcs); }
   void enableInterrupts (uint32_t mask = kUfsIrqEnableMask) { mmio.write32 (0x24, mask); }
   void maskInterrupts () { mmio.write32 (0x24, 0); }
@@ -214,6 +215,14 @@ class UfsAsyncEngine {
       mask &= mask - 1U;
       q.submit (entry);
     }
+  }
+  template <class Q> static auto callReadInterruptEnableImpl (Q &q, int) -> decltype (q.readInterruptEnable ())
+  {
+    return q.readInterruptEnable ();
+  }
+  template <class Q> static uint32_t callReadInterruptEnableImpl (Q &, long)
+  {
+    return 0U;
   }
 
   Queue &queue;
@@ -534,10 +543,14 @@ public:
       const uint32_t is = queue.readInterruptStatus () & activeMask;
       if (!is) {
         if (loops == 0) {
-          // Re-sync hardware IE to activeMask on a spurious entry (zero cost on real completions)
-          // so any unexpected IE bit outside activeMask cannot cause a level-triggered IRQ storm.
+          // Strip unexpected stray IE bits outside activeMask on a spurious entry (zero cost on
+          // real completions), without ever re-arming a controller already masked to IE == 0
+          // (e.g. an ISR racing hostPowerMaskIrqController() during hostSuspend()).
           ++spuriousIrqs;
-          queue.enableInterrupts (activeMask);
+          const uint32_t curIe = callReadInterruptEnableImpl (queue, 0);
+          if ((curIe & ~activeMask) != 0U) {
+            queue.enableInterrupts (curIe & activeMask);
+          }
         }
         break;
       }

@@ -949,12 +949,19 @@ void testTimeoutSkippedSpuriousIrqAndMaskedFinishRecovery ()
   mmio.is.store (kUfsIrqUtrcs);
   assert (engine.handleInterrupt () == 1);
 
-  // 2. Spurious IRQ with unexpected extra hardware IE bit (e.g. UCCS 0x400) immediately re-syncs
-  //    IE to activeIrqMaskLocked() so the level line cannot storm.
+  // 2. Spurious IRQ with unexpected extra hardware IE bit (e.g. UCCS 0x400) strips ONLY the stray
+  //    bit(s) outside activeIrqMaskLocked(), while an ISR racing hostPowerMaskIrqController() when
+  //    IE is already 0 MUST keep IE == 0 (never re-arming a masked controller!).
+  mmio.ie.store (0U);
+  mmio.is.store (0U);
+  assert (engine.handleInterrupt () == 0);
+  assert (engine.spuriousIrqs == 1);
+  assert (mmio.ie.load () == 0U);
+
   mmio.ie.store (kUfsIrqEnableMask | 0x400U);
   mmio.is.store (0x400U);
   assert (engine.handleInterrupt () == 0);
-  assert (engine.spuriousIrqs == 1);
+  assert (engine.spuriousIrqs == 2);
   assert (mmio.ie.load () == kUfsIrqEnableMask);
 
   // 3. finishRecovery(true, true, false) keeps IE masked (0) during suspend/resume cold rebuild.
