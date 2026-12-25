@@ -67,6 +67,7 @@ struct GpuSurface {
     bool owner_uncached=false;                         /* pmap marks every page WC/NC: never map WB-IS */
     bool cached=false;                                 /* mapped WB-IS in the GPU SMMU */
     uint32_t idle_since=0;                             /* the tick its last job ended in */
+    uint64_t last_use_seq=0;                           /* monotonic LRU tie-breaker within a tick */
     uint64_t asked=0;                                  /* when its pages were asked for */
     GpuSurface *next_asked=nullptr;
     GpuMoment written;                                 /* the newest write in the line, by any process */
@@ -196,6 +197,7 @@ private:
     uint32_t longest_[3]={};                           /* the longest submission's parts, us: its place in the line, the marks, the ring */
     uint32_t next_id_=1,ticks_=0,faults_=0;
     uint64_t wired_=0,surface_bytes_=0;                /* all pages the GPU holds, and the surfaces' part */
+    uint64_t surface_use_seq_=0;                       /* monotonic LRU sequence stamped on surface use */
     uint64_t clock_zero_=0,clock_at_=0;                /* GpuPage::clock_zero, and when it was found */
     uint64_t clock_span_=0;                            /* between the last two pairs */
     int64_t clock_drift_=0;                            /* what the last pair changed */

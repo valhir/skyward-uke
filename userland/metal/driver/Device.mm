@@ -25,7 +25,7 @@ using Clock = std::chrono::steady_clock;
 // A screen of RGBA16F is 65 MB, and a pass that renders outside tile memory has the kernel find and clear that.
 constexpr size_t memorylessKept = 4;
 constexpr std::chrono::seconds memorylessIdle(2);
-constexpr std::chrono::seconds surfaceLruIdle = SurfaceLruCache<AdrenoMemory *, Clock>::defaultIdleTimeout;
+constexpr std::chrono::milliseconds surfaceTrimMinDelay(250);
 
 bool appUbwcEnabled() {
     const char *env = std::getenv("TURNIP_METAL_APP_UBWC");
@@ -88,6 +88,7 @@ void startThread(const char *name, std::function<void()> run) {
     SurfaceLruCache<AdrenoMemory *, Clock> _surfaceLru;
     std::mutex _surfaceLock;
     bool _trimmingSurfaces;
+    dispatch_source_t _pressureSource;
     NSHashTable<AdrenoQueue *> *_queues;
     adreno::Queue *_queue;                             // for work of the driver's own
     std::mutex _queueLock;
@@ -107,12 +108,38 @@ void startThread(const char *name, std::function<void()> run) {
     if (!(self = [super init]) || !(_gpu = adreno::open(accelerator)) || !(_queue = adreno::makeQueue(_gpu))) return nil;
     if (!(_compiler = [self newCompiler])) return nil;
     _surfaces = [NSMapTable strongToWeakObjectsMapTable];
+    _surfaceLru.configure(SurfaceLruCache<AdrenoMemory *, Clock>::policyForWorkingSet(_gpu->limits.workingSetBytes));
     _queues = [NSHashTable weakObjectsHashTable];
     _noMemory = [AdrenoMemory noneYetOn:self];
     IOObjectRetain(accelerator);
     _accelerator = accelerator;
     IORegistryEntryGetRegistryEntryID(accelerator, &_registryID);
+    _pressureSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                             DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                             dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    if (_pressureSource) {
+        __weak AdrenoDevice *weakSelf = self;
+        dispatch_source_set_event_handler(_pressureSource, ^{
+            AdrenoDevice *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            const unsigned long flags = dispatch_source_get_data(strongSelf->_pressureSource);
+            std::vector<AdrenoMemory *> evicted;
+            {
+                std::lock_guard lock(strongSelf->_surfaceLock);
+                if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL)
+                    evicted = strongSelf->_surfaceLru.clear();
+                else if (flags & DISPATCH_MEMORYPRESSURE_WARN)
+                    evicted = strongSelf->_surfaceLru.trimToBytes(strongSelf->_surfaceLru.totalBytes() / 2);
+            }
+        });
+        dispatch_resume(_pressureSource);
+    }
     return self;
+}
+
+- (void)dealloc {
+    if (_pressureSource) dispatch_source_cancel(_pressureSource);
+    if (_accelerator) IOObjectRelease(_accelerator);
 }
 
 - (MTLCompiler *)compiler { return _compiler; }
@@ -144,7 +171,6 @@ void startThread(const char *name, std::function<void()> run) {
     const IOSurfaceID surfaceID = IOSurfaceGetID(surface);
     // Local/unshared IOSurfaces all report ID 0: never deduplicate or cache them under @(0).
     if (!surfaceID) return [AdrenoMemory importSurface:surface device:self];
-    NSNumber *name = @(surfaceID);
     const Clock::time_point now = Clock::now();
     std::vector<AdrenoMemory *> evicted;
     AdrenoMemory *known = nil;
@@ -152,6 +178,7 @@ void startThread(const char *name, std::function<void()> run) {
         std::lock_guard lock(_surfaceLock);
         known = _surfaceLru.lookup(surfaceID, now);
         if (!known) {
+            NSNumber *name = @(surfaceID);
             known = [_surfaces objectForKey:name];
             if (!known && (known = [AdrenoMemory importSurface:surface device:self])) [_surfaces setObject:known forKey:name];
             if (known) {
@@ -163,10 +190,11 @@ void startThread(const char *name, std::function<void()> run) {
     return known;
 }
 
-// Drops idle IOSurface strong LRU entries after 2 s so SMMU mappings do not stay pinned indefinitely. Caller holds _surfaceLock.
+// Drops idle IOSurface strong LRU entries once their idle timeout elapses so dead surfaces and SMMU mappings are bounded. Caller holds _surfaceLock.
 - (void)trimSurfaces {
     _trimmingSurfaces = true;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(surfaceLruIdle).count()),
+    const auto delay = _surfaceLru.nextTrimDelay(Clock::now(), std::chrono::duration_cast<Clock::duration>(surfaceTrimMinDelay));
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count()),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         std::vector<AdrenoMemory *> evicted;
         {

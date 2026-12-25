@@ -17,14 +17,83 @@ public:
     using TimePoint = typename Clock::time_point;
     using Duration = typename Clock::duration;
 
+    struct Policy {
+        size_t maxEntries;
+        uint64_t maxBytes;
+        Duration idleTimeout;
+    };
+
     static constexpr size_t defaultMaxEntries = 128;
     static constexpr uint64_t defaultMaxBytes = 256ull << 20;
     static constexpr std::chrono::seconds defaultIdleTimeout{4};
+    static constexpr size_t maxScaledEntries = 512;
+    static constexpr uint64_t minScaledBytes = 64ull << 20;
+    static constexpr uint64_t maxScaledBytes = 2048ull << 20;
+    static constexpr std::chrono::seconds hotIdleTimeout{6};
+
+    // Scales the strong IOSurface LRU cache to the process's GPU working-set budget:
+    //   - 12 GB tablet (WebKit.GPU ~6.0 GiB working set): ~2.0 GiB / 512 entries / 6 s
+    //     -> fits the full ~94-surface (~1.7 GiB) Retina 2648x1776 working set + CSS3D tiles without thrashing.
+    //   - 8 GB tablet (WebKit.GPU ~3.0-4.5 GiB working set): 1.0-1.5 GiB / 256-384 entries / 6 s.
+    //   - Constrained (< 2 GiB working set): proportional <= 1/3 budget (floor min(workingSet/2, 64 MiB)), 4 s idle.
+    static Policy policyForWorkingSet(uint64_t workingSetBytes) {
+        if (!workingSetBytes) {
+            return {defaultMaxEntries, defaultMaxBytes, std::chrono::duration_cast<Duration>(defaultIdleTimeout)};
+        }
+        uint64_t bytes = workingSetBytes / 3;
+        const uint64_t floorBytes = (workingSetBytes / 2) < minScaledBytes ? (workingSetBytes / 2) : minScaledBytes;
+        if (bytes < floorBytes) bytes = floorBytes;
+        if (bytes > maxScaledBytes) bytes = maxScaledBytes;
+        size_t entries = size_t(bytes / (4ull << 20));
+        if (entries < defaultMaxEntries) entries = defaultMaxEntries;
+        if (entries > maxScaledEntries) entries = maxScaledEntries;
+        const auto idle = workingSetBytes >= (2048ull << 20) ? hotIdleTimeout : defaultIdleTimeout;
+        return {entries, bytes, std::chrono::duration_cast<Duration>(idle)};
+    }
 
     explicit SurfaceLruCache(size_t maxEntries = defaultMaxEntries,
                              uint64_t maxBytes = defaultMaxBytes,
                              Duration idleTimeout = std::chrono::duration_cast<Duration>(defaultIdleTimeout))
         : _maxEntries(maxEntries), _maxBytes(maxBytes), _idleTimeout(idleTimeout) {}
+
+    // Updates limits and returns any evicted values so the caller can release them outside locks.
+    std::vector<Value> configure(const Policy &policy) {
+        _maxEntries = policy.maxEntries;
+        _maxBytes = policy.maxBytes;
+        _idleTimeout = policy.idleTimeout;
+        std::vector<Value> evicted;
+        while (_lru.size() > _maxEntries || _totalBytes > _maxBytes) {
+            Entry &oldest = _lru.back();
+            _totalBytes -= oldest.bytes;
+            evicted.push_back(std::move(oldest.value));
+            _index.erase(oldest.id);
+            _lru.pop_back();
+        }
+        return evicted;
+    }
+
+    // Evicts oldest entries until totalBytes() <= targetBytes (e.g. under OS memory pressure warning).
+    std::vector<Value> trimToBytes(uint64_t targetBytes) {
+        std::vector<Value> evicted;
+        while (!_lru.empty() && _totalBytes > targetBytes) {
+            Entry &oldest = _lru.back();
+            _totalBytes -= oldest.bytes;
+            evicted.push_back(std::move(oldest.value));
+            _index.erase(oldest.id);
+            _lru.pop_back();
+        }
+        return evicted;
+    }
+
+    // Remaining time until the LRU entry expires, clamped to [minDelay, _idleTimeout].
+    Duration nextTrimDelay(TimePoint now, Duration minDelay = Duration{}) const {
+        if (_lru.empty()) return _idleTimeout;
+        const Duration age = now >= _lru.back().touched ? (now - _lru.back().touched) : Duration{};
+        if (age >= _idleTimeout) return minDelay;
+        const Duration remaining = _idleTimeout - age;
+        if (remaining < minDelay) return minDelay;
+        return remaining > _idleTimeout ? _idleTimeout : remaining;
+    }
 
     // Returns the cached strong reference if present, refreshing its recency. Never matches id == 0.
     Value lookup(uint32_t id, TimePoint now) {
@@ -90,6 +159,9 @@ public:
     size_t size() const { return _lru.size(); }
     bool empty() const { return _lru.empty(); }
     uint64_t totalBytes() const { return _totalBytes; }
+    size_t maxEntries() const { return _maxEntries; }
+    uint64_t maxBytes() const { return _maxBytes; }
+    Duration idleTimeout() const { return _idleTimeout; }
 
 private:
     struct Entry {
