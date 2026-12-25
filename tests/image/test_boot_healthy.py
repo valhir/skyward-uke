@@ -143,6 +143,7 @@ class BootHealthyDaemonTests(unittest.TestCase):
         date_script: str,
         boot_switch_script: str | None = None,
         boottime_sec: int = 1000,
+        sysctl_script: str | None = None,
         extra_env: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
         bins = root / "bin"
@@ -155,7 +156,9 @@ class BootHealthyDaemonTests(unittest.TestCase):
         pgrep = _write_exe(bins / "pgrep", pgrep_script)
         sysctl = _write_exe(
             bins / "sysctl",
-            f'printf "{{ sec = {boottime_sec}, usec = 0 }} Fri Dec 25 00:00:00 2026\\n"\n',
+            sysctl_script
+            if sysctl_script is not None
+            else f'printf "{{ sec = {boottime_sec}, usec = 0 }} Fri Dec 25 00:00:00 2026\\n"\n',
         )
         date_bin = _write_exe(bins / "date", date_script)
         sleep_bin = _write_exe(bins / "sleep", "exit 0\n")
@@ -330,6 +333,173 @@ class BootHealthyDaemonTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("boot-switch executable not found", proc.stderr)
+
+    def test_monotonic_sysctl_ignores_rtc_jump_and_huge_monotonic_base(self) -> None:
+        """Primary path: mach_absolute_time (field 2 of kern.monotonicclock_usecs) / hw.tbfrequency.
+        Must ignore both the huge persistent field-1 base (~240 days) and a 1970->2026 RTC jump in date."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tick_file = root / "tick"
+            tick_file.write_text("0", encoding="utf-8")
+            # SM8750 timebase = 19.2 MHz; monotonic uptime starts at 6s and advances 6s/poll -> hits 30s at poll 5.
+            # Field 1 is 20790289575225 (~240 days) to verify field 1 is NEVER mistaken for uptime!
+            sysctl_script = (
+                'if [ "${1:-}" = "-n" ]; then key="${2:-}"; else key="${1:-}"; fi\n'
+                'case "$key" in\n'
+                "  kern.monotonicclock_usecs)\n"
+                f'    t=$(cat "{tick_file}"); t=$((t + 1)); printf "%d" "$t" > "{tick_file}"\n'
+                '    sec=$((t * 6))\n'
+                '    printf "20790289575225 %d\\n" $((sec * 19200000))\n'
+                "    ;;\n"
+                "  hw.tbfrequency)\n"
+                '    printf "19200000\\n"\n'
+                "    ;;\n"
+                "  kern.boottime)\n"
+                '    printf "{ sec = 0, usec = 0 } Thu Jan  1 00:00:00 1970\\n"\n'
+                "    ;;\n"
+                "esac\n"
+            )
+            # Wall clock jumps from 1970 -> 2026 immediately; must be completely ignored.
+            date_script = 'printf "1798218199\\n"\n'
+            pgrep_script = 'printf "278\\n"\n'
+            bs_script = 'printf "%s\\n" "$*" >> "__LOG__"\nexit 0\n'
+
+            proc, calls_log, _ = self._run_boot_healthy(
+                root,
+                pgrep_script=pgrep_script,
+                date_script=date_script,
+                sysctl_script=sysctl_script,
+                boot_switch_script=bs_script,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), ["clear-attempts"])
+            # Poll 5 reached 30s (t=5, stable=8s >= 6s). Never cleared at poll 4 (24s < 30s)!
+            self.assertEqual(int(tick_file.read_text(encoding="utf-8")), 5)
+            marker_text = (root / "data/private/var/run/muyu-boot-healthy.cleared").read_text(encoding="utf-8")
+            self.assertIn("uptime=30 ", marker_text)
+            self.assertNotIn("1798218199", marker_text)
+            self.assertNotIn("20790289", marker_text)
+
+    def test_fallback_mid_loop_rtc_jump_1970_to_2026_does_not_clear_prematurely(self) -> None:
+        """Fallback path (no kern.monotonicclock_usecs): wall clock jumps from 1970 (10s) to 2026 (1798218199s)
+        on poll 3 while real uptime is only 10s. Must NOT clear early and must NOT log 1798218199s!"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tick_file = root / "tick"
+            tick_file.write_text("0", encoding="utf-8")
+            sysctl_script = (
+                'if [ "${1:-}" = "-n" ]; then key="${2:-}"; else key="${1:-}"; fi\n'
+                'if [ "$key" = "kern.boottime" ]; then\n'
+                '  printf "{ sec = 0, usec = 0 } Thu Jan  1 00:00:00 1970\\n"\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            # Poll 1 -> 6s, Poll 2 -> 8s, Poll 3+ -> 1798218199 (1970->2026 RTC jump!).
+            date_script = (
+                f't=$(cat "{tick_file}"); t=$((t + 1)); printf "%d" "$t" > "{tick_file}"\n'
+                'if [ "$t" -eq 1 ]; then printf "6\\n"\n'
+                'elif [ "$t" -eq 2 ]; then printf "8\\n"\n'
+                'else printf "1798218199\\n"; fi\n'
+            )
+            pgrep_script = 'printf "278\\n"\n'
+            bs_script = 'printf "%s\\n" "$*" >> "__LOG__"\nexit 0\n'
+            sleeps_log = root / "sleeps.log"
+            sleeps_log.write_text("", encoding="utf-8")
+
+            proc, calls_log, _ = self._run_boot_healthy(
+                root,
+                pgrep_script=pgrep_script,
+                date_script=date_script,
+                sysctl_script=sysctl_script,
+                boot_switch_script=bs_script,
+                extra_env={
+                    "MUYU_SLEEP": str(_write_exe(root / "sleep_rec", f'printf "%s\\n" "$1" >> "{sleeps_log}"\nexit 0\n')),
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), ["clear-attempts"])
+            # Started at 6s, poll 2 = 8s, poll 3 jumped (clamped to 10s), needs 10 more 2s sleeps to reach 30s -> 12 sleeps total!
+            sleep_secs = [int(x) for x in sleeps_log.read_text(encoding="utf-8").splitlines() if x]
+            self.assertEqual(sum(sleep_secs), 24)
+            marker_text = (root / "data/private/var/run/muyu-boot-healthy.cleared").read_text(encoding="utf-8")
+            self.assertIn("uptime=30 ", marker_text)
+            self.assertNotIn("1798218199", marker_text)
+            self.assertNotIn("1798218199", proc.stderr)
+            self.assertIn("detected RTC epoch jump", proc.stderr)
+
+    def test_fallback_prestart_rtc_jump_1970_to_2026_waits_full_min_uptime(self) -> None:
+        """Fallback path: RTC already jumped 1970->2026 before boot-healthy.sh started (boottime=0, date=1798218199).
+        Must reject bogus 1.8B sec delta, count 30 real seconds monotonically, and write uptime=30."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sysctl_script = (
+                'if [ "${1:-}" = "-n" ]; then key="${2:-}"; else key="${1:-}"; fi\n'
+                'if [ "$key" = "kern.boottime" ]; then\n'
+                '  printf "{ sec = 0, usec = 0 } Thu Jan  1 00:00:00 1970\\n"\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            date_script = 'printf "1798218199\\n"\n'
+            pgrep_script = 'printf "278\\n"\n'
+            bs_script = 'printf "%s\\n" "$*" >> "__LOG__"\nexit 0\n'
+            sleeps_log = root / "sleeps.log"
+            sleeps_log.write_text("", encoding="utf-8")
+
+            proc, calls_log, _ = self._run_boot_healthy(
+                root,
+                pgrep_script=pgrep_script,
+                date_script=date_script,
+                sysctl_script=sysctl_script,
+                boot_switch_script=bs_script,
+                extra_env={
+                    "MUYU_SLEEP": str(_write_exe(root / "sleep_rec", f'printf "%s\\n" "$1" >> "{sleeps_log}"\nexit 0\n')),
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), ["clear-attempts"])
+            sleep_secs = [int(x) for x in sleeps_log.read_text(encoding="utf-8").splitlines() if x]
+            self.assertEqual(sum(sleep_secs), 30)  # Full MIN_UPTIME=30s waited monotonically!
+            marker_text = (root / "data/private/var/run/muyu-boot-healthy.cleared").read_text(encoding="utf-8")
+            self.assertIn("uptime=30 ", marker_text)
+            self.assertNotIn("1798218199", marker_text)
+
+    def test_single_field_monotonic_sysctl_falls_back_safely(self) -> None:
+        """If kern.monotonicclock_usecs returns only 1 field (persistent non-boot-relative value),
+        must reject it and fall back cleanly instead of falsely clearing immediately."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sysctl_script = (
+                'if [ "${1:-}" = "-n" ]; then key="${2:-}"; else key="${1:-}"; fi\n'
+                'case "$key" in\n'
+                '  kern.monotonicclock_usecs) printf "20790289575225\\n" ;;\n'
+                '  hw.tbfrequency) printf "19200000\\n" ;;\n'
+                '  kern.boottime) printf "{ sec = 0, usec = 0 } Thu Jan  1 00:00:00 1970\\n" ;;\n'
+                "esac\n"
+            )
+            date_script = 'printf "1798218199\\n"\n'
+            pgrep_script = 'printf "278\\n"\n'
+            bs_script = 'printf "%s\\n" "$*" >> "__LOG__"\nexit 0\n'
+            sleeps_log = root / "sleeps.log"
+            sleeps_log.write_text("", encoding="utf-8")
+
+            proc, calls_log, _ = self._run_boot_healthy(
+                root,
+                pgrep_script=pgrep_script,
+                date_script=date_script,
+                sysctl_script=sysctl_script,
+                boot_switch_script=bs_script,
+                extra_env={
+                    "MUYU_SLEEP": str(_write_exe(root / "sleep_rec", f'printf "%s\\n" "$1" >> "{sleeps_log}"\nexit 0\n')),
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), ["clear-attempts"])
+            sleep_secs = [int(x) for x in sleeps_log.read_text(encoding="utf-8").splitlines() if x]
+            self.assertEqual(sum(sleep_secs), 30)
+            marker_text = (root / "data/private/var/run/muyu-boot-healthy.cleared").read_text(encoding="utf-8")
+            self.assertIn("uptime=30 ", marker_text)
 
 
 class ProjectLinksBootHealthyWiringTests(unittest.TestCase):

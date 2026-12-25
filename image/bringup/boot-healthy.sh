@@ -115,7 +115,42 @@ find_boot_switch() {
     return 1
 }
 
-get_uptime_seconds() {
+get_monotonic_uptime_seconds() {
+    if [ ! -x "$SYSCTL_BIN" ]; then
+        return 1
+    fi
+    mono_raw="$("$SYSCTL_BIN" -n kern.monotonicclock_usecs 2>/dev/null || true)"
+    tbfreq_raw="$("$SYSCTL_BIN" -n hw.tbfrequency 2>/dev/null || true)"
+    # macOS XNU kern.monotonicclock_usecs prints "<monotonic_usecs> <mach_absolute_time>".
+    # Field 1 carries a large persistent base offset across boots, while field 2 is the
+    # boot-relative ARM/Mach hardware timebase counter (immune to RTC/NTP jumps).
+    mono_first=""
+    abstime=""
+    mono_rest=""
+    read -r mono_first abstime mono_rest <<EOF
+$mono_raw
+EOF
+    tbfreq=""
+    tbfreq_rest=""
+    read -r tbfreq tbfreq_rest <<EOF
+$tbfreq_raw
+EOF
+    if [ -n "$mono_rest" ] || [ -n "$tbfreq_rest" ]; then
+        return 1
+    fi
+    case "$mono_first:$abstime:$tbfreq" in
+        ''|:*|*:|*:*:|*::*|*[![:digit:]:]*)
+            return 1
+            ;;
+    esac
+    if [ "$tbfreq" -le 0 ]; then
+        return 1
+    fi
+    printf '%d\n' $((abstime / tbfreq))
+    return 0
+}
+
+get_wall_uptime_seconds() {
     boottime_raw=""
     if [ -x "$SYSCTL_BIN" ]; then
         boottime_raw="$("$SYSCTL_BIN" -n kern.boottime 2>/dev/null || true)"
@@ -127,15 +162,23 @@ get_uptime_seconds() {
     fi
     case "$boot_sec:$now_sec" in
         ''|:*|*:|*[![:digit:]:]*)
-            printf '0\n'
-            return 0
+            return 1
             ;;
     esac
-    if [ "$now_sec" -lt "$boot_sec" ]; then
-        printf '0\n'
-        return 0
+    # Reject a 1970 -> 20xx RTC step where kern.boottime stayed in the 1970 epoch (< 2000-01-01)
+    # while wall clock jumped forward, or any backward/absurdly large (> 1 year) delta at boot.
+    if [ "$boot_sec" -lt 946684800 ] && [ "$now_sec" -ge 946684800 ]; then
+        return 2
     fi
-    printf '%d\n' $((now_sec - boot_sec))
+    if [ "$now_sec" -lt "$boot_sec" ]; then
+        return 2
+    fi
+    wall_diff=$((now_sec - boot_sec))
+    if [ "$wall_diff" -gt 31536000 ]; then
+        return 2
+    fi
+    printf '%d\n' "$wall_diff"
+    return 0
 }
 
 get_windowserver_pid() {
@@ -169,9 +212,50 @@ stable_elapsed=0
 ws_was_alive=0
 ws_restarts=0
 last_ws_pid=""
+uptime_sec=0
+have_uptime=0
+wall_clock_untrusted=0
+max_wall_step=$((POLL_SEC + 30))
 
 while :; do
-    uptime_sec="$(get_uptime_seconds)"
+    if mono_up="$(get_monotonic_uptime_seconds)"; then
+        uptime_sec="$mono_up"
+        have_uptime=1
+    elif [ "$wall_clock_untrusted" -eq 1 ]; then
+        uptime_sec=$((uptime_sec + POLL_SEC))
+    else
+        wall_rc=0
+        wall_up="$(get_wall_uptime_seconds)" || wall_rc=$?
+        if [ "$wall_rc" -eq 0 ]; then
+            if [ "$have_uptime" -eq 0 ]; then
+                uptime_sec="$wall_up"
+                have_uptime=1
+            elif [ "$wall_up" -lt "$uptime_sec" ] || [ $((wall_up - uptime_sec)) -gt "$max_wall_step" ]; then
+                prev_uptime="$uptime_sec"
+                wall_clock_untrusted=1
+                uptime_sec=$((prev_uptime + POLL_SEC))
+                log_msg "detected wall-clock jump (prev=${prev_uptime}s raw=${wall_up}s); switching to monotonic loop timer"
+            else
+                uptime_sec="$wall_up"
+            fi
+        elif [ "$wall_rc" -eq 2 ]; then
+            wall_clock_untrusted=1
+            if [ "$have_uptime" -eq 0 ]; then
+                uptime_sec=0
+                have_uptime=1
+            else
+                uptime_sec=$((uptime_sec + POLL_SEC))
+            fi
+            log_msg "detected RTC epoch jump in kern.boottime/date; using monotonic loop timer (uptime=${uptime_sec}s)"
+        else
+            if [ "$have_uptime" -eq 0 ]; then
+                uptime_sec=0
+                have_uptime=1
+            else
+                uptime_sec=$((uptime_sec + POLL_SEC))
+            fi
+        fi
+    fi
     ws_pid="$(get_windowserver_pid)"
 
     if [ -z "$ws_pid" ]; then

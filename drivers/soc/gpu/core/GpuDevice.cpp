@@ -10,8 +10,13 @@ IOReturn GpuDevice::start(const GpuDeviceConfig &config)
     config_=config;
     const GpuPreemptOps *preempt=config.preempt.turn?&config.preempt:nullptr;
     if(!pages_.init() || !lock_.init() || !scheduler_.init(config.ring,config.low_ring,preempt) ||
-        !(sweeper_=a830CallAllocate(sweepCall,this)) || !(worker_=a830CallAllocate(workCall,this)))
+        !(sweeper_=a830CallAllocate(sweepCall,this)))
         return kIOReturnNoMemory;
+    for(unsigned i=0;i<NumWorkers;++i) {
+        worker_slots_[i]={this,i};
+        if(!(workers_[i]=a830CallAllocate(workCall,&worker_slots_[i])))
+            return kIOReturnNoMemory;
+    }
     __atomic_store_n(&started_,true,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
@@ -321,7 +326,7 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
                     job->wait()[i]=s->written;
                     s->written.timeline->retain();
                 }
-                if(s->pages!=GpuSurfacePages::Wired) {++job->cold;askLocked(s,job->owner->render_server);}
+                if(s->pages!=GpuSurfacePages::Wired) {++job->cold;askLocked(s,job->owner->render_server,true);}
             }
             for(unsigned i=0;i<job->writes;++i) {
                 GpuMoment &written=job->surface()[i]->written;
@@ -379,13 +384,19 @@ void GpuDevice::mark(GpuJob *job)
         job=next;
     }
 }
-void GpuDevice::letGoLocked(GpuJob *job)
+bool GpuDevice::letGoLocked(GpuJob *job)
 {
+    bool surface_orphan=false;
+    const uint32_t now_ticks=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
     for(unsigned i=0;i<job->surfaces;++i)if(GpuSurface *s=job->surface()[i]) {
-        if(!--s->jobs)s->idle_since=ticks_;
+        if(!--s->jobs) {
+            s->idle_since=now_ticks;
+            if(!s->handles)surface_orphan=true;
+        }
     }
     for(unsigned i=0;i<unsigned(job->waits)+job->signals;++i)if(GpuTimeline *t=job->wait()[i].timeline)t->release();
     if(job->queue)job->queue->release();
+    return surface_orphan;
 }
 IOReturn GpuDevice::submit(GpuConnection *c,const void *input,size_t bytes,uint64_t *value)
 {
@@ -423,7 +434,10 @@ IOReturn GpuDevice::submit(GpuConnection *c,const void *input,size_t bytes,uint6
     const uint64_t marked=a830Now();
     /* The caller goes on with its next frame while a surface's pages come or the GPU wakes. */
     if(config_.services.awake(config_.services.context))drive();
-    else a830CallEnter(worker_);
+    else {
+        GpuHeld held(lock_);
+        wakeWorkerLocked();
+    }
     const uint64_t done=a830Now();
     const auto us=[](uint64_t ticks) {return uint32_t(a830AbsToNs(ticks)/1000);};
     if(const uint32_t took=us(done-began);submits_.add(took)) {
@@ -467,32 +481,33 @@ void GpuDevice::pollPreempt()
 {
     if(started_ && scheduler_.needsTurn())drive();
 }
-void GpuDevice::retireLocked(GpuJob *job)
+bool GpuDevice::retireLocked(GpuJob *job)
 {
     GpuConnection *c=job->owner;
     if(job->earlier)job->earlier->later=job->later;else c->first=job->later;
     if(job->later)job->later->earlier=job->earlier;else c->last=job->earlier;
     --c->unfinished;
-    letGoLocked(job);
+    const bool surface_orphan=letGoLocked(job);
+    const bool buffer_idle=c->idle && c->idle->after<=doneUpTo(c);
     deleteJob(job);
     dropLocked(c);
+    return surface_orphan || buffer_idle;
 }
 void GpuDevice::retired()
 {
     if(!started_)return;
     scheduler_.complete();
-    bool work=false;
+    bool need_sweep=false;
     for(GpuJob *done=scheduler_.takeDone();done;) {
         GpuHeld held(lock_);
         for(unsigned batch=0;done && batch<16;++batch) {
             GpuJob *job=done;
             done=job->next;
-            work=true;
-            retireLocked(job);
+            if(retireLocked(job))need_sweep=true;
         }
     }
     drive();
-    if(work)a830CallEnter(sweeper_);
+    if(need_sweep)a830CallEnter(sweeper_);
     bury();
 }
 

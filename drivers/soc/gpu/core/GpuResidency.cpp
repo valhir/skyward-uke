@@ -4,21 +4,67 @@
 #include <IOKit/IOLib.h>
 
 namespace {
-enum : uint32_t {IdleTicks=2};                         /* a surface unused for a whole tick */
+/* Bounded surface residency windows (1 tick ~= 1 s):
+ * - IdleTicksHot (8 s): outlives userland SurfaceLruCache (4 s) and Safari 5 s stages while
+ *   surface_bytes_ <= softSurfaceCap() and total wired memory is below pressure.
+ * - IdleTicksPressure (2 s): tightens back to 2 ticks whenever surface_bytes_ exceeds the soft cap
+ *   or total wired memory approaches budget_bytes.
+ * - OrphanTicks (2 s): short bounded grace window for recently-used wired surfaces whose handle
+ *   count briefly hits 0 (WebKit.GPU -> WindowServer handoff or IOSurfacePool reuse), capped by
+ *   OrphanMaxCount / orphanSurfaceCap() and evicted first on memory pressure or final close. */
+enum : uint32_t {
+    IdleTicksHot=8,
+    IdleTicksPressure=2,
+    OrphanTicks=2,
+    OrphanMaxCount=32,
+};
+constexpr uint64_t SoftSurfaceCapBytes=UINT64_C(512)<<20;
+constexpr uint64_t OrphanSurfaceCapBytes=UINT64_C(128)<<20;
 constexpr uint64_t pageUp(uint64_t bytes) {return (bytes+GpuPageSize-1)&~uint64_t(GpuPageSize-1);}
 }
 
 /* ---- buffers */
 
+uint64_t GpuDevice::softSurfaceCap() const
+{
+    const uint64_t quarter=config_.info.budget_bytes/4;
+    return quarter<SoftSurfaceCapBytes?quarter:SoftSurfaceCapBytes;
+}
+uint64_t GpuDevice::orphanSurfaceCap() const
+{
+    const uint64_t eighth=config_.info.budget_bytes/8;
+    return eighth<OrphanSurfaceCapBytes?eighth:OrphanSurfaceCapBytes;
+}
+bool GpuDevice::underPressureLocked() const
+{
+    const uint64_t limit=config_.info.budget_bytes;
+    const uint64_t usable=limit>config_.render_reserve?limit-config_.render_reserve:0;
+    return wired_>usable-usable/4;
+}
+bool GpuDevice::hasOpenConnectionLocked() const
+{
+    for(const GpuConnection *c=connections_;c;c=c->next)if(!c->closed)return true;
+    return false;
+}
+
 IOReturn GpuDevice::charge(uint64_t bytes,bool render_server)
 {
-    for(bool swept=false;;swept=true) {
+    for(unsigned pass=0;;++pass) {
         {
             GpuHeld held(lock_);
             if(wired_+bytes+keptFrom(render_server)<=config_.info.budget_bytes) {wired_+=bytes;return kIOReturnSuccess;}
         }
-        if(swept)return kIOReturnNoResources;
-        sweep();                                       /* what was closed a moment ago may be all that is missing */
+        if(pass==0)sweep(false);                       /* what was closed or aged out may be all that is missing */
+        else if(pass==1) {
+            /* Urgent reclaim: evict orphans then oldest-idle wired surfaces one by one until budget fits. */
+            bool ok=false;
+            while(giveBack(true)) {
+                GpuHeld held(lock_);
+                if(wired_+bytes+keptFrom(render_server)<=config_.info.budget_bytes) {wired_+=bytes;ok=true;break;}
+            }
+            bury();
+            if(ok)return kIOReturnSuccess;
+        } else return kIOReturnNoResources;
     }
 }
 void GpuDevice::refund(uint64_t bytes)
@@ -168,10 +214,32 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
     IOMemoryDescriptor *memory=nullptr;
     uint64_t offset=0,bytes=0;
     if(!services.surface(task,id,&surface,&memory,&offset,&bytes))return kIOReturnNotFound;
-    void *const watch=services.surface_watch(surface);  /* the surface's own for this device, however often it is imported */
-    if(!watch) {services.surface_done(surface,nullptr);return kIOReturnNoMemory;}
     const uint64_t into=offset%GpuPageSize;
     IOReturn status=kIOReturnSuccess;
+    bool hit=false;
+    {
+        /* Fast path: reuse an already-tracked GpuSurface (cross-process import, duplicate handle,
+         * or warm orphan-cache hit) without taking the IOSurface lock in surface_watch(). */
+        GpuHeld held(lock_);
+        GpuSurface *s=surfaces_;
+        while(s && s->surface!=surface)s=s->next;
+        if(s) {
+            hit=true;
+            ++s->handles;
+            s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+            askLocked(s,c->render_server,false);
+            out->handle=c->closed?0:addHandleLocked(c,GpuHandleEntry::Surface,s);
+            out->iova=s->range.iova+into;out->bytes=bytes;
+            if(!out->handle) {--s->handles;status=kIOReturnNoResources;}
+        }
+    }
+    if(hit) {
+        services.surface_done(surface,nullptr);
+        if(status)a830CallEnter(sweeper_);
+        return status;
+    }
+    void *const watch=services.surface_watch(surface);  /* the surface's own for this device, however often it is imported */
+    if(!watch) {services.surface_done(surface,nullptr);return kIOReturnNoMemory;}
     {
         GpuHeld held(lock_);
         GpuSurface *s=surfaces_;
@@ -181,11 +249,16 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
             status=s->memory.import(memory,offset-into,pageUp(into+bytes),config_.output_bits);
             if(!status)status=config_.space->reserve(&s->range,s->memory.bytes(),c->render_server?0:RenderAddresses);
             if(status) {s->memory.release();delete s;}
-            else {s->surface=surface;s->watch=watch;surface=nullptr;s->next=surfaces_;surfaces_=s;}
+            else {
+                s->surface=surface;s->watch=watch;surface=nullptr;
+                s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+                s->next=surfaces_;surfaces_=s;
+            }
         }
         if(!status) {
             ++s->handles;
-            askLocked(s,c->render_server);             /* it is about to be used */
+            s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+            askLocked(s,c->render_server,false);       /* it is about to be used */
             out->handle=c->closed?0:addHandleLocked(c,GpuHandleEntry::Surface,s);
             out->iova=s->range.iova+into;out->bytes=bytes;
             if(!out->handle) {--s->handles;status=kIOReturnNoResources;}
@@ -195,31 +268,90 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
     if(status)a830CallEnter(sweeper_);
     return status;
 }
-/* worker_ is their thread: wiring a large surface takes milliseconds, most of them for zeroing its pages. */
-void GpuDevice::askLocked(GpuSurface *s,bool render_server)
+/* workers_ are their threads: wiring large surfaces takes milliseconds, most of them for zeroing pages,
+ * so pinning runs across up to NumWorkers concurrent worker calls with urgent/render-server priority. */
+void GpuDevice::wakeWorkerLocked()
+{
+    for(unsigned i=0;i<NumWorkers;++i) {
+        if(!(worker_busy_&(1u<<i))) {
+            worker_busy_|=1u<<i;
+            a830CallEnter(workers_[i]);
+            return;
+        }
+    }
+    a830CallEnter(workers_[0]);
+}
+void GpuDevice::askLocked(GpuSurface *s,bool render_server,bool urgent)
 {
     if(s->pages==GpuSurfacePages::Wired)return;
     s->for_render_server|=render_server;
-    if(s->pages!=GpuSurfacePages::Cold)return;
+    const bool high_prio=render_server || urgent;
+    if(s->pages==GpuSurfacePages::Leaving) {
+        s->want_pin=true;
+        return;
+    }
+    if(s->pages==GpuSurfacePages::Asked) {
+        /* Promote a render-server or job-blocking surface ahead of speculative imports still in asked_. */
+        if(high_prio && asked_ && asked_!=s) {
+            for(GpuSurface **at=&asked_->next_asked;*at;at=&(*at)->next_asked) {
+                if(*at==s) {
+                    *at=s->next_asked;
+                    if(!*at)asked_last_=at;
+                    s->next_asked=asked_;
+                    asked_=s;
+                    break;
+                }
+            }
+        }
+        return;
+    }
     s->pages=GpuSurfacePages::Asked;++s->jobs;
+    s->want_pin=false;
     s->asked=a830Now();
-    s->next_asked=nullptr;
-    *asked_last_=s;asked_last_=&s->next_asked;
-    a830CallEnter(worker_);
+    if(high_prio) {
+        s->next_asked=asked_;
+        if(!asked_)asked_last_=&s->next_asked;
+        asked_=s;
+    } else {
+        s->next_asked=nullptr;
+        *asked_last_=s;asked_last_=&s->next_asked;
+    }
+    wakeWorkerLocked();
 }
-void GpuDevice::work()
+void GpuDevice::workCall(void *param,void *)
+{
+    auto *slot=static_cast<WorkerSlot *>(param);
+    slot->device->work(slot->index);
+}
+void GpuDevice::work(unsigned slot)
 {
     for(;;) {
-        GpuSurface *s;
-        bool render_server;
+        GpuSurface *s=nullptr;
+        bool render_server=false;
+        bool skipped_dead=false;
         {
             GpuHeld held(lock_);
-            if(!(s=asked_))break;
+            if(!(s=asked_)) {
+                worker_busy_&=~(1u<<slot);
+                break;
+            }
             if(!(asked_=s->next_asked))asked_last_=&asked_;
-            render_server=s->for_render_server;
+            s->next_asked=nullptr;
+            if(!s->handles && s->jobs==1) {
+                /* Closed before pinning began and no job references it: skip wiring a dead surface. */
+                s->pages=GpuSurfacePages::Cold;
+                s->for_render_server=false;
+                s->want_pin=false;
+                s->jobs=0;
+                s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+                skipped_dead=true;
+            } else render_server=s->for_render_server;
         }
+        if(skipped_dead) {a830CallEnter(sweeper_);continue;}
         IOReturn status=charge(s->memory.bytes(),render_server);
         if(!status && (status=pin(s)))refund(s->memory.bytes());
+        bool unblocked=false;
+        bool need_sweep=false;
         {
             GpuHeld held(lock_);
             s->pages=status?GpuSurfacePages::Cold:GpuSurfacePages::Wired;
@@ -228,8 +360,8 @@ void GpuDevice::work()
             unsigned lost=0;
             scheduler_.eachPending([&](GpuJob *job) {
                 for(unsigned i=0;i<job->surfaces;++i)if(job->surface()[i]==s) {
-                    --job->cold;
-                    if(status) {lost+=!job->skipped;job->skipped=true;}
+                    if(!--job->cold)unblocked=true;
+                    if(status) {lost+=!job->skipped;job->skipped=true;unblocked=true;}
                 }
             });
             if(lost) {
@@ -238,10 +370,14 @@ void GpuDevice::work()
                 config_.services.log(line);
             }
             const auto took=uint32_t(a830AbsToNs(a830Now()-s->asked)/1000);
-            if(arrivals_.add(took))arrivals_.longest=took;
-            if(!--s->jobs)s->idle_since=ticks_;
+            if(arrivals_.add(took) && took>arrivals_.longest)arrivals_.longest=took;
+            if(!--s->jobs) {
+                s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+                if(!s->handles)need_sweep=true;
+            }
         }
-        drive();
+        if(need_sweep)a830CallEnter(sweeper_);
+        if(unblocked)drive();
     }
     drive();
 }
@@ -312,7 +448,7 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
             (void)GpuCacheMaintainPhysical(held_surface->memory.spans(),held_surface->memory.spanCount(),GpuCacheInvalidate);
         }
         GpuHeld held(lock_);
-        if(!--held_surface->jobs)held_surface->idle_since=ticks_;
+        if(!--held_surface->jobs)held_surface->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
     }
     return status;
 }
@@ -320,7 +456,7 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
 /* ---- giving back */
 
 /* One buffer or surface; false when nothing is left. A program that waits for pages_ gets its turn in between. */
-bool GpuDevice::giveBack()
+bool GpuDevice::giveBack(bool reclaim)
 {
     GpuHeld pages(pages_);
     GpuBuffer *b=nullptr;
@@ -333,11 +469,53 @@ bool GpuDevice::giveBack()
             if(!c->idle)c->idle_last=&c->idle;
             b->queued=false;
         }
-        if(!b)for(GpuSurface **at=&surfaces_;*at;at=&(*at)->next) {
-            GpuSurface *s=*at;
-            if(s->jobs)continue;
-            if(!s->handles) {gone=s;*at=s->next;break;}
-            if(s->pages==GpuSurfacePages::Wired && ticks_-s->idle_since>=IdleTicks) {cold=s;s->pages=GpuSurfacePages::Leaving;s->jobs=1;break;}
+        if(!b) {
+            const uint32_t now_ticks=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+            const bool open_conns=hasOpenConnectionLocked();
+            const bool pressure=underPressureLocked();
+            const uint64_t orphan_cap=orphanSurfaceCap();
+            uint32_t wired_orphans=0;
+            uint64_t wired_orphan_bytes=0;
+            GpuSurface **oldest_orphan_at=nullptr;
+            uint32_t oldest_orphan_age=0;
+            GpuSurface *oldest_wired=nullptr;
+            uint32_t oldest_wired_age=0;
+
+            for(GpuSurface **at=&surfaces_;*at;at=&(*at)->next) {
+                GpuSurface *s=*at;
+                if(s->jobs)continue;
+                const uint32_t age=now_ticks-s->idle_since;
+                if(!s->handles) {
+                    if(reclaim || !open_conns || s->pages!=GpuSurfacePages::Wired || pressure || age>=OrphanTicks) {
+                        gone=s;*at=s->next;break;
+                    }
+                    ++wired_orphans;
+                    wired_orphan_bytes+=s->memory.bytes();
+                    if(!oldest_orphan_at || age>=oldest_orphan_age) {
+                        oldest_orphan_at=at;
+                        oldest_orphan_age=age;
+                    }
+                    continue;
+                }
+                if(s->pages==GpuSurfacePages::Wired) {
+                    if(!oldest_wired || age>=oldest_wired_age) {
+                        oldest_wired=s;
+                        oldest_wired_age=age;
+                    }
+                }
+            }
+            if(!gone && oldest_orphan_at && (wired_orphans>OrphanMaxCount || wired_orphan_bytes>orphan_cap)) {
+                gone=*oldest_orphan_at;
+                *oldest_orphan_at=gone->next;
+            }
+            if(!gone && oldest_wired) {
+                const uint32_t idle_limit=(pressure || surface_bytes_>softSurfaceCap())?IdleTicksPressure:IdleTicksHot;
+                if(reclaim || oldest_wired_age>=idle_limit) {
+                    cold=oldest_wired;
+                    cold->pages=GpuSurfacePages::Leaving;
+                    cold->jobs=1;
+                }
+            }
         }
     }
     if(b) {
@@ -348,14 +526,16 @@ bool GpuDevice::giveBack()
         unpin(cold);
         GpuHeld held(lock_);
         cold->pages=GpuSurfacePages::Cold;
-        if(--cold->jobs)askLocked(cold,false);         /* a job came meanwhile */
-        else cold->idle_since=ticks_;
+        const bool need_repin=cold->want_pin;
+        cold->want_pin=false;
+        if(--cold->jobs || need_repin)askLocked(cold,cold->for_render_server,cold->jobs>0);   /* a job or import came meanwhile */
+        else cold->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
     }
     return b || gone || cold;
 }
-void GpuDevice::sweep()
+void GpuDevice::sweep(bool reclaim)
 {
-    while(giveBack()) {}
+    while(giveBack(reclaim)) {}
     bury();
 }
 void GpuDevice::tick()
