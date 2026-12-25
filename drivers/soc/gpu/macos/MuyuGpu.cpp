@@ -955,7 +955,7 @@ bool AGXAccelerator::start(IOService *provider)
     gMetalPluginName = pluginName;
     setProperty("MetalPluginName", pluginName);
     setProperty("MetalPluginClassName", pluginClass);
-    const bool glEnabled = bootArg("muyu-gpu-gl", 1) != 0;
+    const bool glEnabled = bootArg("muyu-gpu-gl", muyuGpuTurnipDefaultGl(turnip)) != 0;
     if (glEnabled)
         setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
     setProperty("model", "Adreno 735");

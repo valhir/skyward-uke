@@ -2516,22 +2516,13 @@ extern "C" uint32_t muyu_gpu_llcc_mode(void) {
 static void probeGmuAbVote() {
     if (gAbVoteProbed) return;
     gAbVoteProbed = true;
-    const unsigned mode = bootArg("muyu-gpu-ab-vote", 2u); /* 0=off, 1=force on, 2=auto-query GMU_AB_VOTE */
-    if (mode == 0u) {
-        gAbVoteSupported = false;
-        return;
-    }
-    if (mode == 1u) {
-        gAbVoteSupported = true;
-        return;
-    }
-    const uint32_t query[2] = {kMuyuGpuHfiValueGmuAbVote, 0u};
-    uint32_t out[16] = {}, error = 0;
-    size_t count = 0;
-    const AdrenoHfiStatus st = lockedHfiExchange(kMuyuGpuHfiGetValue, query, 2, 1000, out, 16, &count, &error);
-    gAbVoteSupported = (st == AdrenoHfiSuccess && !error && count >= 3u && out[2] == 1u);
-    IOLog("MuyuGpu: HFI AB vote %s (st=%u count=%zu val=%#x err=%#x)\n",
-          gAbVoteSupported ? "enabled" : "off", unsigned(st), count, count >= 3u ? out[2] : 0u, error);
+    /* Safe opt-in default 0: AdrenoHfiExchange() poisons gColdDevice.hfi on timeout and expects
+     * error in packet[2] (whereas HFI v5 GET_VALUE returns value in packet[2]). Only enable
+     * quantized AB bus votes via explicit boot-arg muyu-gpu-ab-vote=1 until live-qualified. */
+    unsigned mode = 0u;
+    const bool hasMode = PE_parse_boot_argn("muyu-gpu-ab-vote", &mode, sizeof mode);
+    gAbVoteSupported = muyuGpuTurnipDefaultAbVote(hasMode, mode);
+    IOLog("MuyuGpu: HFI AB vote %s (arg=%u)\n", gAbVoteSupported ? "enabled" : "off", mode);
 }
 
 bool gpuVote(unsigned level, uint32_t busyPermille) {
