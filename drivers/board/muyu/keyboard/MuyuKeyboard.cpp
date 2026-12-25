@@ -526,7 +526,13 @@ bool MuyuKeyboardHid::start(IOService *provider) {
     IOLog("MuyuKeyboard: cover trackpad did not start; keyboard only\n");
   }
 
-  if (!fPerf.prepare()) return false;
+  if (!fPerf.prepare()) {
+    if (fTrackpad) {
+      fTrackpad->terminate();
+      OSSafeReleaseNULL(fTrackpad);
+    }
+    return false;
+  }
   if (!IOHIDDevice::start(provider)) {
     fPerf.finish();
     if (fTrackpad) {
