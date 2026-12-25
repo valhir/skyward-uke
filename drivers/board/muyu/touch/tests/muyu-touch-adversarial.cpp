@@ -2809,7 +2809,7 @@ static void testBootstormRateLimitCancelAndPhantomRejection()
                 start = 1u;
             }
             for (unsigned i = start; i < out.count; ++i) {
-                pacer.enqueue(out.report[i], nowUs, nowUs);
+                pacer.enqueueReport(out.report[i], nowUs, nowUs);
             }
         };
 

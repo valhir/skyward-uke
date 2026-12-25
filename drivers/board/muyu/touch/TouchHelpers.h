@@ -703,7 +703,7 @@ struct ReportPacer {
         return remainingUs(nowUs, minIntervalUs) == 0u;
     }
 
-    void enqueue(const uint8_t report[kScreenReportBytes], uint64_t scanAbs, uint64_t scanUs)
+    void enqueueReport(const uint8_t report[kScreenReportBytes], uint64_t scanAbs, uint64_t scanUs)
     {
         if (compacted) {
             for (size_t i = 0; i < kScreenReportBytes; ++i) {

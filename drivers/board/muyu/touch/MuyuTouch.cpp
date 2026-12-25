@@ -1497,7 +1497,7 @@ void MuyuTouchHID::submitNativeOut(const NativeOut &o, uint64_t scanAbs, uint64_
         startIdx = 1u;
     }
     for (unsigned i = startIdx; i < o.count; ++i) {
-        reportPacer.enqueue(o.report[i], scanAbs, frameUs);
+        reportPacer.enqueueReport(o.report[i], scanAbs, frameUs);
     }
 }
 
@@ -1572,12 +1572,12 @@ void MuyuTouchHID::cancelActiveTouches(bool paceRelease)
             moveLatch.lastDeliverUs = nowUs;
             moveLatch.haveLastDeliver = true;
             if (wireCount > 1u) {
-                reportPacer.enqueue(releaseRep, 0, nowUs);
+                reportPacer.enqueueReport(releaseRep, 0, nowUs);
             }
         } else {
-            reportPacer.enqueue(cancelRep, 0, nowUs);
+            reportPacer.enqueueReport(cancelRep, 0, nowUs);
             if (wireCount > 1u) {
-                reportPacer.enqueue(releaseRep, 0, nowUs);
+                reportPacer.enqueueReport(releaseRep, 0, nowUs);
             }
         }
         return;

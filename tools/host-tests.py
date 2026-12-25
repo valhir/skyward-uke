@@ -122,6 +122,10 @@ def run(path, tmp, sanitize, timeout):
             missing = _missing_quoted_headers(path, extra_inc)
             if missing:
                 raise SkipTest(f"missing external XNU header(s): {', '.join(missing)}")
+    if path.parts[:2] == ("userland", "metal"):
+        missing = _missing_quoted_headers(path, [src, ROOT / "drivers/common/include"])
+        if missing:
+            raise SkipTest(f"missing external Mesa/Turnip header(s): {', '.join(missing)}")
         if path.name == "test_muyu_guard.c":
             cmd.append(str(ROOT / "boot/stage0/muyu_guard.c"))
         elif path.name == "test_ufs_nvram_write.c":
