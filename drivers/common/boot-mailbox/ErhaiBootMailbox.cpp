@@ -41,6 +41,7 @@
 
 #include "../../../boot/stage0/handoff.h"
 #include "../../../boot/guard/boot_guard.h"
+#include "../../../boot/guard/nvram_layout.h"
 #include "BootInventory.h"
 #include <Sm8750PowerContract.h>
 #include "../privilege/CallerPrivilege.h"
@@ -189,8 +190,7 @@ bool ErhaiBootMailbox::start(IOService *provider)
     (void)readDtU32(node, "installed-os", installedOs);
     node->release();
 
-    if (!hasPpid || !hasOffset || ppid == 0 || ppid > 0xFFFULL ||
-        offset < STAGE0_SDAM_MIN_OFFSET || offset + STAGE0_SDAM_BYTES > STAGE0_SDAM_MAX_END) {
+    if (!hasPpid || !hasOffset || !erhai_boot_sdam_params_valid(ppid, offset)) {
         IOLog("ErhaiBootMailbox: invalid /chosen/erhai-boot SDAM2 parameters\n");
         return false;
     }
@@ -219,6 +219,10 @@ bool ErhaiBootMailbox::start(IOService *provider)
     if (pmStatus != kIOReturnSuccess) {
         IOLog("ErhaiBootMailbox: power tree join failed: 0x%x\n", pmStatus);
     }
+    IOLog("ErhaiBootMailbox: started (ppid=0x%x offset=0x%x installed=0x%x)\n",
+          static_cast<unsigned>(fSdamPpid),
+          static_cast<unsigned>(fSdamOffset),
+          static_cast<unsigned>(fInstalledOs));
     registerService();
     return true;
 }
@@ -324,6 +328,7 @@ IOReturn ErhaiBootMailbox::setProperties(OSObject *properties)
             IOLog("ErhaiBootMailbox: clear-attempts ok\n");
             return kIOReturnSuccess;
         }
+        IOLog("ErhaiBootMailbox: clear-attempts failed (rc=%d)\n", rc);
         return kIOReturnIOError;
     }
 

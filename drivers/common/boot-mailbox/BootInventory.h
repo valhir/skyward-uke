@@ -49,6 +49,13 @@ static inline bool erhai_boot_request_allowed(uint32_t installed_os, unsigned ta
     return stage0_os_installed(installed_os, target) != 0;
 }
 
+static inline bool erhai_boot_sdam_params_valid(uint64_t ppid, uint64_t offset)
+{
+    return ppid != 0ULL && ppid <= 0xFFFULL &&
+           offset >= STAGE0_SDAM_MIN_OFFSET &&
+           offset <= STAGE0_SDAM_MAX_END - STAGE0_SDAM_BYTES;
+}
+
 static inline bool erhai_boot_clear_on_poweroff(unsigned pending_target)
 {
     return pending_target == STAGE0_ID_FASTBOOT;
