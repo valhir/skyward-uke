@@ -160,6 +160,18 @@ patch_queue = "image/patches"
 notes = "apfsprogs and linux-apfs-rw patches."
 
 [[rules]]
+id = "l0-erhai-turnip-contracts"
+layer = "L0"
+globs = [
+    "drivers/soc/gpu/gpu_abi.h",
+    "drivers/soc/gpu/GpuFrame.h",
+    "drivers/common/include/SurfacePixels.h",
+]
+upstream = "erhai"
+upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
+notes = "Frozen TurnipMetal GPU/display shared contract headers ported from erhai v0.15.0 c5dee36 (BSD-2-Clause-Patent)."
+
+[[rules]]
 id = "l0-common-core"
 layer = "L0"
 globs = [
