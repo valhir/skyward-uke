@@ -40,7 +40,7 @@ static unsigned ufsSmmuAddressBits(unsigned code)
   }
 }
 // One attempt with a given context bank (counted from the top). The caller falls back to lower banks when this one is held by another stream.
-// `movable`: with a nonzero count, our stream's own unmasked entry may be taken off any of that many banks at the top, or its exclusive bank be reset.
+// `movable`: when nonzero, our stream's own unmasked translating entry may be relocated off any valid bank (< banks, including ABL's active low stage-1 bank), or its exclusive leftover stage-1 bank be reset.
 template <class Read>
 static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned bankFromTop, unsigned movable = 0)
 {
@@ -78,11 +78,12 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
     bool match = ((smr ^ stream) & 0xffff & ~mask) == 0;
     bool translates = ((s2cr >> 16) & 3) == 0;
     bool ourBank = translates && (s2cr & 255) == p.bank;
-    bool canMove = translates && (s2cr & 255) < banks && (s2cr & 255) + movable >= banks;
+    bool canMove = movable != 0 && translates && (s2cr & 255) < banks;
     if (match) {
       ++matches;
-      // Only a unique exact translating route on a bank this driver manages may be moved
-      // to a clean bank (or have its exclusive leftover stage-1 bank reset in the movable pass).
+      // Only a unique exact translating route on a valid context bank (< banks) may be relocated
+      // to a clean successor bank (leaving the old bank untouched), or have its exclusive leftover
+      // stage-1 bank reset in the movable pass.
       if (matches > 1 || mask || (!ourBank && !canMove)) {
         p.slot = i; p.smr = smr; p.s2cr = s2cr;
         p.error = "conflicting UFS stream mapping"; return p;
@@ -94,7 +95,8 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
     }
   }
   uint32_t sctlr = read((p.pages + p.bank) * kUfsIommuGranule);
-  const bool leftover = p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||
+  const bool leftover = p.reuse && (sctlr || p.s2cr != p.bank ||
+                                    read(0x1000 + 4 * p.bank) != 0x10000 ||
                                     (read(0x1800 + 4 * p.bank) & ~1U));
   if (leftover && movable) {
     // Stage 1 of an earlier run on a bank that only our stopped stream uses (checked above): reset it.
@@ -111,15 +113,17 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
 
 // The UFS stream's context bank: the top bank first (or startFromTop below it). A stream mapping left behind by an earlier run (or by another OS that used the SMMU before a
 // warm reset) can still point another stream at that bank; rather than refuse to boot, the next banks down are tried, each held to the same checks
-// (no other valid stream maps it, translation off). When none will do, the banks are scanned once more and our own stream's unmasked entry may be
-// moved off a managed bank (or its exclusive leftover stage-1 bank reset). Other streams' banks and banks outside the managed range stay refused and untouched.
+// (no other valid stream maps it, translation off). When pass 1 cannot reuse a clean bypass bank, pass 2 scans again with relocation enabled so our
+// own stream's exact unmasked translating entry may be moved off any valid bank < banks (including ABL's active low stage-1 bank, leaving that old
+// bank untouched) or have its exclusive leftover stage-1 bank reset. Other streams' banks and non-translating/masked/duplicate/out-of-range mappings
+// stay refused and untouched.
 template <class Read>
 static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned startFromTop = 0)
 {
   enum {kBankAttempts = 8};
   UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, startFromTop);
   if (!first.error) return first;
-  // "conflicting" is retried too: our own stream may already sit on another managed bank from an earlier run.
+  // "conflicting" is retried too: our own stream may already sit on another bank from ABL or an earlier run.
   auto retryable = [](const char *e) {
     return !__builtin_strcmp(e, "reserved context bank already used") || !__builtin_strcmp(e, "reserved context bank not bypass") ||
            !__builtin_strcmp(e, "conflicting UFS stream mapping") || !__builtin_strcmp(e, "ASID held by active S1 bank");
@@ -130,9 +134,8 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
     if (!next.error) return next;
     if (!retryable(next.error)) break;
   }
-  const unsigned movable = (startFromTop ? startFromTop : 1U) + kBankAttempts;
   for (unsigned attempt = 0; attempt < kBankAttempts; ++attempt) {
-    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, startFromTop + attempt, movable);
+    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, startFromTop + attempt, 1U);
     if (!next.error) return next;
     if (!retryable(next.error)) break;
   }

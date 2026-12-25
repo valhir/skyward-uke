@@ -579,12 +579,13 @@ def read_uefi_input(data):
         if unhooked is not None:
             shim = unhooked[2]
         inspect_arm64_kernel(shim, 'BootShim')
-        return dict(shim=shim, dtb=b'', version=osv, addresses=(0x8000, 0x1000000, 0x100, 0x1F00000), avb=avb)
+        # 0x2000000 -> 0x82000000 (mapped ABL_Boot1 0x81F20000..0x824A0000; avoids unmapped adsp_mhi_region 0x81F00000).
+        return dict(shim=shim, dtb=b'', version=osv, addresses=(0x8000, 0x1000000, 0x100, 0x2000000), avb=avb)
 
     unhooked = unhook_kernel(body)
     shim = unhooked[2] if unhooked is not None else bytes(body)
     inspect_arm64_kernel(shim, 'BootShim')
-    return dict(shim=shim, dtb=b'', version=0, addresses=(0x8000, 0x1000000, 0x100, 0x1F00000), avb=avb)
+    return dict(shim=shim, dtb=b'', version=0, addresses=(0x8000, 0x1000000, 0x100, 0x2000000), avb=avb)
 
 
 def ensure_splash_dtb(dtb, base, size):

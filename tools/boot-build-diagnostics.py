@@ -56,7 +56,16 @@ def shim(work, fd_size, config, args, *, main=None, appended_bytes=0):
     return prefix
 
 
-def write_v2(path, prefix, payload, dtb):
+# Default Android v2 DTB load offset relative to DDR base 0x80000000.
+# 0x1f00000 lands at 0x81F00000 inside the unmapped 128 KiB adsp_mhi_region gap
+# (0x81F00000..0x81F20000) in MemoryMapLib.c, causing an EL1 translation fault when
+# DarwinLoader parses mHandoff->fdt. 0x2000000 lands at 0x82000000 inside mapped
+# ABL_Boot1 (0x81F20000..0x824A0000, 4.625 MiB contiguous BsData, 2 MiB-aligned,
+# zero overlap with reserved-memory on both 8 GB and 12 GB muyu SKUs).
+V2_DTB_ADDR = 0x2000000
+
+
+def write_v2(path, prefix, payload, dtb, dtb_addr=V2_DTB_ADDR):
     length = len(prefix) + len(payload)
     header = bytearray(4096)
     version = (15 << 25) | ((2026 - 2000) << 4) | 7
@@ -68,7 +77,7 @@ def write_v2(path, prefix, payload, dtb):
     digest.update(dtb)
     digest.update(struct.pack("<I", len(dtb)))
     header[576:596] = digest.digest()
-    struct.pack_into("<IIQ", header, 1644, 1660, len(dtb), 0x1f00000)
+    struct.pack_into("<IIQ", header, 1644, 1660, len(dtb), dtb_addr)
     with path.open("xb") as f:
         for block in [header, prefix, payload, bytes(-length % 4096), dtb, bytes(-len(dtb) % 4096)]:
             f.write(block)

@@ -319,6 +319,30 @@ class BootHookTests(unittest.TestCase):
                 hashlib.sha256(out2.read_bytes()).digest(),
             )
 
+    def test_v2_dtb_addr_avoids_unmapped_adsp_mhi_gap(self):
+        diag = runpy.run_path(str(REPO / "tools/boot-build-diagnostics.py"))
+        self.assertEqual(diag["V2_DTB_ADDR"], 0x2000000)
+        dtb = b"\xd0\x0d\xfe\xed" + struct.pack(">I", 64) + bytes(56)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "v2.img"
+            diag["write_v2"](out, make_arm64_image(size=0x2000, branch_target=0x100), b"FD" * 64, dtb)
+            parsed = self.hook["read_v2_boot"](out.read_bytes())
+            self.assertIsNotNone(parsed)
+            _, _, _, daddr = parsed["addresses"]
+            self.assertEqual(daddr, 0x2000000)
+            # 0x80000000 + daddr = 0x82000000 lies inside mapped ABL_Boot1 [0x81F20000, 0x824A0000),
+            # strictly outside unmapped adsp_mhi_region [0x81F00000, 0x81F20000) and PvmFw [0x824A0000, 0x825A0000).
+            phys = 0x80000000 + daddr
+            self.assertGreaterEqual(phys, 0x81F20000)
+            self.assertLessEqual(phys + 0x201000, 0x824A0000)
+            self.assertEqual(phys % 0x200000, 0)
+
+        # Fallback v2 addresses in boot-hook.py for v4/raw inputs must also use 0x2000000.
+        raw_shim = make_arm64_image(size=0x2000, branch_target=0x100)
+        self.assertEqual(self.hook["read_uefi_input"](raw_shim)["addresses"][3], 0x2000000)
+        v4_shim = make_android_v4(raw_shim, b"")
+        self.assertEqual(self.hook["read_uefi_input"](v4_shim)["addresses"][3], 0x2000000)
+
 
 if __name__ == "__main__":
     unittest.main()

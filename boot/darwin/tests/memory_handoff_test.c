@@ -1223,6 +1223,101 @@ static void test_reclaim_opt_in_and_exclusions(void)
     assert(runs[1].base == 0ULL && runs[1].size == 0ULL);
 }
 
+static void test_fdt_mapped_validation_and_efi_map(void)
+{
+    // 1. Direct muyu_mem_mapped_fdt_cap() boundary and coalescing checks.
+    const struct mm_range muyu_mapped[] = {
+        { 0x81f20000ULL, 0x824a0000ULL }, // ABL_Boot1 (5.5 MiB)
+        { 0xa8000000ULL, 0xc0000000ULL }, // KernelBoot0 (384 MiB)
+        { 0xc0000000ULL, 0xd3a00000ULL }, // DXE_Heap (314 MiB, adjacent to KernelBoot0)
+        { 0x84c00000ULL, 0x86b00000ULL }, // ABL_Boot3 (unsorted entry)
+    };
+    // Unmapped 128 KiB adsp_mhi_region gap (old v2 dtb_addr=0x1f00000 -> 0x81F00000) MUST return 0.
+    assert(muyu_mem_mapped_fdt_cap(0x81f00000ULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), MM_MAX_FDT_SIZE) == 0U);
+    assert(muyu_mem_mapped_fdt_cap(0x81f1fffcULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), MM_MAX_FDT_SIZE) == 0U);
+    // New v2 dtb_addr=0x2000000 -> 0x82000000 inside ABL_Boot1 returns exact remaining 4.625 MiB.
+    assert(muyu_mem_mapped_fdt_cap(0x82000000ULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), MM_MAX_FDT_SIZE) == 0x4a0000U);
+    // Coalesces adjacent KernelBoot0 + DXE_Heap and clamps to MM_MAX_FDT_SIZE.
+    assert(muyu_mem_mapped_fdt_cap(0xbff00000ULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), MM_MAX_FDT_SIZE) == MM_MAX_FDT_SIZE);
+    // Fewer than 40 contiguous mapped bytes before end of ABL_Boot1 -> 0; exact 40 -> 40.
+    assert(muyu_mem_mapped_fdt_cap(0x824a0000ULL - 36ULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), MM_MAX_FDT_SIZE) == 0U);
+    assert(muyu_mem_mapped_fdt_cap(0x824a0000ULL - 40ULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), MM_MAX_FDT_SIZE) == 40U);
+    // Invalid / unaligned / overflow inputs -> 0.
+    assert(muyu_mem_mapped_fdt_cap(0ULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), MM_MAX_FDT_SIZE) == 0U);
+    assert(muyu_mem_mapped_fdt_cap(0x82000001ULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), MM_MAX_FDT_SIZE) == 0U);
+    assert(muyu_mem_mapped_fdt_cap(0x82000002ULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), MM_MAX_FDT_SIZE) == 0U);
+    assert(muyu_mem_mapped_fdt_cap(0x82000000ULL, NULL, 1U, MM_MAX_FDT_SIZE) == 0U);
+    assert(muyu_mem_mapped_fdt_cap(0x82000000ULL, muyu_mapped, 0U, MM_MAX_FDT_SIZE) == 0U);
+    assert(muyu_mem_mapped_fdt_cap(0x82000000ULL, muyu_mapped, ARRAY_SIZE(muyu_mapped), 39U) == 0U);
+    const struct mm_range top_range[] = { { UINT64_MAX - 0x20ULL, UINT64_MAX } };
+    assert(muyu_mem_mapped_fdt_cap(UINT64_MAX - 0x1fULL, top_range, 1U, MM_MAX_FDT_SIZE) == 0U);
+
+    // 2. muyu_mem_select() MUST NOT dereference an unmapped FDT pointer (real unmapped 0x81F00000 under ASan).
+    const struct muyu_mem_run st_out[] = { { 0x80e00000ULL, 0x26200000ULL } };
+    const struct muyu_mem_run st_elig[] = { { 0x80e00000ULL, 0x26200000ULL } };
+    struct muyu_mem_selection *sel = (struct muyu_mem_selection *)calloc(1U, sizeof(*sel));
+    assert(sel);
+    const void *unmapped_ptr = (const void *)(uintptr_t)0x81f00000ULL;
+    struct muyu_mem_config unmapped_cfg = base_cfg(NULL, 0U, st_out, ARRAY_SIZE(st_out), st_elig, ARRAY_SIZE(st_elig));
+    unmapped_cfg.has_fdt = 1;
+    unmapped_cfg.fdt = unmapped_ptr;
+    unmapped_cfg.fdt_cap = MM_MAX_FDT_SIZE;
+    unmapped_cfg.mapped_ranges = muyu_mapped;
+    unmapped_cfg.mapped_range_count = ARRAY_SIZE(muyu_mapped);
+    unmapped_cfg.fallback_policy = MUYU_MEM_FALLBACK_PARSE; // Must still fail closed!
+    assert(muyu_mem_select(&unmapped_cfg, NULL, sel) == 0);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_FAIL_FDT_UNMAPPED);
+    assert(sel->diag.parse_status == MM_ERR_BOUNDS);
+    assert(sel->diag.fail_closed == 1U && sel->diag.fallback_static == 0U);
+    assert(strcmp(muyu_mem_decision_string(sel->diag.decision), "fail-closed-fdt-unmapped") == 0);
+    assert(strcmp(sel->diag.reason, "fdt-unmapped addr=0x81f00000") == 0);
+
+    // 3. muyu_mem_select() with a real mapped FDT succeeds and clamps fdt_cap to the mapped span.
+    uint8_t fdt8[4096];
+    size_t len8 = build_syn_fdt(fdt8, sizeof(fdt8), 0, 1, 0, 1, 0, 0, 0, 0);
+    uintptr_t fdt_va = (uintptr_t)fdt8;
+    const struct mm_range exact_mapped[] = { { (mm_u64)fdt_va, (mm_u64)fdt_va + (mm_u64)len8 } };
+    struct muyu_mem_config ok_mapped = base_cfg(fdt8, MM_MAX_FDT_SIZE, st_out, ARRAY_SIZE(st_out), st_elig, ARRAY_SIZE(st_elig));
+    ok_mapped.fallback_policy = MUYU_MEM_FALLBACK_NONE;
+    ok_mapped.mapped_ranges = exact_mapped;
+    ok_mapped.mapped_range_count = 1U;
+    assert(muyu_mem_select(&ok_mapped, NULL, sel) == 1);
+    assert(sel->use_dynamic == 1U && sel->diag.decision == MUYU_MEM_DECISION_DYNAMIC_OK);
+
+    // If mapped span ends before FDT totalsize, clamped cap triggers MM_ERR_BAD_TOTALSIZE without OOB read.
+    const struct mm_range short_mapped[] = { { (mm_u64)fdt_va, (mm_u64)fdt_va + (mm_u64)(len8 - 16U) } };
+    ok_mapped.mapped_ranges = short_mapped;
+    assert(muyu_mem_select(&ok_mapped, NULL, sel) == 0);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_FAIL_PARSE_CLOSED);
+    assert(sel->diag.parse_status == MM_ERR_BAD_TOTALSIZE);
+
+    // 4. mapped_fdt_cap_from_efi_map() verbatim from MemoryHandoff.inc against muyu low-DDR layout.
+    EFI_MEMORY_DESCRIPTOR efi_map[] = {
+        { EfiReservedMemoryType, 0, 0x81d00000ULL, 0, 0x200ULL, 0 }, // SMEM (2 MiB, reserved)
+        // Unmapped 128 KiB gap: 0x81f00000..0x81f20000 (adsp_mhi_region)
+        { EfiBootServicesData,   0, 0x81f20000ULL, 0, 0x580ULL, 0 }, // ABL_Boot1 (5.5 MiB)
+        { EfiReservedMemoryType, 0, 0x824a0000ULL, 0, 0x100ULL, 0 }, // PvmFw (1 MiB, reserved)
+        { EfiBootServicesData,   0, 0xa8000000ULL, 0, 0x18000ULL, 0 }, // KernelBoot0 (384 MiB)
+        { EfiConventionalMemory, 0, 0xc0000000ULL, 0, 0x13a00ULL, 0 }, // DXE_Heap (314 MiB)
+        { EfiBootServicesData,   0, 0x90000000ULL, 0, 0x100ULL, EFI_MEMORY_RUNTIME }, // runtime (reject)
+        { EfiMemoryMappedIO,     0, 0x01f00000ULL, 0, 0x100ULL, 0 }, // CLK_TCSR_TCSR_REGS MMIO (reject)
+    };
+    assert(mapped_fdt_cap_from_efi_map(0x81f00000ULL, efi_map, sizeof(efi_map), sizeof(efi_map[0]), MM_MAX_FDT_SIZE) == 0U);
+    assert(mapped_fdt_cap_from_efi_map(0x81d00000ULL, efi_map, sizeof(efi_map), sizeof(efi_map[0]), MM_MAX_FDT_SIZE) == 0U);
+    assert(mapped_fdt_cap_from_efi_map(0x824a0000ULL, efi_map, sizeof(efi_map), sizeof(efi_map[0]), MM_MAX_FDT_SIZE) == 0U);
+    assert(mapped_fdt_cap_from_efi_map(0x90000000ULL, efi_map, sizeof(efi_map), sizeof(efi_map[0]), MM_MAX_FDT_SIZE) == 0U);
+    assert(mapped_fdt_cap_from_efi_map(0x01f00000ULL, efi_map, sizeof(efi_map), sizeof(efi_map[0]), MM_MAX_FDT_SIZE) == 0U);
+    assert(mapped_fdt_cap_from_efi_map(0x82000000ULL, efi_map, sizeof(efi_map), sizeof(efi_map[0]), MM_MAX_FDT_SIZE) == 0x4a0000U);
+    assert(mapped_fdt_cap_from_efi_map(0xbff00000ULL, efi_map, sizeof(efi_map), sizeof(efi_map[0]), MM_MAX_FDT_SIZE) == MM_MAX_FDT_SIZE);
+    // Overflowing EFI descriptor fails closed.
+    EFI_MEMORY_DESCRIPTOR bad_efi[] = {
+        { EfiConventionalMemory, 0, 0x82000000ULL, 0, UINT64_MAX >> 10, 0 },
+    };
+    assert(mapped_fdt_cap_from_efi_map(0x82000000ULL, bad_efi, sizeof(bad_efi), sizeof(bad_efi[0]), MM_MAX_FDT_SIZE) == 0U);
+
+    free(sel);
+}
+
 int main(void)
 {
     test_board_reserved_split_1_plus_3_mib();
@@ -1233,6 +1328,7 @@ int main(void)
     test_parameterized_finalize_outside();
     test_emit_extra_ram_adt();
     test_reclaim_opt_in_and_exclusions();
+    test_fdt_mapped_validation_and_efi_map();
     puts("memory_handoff_test: ok");
     return 0;
 }

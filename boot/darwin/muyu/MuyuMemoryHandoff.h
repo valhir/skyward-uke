@@ -51,6 +51,7 @@ enum muyu_mem_decision {
     MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH,
     MUYU_MEM_DECISION_FAIL_ADT_INVALID,
     MUYU_MEM_DECISION_FAIL_ADT_SPACE,
+    MUYU_MEM_DECISION_FAIL_FDT_UNMAPPED,
 };
 
 struct muyu_mem_diag {
@@ -76,6 +77,11 @@ struct muyu_mem_config {
     int has_fdt;
     const void *fdt;
     mm_size fdt_cap;
+    // Optional caller-supplied mapped readable RAM intervals; when non-NULL/non-empty,
+    // muyu_mem_select() validates fdt lies inside mapped RAM before dereferencing it and
+    // clamps fdt_cap to the contiguous mapped span from fdt.
+    const struct mm_range *mapped_ranges;
+    mm_u32 mapped_range_count;
     const struct mm_range *board_reserved;
     mm_u32 board_reserved_count;
     mm_u32 parse_flags;
@@ -148,6 +154,16 @@ int muyu_mem_compute_dynamic_eligible(
     struct mm_range *out,
     mm_u32 out_cap,
     mm_u32 *out_count);
+
+// Returns the contiguous mapped byte span starting at fdt_addr across mapped[],
+// coalescing adjacent/overlapping ranges and clamping to max_cap. Returns 0 if
+// fdt_addr is zero, unaligned (< 4 B), not covered by mapped[], or has fewer
+// than 40 contiguous mapped bytes (FDT header size).
+mm_size muyu_mem_mapped_fdt_cap(
+    mm_u64 fdt_addr,
+    const struct mm_range *mapped,
+    mm_u32 mapped_count,
+    mm_size max_cap);
 
 // Selects dynamic FDT memory layout (preferred) or safe fail-closed static fallback.
 // Returns 1 when a usable selection (dynamic or permitted fallback) is ready in *out;
