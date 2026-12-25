@@ -46,9 +46,14 @@ int main() {
         assert(rg8.isMutable && rg8.count == 5);
         assert(rg8.contains(VK_FORMAT_R8G8_SNORM) && rg8.contains(VK_FORMAT_R8G8_UINT) && rg8.contains(VK_FORMAT_R8G8_SINT));
 
-        auto r8 = format::mutableFormatList(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SRGB, true, false);
+        auto r8 = format::mutableFormatList(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, true, false);
         assert(r8.isMutable && r8.count == 5);
-        assert(r8.contains(VK_FORMAT_R8_SNORM) && r8.contains(VK_FORMAT_R8_UINT) && r8.contains(VK_FORMAT_R8_SINT));
+        assert(r8.contains(VK_FORMAT_R8_SRGB) && r8.contains(VK_FORMAT_R8_SNORM) &&
+               r8.contains(VK_FORMAT_R8_UINT) && r8.contains(VK_FORMAT_R8_SINT));
+
+        // Non-PixelFormatView R8Unorm (with no implicit sRGB twin) stays single-format to keep A735 8bpp UBWC.
+        auto r8Single = format::mutableFormatList(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, false, false);
+        assert(!r8Single.isMutable && r8Single.count == 0);
     }
     // PixelFormatView on R32 / RG32 / RGBA32 families -> UINT + SINT + SFLOAT (fixes WebGL2 R32Float <-> R32Uint!).
     {
