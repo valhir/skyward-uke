@@ -4,11 +4,15 @@
 #import "Queue.h"
 #import "Upkeep.h"
 
+#include <memory>
 #include <pthread.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
 @class AdrenoFence, AdrenoResidencySet;
+struct PassPart;
+struct PendingPass;
+class RenderPass;
 
 // The commands between two events: a submission waits before it starts and signals once it is done.
 struct Segment {
@@ -24,6 +28,8 @@ struct Segment {
     std::vector<Segment> _segments;
     std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;            // and the units that did
     std::vector<AdrenoResidencySet *> _residencySets;
+    std::unique_ptr<PendingPass> _pendingPass;         // deferred render pass eligible for intra-CB merging
+    bool _hasIndirectWrites;                           // set on useHeap:/useResidencySet:/useResource:Write/ArgumentBuffer bind
     NSError *_Nullable _failure;                       // the first thing that could not be encoded; none of the work runs
     uint64_t _value;                                   // of the queue, once this is done; zero until it is submitted
     pthread_t _Nullable _waiter;                       // who commits this and does not go on before it is scheduled
@@ -31,6 +37,8 @@ struct Segment {
 - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained;
 
 - (VkCommandBuffer)commands;                           // to record in, outside any render pass
+- (void)submitPass:(std::unique_ptr<RenderPass>)pass parts:(std::vector<std::unique_ptr<PassPart>>)parts;
+- (void)flushPendingPass;
 - (void)fail:(NSString *)reason;                       // may be called on any thread
 - (void)failWithoutMemoryFor:(NSString *)what;         // the same
 - (void)failWith:(NSError *)error;                     // the same

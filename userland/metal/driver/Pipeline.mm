@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 
 namespace {
 
@@ -75,7 +76,7 @@ VkBlendFactor blendFactor(MTLBlendFactor factor) {
         VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
         VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA,
     };
-    return all[factor];
+    return factor < std::size(all) ? all[factor] : VK_BLEND_FACTOR_ONE;
 }
 
 VkPipelineColorBlendAttachmentState blendState(MTLRenderPipelineColorAttachmentDescriptor *attachment) {
@@ -111,8 +112,10 @@ VkFormat attributeFormat(MTLVertexDescriptor *descriptor, const shader::Compiled
 VertexInput vertexInput(MTLVertexDescriptor *descriptor, const shader::CompiledStage &vertex, VertexBuffers &buffers) {
     VertexInput input;
     buffers = {};
+    if (!descriptor) return input;
     forEachBit(vertex.vertexAttributes, [&](unsigned location) {
         MTLVertexAttributeDescriptor *attribute = descriptor.attributes[location];
+        if (!attribute || attribute.bufferIndex >= 31) return;
         const uint32_t binding = uint32_t(attribute.bufferIndex);
         input.attributes.push_back({location, binding, attributeFormat(descriptor, vertex, location), uint32_t(attribute.offset)});
         buffers.used |= 1u << binding;
@@ -120,6 +123,7 @@ VertexInput vertexInput(MTLVertexDescriptor *descriptor, const shader::CompiledS
     for (uint32_t used = buffers.used; used; used &= used - 1) {
         const uint32_t binding = std::countr_zero(used);
         MTLVertexBufferLayoutDescriptor *layout = descriptor.layouts[binding];
+        if (!layout) continue;
         const bool perVertex = layout.stepFunction == MTLVertexStepFunctionPerVertex;
         // Instances a stride of zero apart all fetch the first element. A divisor of zero would fetch that of the base instance.
         const bool constant = layout.stepFunction == MTLVertexStepFunctionConstant;
@@ -190,6 +194,10 @@ Pipeline *_Nullable findVariant(CodedVariants<Pipeline *> &variants, uint64_t te
                         vertex:(AdrenoFunctionVariant *)vertex
                       fragment:(AdrenoFunctionVariant *)fragment
                          error:(NSString **)error {
+    if (!descriptor || !vertex) {
+        if (error) *error = @"missing render pipeline descriptor or vertex function";
+        return nil;
+    }
     if (!(self = [super initWithDevice:device pipelineStateDescriptor:descriptor])) return nil;
     _device = device;
     _descriptor = [descriptor copy];
@@ -204,9 +212,12 @@ Pipeline *_Nullable findVariant(CodedVariants<Pipeline *> &variants, uint64_t te
     for (unsigned i = 0; i < 8 && !problem; i++)
         if (!colorCode(descriptor.colorAttachments[i])) problem = @"BGR10_XR cannot be blended with these factors";
     forEachBit(vertex->_compiled.vertexAttributes, [&](unsigned location) {
-        if (!problem && !attributeFormat(descriptor.vertexDescriptor, vertex->_compiled, location))
-            problem = [NSString stringWithFormat:@"attribute %u cannot be fetched from vertex format %lu", location,
-                                                 descriptor.vertexDescriptor.attributes[location].format];
+        if (problem) return;
+        MTLVertexAttributeDescriptor *attr = descriptor.vertexDescriptor ? descriptor.vertexDescriptor.attributes[location] : nil;
+        if (!attr || attr.bufferIndex >= 31)
+            problem = [NSString stringWithFormat:@"attribute %u has invalid vertex buffer index", location];
+        else if (!attributeFormat(descriptor.vertexDescriptor, vertex->_compiled, location))
+            problem = [NSString stringWithFormat:@"attribute %u cannot be fetched from vertex format %lu", location, attr.format];
     });
     if (!problem && descriptor.maxVertexAmplificationCount > 1) problem = @"vertex amplification is not supported";
     if (!problem && (!_vertexStage.load(device->_gpu, vertex->_output) || (fragment && !_fragmentStage.load(device->_gpu, fragment->_output)) ||
@@ -226,6 +237,27 @@ Pipeline *_Nullable findVariant(CodedVariants<Pipeline *> &variants, uint64_t te
     _factorStep = descriptor.tessellationFactorStepFunction;
     _scalesFactors = descriptor.tessellationFactorScaleEnabled;
     _mostFactor = float(descriptor.maxTessellationFactor);
+    // Opt-in async pre-warm of coded-texture variant mask 1 for XR10/video fragment pipelines (avoids first-frame XPC stall).
+    const char *prewarm = std::getenv("TURNIP_METAL_PREWARM_CODED");
+    if (prewarm && prewarm[0] == '1' && prewarm[1] == '\0' && fragment &&
+        (_fragment.arguments.textures[0] & 1) && !_fragment.arguments.codedTextures) {
+        const MTLPixelFormat fmt0 = descriptor.colorAttachments[0].pixelFormat;
+        if (fmt0 == MTLPixelFormatBGR10_XR || fmt0 == MTLPixelFormatBGR10_XR_sRGB) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                self->_variants.find(1, [&]() -> std::optional<AdrenoRenderPipeline *> {
+                    __block NSError *err = nil;
+                    AdrenoRenderPipeline *made = makeForCodedTextures(1, ^id {
+                        NSError *localErr = nil;
+                        id result = [self->_device newRenderPipelineStateWithDescriptor:self->_descriptor error:&localErr];
+                        err = localErr;
+                        return result;
+                    });
+                    if (!made && [err.localizedDescription isEqualToString:noMemory]) return std::nullopt;
+                    return made && made->_fragment.arguments.codedTextures == 1 ? made : nil;
+                });
+            });
+        }
+    }
     return self;
 }
 
@@ -279,7 +311,7 @@ Pipeline *_Nullable findVariant(CodedVariants<Pipeline *> &variants, uint64_t te
     };
     const VkPipelineMultisampleStateCreateInfo multisample = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-        .rasterizationSamples = VkSampleCountFlagBits(descriptor.rasterSampleCount),
+        .rasterizationSamples = VkSampleCountFlagBits(std::max<NSUInteger>(descriptor.rasterSampleCount, 1)),
         .alphaToCoverageEnable = descriptor.alphaToCoverageEnabled,
         .alphaToOneEnable = descriptor.alphaToOneEnabled,
     };

@@ -68,7 +68,7 @@ public:
     static bool inBuffers(unsigned space) { return space == Device || space == Constant || space == Resources; }
     static unsigned pointerBits(const llvm::Type *t) { return inBuffers(t->getPointerAddressSpace()) ? 64 : 32; }
     nir_deref_instr *deref(const llvm::Value *pointer, llvm::Type *pointee, unsigned align = 0);
-    unsigned access(const llvm::Value *pointer, uint64_t bytes);          // what is known of all memory it leads to
+    unsigned access(const llvm::Value *pointer, uint64_t bytes, const llvm::Instruction *at = nullptr);   // what is known of all memory it leads to
     Value load(nir_deref_instr *, llvm::Type *, unsigned access);
     void store(nir_deref_instr *, llvm::Type *, const Value &, unsigned access);
     void copy(const llvm::Value *to, const llvm::Value *from, uint64_t bytes, unsigned toAlign, unsigned fromAlign, bool overlapping);

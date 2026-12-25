@@ -154,20 +154,27 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
             for (const adreno::EventPoint &point : batch.signals) adreno::signal(_device->_gpu, point.event, point.value);
         }
         for (Submitted &one : batch.finished) {
+            // If an earlier segment of a multi-segment CB was already accepted by the GPU (one.first > 0 and
+            // _submitted >= one.first), do NOT push value == 0 on a later segment's refusal — otherwise finishDone()
+            // would immediately release _upkeep and recycle seg0's live VkCommandBuffer while the GPU is still running it.
+            const uint64_t doneValue = value ? value : (one.first && _submitted >= one.first ? _submitted : 0);
             if (!one.first) one.first = first;
-            one.value = one.commandBuffer->_value = value;
+            one.value = one.commandBuffer->_value = doneValue;
             one.refusal = refusal;
         }
         for (const Submitted &one : batch.finished) [self tellScheduled:one.commandBuffer since:start error:refusal];
         _retirement->push(std::move(batch.finished));
-        if (!value)                                    // which no completed value will tell anyone of
+        if (!value)                                    // finish immediately any refused CBs that never had a live segment
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), [retirement = _retirement] { retirement->finishDone(); });
         batch = {};
         if (value) _submitted = value;
         return refusal;
     };
+    bool hasQueueResidency = false;
+    @synchronized(_residencySets) { hasQueueResidency = _residencySets.count > 0; }
     for (NSUInteger i = 0; i < count; i++) {
         AdrenoCommandBuffer *commandBuffer = (AdrenoCommandBuffer *)commandBuffers[i];
+        if (hasQueueResidency) commandBuffer->_hasIndirectWrites = true;
         [commandBuffer close];
         uint64_t first = 0;                            // the value of its first job, when it takes several submissions
         bool named = false;                            // the batch has its surfaces
@@ -224,15 +231,19 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
 - (void)setCompletionQueue:(dispatch_queue_t)queue {}  // handlers run where a command buffer is found done, see Retirement
 
 - (void)addResidencySet:(id<MTLResidencySet>)set {
+    if (!set) return;
     @synchronized(_residencySets) { [_residencySets addObject:(AdrenoResidencySet *)set]; }
 }
 - (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
+    if (!sets) return;
     for (NSUInteger i = 0; i < count; i++) [self addResidencySet:sets[i]];
 }
 - (void)removeResidencySet:(id<MTLResidencySet>)set {
+    if (!set) return;
     @synchronized(_residencySets) { [_residencySets removeObject:(AdrenoResidencySet *)set]; }
 }
 - (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
+    if (!sets) return;
     for (NSUInteger i = 0; i < count; i++) [self removeResidencySet:sets[i]];
 }
 

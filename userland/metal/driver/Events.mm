@@ -72,7 +72,9 @@ Notifications<NotificationKernel> &notifications(adreno::Device *gpu) {
 }
 
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
-    dispatch_queue_t queue = listener.dispatchQueue;
+    if (!block) return;
+    dispatch_queue_t queue = listener ? listener.dispatchQueue : nil;
+    if (!queue) queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     if (!notifications(_device->_gpu).add(self, value, [=] { dispatch_async(queue, ^{ block(self, self.signaledValue); }); }))
         logRefusal(@"a notification of a shared event: out of memory");
 }

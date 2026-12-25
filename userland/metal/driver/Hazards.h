@@ -145,6 +145,9 @@ public:
     template <typename Visit> void forEach(Visit visit) const {
         for (const auto &entry : _table.entries()) visit(entry.memory, entry.state.everWritten);
     }
+    // Records potential bindless/indirect writes (useHeap:, useResidencySet:, useResource:Write, ArgumentBuffer bind)
+    // so end-of-CB cache flushes are never skipped even when direct resource hazard tables see no explicit writes.
+    void markIndirectWrites(Units units) { _dirtyWrites |= units; }
     bool accessed(const Memory *memory) const { return _table.contains(memory); }
     Units dirtyWrites() const { return _dirtyWrites; }
 

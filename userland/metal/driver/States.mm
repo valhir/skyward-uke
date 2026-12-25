@@ -12,7 +12,7 @@ VkSamplerAddressMode addressMode(MTLSamplerAddressMode mode) {
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
         VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
     };
-    return all[mode];
+    return mode < std::size(all) ? all[mode] : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 }
 
 VkBorderColor borderColor(MTLSamplerDescriptor *descriptor) {
@@ -23,6 +23,7 @@ VkBorderColor borderColor(MTLSamplerDescriptor *descriptor) {
     case MTLSamplerBorderColorTransparentBlack: return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     case MTLSamplerBorderColorOpaqueBlack: return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
     case MTLSamplerBorderColorOpaqueWhite: return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    default: return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     }
 }
 
@@ -31,6 +32,7 @@ VkSamplerReductionMode reduction(MTLSamplerReductionMode mode) {
     case MTLSamplerReductionModeWeightedAverage: return VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
     case MTLSamplerReductionModeMinimum: return VK_SAMPLER_REDUCTION_MODE_MIN;
     case MTLSamplerReductionModeMaximum: return VK_SAMPLER_REDUCTION_MODE_MAX;
+    default: return VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
     }
 }
 
@@ -72,7 +74,7 @@ static_assert(int(MTLSamplerMinMagFilterNearest) == VK_FILTER_NEAREST && int(MTL
 }
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLSamplerDescriptor *)descriptor {
-    if (!(self = [super initWithDevice:device samplerDescriptor:descriptor])) return nil;
+    if (!descriptor || !(self = [super initWithDevice:device samplerDescriptor:descriptor])) return nil;
     _device = device;
     _lock = OS_UNFAIR_LOCK_INIT;
     _state = {
@@ -130,7 +132,7 @@ static_assert(int(MTLSamplerMinMagFilterNearest) == VK_FILTER_NEAREST && int(MTL
 }
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLDepthStencilDescriptor *)descriptor {
-    if (!(self = [super initWithDevice:device depthStencilDescriptor:descriptor])) return nil;
+    if (!descriptor || !(self = [super initWithDevice:device depthStencilDescriptor:descriptor])) return nil;
     _compare = compareOp(descriptor.depthCompareFunction);
     _write = descriptor.depthWriteEnabled;
     _test = _write || _compare != VK_COMPARE_OP_ALWAYS;

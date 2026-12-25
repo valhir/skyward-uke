@@ -12,6 +12,7 @@ constexpr NSUInteger bufferAlignment = 256;            // any texel buffer or li
     uint64_t _address;
     NSUInteger _length;
     VkDeviceSize _memoryOffset;                        // of its first byte in the VkDeviceMemory
+    bool _argumentBuffer;                              // encoded by AdrenoArgumentEncoder (may hold bindless writable resources)
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options;
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device

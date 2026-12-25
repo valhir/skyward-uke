@@ -34,6 +34,27 @@ int main() {
     tracker.clear();
     assert(tracker.dirtyWrites() == 0);
 
+    // Bindless / indirect write marking (useHeap:, useResidencySet:, useResource:Write, ArgumentBuffer bind)
+    // ensures end-of-CB cache flush is never skipped even when direct resource accesses are read-only.
+    tracker.beginScope();
+    tracker.access(&a, bit(UnitFragment), 0);
+    assert(tracker.dirtyWrites() == 0);
+    tracker.markIndirectWrites(bit(UnitVertex) | bit(UnitFragment) | bit(UnitCompute));
+    assert(tracker.dirtyWrites() == (bit(UnitVertex) | bit(UnitFragment) | bit(UnitCompute)));
+    {
+        Barrier ending;
+        ending.add(tracker.dirtyWrites(), everyUnit);
+        assert(ending.waits[UnitVertex] == everyUnit);
+        assert(ending.waits[UnitFragment] == everyUnit);
+        assert(ending.waits[UnitCompute] == everyUnit);
+        assert(ending.waits[UnitAttachment] == 0);
+        assert(ending.waits[UnitTransfer] == 0);
+    }
+
+    // Clear resets indirect dirty writes too.
+    tracker.clear();
+    assert(tracker.dirtyWrites() == 0);
+
     // Attachment write records UnitAttachment only.
     tracker.beginScope();
     tracker.access(&a, 0, bit(UnitAttachment));

@@ -467,7 +467,7 @@ Value Translator::instruction(const llvm::Instruction &i) {
     case I::Load: {
         auto &l = cast<llvm::LoadInst>(i);
         if (l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};
-        return load(deref(l.getPointerOperand(), t, l.getAlign().value()), t, access(l.getPointerOperand(), layout.getTypeStoreSize(t)) | (l.isVolatile() ? ACCESS_VOLATILE : 0));
+        return load(deref(l.getPointerOperand(), t, l.getAlign().value()), t, access(l.getPointerOperand(), layout.getTypeStoreSize(t), &l) | (l.isVolatile() ? ACCESS_VOLATILE : 0));
     }
     case I::Store: {
         auto &s = cast<llvm::StoreInst>(i);

@@ -111,8 +111,11 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     [self endQuery];
     if (vkEndCommandBuffer(_commands) != VK_SUCCESS) [_owner failWithoutMemoryFor:@"commands"];
     if (_ownPass) {
-        PassPart *parts[] = {_part};
-        if (!_owner->_failure) _pass->record(_owner, parts);
+        if (!_owner->_failure && _ownPart) {
+            std::vector<std::unique_ptr<PassPart>> parts;
+            parts.push_back(std::move(_ownPart));
+            [_owner submitPass:std::move(_ownPass) parts:std::move(parts)];
+        }
         _ownPart.reset();
         _ownPass.reset();                              // which holds the attachments
     }
@@ -122,7 +125,9 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
 - (void)refuse:(SEL)method { [_owner fail:NSStringFromSelector(method)]; }
 - (NSUInteger)getType { return 0; }                    // render, as the base class numbers its encoders
 
-- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index { _pass->setStoreAction(action, unsigned(index)); }
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+    if (index < 8) _pass->setStoreAction(action, unsigned(index));
+}
 - (void)setDepthStoreAction:(MTLStoreAction)action { _pass->setDepthStoreAction(action); }
 - (void)setStencilStoreAction:(MTLStoreAction)action { _pass->setStencilStoreAction(action); }
 // The options are about custom sample positions, which there are none of.
@@ -152,6 +157,8 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
 }
 
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
+    if (!viewports || !count) return;
+    count = std::min<NSUInteger>(count, 16);
     VkViewport flipped[16];
     for (NSUInteger i = 0; i < count; i++) {
         const MTLViewport &one = viewports[i];         // Metal's clip space points up, Vulkan's down
@@ -166,6 +173,8 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
 - (void)setViewport:(MTLViewport)viewport { [self setViewports:&viewport count:1]; }
 
 - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count {
+    if (!rects || !count) return;
+    count = std::min<NSUInteger>(count, 16);
     for (NSUInteger i = 0; i < count; i++) {
         const uint32_t x = uint32_t(std::min<NSUInteger>(rects[i].x, _pass->width())), y = uint32_t(std::min<NSUInteger>(rects[i].y, _pass->height()));
         const uint32_t width = uint32_t(std::min<NSUInteger>(rects[i].width, _pass->width() - x));
@@ -189,7 +198,7 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
 
 - (void)setCullMode:(MTLCullMode)mode {
     static constexpr VkCullModeFlags modes[] = {VK_CULL_MODE_NONE, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_BACK_BIT};
-    vkCmdSetCullMode(_commands, modes[mode]);
+    vkCmdSetCullMode(_commands, mode < std::size(modes) ? modes[mode] : VK_CULL_MODE_NONE);
 }
 - (void)setFrontFacingWinding:(MTLWinding)winding {
     vkCmdSetFrontFace(_commands, winding == MTLWindingClockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
@@ -231,35 +240,42 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
 
 // ---- arguments
 
-#define STAGE(NAME, TABLE)                                                                                                            \
+#define STAGE(NAME, TABLE, STAGE_UNIT)                                                                                                \
     - (void)set##NAME##Buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {                             \
         AdrenoBuffer *bound = (AdrenoBuffer *)buffer;                                                                                 \
-        _upkeep->retain(bound);                                                                                                  \
+        _upkeep->retain(bound);                                                                                                       \
+        if (bound && bound->_argumentBuffer) {                                                                                        \
+            _owner->_hasIndirectWrites = true;                                                                                        \
+            _owner->_hazards.markIndirectWrites(bit(STAGE_UNIT));                                                                     \
+        }                                                                                                                             \
         TABLE.setBuffer(bound, offset, index);                                                                                        \
     }                                                                                                                                 \
     - (void)set##NAME##BufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { TABLE.setBufferOffset(offset, index); }            \
     - (void)set##NAME##Buffers:(const id<MTLBuffer> __unsafe_unretained [])buffers                                                    \
                        offsets:(const NSUInteger[])offsets                                                                            \
                      withRange:(NSRange)range {                                                                                       \
+        if (!buffers || !offsets) return;                                                                                             \
         for (NSUInteger i = 0; i < range.length; i++) [self set##NAME##Buffer:buffers[i] offset:offsets[i] atIndex:range.location + i]; \
     }                                                                                                                                 \
     - (void)set##NAME##Bytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {                                \
-        TABLE.setBytes(_upkeep->copy(bytes, length), index);                                                                     \
+        TABLE.setBytes(_upkeep->copy(bytes, length), index);                                                                          \
     }                                                                                                                                 \
     - (void)set##NAME##Texture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {                                                    \
         AdrenoTexture *bound = (AdrenoTexture *)texture;                                                                              \
-        _upkeep->retain(bound);                                                                                                  \
+        _upkeep->retain(bound);                                                                                                       \
         TABLE.setTexture(bound, index);                                                                                               \
     }                                                                                                                                 \
     - (void)set##NAME##Textures:(const id<MTLTexture> __unsafe_unretained [])textures withRange:(NSRange)range {                      \
+        if (!textures) return;                                                                                                        \
         for (NSUInteger i = 0; i < range.length; i++) [self set##NAME##Texture:textures[i] atIndex:range.location + i];               \
     }                                                                                                                                 \
     - (void)set##NAME##SamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {                                          \
         AdrenoSampler *bound = (AdrenoSampler *)sampler;                                                                              \
-        if (bound) _upkeep->retain(bound);                                                                                       \
+        if (bound) _upkeep->retain(bound);                                                                                            \
         TABLE.setSampler(bound ? bound->_slot : 0, index);                                                                            \
     }                                                                                                                                 \
     - (void)set##NAME##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers withRange:(NSRange)range {            \
+        if (!samplers) return;                                                                                                        \
         for (NSUInteger i = 0; i < range.length; i++) [self set##NAME##SamplerState:samplers[i] atIndex:range.location + i];          \
     }                                                                                                                                 \
     - (void)set##NAME##SamplerState:(id<MTLSamplerState>)sampler                                                                      \
@@ -267,18 +283,19 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
                         lodMaxClamp:(float)max                                                                                        \
                             atIndex:(NSUInteger)index {                                                                               \
         AdrenoSampler *bound = (AdrenoSampler *)sampler;                                                                              \
-        if (bound) _upkeep->retain(bound);                                                                                       \
+        if (bound) _upkeep->retain(bound);                                                                                            \
         TABLE.setSampler(bound ? [bound slotWithLodMin:min max:max] : 0, index);                                                      \
     }                                                                                                                                 \
     - (void)set##NAME##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers                                       \
                         lodMinClamps:(const float[])min                                                                               \
                         lodMaxClamps:(const float[])max                                                                               \
                            withRange:(NSRange)range {                                                                                 \
+        if (!samplers || !min || !max) return;                                                                                        \
         for (NSUInteger i = 0; i < range.length; i++)                                                                                 \
             [self set##NAME##SamplerState:samplers[i] lodMinClamp:min[i] lodMaxClamp:max[i] atIndex:range.location + i];              \
     }
-STAGE(Vertex, _vertex)
-STAGE(Fragment, _fragment)
+STAGE(Vertex, _vertex, UnitVertex)
+STAGE(Fragment, _fragment, UnitFragment)
 #undef STAGE
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture
@@ -292,6 +309,10 @@ STAGE(Fragment, _fragment)
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
     AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
     _upkeep->retain(bound);
+    if (bound && bound->_argumentBuffer) {
+        _owner->_hasIndirectWrites = true;
+        _owner->_hazards.markIndirectWrites(bit(UnitVertex));
+    }
     _vertex.setBuffer(bound, offset, index, stride);
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
@@ -302,6 +323,7 @@ STAGE(Fragment, _fragment)
                  offsets:(const NSUInteger[])offsets
         attributeStrides:(const NSUInteger[])strides
                withRange:(NSRange)range {
+    if (!buffers || !offsets || !strides) return;
     for (NSUInteger i = 0; i < range.length; i++)
         [self setVertexBuffer:buffers[i] offset:offsets[i] attributeStride:strides[i] atIndex:range.location + i];
 }
@@ -365,7 +387,7 @@ STAGE(Fragment, _fragment)
 
 - (void)bindVertexBuffers __attribute__((objc_direct)) {
     const VertexBuffers &wanted = _pipeline->_vertexBuffers;
-    if (!wanted.used) return;
+    if (!wanted.used || _upkeep->lacksMemory()) return;
     VkBuffer handles[31] = {};
     VkDeviceSize offsets[31] = {}, strides[31] = {};
     forEachBit(wanted.used, [&](unsigned i) {
@@ -445,6 +467,7 @@ STAGE(Fragment, _fragment)
            vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances
           baseInstance:(NSUInteger)base {
+    if (type >= std::size(topologies)) return [_owner fail:@"drawPrimitives: with invalid primitive type"];
     if (![self prepareToDraw:topologies[type]]) return;
     vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(base));
 }
@@ -468,6 +491,8 @@ STAGE(Fragment, _fragment)
                 instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
+    if (type >= std::size(topologies)) return [_owner fail:@"drawIndexedPrimitives: with invalid primitive type"];
+    if (!buffer) return [_owner fail:@"drawIndexedPrimitives: with nil index buffer"];
     if (![self prepareToDraw:topologies[type]]) return;
     AdrenoBuffer *index = (AdrenoBuffer *)buffer;
     [self readBuffer:index by:UnitVertex];
@@ -495,6 +520,8 @@ STAGE(Fragment, _fragment)
 // Metal and Vulkan lay the arguments of indirect draws out alike.
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
     static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == sizeof(VkDrawIndirectCommand));
+    if (type >= std::size(topologies)) return [_owner fail:@"drawPrimitives:indirectBuffer: with invalid primitive type"];
+    if (!buffer) return [_owner fail:@"drawPrimitives:indirectBuffer: with nil indirect buffer"];
     if (![self prepareToDraw:topologies[type]]) return;
     AdrenoBuffer *indirect = (AdrenoBuffer *)buffer;
     [self readBuffer:indirect by:UnitCommand];
@@ -507,6 +534,8 @@ STAGE(Fragment, _fragment)
                indirectBuffer:(id<MTLBuffer>)indirectBuffer
          indirectBufferOffset:(NSUInteger)indirectOffset {
     static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand));
+    if (type >= std::size(topologies)) return [_owner fail:@"drawIndexedPrimitives:indirectBuffer: with invalid primitive type"];
+    if (!buffer || !indirectBuffer) return [_owner fail:@"drawIndexedPrimitives:indirectBuffer: with nil buffer"];
     if (![self prepareToDraw:topologies[type]]) return;
     AdrenoBuffer *index = (AdrenoBuffer *)buffer, *indirect = (AdrenoBuffer *)indirectBuffer;
     [self readBuffer:index by:UnitVertex];
@@ -540,6 +569,7 @@ STAGE(Fragment, _fragment)
     controlPointIndexBufferOffset:(NSUInteger)indexOffset
                     instanceCount:(NSUInteger)instances
                      baseInstance:(NSUInteger)baseInstance {
+    if (!indices) return [_owner fail:@"drawIndexedPatches: with nil control point index buffer"];
     AdrenoBuffer *points = (AdrenoBuffer *)indices;
     _factors.controlPointIndices = points->_address + indexOffset;
     _vertex.rewrite();
@@ -549,6 +579,7 @@ STAGE(Fragment, _fragment)
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if (!buffer) return;
     AdrenoIndirectCommands *commands = (AdrenoIndirectCommands *)buffer;
     _upkeep->retain((id)commands);
     const StageArguments vertex = _vertex, fragment = _fragment;
@@ -565,9 +596,18 @@ STAGE(Fragment, _fragment)
 - (void)useMemory:(AdrenoMemory *)memory usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     Access &access = _part->accesses[memory];
     access.reads |= unitsOf(stages);
-    if (usage & MTLResourceUsageWrite) access.writes |= unitsOf(stages);
+    if (usage & MTLResourceUsageWrite) {
+        access.writes |= unitsOf(stages);
+        _owner->_hasIndirectWrites = true;
+        _owner->_hazards.markIndirectWrites(unitsOf(stages));
+    }
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    if (!resource) return;
+    if (usage & MTLResourceUsageWrite) {
+        _owner->_hasIndirectWrites = true;
+        _owner->_hazards.markIndirectWrites(unitsOf(stages));
+    }
     if (![(id)resource isKindOfClass:AdrenoResource.class]) return _upkeep->retain((id)resource);
     AdrenoResource *used = (AdrenoResource *)resource;
     _upkeep->retain(used);
@@ -579,6 +619,7 @@ STAGE(Fragment, _fragment)
                count:(NSUInteger)count
                usage:(MTLResourceUsage)usage
               stages:(MTLRenderStages)stages {
+    if (!resources) return;
     for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage stages:stages];
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage { [self useResource:resource usage:usage stages:drawStages]; }
@@ -586,11 +627,15 @@ STAGE(Fragment, _fragment)
     [self useResources:resources count:count usage:usage stages:drawStages];
 }
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {
+    if (!heap) return;
     AdrenoHeap *used = (AdrenoHeap *)heap;
     _upkeep->retain(used, used->_retainer);
+    _owner->_hasIndirectWrites = true;
+    _owner->_hazards.markIndirectWrites(unitsOf(stages));
     [self useMemory:used->_memory usage:MTLResourceUsageRead stages:stages];
 }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {
+    if (!heaps) return;
     for (NSUInteger i = 0; i < count; i++) [self useHeap:heaps[i] stages:stages];
 }
 - (void)useHeap:(id<MTLHeap>)heap { [self useHeap:heap stages:drawStages]; }

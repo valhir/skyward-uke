@@ -14,9 +14,11 @@ __attribute__((visibility("default")))
 namespace {
 
 // Core Animation asks its settings and not the device whether to compress the surfaces it makes. The display reads the compositor's
-// compressed; an application's stay in plain rows, which the CPU reads as well.
+// compressed; an application's stay in plain rows, which the CPU reads as well, unless TURNIP_METAL_APP_UBWC=1 is explicitly set.
 void keepApplicationSurfacesPlain() {
     if (!strcmp(getprogname(), "WindowServer")) return;
+    const char *appUbwc = getenv("TURNIP_METAL_APP_UBWC");
+    if (appUbwc && appUbwc[0] == '1' && appUbwc[1] == '\0') return;
     CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
     CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
 }

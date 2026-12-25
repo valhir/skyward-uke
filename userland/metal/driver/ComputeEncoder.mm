@@ -55,10 +55,15 @@
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
     _owner->_upkeep.retain(bound);
+    if (bound && bound->_argumentBuffer) {
+        _owner->_hasIndirectWrites = true;
+        _owner->_hazards.markIndirectWrites(bit(UnitCompute));
+    }
     _arguments.setBuffer(bound, offset, index);
 }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { _arguments.setBufferOffset(offset, index); }
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger[])offsets withRange:(NSRange)range {
+    if (!buffers || !offsets) return;
     for (NSUInteger i = 0; i < range.length; i++) [self setBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
@@ -70,6 +75,7 @@
     _arguments.setTexture(bound, index);
 }
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])textures withRange:(NSRange)range {
+    if (!textures) return;
     for (NSUInteger i = 0; i < range.length; i++) [self setTexture:textures[i] atIndex:range.location + i];
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
@@ -78,6 +84,7 @@
     _arguments.setSampler(bound ? bound->_slot : 0, index);
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers withRange:(NSRange)range {
+    if (!samplers) return;
     for (NSUInteger i = 0; i < range.length; i++) [self setSamplerState:samplers[i] atIndex:range.location + i];
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)min lodMaxClamp:(float)max atIndex:(NSUInteger)index {
@@ -89,6 +96,7 @@
             lodMinClamps:(const float[])min
             lodMaxClamps:(const float[])max
                withRange:(NSRange)range {
+    if (!samplers || !min || !max) return;
     for (NSUInteger i = 0; i < range.length; i++)
         [self setSamplerState:samplers[i] lodMinClamp:min[i] lodMaxClamp:max[i] atIndex:range.location + i];
 }
@@ -160,6 +168,8 @@
     [self dispatch:dispatch indirect:nil];
 }
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)threads {
+    if (!threads.width || !threads.height || !threads.depth)
+        return [_owner fail:@"dispatchThreads: with zero threadgroup dimension"];
     if (grid.width % threads.width == 0 && grid.height % threads.height == 0 && grid.depth % threads.depth == 0) {
         const MTLSize threadgroups = {grid.width / threads.width, grid.height / threads.height, grid.depth / threads.depth};
         return [self dispatchThreadgroups:threadgroups threadsPerThreadgroup:threads];
@@ -173,6 +183,7 @@
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buffer
                           indirectBufferOffset:(NSUInteger)offset
                          threadsPerThreadgroup:(MTLSize)threads {
+    if (!buffer) return [_owner fail:@"dispatchThreadgroupsWithIndirectBuffer: with nil indirect buffer"];
     AdrenoBuffer *indirect = (AdrenoBuffer *)buffer;
     _owner->_upkeep.retain(indirect);
     const adreno::Dispatch dispatch = {
@@ -183,6 +194,7 @@
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    if (!buffer) return;
     AdrenoIndirectCommands *commands = (AdrenoIndirectCommands *)buffer;
     _owner->_upkeep.retain((id)commands);
     const StageArguments arguments = _arguments;
@@ -200,9 +212,18 @@
 - (void)reach:(AdrenoMemory *)memory written:(bool)written __attribute__((objc_direct)) {
     Access &access = _indirect[memory];
     access.reads = bit(UnitCompute);
-    if (written) access.writes = bit(UnitCompute);
+    if (written) {
+        access.writes = bit(UnitCompute);
+        _owner->_hasIndirectWrites = true;
+        _owner->_hazards.markIndirectWrites(bit(UnitCompute));
+    }
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    if (!resource) return;
+    if (usage & MTLResourceUsageWrite) {
+        _owner->_hasIndirectWrites = true;
+        _owner->_hazards.markIndirectWrites(bit(UnitCompute));
+    }
     if (![(id)resource isKindOfClass:AdrenoResource.class]) return _owner->_upkeep.retain((id)resource);
     AdrenoResource *used = (AdrenoResource *)resource;
     _owner->_upkeep.retain(used);
@@ -211,14 +232,19 @@
     [self reach:used->_memory written:usage & MTLResourceUsageWrite];
 }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
+    if (!resources) return;
     for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage];
 }
 - (void)useHeap:(id<MTLHeap>)heap {
+    if (!heap) return;
     AdrenoHeap *used = (AdrenoHeap *)heap;
     _owner->_upkeep.retain(used, used->_retainer);
+    _owner->_hasIndirectWrites = true;
+    _owner->_hazards.markIndirectWrites(bit(UnitCompute));
     [self reach:used->_memory written:false];
 }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heaps count:(NSUInteger)count {
+    if (!heaps) return;
     for (NSUInteger i = 0; i < count; i++) [self useHeap:heaps[i]];
 }
 - (void)useResidencySet:(id<MTLResidencySet>)set { [_owner useResidencySet:set]; }

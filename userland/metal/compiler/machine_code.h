@@ -7,6 +7,9 @@ struct tu_compiler;
 
 namespace compiler {
 
+// Rewrites heap-offset texture/sampler/image accesses to bindless descriptors; promotes verified fragment argument-record slots to set 1.
+void promoteDescriptors(nir_shader *shader, const shader::CompiledStage &stage, bool isFragment, uint8_t &usedDirectTextures, uint8_t &usedDirectSamplers);
+
 class CodeGenerator {
 public:
     CodeGenerator();

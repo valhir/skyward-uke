@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "machine_code.h"
 
+#include <algorithm>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 #include "tu_descriptor_set.h"
 #include "tu_shader.h"
@@ -49,7 +51,44 @@ struct DescriptorContext {
     uint8_t usedDirectSamplers = 0;
 };
 
-// If SLOT is a constant-offset load from the argument record for a direct fragment texture/sampler slot, return its set 1 index.
+bool isFragPushConstWord(nir_scalar s, uint32_t expectedByteOffset) {
+    if (!nir_scalar_is_intrinsic(s)) return false;
+    auto *intr = nir_instr_as_intrinsic(nir_def_instr(s.def));
+    if (intr->intrinsic != nir_intrinsic_load_push_constant || intr->def.bit_size != 32) return false;
+    if (!nir_src_is_const(intr->src[0])) return false;
+    const uint64_t byteOffset = uint64_t(nir_intrinsic_base(intr)) + nir_src_as_uint(intr->src[0]) + uint64_t(s.comp) * 4;
+    return byteOffset == expectedByteOffset;
+}
+
+// Verifies that ADDR traces directly back to recordAddress(shader::Stage::Fragment) (push constant at offset 8).
+bool isFragmentRecordAddress(nir_def *addr) {
+    if (!addr) return false;
+    const uint32_t baseOffset = shader::recordAddressOffset(shader::Stage::Fragment);
+    const nir_scalar s = nir_scalar_resolved(addr, 0);
+    if (nir_scalar_is_intrinsic(s)) {
+        auto *intr = nir_instr_as_intrinsic(nir_def_instr(s.def));
+        if (intr->intrinsic != nir_intrinsic_load_push_constant || intr->def.bit_size != 64) return false;
+        if (!nir_src_is_const(intr->src[0])) return false;
+        const uint64_t byteOffset = uint64_t(nir_intrinsic_base(intr)) + nir_src_as_uint(intr->src[0]) + uint64_t(s.comp) * 8;
+        return byteOffset == baseOffset;
+    }
+    if (!nir_scalar_is_alu(s)) return false;
+    auto *alu = nir_instr_as_alu(nir_def_instr(s.def));
+    if (alu->op == nir_op_pack_64_2x32) {
+        nir_def *src = alu->src[0].src.ssa;
+        const nir_scalar lo = nir_scalar_resolved(src, alu->src[0].swizzle[0]);
+        const nir_scalar hi = nir_scalar_resolved(src, alu->src[0].swizzle[1]);
+        return isFragPushConstWord(lo, baseOffset) && isFragPushConstWord(hi, baseOffset + 4);
+    }
+    if (alu->op == nir_op_pack_64_2x32_split) {
+        const nir_scalar lo = nir_scalar_chase_alu_src(s, 0);
+        const nir_scalar hi = nir_scalar_chase_alu_src(s, 1);
+        return isFragPushConstWord(lo, baseOffset) && isFragPushConstWord(hi, baseOffset + 4);
+    }
+    return false;
+}
+
+// If SLOT is a constant-offset load from the fragment argument record for a direct fragment texture/sampler slot, return its set 1 index.
 std::optional<uint32_t> directSlot(const DescriptorContext &ctx, nir_def *slot, bool isTexture) {
     if (!ctx.isFragment || !ctx.stage) return std::nullopt;
     const auto &stage = *ctx.stage;
@@ -75,9 +114,13 @@ std::optional<uint32_t> directSlot(const DescriptorContext &ctx, nir_def *slot, 
     if (!(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE)) return std::nullopt;
     nir_deref_instr *deref = nir_src_as_deref(load->src[0]);
     if (!deref || deref->deref_type != nir_deref_type_array || !nir_src_is_const(deref->arr.index)) return std::nullopt;
+    if (nir_deref_instr_array_stride(deref) != 4) return std::nullopt;
     nir_deref_instr *parent = nir_deref_instr_parent(deref);
     if (!parent || parent->deref_type != nir_deref_type_cast || !nir_deref_mode_is(parent, nir_var_mem_global)) return std::nullopt;
-    const uint32_t offset = uint32_t(nir_src_as_uint(deref->arr.index) * 4);
+    if (!isFragmentRecordAddress(parent->parent.ssa)) return std::nullopt;
+    const uint64_t index = nir_src_as_uint(deref->arr.index);
+    if (index > UINT32_MAX / 4) return std::nullopt;
+    const uint32_t offset = uint32_t(index * 4);
     if (isTexture) {
         for (unsigned i = 0; i < shader::directTextureCount; ++i)
             if ((stage.directTextures >> i & 1) && stage.arguments.textureOffset(i) == offset) return i;
@@ -141,10 +184,46 @@ bool useDescriptors(nir_builder *b, nir_instr *instruction, void *data) {
 
 }  // namespace
 
+void promoteDescriptors(nir_shader *shader, const shader::CompiledStage &stage, bool isFragment, uint8_t &usedDirectTextures, uint8_t &usedDirectSamplers) {
+    DescriptorContext descCtx{.stage = &stage, .isFragment = isFragment};
+    NIR_PASS(_, shader, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, &descCtx);
+    usedDirectTextures = descCtx.usedDirectTextures;
+    usedDirectSamplers = descCtx.usedDirectSamplers;
+}
+
 void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::CompileKey &key, unsigned maxTotalThreads, shader::CompiledStage &stage, std::vector<uint8_t> &code) {
     auto &compiler = state->compiler;
     nir_shader *nir[MESA_SHADER_STAGES]{};
     tu_shader_key keys[MESA_SHADER_STAGES]{};
+    const unsigned requestedWidth = stage.threadExecutionWidth;
+    const unsigned doubleWidth = state->info.threadsize_base * 2;
+    const shader::CompiledStage initialStage = stage;
+
+    struct CloneGuard {
+        nir_shader *clones[MESA_SHADER_STAGES]{};
+        ~CloneGuard() {
+            for (auto *&c : clones)
+                if (c) ralloc_free(c);
+        }
+    } saved;
+
+    auto prepareStage = [&](nir_shader *s, tu_shader_key &k, shader::CompiledStage &outStage) {
+        const auto which = s->info.stage;
+        const unsigned width = state->info.threadsize_base * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);
+        s->info.api_subgroup_size = s->info.min_subgroup_size = s->info.max_subgroup_size = width;
+        if (requestedWidth) splitWaves(s, width, requestedWidth);
+        else outStage.threadExecutionWidth = width;
+        if (which == MESA_SHADER_COMPUTE) orderThreads(s);
+        uint8_t usedDirectTex = 0, usedDirectSamp = 0;
+        promoteDescriptors(s, initialStage, which == MESA_SHADER_FRAGMENT, usedDirectTex, usedDirectSamp);
+        if (which == MESA_SHADER_FRAGMENT) {
+            outStage.directTextures = usedDirectTex;
+            outStage.directSamplers = usedDirectSamp;
+        }
+        tu_preprocess_nir(&compiler, s, &k);
+    };
+
+    const bool allowRollback = requestedWidth != doubleWidth;
     for (auto *s : shaders) {
         const auto which = s->info.stage;
         nir[which] = s;
@@ -155,18 +234,8 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
             k.read_only_input_attachments = uint16_t(~BITFIELD_MASK(TU_DYN_INPUT_ATT_OFFSET + MAX_RTS));
         }
         tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
-        const unsigned width = state->info.threadsize_base * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);
-        s->info.api_subgroup_size = s->info.min_subgroup_size = s->info.max_subgroup_size = width;
-        if (stage.threadExecutionWidth) splitWaves(s, width, stage.threadExecutionWidth);
-        else stage.threadExecutionWidth = width;
-        if (which == MESA_SHADER_COMPUTE) orderThreads(s);
-        DescriptorContext descCtx{.stage = &stage, .isFragment = which == MESA_SHADER_FRAGMENT};
-        NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, &descCtx);
-        if (which == MESA_SHADER_FRAGMENT) {
-            stage.directTextures = descCtx.usedDirectTextures;
-            stage.directSamplers = descCtx.usedDirectSamplers;
-        }
-        tu_preprocess_nir(&compiler, s, &k);
+        if (allowRollback) saved.clones[which] = nir_shader_clone(nullptr, s);
+        prepareStage(s, k, stage);
     }
 
     tu_pipeline_layout layout{};
@@ -174,6 +243,55 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
     tu_shader *compiled[MESA_SHADER_STAGES]{};
     VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES]{};
     const VkResult result = tu_compile_nir(&compiler, nir, keys, &layout, nullptr, false, compiled, nullptr, feedback);
+
+    // Clean-room zero-spill rollback: if IR3_DOUBLE_ONLY spilled to private memory (pvtmem_size > 0), retry once with
+    // IR3_SINGLE_ONLY (2x register budget per thread) and adopt it whenever spill is eliminated or cut by more than 50%.
+    auto stageSpill = [](const tu_shader *s) -> uint32_t {
+        if (!s || !s->variant) return 0;
+        uint32_t spill = s->variant->pvtmem_size;
+        if (s->variant->binning) spill = std::max(spill, s->variant->binning->pvtmem_size);
+        return spill;
+    };
+    if (result == VK_SUCCESS && allowRollback) {
+        bool shouldRetry = false;
+        uint32_t origSpill = 0;
+        for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
+            const uint32_t spill = stageSpill(compiled[i]);
+            origSpill += spill;
+            if (spill > 0 && keys[i].real_wavesize != IR3_SINGLE_ONLY && saved.clones[i]) shouldRetry = true;
+        }
+        if (shouldRetry) {
+            nir_shader *retryNir[MESA_SHADER_STAGES]{};
+            tu_shader_key retryKeys[MESA_SHADER_STAGES]{};
+            shader::CompiledStage retryStage = initialStage;
+            for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
+                if (!saved.clones[i]) continue;
+                retryNir[i] = std::exchange(saved.clones[i], nullptr);
+                retryKeys[i] = keys[i];
+                if (stageSpill(compiled[i]) > 0 && retryKeys[i].real_wavesize != IR3_SINGLE_ONLY)
+                    retryKeys[i].api_wavesize = retryKeys[i].real_wavesize = IR3_SINGLE_ONLY;
+                prepareStage(retryNir[i], retryKeys[i], retryStage);
+            }
+            tu_shader *retryCompiled[MESA_SHADER_STAGES]{};
+            VkPipelineCreationFeedback retryFeedback[MESA_SHADER_STAGES]{};
+            const VkResult retryResult = tu_compile_nir(&compiler, retryNir, retryKeys, &layout, nullptr, false, retryCompiled, nullptr, retryFeedback);
+            uint32_t retrySpill = 0;
+            for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) retrySpill += stageSpill(retryCompiled[i]);
+            if (retryResult == VK_SUCCESS && (retrySpill == 0 || retrySpill * 2 < origSpill)) {
+                for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
+                    if (compiled[i]) tu_shader_free(compiled[i], compiler.alloc);
+                    compiled[i] = retryCompiled[i];
+                }
+                stage.threadExecutionWidth = retryStage.threadExecutionWidth;
+                stage.directTextures = retryStage.directTextures;
+                stage.directSamplers = retryStage.directSamplers;
+            } else {
+                for (auto *s : retryCompiled)
+                    if (s) tu_shader_free(s, compiler.alloc);
+            }
+        }
+    }
+
     unsigned written = 0;
     for (auto *s : compiled) {
         if (!s) continue;
