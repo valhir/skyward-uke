@@ -833,13 +833,13 @@ def patch_kc_native_for_rodata_split(source):
 
 
 def patch_kc_builder_for_segment_expansion(source):
-    """Patch builder/scripts/kc-build.py for __DATA hole fill, __NATIVE_DATA overflow, and __NATIVE_RODATA split."""
-    # 1. Expand __DATA region to start at DATA_START so native __DATA fills holes across root __DATA.
+    """Patch builder/scripts/kc-build.py for overflow-aware placement while keeping __DATA inside __PRELINK_DATA."""
+    # 1. Keep native __DATA strictly inside [kernel.__PRELINK_DATA .. outer __DATA end).
+    # XNU arm_vm_prot_init() only permanently maps segPRELINKDATAB..outer_DATA_end for kext __DATA;
+    # the gap between kernel.__BOOTDATA and kernel.__PRELINK_DATA has zero L3 PTEs (L3 fault in PE_init_iokit).
     region_marker = "'__DATA': (new_off(kernel.segment('__PRELINK_DATA')['va']), seg_end_of(kc, '__DATA', old_off))}"
-    region_replacement = "'__DATA': (DATA_START, seg_end_of(kc, '__DATA', old_off))}"
     if source.count(region_marker) != 1:
         raise ValueError('Unsupported kc-build.py __DATA region definition')
-    source = source.replace(region_marker, region_replacement)
 
     # 2. Replace best-fit placement + allocate with overflow-aware planner (__NATIVE_DATA + __NATIVE_RODATA).
     best_fit_marker = (
@@ -1161,6 +1161,24 @@ def readback(path, expected, codeless):
     for left, right in zip(segments, segments[1:]):
         if left[1] > right[0]:
             raise ValueError(f'Overlapping segments {left} and {right}')
+    # Fail closed if any kext segment falls outside XNU arm_vm_prot_init()'s permanently-mapped ranges.
+    outer = {s['name']: (s['va'], s['va'] + s['size']) for s in collection.segments}
+    kernel_segs = {s['name']: (s['va'], s['va'] + s['size']) for s in collection.macho('com.apple.kernel')['segments']}
+    if '__PRELINK_DATA' in kernel_segs and '__DATA' in outer:
+        data_lo, data_hi = kernel_segs['__PRELINK_DATA'][0], outer['__DATA'][1]
+        for va_start, va_end, bundle, seg_name in segments:
+            if bundle == 'com.apple.kernel':
+                continue
+            if seg_name == '__DATA' and not (data_lo <= va_start and va_end <= data_hi):
+                raise ValueError(
+                    f'{bundle} __DATA {va_start:#x}..{va_end:#x} lies outside XNU-mapped '
+                    f'__PRELINK_DATA {data_lo:#x}..{data_hi:#x}'
+                )
+            if seg_name in ('__NATIVE_DATA', '__NATIVE_RODATA'):
+                raise ValueError(
+                    f'{bundle} uses unmapped overflow segment {seg_name} ({va_start:#x}..{va_end:#x}); '
+                    f'XNU arm_vm_prot_init() does not map custom root segments'
+                )
     print(f'{len(collection.entries)} entries and {len(segments)} private segments; all requested bundles present')
 
 
