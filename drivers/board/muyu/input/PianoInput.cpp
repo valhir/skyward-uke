@@ -198,6 +198,47 @@ class MuyuKeyboardActivity : public IOService {
 
 OSDefineMetaClassAndStructors(MuyuKeyboardActivity, IOService)
 
+// Observe USB/BT mouse, pointer, and trackpad HID event services in separate
+// matching categories so input wakes both MuyuThermal and MuyuGpu DCVS.
+// No report bytes, coordinates, or button values are read.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+class MuyuPointerActivity : public IOService {
+  OSDeclareDefaultStructors(MuyuPointerActivity)
+  pianoperf::InputNotifier fInput;
+  IOHIDEventService *fPointer = nullptr;
+
+  static void activity(OSObject *, OSObject *, void *context, OSObject *, IOOptionBits)
+  {
+    static_cast<MuyuPointerActivity *>(context)->fInput.notify(pianoperf::kPointer);
+  }
+
+ public:
+  bool start(IOService *provider) override
+  {
+    auto *pointer = OSDynamicCast(IOHIDEventService, provider);
+    if (!pointer || !IOService::start(provider)) return false;
+    if (!fInput.prepare() || !pointer->open(this, 0, this, activity)) {
+      fInput.finish();
+      IOService::stop(provider);
+      return false;
+    }
+    fPointer = pointer;
+    return true;
+  }
+
+  void stop(IOService *provider) override
+  {
+    if (fPointer) fPointer->close(this);
+    fPointer = nullptr;
+    fInput.finish();
+    IOService::stop(provider);
+  }
+};
+#pragma clang diagnostic pop
+
+OSDefineMetaClassAndStructors(MuyuPointerActivity, IOService)
+
 class PianoInput : public IOService {
   OSDeclareDefaultStructors(PianoInput)
 

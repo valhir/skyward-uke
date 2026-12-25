@@ -863,7 +863,8 @@ class Tracker {
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
-                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true)
+                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true,
+                     uint64_t onWait = 0)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -900,12 +901,9 @@ class Tracker {
         off->fiEst = 0;
       }
       off->stamp = now;
-      if (off->fiUtil >= off->fiEst) {
-        off->fiEst = off->fiUtil;
-      } else {
-        const uint32_t diff = off->fiEst - off->fiUtil;
-        if (diff >= kUtilOne / 100) off->fiEst -= diff >> 2;
-      }
+      // Follow Linux util_est_update (erhai Governor.h): only raise fiEst on switch-off;
+      // never decay on preemption.
+      if (off->fiUtil > off->fiEst) off->fiEst = off->fiUtil;
       leftWall = off->util >> 10;
       leftFi = off->fiUtil >> 10;
       const uint32_t peakWall = leftWall > rqWallSlot ? leftWall : rqWallSlot;
@@ -954,6 +952,15 @@ class Tracker {
         on->fiUtil = kUtilOne / 2;
         if (on->stamp <= base) on->fiEst = 0;
       } else if (now > on->stamp) {
+        // The estimate follows a lower load once per sleep, not per preemption (kernel/sched/fair.c
+        // dequeue_entity, util_est_update): a thread runnable all the time it was off the core did
+        // not sleep. When the caller omits scheduling latency (onWait == 0), treat waits <= halfLife/16
+        // as preemption.
+        const uint64_t sleepThresh = onWait ? onWait : (halfLife >> 4);
+        if (now - on->stamp > sleepThresh && on->fiEst > on->fiUtil) {
+          const uint32_t diff = on->fiEst - on->fiUtil;
+          if (diff >= kUtilOne / 100) on->fiEst -= diff >> 2;
+        }
         const uint64_t f = remains(now - on->stamp, halfLife);
         on->util = fade(on->util, f);
         on->fiUtil = fade(on->fiUtil, f);

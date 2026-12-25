@@ -511,6 +511,122 @@ muyu_bus__append_mhz_x10(char *buf, size_t cap, size_t *pos, uint32_t mhz_x10)
 	return true;
 }
 
+/* 8 ms ramp-up / 64 ms ramp-down DRV-2 voting hysteresis defaults. */
+#define MUYU_BUS_HYST_UP_MS        8u
+#define MUYU_BUS_HYST_DOWN_MS      64u
+
+struct muyu_bus_hysteresis {
+	uint32_t cur_ddr_idx;
+	uint32_t cur_llcc_idx;
+	uint64_t up_since_ms;
+	uint64_t down_since_ms;
+	bool     up_pending;
+	bool     down_pending;
+	bool     armed;
+};
+
+#define MUYU_BUS_HYST_INIT { 0u, 0u, 0u, 0u, false, false, false }
+
+static inline void
+muyu_bus_hyst_init(struct muyu_bus_hysteresis *h)
+{
+	if (h == NULL) {
+		return;
+	}
+	h->cur_ddr_idx = 0u;
+	h->cur_llcc_idx = 0u;
+	h->up_since_ms = 0u;
+	h->down_since_ms = 0u;
+	h->up_pending = false;
+	h->down_pending = false;
+	h->armed = false;
+}
+
+/* Map an SM8635 DDR frequency (MHz) onto MuyuThermal's 3-tier DRV-2 policy:
+ *   0 = Idle (547 / 768 MHz)
+ *   1 = Mid  (1555 / 1708 / 2092 MHz)
+ *   2 = High (2736 / 3187 / 3686 / 4224 MHz)
+ */
+static inline uint32_t
+muyu_bus_tier_for_ddr_mhz(uint32_t ddr_mhz)
+{
+	if (ddr_mhz <= 768u) {
+		return 0u;
+	}
+	if (ddr_mhz <= 2092u) {
+		return 1u;
+	}
+	return 2u;
+}
+
+/* Apply 8 ms up / 64 ms down hysteresis to an arbiter decision.
+ * Returns true when cur_ddr_idx or cur_llcc_idx changed (including initial arm).
+ */
+static inline bool
+muyu_bus_hyst_update(struct muyu_bus_hysteresis *h,
+                     const struct muyu_bus_decision *dec,
+                     uint64_t now_ms)
+{
+	if (h == NULL || dec == NULL) {
+		return false;
+	}
+	const uint32_t tgt_ddr = dec->ddr_idx < MUYU_BUS_DDR_LEVEL_COUNT
+		? dec->ddr_idx : (MUYU_BUS_DDR_LEVEL_COUNT - 1u);
+	const uint32_t tgt_llcc = dec->llcc_idx < MUYU_BUS_LLCC_LEVEL_COUNT
+		? dec->llcc_idx : (MUYU_BUS_LLCC_LEVEL_COUNT - 1u);
+	if (!h->armed) {
+		h->cur_ddr_idx = tgt_ddr;
+		h->cur_llcc_idx = tgt_llcc;
+		h->up_pending = false;
+		h->down_pending = false;
+		h->armed = true;
+		return true;
+	}
+	const bool want_up = (tgt_ddr > h->cur_ddr_idx) || (tgt_llcc > h->cur_llcc_idx);
+	const bool want_down = (tgt_ddr < h->cur_ddr_idx) || (tgt_llcc < h->cur_llcc_idx);
+	bool changed = false;
+	if (want_up) {
+		h->down_pending = false;
+		if (!h->up_pending) {
+			h->up_pending = true;
+			h->up_since_ms = now_ms;
+		} else if (now_ms >= h->up_since_ms &&
+		           (now_ms - h->up_since_ms) >= MUYU_BUS_HYST_UP_MS) {
+			if (tgt_ddr > h->cur_ddr_idx) {
+				h->cur_ddr_idx = tgt_ddr;
+				changed = true;
+			}
+			if (tgt_llcc > h->cur_llcc_idx) {
+				h->cur_llcc_idx = tgt_llcc;
+				changed = true;
+			}
+			h->up_pending = false;
+		}
+	} else {
+		h->up_pending = false;
+	}
+	if (!want_up && want_down) {
+		if (!h->down_pending) {
+			h->down_pending = true;
+			h->down_since_ms = now_ms;
+		} else if (now_ms >= h->down_since_ms &&
+		           (now_ms - h->down_since_ms) >= MUYU_BUS_HYST_DOWN_MS) {
+			if (tgt_ddr < h->cur_ddr_idx) {
+				h->cur_ddr_idx = tgt_ddr;
+				changed = true;
+			}
+			if (tgt_llcc < h->cur_llcc_idx) {
+				h->cur_llcc_idx = tgt_llcc;
+				changed = true;
+			}
+			h->down_pending = false;
+		}
+	} else {
+		h->down_pending = false;
+	}
+	return changed;
+}
+
 /* Format compact powertop telemetry line:
  *   ddr_mhz=...,llcc_mhz=...,disp_kbps=...,gpu_kbps=...,total_kbps=...
  *

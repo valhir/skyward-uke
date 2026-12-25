@@ -1529,6 +1529,39 @@ void testCommitResultAccountingParkAndGating()
     frameRoleTracker.resetLeases();
 }
 
+static void testFiEstDoesNotDecayOnPreemption()
+{
+    constexpr uint64_t kUs = 192ULL;
+    governor::Tracker tr;
+    tr.halfLife = 32000ULL * kUs;
+    tr.base = 0;
+
+    governor::ThreadLoad heavy{};
+    heavy.stamp = 1000ULL * kUs;
+    heavy.util = (governor::kUtilOne * 40u) / 100u;
+    heavy.fiUtil = (governor::kUtilOne * 40u) / 100u;
+    heavy.fiEst = (governor::kUtilOne * 90u) / 100u;
+
+    // Short preemption switch-off must NOT decay fiEst.
+    tr.contextSwitch(3, 1500ULL * kUs, &heavy, nullptr, kPerfOpps[15], kPerfOpps[15]);
+    CHECK(heavy.fiEst == (governor::kUtilOne * 90u) / 100u);
+
+    // Preempted switch-on within scheduling latency (or <= halfLife/16) must NOT decay fiEst.
+    tr.contextSwitch(3, 2000ULL * kUs, nullptr, &heavy, kPerfOpps[15], kPerfOpps[15], true, 1000ULL * kUs);
+    CHECK(heavy.fiEst == (governor::kUtilOne * 90u) / 100u);
+
+    // Default onWait=0 also preserves fiEst across brief waits (<= halfLife/16 = 2 ms).
+    tr.contextSwitch(3, 2500ULL * kUs, &heavy, nullptr, kPerfOpps[15], kPerfOpps[15]);
+    tr.contextSwitch(3, 3500ULL * kUs, nullptr, &heavy, kPerfOpps[15], kPerfOpps[15]);
+    CHECK(heavy.fiEst == (governor::kUtilOne * 90u) / 100u);
+
+    // Actual sleep (> onWait / > halfLife/16) decays fiEst once toward fiUtil.
+    const uint32_t beforeSleep = heavy.fiEst;
+    tr.contextSwitch(3, 10000ULL * kUs, nullptr, &heavy, kPerfOpps[15], kPerfOpps[15], true, 1000ULL * kUs);
+    CHECK(heavy.fiEst < beforeSleep);
+    CHECK(heavy.fiEst > heavy.fiUtil);
+}
+
 static void testSm8635BootWarmupSeparatedFromCompositorFloor()
 {
     governor::Tracker tr;
@@ -1580,6 +1613,7 @@ int main()
     sm8635_callbacks::testSm8635EdgeThreePsetAndBgQosPin();
     sm8635_callbacks::testSm8635PartialDomainAndBootGovActivationLock();
     sm8635_callbacks::testCommitResultAccountingParkAndGating();
+    sm8635_callbacks::testFiEstDoesNotDecayOnPreemption();
     sm8635_callbacks::testSm8635BootWarmupSeparatedFromCompositorFloor();
 
     std::puts("sched_governor_host: ALL PASSED");

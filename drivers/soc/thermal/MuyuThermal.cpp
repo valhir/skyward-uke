@@ -23,6 +23,7 @@
 #include "Governor.h"
 #include "MuyuThermalPressure.h"
 #include "MuyuFrameDeadline.h"
+#include "../../common/power/MuyuBusArbiter.h"
 #include "../../common/power/MuyuCpuidleGov.h"
 #include "../../common/power/MuyuTimerRegistry.h"
 #include <Sm8750DisplayFollow.h>
@@ -1201,6 +1202,12 @@ static int statusRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 
 static uint32_t gLastInputSource;
+static IOService *gGpuPerfSvc = nullptr;
+static const OSSymbol *gSymPerfInput = nullptr;
+static int32_t gBusArbiterEnabled = 1;
+static struct muyu_bus_arbiter gBusArbiter = MUYU_BUS_ARBITER_INIT;
+static struct muyu_bus_hysteresis gBusHyst = MUYU_BUS_HYST_INIT;
+static uint32_t gBusArbiterAppliedTier = uint32_t(muyu_thermal::BusTier::High);
 
 static void publish(IOService *svc, const Snapshot &s)
 {
@@ -1372,6 +1379,8 @@ static void governorThread(void *context, wait_result_t)
         frameHoldMs = 2000u;
     const bool thermalEnabled = bootArg("muyu-thermal-off", 0) == 0;
     const bool busDcvsEnabled = bootArg("muyu-bus-dcvs", 1) >= 1u;
+    const bool busArbiterEnabled = bootArg("muyu-bus-arbiter", 1) >= 1u;
+    __atomic_store_n(&gBusArbiterEnabled, busArbiterEnabled ? 1 : 0, __ATOMIC_RELEASE);
     const bool thermalChargeEnabled = MuyuConfig::get("muyu-thermal-charge", uint32_t(1)) != 0u;
 
     IOLock *wakeLock = __atomic_load_n(&gCpuWakeLock, __ATOMIC_ACQUIRE);
@@ -1538,6 +1547,7 @@ static void governorThread(void *context, wait_result_t)
     uint64_t selfTicks[8] = {};
     CoreActivityDelta actDelta{};
     IOService *gpu = nullptr;
+    uint64_t nextGpuLookupMs = 0;
     auto *policy = copyService("Sm8750Policy");
     if (policy) {
         uint32_t unset = 2;
@@ -1662,7 +1672,10 @@ static void governorThread(void *context, wait_result_t)
                 status.cap = cap;
                 __atomic_store_n(&gGpuCapLevel, cap, __ATOMIC_RELEASE);
                 if (!gpu) gpu = copyService("MuyuGpu");
-                if (gpu) gpu->callPlatformFunction("muyu-thermal-ceiling", false, &status.cap, nullptr, nullptr, nullptr);
+                if (gpu) {
+                    __atomic_store_n(&gGpuPerfSvc, gpu, __ATOMIC_RELEASE);
+                    gpu->callPlatformFunction("muyu-thermal-ceiling", false, &status.cap, nullptr, nullptr, nullptr);
+                }
             }
             const uint32_t nextThermalState =
                 muyu_thermal::thermalStateFromBandStage(decision.stage, smoothThermal.band, protection.missingHot != 0);
@@ -1955,19 +1968,49 @@ static void governorThread(void *context, wait_result_t)
             did6s |= at6;
             did30s |= at30;
         }
+        if (!gpu && nowMs >= nextGpuLookupMs) {
+            nextGpuLookupMs = nowMs + 1000ull;
+            gpu = copyService("MuyuGpu");
+            if (gpu) __atomic_store_n(&gGpuPerfSvc, gpu, __ATOMIC_RELEASE);
+        }
         // Avoid a blocking RSC transaction during the critical countdown.
         if (busDcvsEnabled && did6s && !protection.missingHot) {
             bool high = false, mid = false;
             if (!dark) evalBusDemand(bootWarmup, touchActive, sustainedDrag, compositorBusy, actDelta, high, mid);
-            const auto old = busDcvs.tier;
-            if (dark) {
-                busDcvs.tier = BusTier::Idle;
+            const bool useArbiter = __atomic_load_n(&gBusArbiterEnabled, __ATOMIC_RELAXED) != 0;
+            if (useArbiter) {
+                const uint64_t cpuBwKbps = dark ? 0ull : high ? 45000000ull : mid ? 20000000ull : 0ull;
+                const struct muyu_bus_vote cpuVote = {cpuBwKbps, cpuBwKbps, cpuBwKbps != 0ull, cpuBwKbps != 0ull};
+                struct muyu_bus_decision dec = MUYU_BUS_DECISION_INIT;
+                muyu_bus_vote(&gBusArbiter, MUYU_BUS_CLIENT_CPU, &cpuVote, &dec);
+                const bool hystChanged = muyu_bus_hyst_update(&gBusHyst, &dec, nowMs);
+                const uint32_t ddrMhz = muyu_bus_ddr_table_mhz()[gBusHyst.cur_ddr_idx];
+                const BusTier nextTier = dark ? BusTier::Idle
+                    : static_cast<BusTier>(muyu_bus_tier_for_ddr_mhz(ddrMhz));
+                const uint32_t prevTier = __atomic_load_n(&gBusArbiterAppliedTier, __ATOMIC_RELAXED);
+                if (!busDcvsArmed || prevTier != uint32_t(nextTier)) {
+                    busDcvs.tier = nextTier;
+                    __atomic_store_n(&gBusArbiterAppliedTier, uint32_t(nextTier), __ATOMIC_RELEASE);
+                    applyBusTier(nextTier, !busDcvsArmed);
+                    busDcvsArmed = true;
+                }
+                if (hystChanged || !busDcvsArmed || nowMs >= nextPublish) {
+                    char tbuf[MUYU_BUS_TELEMETRY_MAX];
+                    if (muyu_bus_format_telemetry(&dec, tbuf, sizeof(tbuf)) > 0)
+                        service->setProperty("BusArbiter", tbuf);
+                }
             } else {
-                busDcvs.update(nowMs, high, mid);
-            }
-            if (!busDcvsArmed || old != busDcvs.tier) {
-                applyBusTier(busDcvs.tier, !busDcvsArmed);
-                busDcvsArmed = true;
+                const auto old = busDcvs.tier;
+                if (dark) {
+                    busDcvs.tier = BusTier::Idle;
+                } else {
+                    busDcvs.update(nowMs, high, mid);
+                }
+                if (!busDcvsArmed || old != busDcvs.tier) {
+                    __atomic_store_n(&gBusArbiterAppliedTier, uint32_t(busDcvs.tier), __ATOMIC_RELEASE);
+                    applyBusTier(busDcvs.tier, !busDcvsArmed);
+                    busDcvsArmed = true;
+                }
             }
         }
         if (changed || nowMs >= nextPublish) {
@@ -2007,6 +2050,12 @@ static void governorThread(void *context, wait_result_t)
         first = false;
         const bool interactive = touchActive || sustainedDrag || compositorBusy;
         uint64_t deadline = nowMs + (dark ? 1000 : interactive ? 50 : 250);
+        if (busDcvsEnabled && did6s && __atomic_load_n(&gBusArbiterEnabled, __ATOMIC_RELAXED) != 0) {
+            if (gBusHyst.up_pending && deadline > nowMs + MUYU_BUS_HYST_UP_MS)
+                deadline = nowMs + MUYU_BUS_HYST_UP_MS;
+            else if (gBusHyst.down_pending && deadline > nowMs + MUYU_BUS_HYST_DOWN_MS)
+                deadline = nowMs + MUYU_BUS_HYST_DOWN_MS;
+        }
         // nextSample uses Protection::intervalMs(): 15 ms emergency, 100 ms Band >= 1, 500 ms active, 1000 ms dark.
         if (thermalEnabled && deadline > nextSample) deadline = nextSample;
         // Only attribute runtime to a core when both endpoints agree. Never bind or wake remote CPUs.
@@ -2046,6 +2095,9 @@ bool MuyuThermal::start(IOService *provider)
     gThermalService = this;
     gSymThermalWarning = OSSymbol::withCStringNoCopy(kIOPMThermalLevelWarningKey);
     gSymCpuPowerLimits = OSSymbol::withCStringNoCopy(kIOPMCPUPowerLimitsKey);
+    gSymPerfInput = OSSymbol::withCStringNoCopy("piano-perf-input");
+    muyu_bus_init(&gBusArbiter);
+    muyu_bus_hyst_init(&gBusHyst);
     gThermalLevelEnabled = bootArg("muyu-thermal-level", 0u) == 1u ? 1u : 0u;
     gThermalIopmEnabled = MuyuConfig::get("muyu-thermal-iopm", uint32_t(1)) != 0u ? 1u : 0u;
     gCritOverTemp.reset();
@@ -2059,7 +2111,7 @@ bool MuyuThermal::start(IOService *provider)
     __atomic_store_n(&gCpuDeadlineDvfs, MuyuConfig::get("muyu-cpu-deadline-dvfs", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gEdgeFrameRole, MuyuConfig::get("muyu-edge-frame-role", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gEdgeThreePset, MuyuConfig::get("muyu-edge-three-pset", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&gBgOffPrime, MuyuConfig::get("muyu-bg-off-prime", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBgOffPrime, MuyuConfig::get("muyu-bg-off-prime", uint32_t(1)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gCpuGovernorBootPending, MuyuConfig::get("muyu-cpu-governor", uint32_t(1)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     muyu_cpuidle_gov_init(&gCpuidleGov);
     const int cpuidleGovBoot = MuyuConfig::get("piano-cpuidle-gov", uint32_t(0)) != 0u ? 1 : 0;
@@ -2558,8 +2610,28 @@ IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void
         __atomic_add_fetch(&gTouchEvents, 1u, __ATOMIC_RELEASE);
         if (!__atomic_load_n(&gParked, __ATOMIC_ACQUIRE)) {
             if (schedGovernorActive()) boostInputNow();
+            IOService *gpuSvc = __atomic_load_n(&gGpuPerfSvc, __ATOMIC_ACQUIRE);
+            if (gpuSvc && gSymPerfInput && !gpuSvc->isInactive()) {
+                gpuSvc->callPlatformFunction(gSymPerfInput, false, p1, nullptr, nullptr, nullptr);
+            }
             signalChange();
         }
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("muyu-bus-vote")) {
+        const uintptr_t client = reinterpret_cast<uintptr_t>(p1);
+        if (client >= MUYU_BUS_CLIENT_COUNT) return kIOReturnBadArgument;
+        const uint64_t avgKbps = uint64_t(reinterpret_cast<uintptr_t>(p2));
+        const uint64_t peakKbps = uint64_t(reinterpret_cast<uintptr_t>(p3));
+        const uintptr_t flags = reinterpret_cast<uintptr_t>(p4);
+        const struct muyu_bus_vote vote = {
+            avgKbps, peakKbps, (flags & 2u) != 0u, (flags & 1u) != 0u
+        };
+        struct muyu_bus_decision dec = MUYU_BUS_DECISION_INIT;
+        if (muyu_bus_vote(&gBusArbiter, static_cast<enum muyu_bus_client>(client), &vote, &dec) != MUYU_BUS_OK)
+            return kIOReturnBadArgument;
+        if (!__atomic_load_n(&gParked, __ATOMIC_ACQUIRE))
+            signalChange();
         return kIOReturnSuccess;
     }
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
