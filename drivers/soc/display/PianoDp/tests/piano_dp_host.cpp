@@ -99,45 +99,80 @@ void testWcd939xAuxSwitch() {
     // Cannot switch before init.
     assert(sw.setMode(Wcd939xMode::DpNormal) == Wcd939xStatus::NotReady);
 
-    // Normal init powers l7 (1.8 V), pulses GPIO 119 reset, probes ID, leaves Isolated.
+    // Normal init powers l7 (1.8 V), pulses GPIO 119 reset, writes page 0x04 to 0x00,
+    // sets 0x0419 bit 4 to exit standby with 12 ms settle, and leaves Isolated (0x0407 & 0xcc == 0x00).
     assert(sw.init() == Wcd939xStatus::Ok);
-    assert(sw.isProbed() && sw.isSupplyOn());
+    assert(sw.isProbed() && sw.isSupplyOn() && sw.isStandbyExited());
     assert(hw.wcdSupplyUv == 1800000u);
     assert(hw.wcdResetPulses == 1u && !hw.wcdResetAsserted);
-    assert(sw.chipId() == 0x93u);
+    assert(hw.wcdPage == wcd939x_reg::kPageUsbss && sw.curPage() == wcd939x_reg::kPageUsbss);
+    assert(hw.wcdPageWrites == 1u);
+    assert((hw.wcdPagedRegs[wcd939x_reg::kRegStandbyCtrl] & wcd939x_reg::kStandbyExitBit) != 0u);
+    assert(hw.wcdMaxSingleDelayUs >= wcd939x_reg::kStandbySettleUs);
     assert(sw.mode() == Wcd939xMode::Isolated);
+    assert((sw.lastStatus1() & wcd939x_reg::kStatus1SbuMask) == wcd939x_reg::kStatus1SbuOpen);
 
-    // Switch to CC1 DP Normal.
+    // Cross-page helper switches page on demand and caches repeated same-page accesses.
+    const uint32_t pageWritesBefore = hw.wcdPageWrites;
+    assert(sw.writeReg16(0x0210u, 0x5au) == Wcd939xStatus::Ok);
+    assert(hw.wcdPage == 0x02u && hw.wcdPagedRegs[0x0210u] == 0x5au && hw.wcdPageWrites == pageWritesBefore + 1u);
+    uint8_t rv = 0u;
+    assert(sw.readReg16(0x0210u, &rv) == Wcd939xStatus::Ok && rv == 0x5au);
+    assert(hw.wcdPageWrites == pageWritesBefore + 1u);
+
+    // Switch to CC1 DP Normal: writes page 0x04 back, configures 0x0403/0x0404, verifies 0x0407 & 0xcc == 0x48.
     assert(sw.configureDp(true, false) == Wcd939xStatus::Ok);
     assert(sw.mode() == Wcd939xMode::DpNormal);
-    assert((hw.wcdRegs[wcd939x_reg::kSwitchEnable] & wcd939x_reg::kEnSbuMask) == wcd939x_reg::kEnSbuMask);
-    assert(hw.wcdRegs[wcd939x_reg::kSwitchSelect] == (wcd939x_reg::kSelUsb | wcd939x_reg::kSelSbuNormal));
+    assert(hw.wcdPage == wcd939x_reg::kPageUsbss);
+    assert((hw.wcdPagedRegs[wcd939x_reg::kRegSwitchSettingsEnable] & wcd939x_reg::kEnSbuMask) == wcd939x_reg::kEnSbuMask);
+    assert(hw.wcdPagedRegs[wcd939x_reg::kRegSwitchSelect0] == (wcd939x_reg::kSelUsb | wcd939x_reg::kSelSbuNormal));
+    assert((sw.lastStatus1() & wcd939x_reg::kStatus1SbuMask) == wcd939x_reg::kStatus1SbuNormal);
 
-    // Flip to CC2 DP Flipped: MUST break-before-make (pre-isolate SBU first).
+    // Flip to CC2 DP Flipped: MUST break-before-make (pre-isolate 0x0403 first), then verify 0x0407 & 0xcc == 0x84.
     hw.wcdSawPreIsolate = false;
     assert(sw.configureDp(true, true) == Wcd939xStatus::Ok);
     assert(sw.mode() == Wcd939xMode::DpFlipped);
     assert(hw.wcdSawPreIsolate);
-    assert(hw.wcdRegs[wcd939x_reg::kSwitchSelect] == (wcd939x_reg::kSelUsb | wcd939x_reg::kSelSbuFlipped));
+    assert(hw.wcdPagedRegs[wcd939x_reg::kRegSwitchSelect0] == (wcd939x_reg::kSelUsb | wcd939x_reg::kSelSbuFlipped));
+    assert((sw.lastStatus1() & wcd939x_reg::kStatus1SbuMask) == wcd939x_reg::kStatus1SbuFlipped);
 
-    // USB-only disconnects SBU.
+    // Readback mismatch (e.g. hardware stuck at 0x48 when 0x84 expected) returns ReadbackFail and fails closed.
+    hw.wcdOverrideStatus1 = true;
+    hw.wcdForcedStatus1 = 0x48u;
+    assert(sw.configureDp(true, true) == Wcd939xStatus::ReadbackFail);
+    assert(sw.mode() == Wcd939xMode::Isolated);
+    assert(sw.curEnable() == 0u);
+    assert(hw.wcdPagedRegs[wcd939x_reg::kRegSwitchSettingsEnable] == 0u);
+    hw.wcdForcedStatus1 = 0x84u;
+    assert(sw.configureDp(true, false) == Wcd939xStatus::ReadbackFail);
+    assert(sw.mode() == Wcd939xMode::Isolated);
+    hw.wcdOverrideStatus1 = false;
+
+    // Re-enter DP Normal, then USB-only disconnects SBU (0x0407 & 0xcc == 0x00).
+    assert(sw.configureDp(true, false) == Wcd939xStatus::Ok);
     hw.wcdSawPreIsolate = false;
     assert(sw.configureDp(false, false) == Wcd939xStatus::Ok);
     assert(sw.mode() == Wcd939xMode::UsbOnly);
     assert(hw.wcdSawPreIsolate);
-    assert((hw.wcdRegs[wcd939x_reg::kSwitchEnable] & wcd939x_reg::kEnSbuMask) == 0u);
+    assert((hw.wcdPagedRegs[wcd939x_reg::kRegSwitchSettingsEnable] & wcd939x_reg::kEnSbuMask) == 0u);
+    assert((sw.lastStatus1() & wcd939x_reg::kStatus1SbuMask) == wcd939x_reg::kStatus1SbuOpen);
 
-    // Re-enter DP, then sleep isolate drops l7 and asserts reset.
+    // Re-enter DP, then sleep isolate clears 0x0419 bit 4, drops l7, and asserts reset.
     assert(sw.configureDp(true, false) == Wcd939xStatus::Ok);
     assert(sw.sleepIsolate() == Wcd939xStatus::Ok);
-    assert(sw.isSleeping() && !sw.isProbed() && !sw.isSupplyOn());
+    assert(sw.isSleeping() && !sw.isProbed() && !sw.isSupplyOn() && !sw.isStandbyExited());
+    assert((hw.wcdPagedRegs[wcd939x_reg::kRegStandbyCtrl] & wcd939x_reg::kStandbyExitBit) == 0u);
     assert(hw.wcdResetAsserted && !hw.wcdSupplyOn);
     assert(sw.mode() == Wcd939xMode::Isolated);
     assert(sw.setMode(Wcd939xMode::DpNormal) == Wcd939xStatus::NotReady);
 
-    // Wake resumes cleanly into Isolated state.
+    // Wake resumes cleanly: re-writes page 0x04, re-exits standby + 12 ms settle, stays Isolated.
+    hw.wcdMaxSingleDelayUs = 0u;
+    const uint32_t pageWritesPreWake = hw.wcdPageWrites;
     assert(sw.wakeResume() == Wcd939xStatus::Ok);
-    assert(!sw.isSleeping() && sw.isProbed() && sw.isSupplyOn());
+    assert(!sw.isSleeping() && sw.isProbed() && sw.isSupplyOn() && sw.isStandbyExited());
+    assert(hw.wcdPageWrites > pageWritesPreWake);
+    assert(hw.wcdMaxSingleDelayUs >= wcd939x_reg::kStandbySettleUs);
     assert(sw.mode() == Wcd939xMode::Isolated);
 
     // I2C failure fails closed to Isolated.
@@ -162,7 +197,8 @@ void testWcd939xAuxSwitch() {
     hw.wcdFailReset = false;
 
     // Cold init with SBU already enabled in silicon must pre-isolate first (break-before-make).
-    hw.wcdRegs[wcd939x_reg::kSwitchEnable] = static_cast<uint8_t>(wcd939x_reg::kEnMaster | wcd939x_reg::kEnSbuMask);
+    hw.wcdPagedRegs[wcd939x_reg::kRegSwitchSettingsEnable] =
+        static_cast<uint8_t>(wcd939x_reg::kEnDevice | wcd939x_reg::kEnSbuMask);
     hw.wcdSawPreIsolate = false;
     Wcd939xAuxSwitch coldSw;
     coldSw.bind(hw.makeWcdIo());

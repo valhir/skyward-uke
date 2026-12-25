@@ -353,11 +353,12 @@ enum : uint32_t {
 constexpr uint8_t kCapTkip = 1;      // RSN group cipher 2 (TKIP), confirmed in Associate2.
 constexpr uint8_t kCapWpa = 13;      // WPA fallback gate, inferred from handle+0x59 bit 5.
 constexpr uint8_t kCapWpa2 = 14;     // RSN/WPA2 gate, confirmed from handle+0x59 bit 6.
+constexpr uint8_t kCapDirectedScan = 22; // Directed / hidden SSID probe scan capability (fixes -3903).
 constexpr uint8_t kCapMfp = 48;      // 802.11w MFP capable, confirmed from handle+0x5e bit 0.
 constexpr uint8_t kCapMfpRequired = 49; // 802.11w MFP required, confirmed from handle+0x5e bit 1.
 constexpr uint8_t kCapWpa3Sae = 75;  // WPA3-SAE (AKM 8), confirmed from handle+0x61 bit 3.
 constexpr uint8_t kCapBits[] = {
-    kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapMfp, kCapMfpRequired, kCapWpa3Sae,
+    kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapDirectedScan, kCapMfp, kCapMfpRequired, kCapWpa3Sae,
 };
 constexpr uint32_t kCapBytes = 23;
 constexpr int kErrPowerOff = 82;      // EPWROFF on Darwin: "device power is off"

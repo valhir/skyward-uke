@@ -265,6 +265,18 @@ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t c
   if (n > cap || prefix > cap - n || prefix + n > MaxAu) return 0;
   uint32_t at = 0;
   if (prefix) {
+    // AV1 §7.5: if a temporal unit begins with OBU_TEMPORAL_DELIMITER (type 2),
+    // the TD MUST remain the first OBU; insert av1C Sequence Header AFTER TD, not before.
+    uint32_t firstEnd = 0;
+    Obu firstObu;
+    if (nextObu(p, n, firstEnd, firstObu) && firstObu.type == 2) {
+      memcpy(out, p, firstEnd);
+      at = firstEnd;
+      memcpy(out + at, c.seqHdr, c.seqHdrBytes);
+      at += c.seqHdrBytes;
+      memcpy(out + at, p + firstEnd, n - firstEnd);
+      return at + (n - firstEnd);
+    }
     memcpy(out, c.seqHdr, c.seqHdrBytes);
     at = c.seqHdrBytes;
   }

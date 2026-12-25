@@ -201,10 +201,13 @@ struct FakeDpHardware {
     return -1;
   }
 
-  // WCD939x fake state
-  uint8_t wcdChipId = 0x93u;
-  uint8_t wcdRegs[256]{};
+  // WCD9395 paged 16-bit I2C fake state (page 0x00..0x04)
+  uint8_t wcdPage = 0u;
+  uint8_t wcdPagedRegs[0x0500]{};
+  uint32_t wcdPageWrites = 0u;
   uint32_t wcdWrites = 0u;
+  uint32_t wcdDelayUsTotal = 0u;
+  uint32_t wcdMaxSingleDelayUs = 0u;
   uint32_t wcdResetPulses = 0u;
   bool wcdResetAsserted = false;
   bool wcdSupplyOn = false;
@@ -213,6 +216,8 @@ struct FakeDpHardware {
   bool wcdFailI2c = false;
   bool wcdFailReset = false;
   bool wcdSawPreIsolate = false;
+  bool wcdOverrideStatus1 = false;
+  uint8_t wcdForcedStatus1 = 0u;
 
   // AUX / DPCD / EDID fake state
   uint8_t dpcd[16]{};
@@ -335,21 +340,50 @@ struct FakeDpHardware {
     io.i2cRead = [](void *c, uint8_t addr, uint8_t reg, uint8_t *out) -> int {
       auto *f = static_cast<FakeDpHardware *>(c);
       if (addr != board::kWcdUsbssI2cAddr || f->wcdFailI2c || !out) return -1;
-      *out = (reg == wcd939x_reg::kChipId) ? f->wcdChipId : f->wcdRegs[reg];
+      if (reg == wcd939x_reg::kPageSelect) {
+        *out = f->wcdPage;
+        return 0;
+      }
+      const uint16_t fullReg = static_cast<uint16_t>((static_cast<uint16_t>(f->wcdPage) << 8) | reg);
+      if (fullReg == wcd939x_reg::kRegSwitchStatus1 && f->wcdOverrideStatus1) {
+        *out = f->wcdForcedStatus1;
+        return 0;
+      }
+      *out = (fullReg < sizeof(f->wcdPagedRegs)) ? f->wcdPagedRegs[fullReg] : 0u;
       return 0;
     };
     io.i2cWrite = [](void *c, uint8_t addr, uint8_t reg, uint8_t val) -> int {
       auto *f = static_cast<FakeDpHardware *>(c);
       if (addr != board::kWcdUsbssI2cAddr || f->wcdFailI2c) return -1;
-      if (reg == wcd939x_reg::kSwitchEnable &&
-          (f->wcdRegs[reg] & wcd939x_reg::kEnSbuMask) &&
+      ++f->wcdWrites;
+      if (reg == wcd939x_reg::kPageSelect) {
+        f->wcdPage = val;
+        ++f->wcdPageWrites;
+        return 0;
+      }
+      const uint16_t fullReg = static_cast<uint16_t>((static_cast<uint16_t>(f->wcdPage) << 8) | reg);
+      if (fullReg == wcd939x_reg::kRegSwitchSettingsEnable &&
+          (f->wcdPagedRegs[fullReg] & wcd939x_reg::kEnSbuMask) &&
           !(val & wcd939x_reg::kEnSbuMask)) {
         f->wcdSawPreIsolate = true;
       }
-      f->wcdRegs[reg] = val;
-      ++f->wcdWrites;
-      if (reg == wcd939x_reg::kSwitchMode && val == wcd939x_reg::kModeIsolated) {
-        f->record(EvAuxSwIsolate);
+      if (fullReg < sizeof(f->wcdPagedRegs)) f->wcdPagedRegs[fullReg] = val;
+      if (fullReg == wcd939x_reg::kRegSwitchSettingsEnable || fullReg == wcd939x_reg::kRegSwitchSelect0) {
+        const uint8_t en = f->wcdPagedRegs[wcd939x_reg::kRegSwitchSettingsEnable];
+        const uint8_t sel = f->wcdPagedRegs[wcd939x_reg::kRegSwitchSelect0];
+        const bool active = (en & wcd939x_reg::kEnDevice) != 0u &&
+                            (en & wcd939x_reg::kEnSbuMask) == wcd939x_reg::kEnSbuMask;
+        uint8_t st1 = wcd939x_reg::kStatus1SbuOpen;
+        if (active) {
+          st1 = ((sel & wcd939x_reg::kSelSbuFlipped) == wcd939x_reg::kSelSbuFlipped)
+                    ? wcd939x_reg::kStatus1SbuFlipped
+                    : wcd939x_reg::kStatus1SbuNormal;
+        }
+        // Preserve unrelated status bits (~0xcc) to test strict 0xcc masking on readback.
+        f->wcdPagedRegs[wcd939x_reg::kRegSwitchStatus1] = static_cast<uint8_t>(st1 | 0x33u);
+        if (fullReg == wcd939x_reg::kRegSwitchSettingsEnable && val == 0u) {
+          f->record(EvAuxSwIsolate);
+        }
       }
       return 0;
     };
@@ -367,6 +401,11 @@ struct FakeDpHardware {
       if (asserted && !f->wcdResetAsserted) ++f->wcdResetPulses;
       f->wcdResetAsserted = asserted;
       return 0;
+    };
+    io.delayUs = [](void *c, uint32_t us) {
+      auto *f = static_cast<FakeDpHardware *>(c);
+      f->wcdDelayUsTotal += us;
+      if (us > f->wcdMaxSingleDelayUs) f->wcdMaxSingleDelayUs = us;
     };
     return io;
   }

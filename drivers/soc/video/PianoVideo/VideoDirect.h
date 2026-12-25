@@ -50,9 +50,10 @@ constexpr bool needsCacheMaint(bool dmaCoherent, bool mappingCacheable)
 }
 
 constexpr Requirements requirementsFor(uint32_t width, uint32_t height, uint32_t codedW, uint32_t codedH,
-                                       uint32_t cropX, uint32_t cropY, unsigned bitDepth)
+                                       uint32_t cropX, uint32_t cropY, unsigned bitDepth,
+                                       const color::Cicp *cicp = nullptr)
 {
-  const PixelBufferAttrs a = attributesFor(width, height, codedW, codedH, bitDepth);
+  const PixelBufferAttrs a = attributesFor(width, height, codedW, codedH, bitDepth, cicp);
   Requirements r;
   r.codedW = codedW ? codedW : session::alignUp(width, 16u);
   r.codedH = codedH ? codedH : session::alignUp(height, 16u);

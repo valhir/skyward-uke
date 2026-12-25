@@ -38,6 +38,7 @@ struct ErhaiBtHciShim {
   static constexpr size_t kMaxRxFrameBytes = 5u + kTxBufBytes;
   static constexpr size_t kMaxLeHandles = 64;
   static constexpr uint8_t kBcm4355ChipId = 0x85;
+  static constexpr uint16_t kBcmOpCreateMultiAdvInst = 0xfd48u;
 
   uint8_t txBuf[kTxBufBytes] = {};
   size_t txHave = 0;
@@ -78,6 +79,9 @@ struct ErhaiBtHciShim {
   bool hwMsbcOverHci = true;
   bool sawLeMaskThisFrame = false;
   bool hasRandomAddress = false;
+  bool hasMultiAdvRandomAddr = false;
+  uint8_t multiAdvRandomAddr[6] = {};
+  uint64_t multiAdvRandCaptured = 0;
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
@@ -114,6 +118,8 @@ struct ErhaiBtHciShim {
   void resetControllerState()
   {
     hasRandomAddress = false;
+    hasMultiAdvRandomAddr = false;
+    for (size_t i = 0; i < sizeof(multiAdvRandomAddr); ++i) multiAdvRandomAddr[i] = 0;
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     scoMtu = 0;
@@ -183,6 +189,19 @@ struct ErhaiBtHciShim {
 
   bool txPending() const { return txReady || txHave != 0 || txDiscard != 0; }
   size_t rxAvailable() const { return rxLen; }
+
+  // Builds a standard HCI_LE_Set_Random_Address (0x2005) H4 frame from the captured
+  // BCM_OP_CREATE_MULTI_ADV_INST (0xFD48) random address when available.
+  bool buildMultiAdvSetRandomAddrCmd(uint8_t out[10]) const
+  {
+    if (!hasMultiAdvRandomAddr || !out) return false;
+    out[0] = 0x01u;
+    out[1] = 0x05u;
+    out[2] = 0x20u;
+    out[3] = 0x06u;
+    for (size_t i = 0; i < 6u; ++i) out[4u + i] = multiAdvRandomAddr[i];
+    return true;
+  }
 
   static void stripRandomOwnAddr(uint8_t &oat, bool haveRand)
   {
@@ -831,6 +850,15 @@ struct ErhaiBtHciShim {
       sawLeMaskThisFrame = false;
       if (txBuf[0] == 0x01u && txNeed >= 4u) {
         const uint16_t opcode = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
+        // Capture Broadcom Multi-Adv instance random BD_ADDR (0xFD48, plen >= 7: params[1..6])
+        // before OGF 0x3f VSC interception (ref: sqlsec/Snapdragon-Hackintosh X1EBtH4.c:430-432,
+        // eaa3489, BSD-2-Clause-Patent), clamping MSB[7:6]=0b11 for a valid static random address.
+        if (opcode == kBcmOpCreateMultiAdvInst && txBuf[3] >= 7u) {
+          for (size_t i = 0; i < 6u; ++i) multiAdvRandomAddr[i] = txBuf[5u + i];
+          multiAdvRandomAddr[5] = uint8_t((multiAdvRandomAddr[5] & 0x3fu) | 0xc0u);
+          hasMultiAdvRandomAddr = true;
+          ++multiAdvRandCaptured;
+        }
         if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
           if (handleVsc(opcode, txBuf[3])) {
             txHave = 0;

@@ -247,43 +247,25 @@ SleepPowerResult sleepPowerDown(H &h)
   }
   res.clocksOff = true;
 
-  // 2. Collapse USB30 and USB3_PHY GDSCs.
+  // 2. USB30 and USB3_PHY GDSCs are PWRSTS_RET_ON (ref: yzddmr6/onepluspad-2pro-macos
+  //    UsbSleep.h:181,200, c5dee36, BSD-2-Clause-Patent): hardware enters retention
+  //    automatically when CX collapses. Retain kGdscRetainFf ONLY and NEVER set
+  //    kGdscSwCollapse (which would reset DWC3/QMP state instead of retaining it).
+  (void)collapsedMask;
   for (unsigned i = 0; i < kSleepGdscCount; ++i) {
     const uint32_t gdsc = kSleepGdscs[i];
     const uint32_t g = h.gcc(gdsc);
     bool cfgReadable = false;
-    const bool isOn = gdscCfgIsOn(h, gdsc, &cfgReadable);
+    (void)gdscCfgIsOn(h, gdsc, &cfgReadable);
     if (g == ~0u || !cfgReadable) {
       res.timeoutOffset = gdsc;
       res.rolledBack = true;
-      bool rbOk = true;
-      for (unsigned j = i; j-- > 0;) {
-        if (collapsedMask & (1u << j)) {
-          if (!uncollapseGdsc(h, kSleepGdscs[j]) || !waitGdscCfgState(h, kSleepGdscs[j], true)) rbOk = false;
-        }
-      }
-      if (!rollbackSleepBranches(h, gatedMask)) rbOk = false;
-      res.rollbackOk = rbOk;
+      res.rollbackOk = rollbackSleepBranches(h, gatedMask);
       res.after = sleepPowerSnapshot(h);
       return res;
     }
-    if (isOn || !(g & kGdscSwCollapse)) {
-      h.gccWrite(gdsc, g | kGdscSwCollapse | kGdscRetainFf);
-      collapsedMask |= (1u << i);
-    }
-    if (!waitGdscCfgState(h, gdsc, false)) {
-      res.timeoutOffset = gdsc;
-      res.rolledBack = true;
-      bool rbOk = true;
-      for (unsigned j = i + 1; j-- > 0;) {
-        if (collapsedMask & (1u << j)) {
-          if (!uncollapseGdsc(h, kSleepGdscs[j]) || !waitGdscCfgState(h, kSleepGdscs[j], true)) rbOk = false;
-        }
-      }
-      if (!rollbackSleepBranches(h, gatedMask)) rbOk = false;
-      res.rollbackOk = rbOk;
-      res.after = sleepPowerSnapshot(h);
-      return res;
+    if ((g & kGdscSwCollapse) || !(g & kGdscRetainFf)) {
+      h.gccWrite(gdsc, (g & ~kGdscSwCollapse) | kGdscRetainFf);
     }
     ++res.gdscsCollapsed;
   }

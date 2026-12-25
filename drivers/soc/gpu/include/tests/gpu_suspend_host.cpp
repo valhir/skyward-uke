@@ -707,8 +707,13 @@ static void testCxMiscDisabledByDefault() {
 struct MockCc {
     uint32_t regs[0xa000 / 4]{};
     uint32_t hwCtrlReads = 0;
+    uint32_t cfgGdscrReads = 0;
     bool keepCxOn = false;
     bool keepCxOffOnWake = false;
+    bool requireRootEnForUpdate = false;
+    bool rcgUpdateStuck = false;
+    bool hwCtrlStuckZeroOnWake = false;
+    std::vector<std::pair<uint32_t, uint32_t>> writes;
 };
 
 static int ccRead(void *c, unsigned, uint32_t off, uint32_t *out) {
@@ -716,12 +721,26 @@ static int ccRead(void *c, unsigned, uint32_t off, uint32_t *out) {
     if (off == GPB_CC_CX_GDS_HW_CTRL) {
         ++m->hwCtrlReads;
         if (m->keepCxOn) *out = GPB_GDSC_PWR_ON;
+        else if (m->keepCxOffOnWake || m->hwCtrlStuckZeroOnWake) *out = 0u;
+        else *out = m->regs[off / 4u];
+        return 0;
+    }
+    if (off == kGpbCcCxCfgGdscr) {
+        ++m->cfgGdscrReads;
+        if (m->keepCxOn) *out = kGpbGdscPowerUpComplete;
         else if (m->keepCxOffOnWake) *out = 0u;
         else *out = m->regs[off / 4u];
         return 0;
     }
     if (off == GPB_CC_GMU_RCGR || off == GPB_CC_HUB_RCGR) {
-        *out = m->regs[off / 4u] & ~GPB_RCG_UPDATE;  // latched immediately
+        uint32_t v = m->regs[off / 4u];
+        // Hardware clears ROOT_OFF only while ROOT_EN is asserted; UPDATE latches only when ROOT_EN=1 (unless stuck).
+        if (v & GPB_RCG_ROOT_EN) v &= ~GPB_RCG_ROOT_OFF;
+        else v |= GPB_RCG_ROOT_OFF;
+        if (!m->rcgUpdateStuck && (!m->requireRootEnForUpdate || (v & GPB_RCG_ROOT_EN))) {
+            v &= ~GPB_RCG_UPDATE;
+        }
+        *out = v;
         return 0;
     }
     *out = m->regs[off / 4u];
@@ -729,39 +748,76 @@ static int ccRead(void *c, unsigned, uint32_t off, uint32_t *out) {
 }
 static int ccWrite(void *c, unsigned, uint32_t off, uint32_t v) {
     auto *m = static_cast<MockCc *>(c);
+    m->writes.push_back({off, v});
     m->regs[off / 4u] = v;
     if (off == GPB_CC_CX_GDSCR && !m->keepCxOn && !m->keepCxOffOnWake) {
-        m->regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = (v & GPB_GDSC_SW_COLLAPSE) ? 0u : GPB_GDSC_PWR_ON;
+        if (!m->hwCtrlStuckZeroOnWake) {
+            m->regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = (v & GPB_GDSC_SW_COLLAPSE) ? 0u : GPB_GDSC_PWR_ON;
+        }
+        m->regs[kGpbCcCxCfgGdscr / 4u] = (v & GPB_GDSC_SW_COLLAPSE) ? 0u : kGpbGdscPowerUpComplete;
     }
     return 0;
 }
 
 static void testRcgParkAndGdscHelpers() {
     MockCc cc{};
+    cc.requireRootEnForUpdate = true;
+    cc.regs[GPB_CC_GMU_RCGR / 4u] = GPB_RCG_ROOT_OFF;
     cc.regs[(GPB_CC_GMU_RCGR + 4u) / 4u] = (3u << 8) | 3u;
     cc.regs[GPB_CC_CX_GDSCR / 4u] = GPB_GDSC_PWR_ON;
     cc.regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = GPB_GDSC_PWR_ON;
+    cc.regs[kGpbCcCxCfgGdscr / 4u] = kGpbGdscPowerUpComplete;
     gpb_io io{&cc, ccRead, ccWrite, nullptr};
 
+    // parkRcgOnXo MUST assert GPB_RCG_ROOT_EN before writing CFG and UPDATE, then clear ROOT_EN cleanly.
     assert(parkRcgOnXo(&io, GPB_CC_GMU_RCGR) == 0);
+    assert(cc.writes.size() == 4u);
+    assert(cc.writes[0].first == GPB_CC_GMU_RCGR && (cc.writes[0].second & GPB_RCG_ROOT_EN) != 0u);
+    assert(cc.writes[1].first == GPB_CC_GMU_RCGR + 4u && (cc.writes[1].second & kRcgXoClearMask) == 0u);
+    assert(cc.writes[2].first == GPB_CC_GMU_RCGR &&
+           (cc.writes[2].second & (GPB_RCG_ROOT_EN | GPB_RCG_UPDATE)) == (GPB_RCG_ROOT_EN | GPB_RCG_UPDATE));
+    assert(cc.writes[3].first == GPB_CC_GMU_RCGR && (cc.writes[3].second & GPB_RCG_ROOT_EN) == 0u);
     assert((cc.regs[(GPB_CC_GMU_RCGR + 4u) / 4u] & kRcgXoClearMask) == 0u);
-    assert((cc.regs[GPB_CC_GMU_RCGR / 4u] & GPB_RCG_UPDATE) != 0u);
+    assert((cc.regs[GPB_CC_GMU_RCGR / 4u] & GPB_RCG_ROOT_EN) == 0u);
+
+    // Even when UPDATE times out, ROOT_EN MUST be cleared before returning.
+    cc.writes.clear();
+    cc.rcgUpdateStuck = true;
+    unsigned polls = 0u;
+    assert(parkRcgOnXo(&io, GPB_CC_GMU_RCGR, &polls) == 1 && polls == 500u);
+    assert((cc.regs[GPB_CC_GMU_RCGR / 4u] & GPB_RCG_ROOT_EN) == 0u);
+    cc.rcgUpdateStuck = false;
 
     bool collapsed = false;
     assert(collapseCxGdsc(&io, &collapsed) == 0 && collapsed);
     assert((cc.regs[GPB_CC_CX_GDSCR / 4u] & GPB_GDSC_SW_COLLAPSE) != 0u);
 
+    // restoreCxGdsc MUST poll CFG_GDSCR (0x9090) bit 16 (POWER_UP_COMPLETE), succeeding even if
+    // GPB_CC_CX_GDS_HW_CTRL bit 31 (PWR_ON) remains 0.
+    cc.hwCtrlStuckZeroOnWake = true;
+    cc.regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = 0u;
     cc.regs[GPB_CC_CX_GDSCR / 4u] &= ~GPB_GDSC_PWR_ON;
+    cc.cfgGdscrReads = 0u;
+    const uint32_t hwReadsBefore = cc.hwCtrlReads;
     assert(restoreCxGdsc(&io) == 0);
+    assert(cc.cfgGdscrReads >= 1u && cc.hwCtrlReads == hwReadsBefore);
     assert((cc.regs[GPB_CC_CX_GDSCR / 4u] & GPB_GDSC_SW_COLLAPSE) == 0u);
     assert((cc.regs[GPB_CC_CX_GDSCR / 4u] & (GPB_GDSC_RETAIN_MEM | GPB_GDSC_RETAIN_PERIPH | GPB_GDSC_RETAIN_FF)) ==
            (GPB_GDSC_RETAIN_MEM | GPB_GDSC_RETAIN_PERIPH | GPB_GDSC_RETAIN_FF));
+    cc.hwCtrlStuckZeroOnWake = false;
+
+    // Conversely, if CFG_GDSCR bit 16 stays 0 even when GDS_HW_CTRL bit 31 is 1, restoreCxGdsc MUST time out.
+    cc.keepCxOffOnWake = true;
+    cc.regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = GPB_GDSC_PWR_ON;
+    cc.regs[kGpbCcCxCfgGdscr / 4u] = 0u;
+    assert(restoreCxGdsc(&io) == 1);
+    cc.keepCxOffOnWake = false;
 
     // Another voter keeps CX on
     cc.keepCxOn = true;
     cc.regs[GPB_CC_CX_GDSCR / 4u] = GPB_GDSC_PWR_ON;
     assert(collapseCxGdsc(&io, &collapsed) == 0 && !collapsed);
-    puts("PASS: RCG XO park and CX GDSC collapse/restore helpers");
+    puts("PASS: RCG XO park (ROOT_EN) and CX GDSC collapse/restore (CFG_GDSCR bit 16) helpers");
 }
 
 static void testTelemetryFormatting() {
@@ -945,6 +1001,7 @@ static void testRestoreCxGdscClearsSwCollapseUnconditionally() {
     cc.keepCxOn = true;
     cc.regs[GPB_CC_CX_GDSCR / 4u] = GPB_GDSC_PWR_ON | GPB_GDSC_SW_COLLAPSE;
     cc.regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = GPB_GDSC_PWR_ON;
+    cc.regs[kGpbCcCxCfgGdscr / 4u] = kGpbGdscPowerUpComplete;
     gpb_io io{&cc, ccRead, ccWrite, nullptr};
 
     assert(restoreCxGdsc(&io) == 0);

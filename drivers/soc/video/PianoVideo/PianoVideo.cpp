@@ -1965,7 +1965,9 @@ extern "C" int piano_video_native_open_budget(uint32_t *sessionId, const codec::
   req.codedH = plan.codedH;
   req.wiredBytes = plan.peakWiredBytes;
   req.arenaBytes = plan.arenaSliceBytes;
-  req.zcSlotStride = is8K ? vsmmu::kZcSlotStride8K : (is4K ? vsmmu::kZcSlotStride4K : vsmmu::kZcSlotStride1080p);
+  req.zcSlotStride = is8K ? vsmmu::kZcSlotStride8K
+                   : is4K ? vsmmu::kZcSlotStride4K
+                   : (plan.tenBit ? vsmmu::kZcSlotStride1080p : vsmmu::kZcSlotStrideLight);
   req.tenBit = plan.tenBit;
   req.is4K = is4K;
   req.is8K = is8K;
@@ -1979,9 +1981,20 @@ extern "C" int piano_video_native_open_budget(uint32_t *sessionId, const codec::
   bool tryEvict = false;
 
   IOLockLock(gNativeLock);
-  stream::AdmitError err = gScheduler.admit(req, now, sessionId, &slot);
-  if (err == stream::AdmitError::OverBudget)
-    tryEvict = gScheduler.findEvictPlan(req, now, victimSids, victimSlots, &victimCount);
+  stream::AdmitError err = stream::AdmitError::OverBudget;
+  uint32_t softSid = 0;
+  unsigned softSlot = 0;
+  const bool softEvict = gScheduler.findSoftEvictVictim(req, now, &softSid, &softSlot);
+  if (softEvict) {
+    victimSids[0] = softSid;
+    victimSlots[0] = softSlot;
+    victimCount = 1u;
+    tryEvict = true;
+  } else {
+    err = gScheduler.admit(req, now, sessionId, &slot);
+    if (err == stream::AdmitError::OverBudget)
+      tryEvict = gScheduler.findEvictPlan(req, now, victimSids, victimSlots, &victimCount);
+  }
   const unsigned activeN = gScheduler.activeDecoderCount();
   const uint64_t activePx = gScheduler.activePixels();
   const uint64_t activeWired = gScheduler.activeWiredBytes();
@@ -1989,32 +2002,67 @@ extern "C" int piano_video_native_open_budget(uint32_t *sessionId, const codec::
 
   if (tryEvict) {
     NativeOp op;
-    for (unsigned vi = 0; vi < victimCount && err != stream::AdmitError::Ok; ++vi) {
-      const uint32_t victimSid = victimSids[vi];
-      const unsigned victimSlot = victimSlots[vi];
-      bool victimStillIdle = false;
-      const uint64_t checkNow = ::nowUs();
-      IOLockLock(gNativeLock);
-      const auto &vs = gScheduler.slots[victimSlot];
-      if (vs.phase == stream::Owner::Running && vs.sid == victimSid && vs.idleDrained &&
-          checkNow >= vs.lastActivityUs && (checkNow - vs.lastActivityUs) >= stream::kEvictIdleUs) {
-        NativeSession *v = gDecoders[victimSlot];
-        bool busy = false;
-        if (v) {
-          for (auto *p : v->loans) busy |= (p != nullptr);
-          for (const auto &z : v->tx.zcSlots) busy |= (z.queued || z.held);
+    uint32_t skipMask = 0u;
+    auto runEvictPlan = [&](const uint32_t *sids, const unsigned *slots, unsigned count) -> bool {
+      bool evictedAny = false;
+      for (unsigned vi = 0; vi < count && err != stream::AdmitError::Ok; ++vi) {
+        const uint32_t victimSid = sids[vi];
+        const unsigned victimSlot = slots[vi];
+        bool victimStillIdle = false;
+        const uint64_t checkNow = ::nowUs();
+        IOLockLock(gNativeLock);
+        const auto &vs = gScheduler.slots[victimSlot];
+        if (vs.phase == stream::Owner::Running && vs.sid == victimSid && vs.idleDrained &&
+            checkNow >= vs.lastActivityUs && (checkNow - vs.lastActivityUs) >= stream::kEvictIdleUs) {
+          NativeSession *v = gDecoders[victimSlot];
+          bool busy = false;
+          if (v) {
+            for (auto *p : v->loans) busy |= (p != nullptr);
+            for (const auto &z : v->tx.zcSlots) busy |= (z.queued || z.held);
+          }
+          victimStillIdle = !busy;
         }
-        victimStillIdle = !busy;
-      }
-      IOLockUnlock(gNativeLock);
+        IOLockUnlock(gNativeLock);
 
-      if (!victimStillIdle) continue;
-      note("V6 budget evicting idle LRU session %08x (slot %u, %u/%u) for %ux%u",
-           victimSid, victimSlot, vi + 1u, victimCount, req.width, req.height);
-      (void)closeDecoderLocked(victimSid);
+        if (!victimStillIdle) {
+          if (victimSlot < stream::kMaxDecoderSlots) skipMask |= (1u << victimSlot);
+          continue;
+        }
+        note("V6 budget evicting idle LRU session %08x (slot %u, %u/%u) for %ux%u",
+             victimSid, victimSlot, vi + 1u, count, req.width, req.height);
+        if (closeDecoderLocked(victimSid) != 0) {
+          if (victimSlot < stream::kMaxDecoderSlots) skipMask |= (1u << victimSlot);
+          continue;
+        }
+        evictedAny = true;
+        IOLockLock(gNativeLock);
+        err = gScheduler.admit(req, ::nowUs(), sessionId, &slot);
+        IOLockUnlock(gNativeLock);
+      }
+      return evictedAny;
+    };
+
+    (void)runEvictPlan(victimSids, victimSlots, victimCount);
+
+    // If the soft-evict candidate was busy/skipped, try direct admit first (succeeds when
+    // activeCount < hardCap); if still OverBudget (e.g. at hardCap or multi-victim needed),
+    // fall back to findEvictPlan() skipping busy slots before declining with -12910.
+    if (err != stream::AdmitError::Ok && softEvict) {
       IOLockLock(gNativeLock);
       err = gScheduler.admit(req, ::nowUs(), sessionId, &slot);
       IOLockUnlock(gNativeLock);
+    }
+
+    for (unsigned round = 0; round < stream::kMaxDecoderSlots && err == stream::AdmitError::OverBudget; ++round) {
+      unsigned fbCount = 0;
+      IOLockLock(gNativeLock);
+      const bool haveFallback =
+          gScheduler.findEvictPlan(req, ::nowUs(), victimSids, victimSlots, &fbCount, skipMask);
+      IOLockUnlock(gNativeLock);
+      if (!haveFallback || fbCount == 0u) break;
+      const uint32_t prevSkip = skipMask;
+      const bool evictedAny = runEvictPlan(victimSids, victimSlots, fbCount);
+      if (err == stream::AdmitError::Ok || (skipMask == prevSkip && !evictedAny)) break;
     }
   }
 
@@ -2421,6 +2469,7 @@ extern "C" int piano_video_native_poll(uint32_t sid, native::Frame *frame)
   const session::Psc &psc = o.tx.psc;
   const uint32_t cw = psc.codedW(), ch = psc.codedH();
   const bool tenBit = (psc.depth == 0x000a000au) || (o.tx.expectedBitDepth == 10u);
+  const color::Cicp pscColor = color::unpackHfiSignalColorInfo(psc.color);
   frame->layout.width = psc.dispW(); frame->layout.height = psc.dispH();
   frame->layout.cropX = psc.cropLeft(); frame->layout.cropY = psc.cropTop();
   frame->layout.stride = tenBit ? session::p010Stride(cw) : session::nv12Stride(cw);
@@ -2428,7 +2477,9 @@ extern "C" int piano_video_native_poll(uint32_t sid, native::Frame *frame)
   frame->layout.yOffset = 0;
   frame->layout.uvOffset = tenBit ? session::p010UvOffset(cw, ch) : session::nv12UvOffset(cw, ch);
   frame->layout.bytes = tenBit ? session::p010Bytes(cw, ch) : session::nv12Bytes(cw, ch);
-  frame->layout.format = tenBit ? 0x78343230u : 0x34323076u; frame->layout.bitdepth = tenBit ? 10u : 8u;
+  frame->layout.format = color::applePixelFormat(tenBit, pscColor.fullRange);
+  frame->layout.bitdepth = tenBit ? 10u : 8u;
+  frame->layout.colorInfo = psc.color;
   return 0;
 }
 

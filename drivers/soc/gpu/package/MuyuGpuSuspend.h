@@ -283,22 +283,50 @@ struct Ops {
     void (*postRecovery)(void *ctx, bool ok) = nullptr;
 };
 
+// CX CFG_GDSCR sits at GPB_CC_CX_GDSCR + 4 (0x9090 on SM8635 cliffs); bit 16 is POWER_UP_COMPLETE.
+// Ref: yzddmr6/onepluspad-2pro-macos Sm8750GpuPower.c (c5dee36, MIT).
+static constexpr uint32_t kGpbCcCxCfgGdscr = GPB_CC_CX_GDSCR + 4u;
+static constexpr uint32_t kGpbGdscPowerUpComplete = (1u << 16);
+
 // Pure helper: park a single GPUCC RCG on XO (src_sel=0, hid_div=0, mode=0),
-// matching Linux clk_rcg2_shared_disable (latch UPDATE, never write PLL rate back unlatched).
+// matching Linux clk_rcg2_shared_disable & Sm8750GpuPower.c::park():
+// assert GPB_RCG_ROOT_EN before switching CFG to XO + UPDATE so the RCG latches even when
+// all downstream branches are gated, then clear GPB_RCG_ROOT_EN before returning.
 inline int parkRcgOnXo(const gpb_io *io, uint32_t rcgr, unsigned *pollsOut = nullptr) {
     if (!io || !io->read32 || !io->write32) return -1;
     uint32_t cfg = 0, cmd = 0;
-    if (io->read32(io->cookie, GPB_WIN_GPUCC, rcgr + 4u, &cfg)) return -1;
-    if (io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4u, cfg & ~kRcgXoClearMask)) return -1;
     if (io->read32(io->cookie, GPB_WIN_GPUCC, rcgr, &cmd)) return -1;
-    if (io->write32(io->cookie, GPB_WIN_GPUCC, rcgr, cmd | GPB_RCG_UPDATE)) return -1;
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, rcgr, cmd | GPB_RCG_ROOT_EN)) return -1;
+    for (unsigned i = 0; i < 500u; ++i) {
+        if (io->read32(io->cookie, GPB_WIN_GPUCC, rcgr, &cmd)) return -1;
+        if (!(cmd & GPB_RCG_ROOT_OFF)) break;
+        if (io->delay_us) io->delay_us(io->cookie, 1u);
+    }
+    if (io->read32(io->cookie, GPB_WIN_GPUCC, rcgr + 4u, &cfg)) {
+        (void)io->write32(io->cookie, GPB_WIN_GPUCC, rcgr, cmd & ~GPB_RCG_ROOT_EN);
+        return -1;
+    }
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4u, cfg & ~kRcgXoClearMask)) {
+        (void)io->write32(io->cookie, GPB_WIN_GPUCC, rcgr, cmd & ~GPB_RCG_ROOT_EN);
+        return -1;
+    }
+    if (io->read32(io->cookie, GPB_WIN_GPUCC, rcgr, &cmd)) return -1;
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, rcgr, cmd | GPB_RCG_UPDATE)) {
+        (void)io->write32(io->cookie, GPB_WIN_GPUCC, rcgr, cmd & ~GPB_RCG_ROOT_EN);
+        return -1;
+    }
+    int rc = 1;  // timeout unless UPDATE clears
     for (unsigned i = 0; i < 500u; ++i) {
         if (pollsOut) ++(*pollsOut);
         if (io->read32(io->cookie, GPB_WIN_GPUCC, rcgr, &cmd)) return -1;
-        if (!(cmd & GPB_RCG_UPDATE)) return 0;
+        if (!(cmd & GPB_RCG_UPDATE)) {
+            rc = 0;
+            break;
+        }
         if (io->delay_us) io->delay_us(io->cookie, 1u);
     }
-    return 1;  // timeout
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, rcgr, cmd & ~GPB_RCG_ROOT_EN)) return -1;
+    return rc;
 }
 
 // Pure helper: request CX GDSC collapse via SW_COLLAPSE bit and poll HW_CTRL PWR_ON.
@@ -321,10 +349,11 @@ inline int collapseCxGdsc(const gpb_io *io, bool *collapsedOut) {
     }
 }
 
-// Pure helper: restore CX GDSC matching GpuPowerBoard.h mode 3.
+// Pure helper: restore CX GDSC matching GpuPowerBoard.h mode 3 & Sm8750GpuPower.c.
 // ALWAYS clears GPB_GDSC_SW_COLLAPSE unconditionally regardless of gpb_gdsc_on(gdscr):
 // if another voter kept CX powered on while our SW_COLLAPSE bit was set, returning early
 // would strand SW_COLLAPSE=1 and collapse CX the instant the other voter releases.
+// Polls CFG_GDSCR (0x9090) bit 16 (POWER_UP_COMPLETE) rather than GDS_HW_CTRL bit 31 (PWR_ON).
 inline int restoreCxGdsc(const gpb_io *io) {
     if (!io || !io->read32 || !io->write32) return -1;
     uint32_t gdscr = 0;
@@ -332,10 +361,10 @@ inline int restoreCxGdsc(const gpb_io *io) {
     const bool wasOn = gpb_gdsc_on(gdscr);
     if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, gdscr & ~GPB_GDSC_SW_COLLAPSE)) return -1;
     if (io->delay_us) io->delay_us(io->cookie, 1u);
-    uint32_t hw = 0;
+    uint32_t cfg = 0;
     for (unsigned waited = 0;; waited += 10u) {
-        if (io->read32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDS_HW_CTRL, &hw)) return -1;
-        if (gpb_gdsc_on(hw)) break;
+        if (io->read32(io->cookie, GPB_WIN_GPUCC, kGpbCcCxCfgGdscr, &cfg)) return -1;
+        if (cfg & kGpbGdscPowerUpComplete) break;
         if (waited >= GPB_GDSC_POLL_US) return 1;  // timeout
         if (io->delay_us) io->delay_us(io->cookie, 10u);
     }

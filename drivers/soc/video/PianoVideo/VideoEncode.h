@@ -45,6 +45,7 @@ constexpr uint32_t kPropTier = 0x03000109u;
 constexpr uint32_t kPropStage = 0x0300010au;
 constexpr uint32_t kPropPipe = 0x0300010bu;
 constexpr uint32_t kPropFrameRate = 0x0300010cu;
+constexpr uint32_t kPropLumaChromaBitDepth = 0x0300010fu;
 constexpr uint32_t kPropCabacSession = 0x03000121u;
 constexpr uint32_t kPropBufHostMaxCount = 0x03000123u;
 constexpr uint32_t kPropRateControl = 0x0300012au;
@@ -62,6 +63,8 @@ constexpr uint32_t kPropComvBufCount = 0x03000193u;
 
 constexpr uint32_t kColorFmtNv12 = 1u;
 constexpr uint32_t kColorFmtP010 = 3u;
+constexpr uint32_t kBitDepth8 = 0x00080008u;
+constexpr uint32_t kBitDepth10 = 0x000a000au;
 constexpr uint32_t kColorInfoBt709LimitedDefault = 0x14000003u;
 constexpr uint32_t kRateControlVbrCfr = 0u;
 constexpr uint32_t kRateControlCbrCfr = 1u;
@@ -91,6 +94,7 @@ struct Config {
   uint32_t gop = 60;
   bool realTime = true;
   bool tenBit = false; // HEVC Main10 (x420 / P010) opt-in; strictly false for H.264 & 8-bit 420v/420f
+  uint32_t colorInfo = kColorInfoBt709LimitedDefault; // HFI_PROP_SIGNAL_COLOR_INFO (0x03000155)
   // Runtime diagnostic overrides (defaults preserve verified SM8635 auto behavior).
   uint32_t diagPipe = 0;                        // 0 = auto (4K HEVC->2, else 1), 1..kEncPipes explicit
   uint32_t diagStage = 0;                       // 0 = auto (2), 1..2 explicit
@@ -211,9 +215,10 @@ constexpr uint32_t encBitstreamBytes(uint32_t w, uint32_t h)
   const uint32_t maxSz = 8u * 1024u * 1024u;
   return est < minSz ? minSz : (est > maxSz ? maxSz : est);
 }
-constexpr uint32_t encBinBytes(Codec c, uint32_t w, uint32_t h)
+constexpr uint32_t encBinBytes(Codec c, uint32_t w, uint32_t h, bool tenBit = false)
 {
   // Iris VPU 3.0 (2-pipe, 3-stage) encoder BIN scratch sizing (non-CQ; sized for max kEncPipes=2).
+  // 10-bit P010 widens coded sample depth (10/8 = 1.25x) and aligns raw pitch to 256 B.
   const uint64_t lcu = (c == Codec::Hevc) ? 32ull : 16ull;
   const uint64_t wc = (uint64_t(w) + lcu - 1ull) / lcu * lcu;
   const uint64_t hc = (uint64_t(h) + lcu - 1ull) / lcu * lcu;
@@ -224,12 +229,14 @@ constexpr uint32_t encBinBytes(Codec c, uint32_t w, uint32_t h)
   if (mbs < 3680ull) bs0 <<= 1;
   else if (mbs <= 36864ull) bs0 >>= 2;
   else bs0 >>= 3;
+  if (tenBit) bs0 = (bs0 * 5ull) / 4ull;
   bs0 = ((bs0 * 5ull) / 4ull + 4095ull) & ~4095ull;
   const uint64_t binBase = ((bs0 * 17ull) / 10ull + 255ull) & ~255ull;
   const uint64_t perPipe = ((binBase / 2ull + 255ull) & ~255ull) +
                            64ull * (((uint64_t(w) + 32ull) * (uint64_t(h) + 32ull)) >> 10) + 384ull;
   const uint64_t staged = (((((perPipe + 255ull) & ~255ull) * uint64_t(kEncPipes)) + 255ull) & ~255ull) * 3ull + 512ull;
-  const uint64_t floorBytes = ((wc * hc * 3ull) / 2ull + 4095ull) & ~4095ull;
+  const uint64_t pitch = tenBit ? uint64_t(session::p010Stride(uint32_t(wc))) : wc;
+  const uint64_t floorBytes = ((pitch * hc * 3ull) / 2ull + 4095ull) & ~4095ull;
   const uint64_t out = staged > floorBytes ? staged : floorBytes;
   return uint32_t((out + 4095ull) & ~4095ull);
 }
@@ -242,9 +249,15 @@ constexpr uint32_t encNonComvBytes(uint32_t w, uint32_t h)
   const uint32_t est = encComvBytes(w, h);
   return est > (1024u * 1024u) ? est : (1024u * 1024u);
 }
-constexpr uint32_t encLineBytes(Codec c, uint32_t w, uint32_t h)
+constexpr uint32_t encLineBytes(Codec c, uint32_t w, uint32_t h, bool tenBit = false)
 {
-  return session::lineBytesFor(c == Codec::Avc ? session::Codec::Avc : session::Codec::Hevc, w, h);
+  const uint32_t base = session::lineBytesFor(c == Codec::Avc ? session::Codec::Avc : session::Codec::Hevc, w, h);
+  if (!tenBit) return base;
+  // 10-bit P010 line buffer expands for 10-bit sample width and 256 B aligned row pitch.
+  const uint32_t cw = session::alignUp(w, c == Codec::Hevc ? 32u : 16u);
+  const uint32_t scaled = session::alignUp(uint32_t((uint64_t(base) * 5ull) / 4ull), 256u);
+  const uint32_t pitchFloor = session::alignUp(session::p010Stride(cw) * 32u, 256u);
+  return scaled > pitchFloor ? scaled : pitchFloor;
 }
 constexpr uint32_t encRefPicBytes(uint32_t w, uint32_t h, bool tenBit = false)
 {
@@ -314,10 +327,10 @@ inline bool initEncLayout(session::Layout &layout, const Config &cfg)
 
   // HFI Gen2 encoder port contract: ARP on port 0; internal scratch + DPB pool + BITSTREAM on port 1; RAW on port 2.
   if (!layout.add(kBufArp, 0, kEncArpBytes, kPortNone)) return false;
-  if (!layout.add(Bin, 0, encBinBytes(cfg.codec, layout.maxWidth, layout.maxHeight), kPortBitstream)) return false;
+  if (!layout.add(Bin, 0, encBinBytes(cfg.codec, layout.maxWidth, layout.maxHeight, cfg.tenBit), kPortBitstream)) return false;
   if (!layout.add(Comv, 0, encComvBytes(layout.maxWidth, layout.maxHeight), kPortBitstream)) return false;
   if (!layout.add(NonComv, 0, encNonComvBytes(layout.maxWidth, layout.maxHeight), kPortBitstream)) return false;
-  if (!layout.add(Line, 0, encLineBytes(cfg.codec, layout.maxWidth, layout.maxHeight), kPortBitstream)) return false;
+  if (!layout.add(Line, 0, encLineBytes(cfg.codec, layout.maxWidth, layout.maxHeight, cfg.tenBit), kPortBitstream)) return false;
   if (!layout.add(Dpb, 0, layout.dpbCap, kPortBitstream)) return false;
   for (unsigned i = 0; i < kEncSlots; ++i)
     if (!layout.add(Raw, i, layout.rawCap, kPortRaw) || !layout.add(Bitstream, i, bsCap, kPortBitstream))
@@ -692,12 +705,15 @@ class Session {
     const uint32_t rcMode = (flags & kEncFlagUseCbr) ? kRateControlCbrCfr : kRateControlVbrCfr;
 
     // Session codec + input port (Port 2, RAW) properties. Encoders do NOT send CmdSubscribe.
+    const uint32_t bitDepth = tenBit ? kBitDepth10 : kBitDepth8;
+    const uint32_t colorInfo = cfg.colorInfo ? cfg.colorInfo : kColorInfoBt709LimitedDefault;
     if (prop(kPropCodec, hfiCodecId(cfg.codec), kPortNone, kPayloadU32Enum) ||
         prop(kPropColorFormat, colorFmt, kPortRaw, kPayloadU32Enum) ||
+        prop(kPropLumaChromaBitDepth, bitDepth, kPortRaw, kPayloadU32) ||
         prop(kPropRawResolution, rawRes, kPortRaw, kPayload32Packed) ||
         pairProp(kPropCropOffsets, 0u, 0u, kPortRaw) ||
         pairProp(kPropLinearStrideScanline, (yStr << 16) | yScan, (yStr << 16) | uvScan, kPortRaw) ||
-        (!(flags & kEncFlagSkipColor) && prop(kPropSignalColorInfo, kColorInfoBt709LimitedDefault, kPortRaw, kPayload32Packed)) ||
+        (!(flags & kEncFlagSkipColor) && prop(kPropSignalColorInfo, colorInfo, kPortRaw, kPayload32Packed)) ||
         prop(kPropBufHostMaxCount, 64u, kPortRaw, kPayloadU32))
       return error;
 

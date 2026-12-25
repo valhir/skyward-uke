@@ -4,6 +4,7 @@
 #pragma once
 #include <stdint.h>
 #include "../VideoBuffers.h"
+#include "../VideoColor.h"
 #include "PianoVideoAVC.h"
 #include "PianoVideoHEVC.h"
 #include "PianoVideoAV1.h"
@@ -16,6 +17,7 @@ struct Config {
   uint32_t fourcc = 0;
   uint32_t width = 0, height = 0, codedWidth = 0, codedHeight = 0, bitDepth = 8;
   uint32_t cropLeft = 0, cropTop = 0, cropRight = 0, cropBottom = 0;
+  color::Cicp color;
   avc::Config avc;
   hevc::Config hevc;
   av1::Config av1;

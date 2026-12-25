@@ -15,8 +15,8 @@ constexpr uint32_t kMuyuSessionHardCapBytes = 512u * 1024u * 1024u;
 constexpr uint32_t kMuyuDirectSessionCapBytes = 448u * 1024u * 1024u;
 constexpr uint32_t kMuyu8KDirectSessionCapBytes = 1088u * 1024u * 1024u;
 constexpr uint32_t kMuyu8KSessionHardCapBytes = 1280u * 1024u * 1024u;
-constexpr unsigned kMaxConcurrentDecoders = 4u;
-constexpr uint64_t kMultiSessionPixelBudget = 13500000ull; // 1x4K + 2x1080p (~12.44 Mpx) or 4x1080p (~8.29 Mpx); rejects dual 4K (~16.59 Mpx)
+constexpr unsigned kMaxConcurrentDecoders = 6u;
+constexpr uint64_t kMultiSessionPixelBudget = 13500000ull; // 1x4K + 2x1080p (~12.44 Mpx) or up to 6 lightweight 8-bit tiles (<=12 Mpx); rejects dual 4K (~16.59 Mpx)
 constexpr uint32_t kMultiSessionWiredBudgetBytes = 896u * 1024u * 1024u;
 constexpr uint32_t kMaxCodedWidth = 4096u;
 constexpr uint32_t kMaxCodedHeight = 4096u;
