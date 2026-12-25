@@ -308,7 +308,11 @@ enum {
     PERFCONTROL_CLASS_ABOVEUI = 8,
     SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5,
 };
-struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; };
+struct perfcontrol_thread_data {
+    int perfctl_class;
+    void *perfctl_state;
+    uint64_t scheduling_latency_at_same_basepri = 0;
+};
 struct perfcontrol_cpu_counters {};
 struct perfcontrol_work_interval {
     uint64_t thread_id;
@@ -1562,6 +1566,63 @@ static void testFiEstDoesNotDecayOnPreemption()
     CHECK(heavy.fiEst > heavy.fiUtil);
 }
 
+static void testCswOnWaitPreemptionVsSleep()
+{
+    Sm8635EpssHarness hw;
+    clockNow = 200000;
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+
+    // Thread with high fiEst=90% and lower current fiUtil=40%.
+    // tracker.halfLife is 32000 us, so halfLife >> 4 = 2000 us.
+    governor::ThreadLoad worker{};
+    worker.stamp = clockNow;
+    worker.util = (governor::kUtilOne * 40u) / 100u;
+    worker.fiUtil = (governor::kUtilOne * 40u) / 100u;
+    worker.fiEst = (governor::kUtilOne * 90u) / 100u;
+    perfcontrol_thread_data workerT{PERFCONTROL_CLASS_UI, &worker, 0};
+
+    // 1. Preempted off CPU 3 for 5000 us (> halfLife/16 = 2000 us), while runnable the entire time
+    //    (scheduling_latency_at_same_basepri == 5000): contextSwitch MUST forward onWait so fiEst does NOT decay!
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &workerT, &idleT, nullptr, nullptr);
+    const uint32_t estBeforePreempt = worker.fiEst;
+    clockNow += 5000;
+    workerT.scheduling_latency_at_same_basepri = 5000;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &workerT, nullptr, nullptr);
+    CHECK(worker.fiEst == estBeforePreempt);
+
+    // 2. Also preserve fiEst when scheduling_latency_at_same_basepri exceeds wait time.
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &workerT, &idleT, nullptr, nullptr);
+    clockNow += 4000;
+    workerT.scheduling_latency_at_same_basepri = 4500;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &workerT, nullptr, nullptr);
+    CHECK(worker.fiEst == estBeforePreempt);
+
+    // 3. Actual sleep of 1500 us (< halfLife/16 = 2000 us, but > scheduling_latency_at_same_basepri = 100 us):
+    //    with exact onWait forwarded, fiEst DOES decay once toward fiUtil!
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &workerT, &idleT, nullptr, nullptr);
+    const uint32_t estBeforeShortSleep = worker.fiEst;
+    clockNow += 1500;
+    workerT.scheduling_latency_at_same_basepri = 100;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &workerT, nullptr, nullptr);
+    CHECK(worker.fiEst < estBeforeShortSleep);
+    CHECK(worker.fiEst > worker.fiUtil);
+
+    // 4. Actual long sleep (6000 us > scheduling_latency_at_same_basepri = 5000 us): decays fiEst again.
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &workerT, &idleT, nullptr, nullptr);
+    const uint32_t estBeforeLongSleep = worker.fiEst;
+    clockNow += 6000;
+    workerT.scheduling_latency_at_same_basepri = 5000;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &workerT, nullptr, nullptr);
+    CHECK(worker.fiEst < estBeforeLongSleep);
+
+    // 5. Null oncore (switch to idle with nullptr) must remain safe.
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &workerT, nullptr, nullptr, nullptr);
+}
+
 static void testSm8635BootWarmupSeparatedFromCompositorFloor()
 {
     governor::Tracker tr;
@@ -1614,6 +1675,7 @@ int main()
     sm8635_callbacks::testSm8635PartialDomainAndBootGovActivationLock();
     sm8635_callbacks::testCommitResultAccountingParkAndGating();
     sm8635_callbacks::testFiEstDoesNotDecayOnPreemption();
+    sm8635_callbacks::testCswOnWaitPreemptionVsSleep();
     sm8635_callbacks::testSm8635BootWarmupSeparatedFromCompositorFloor();
 
     std::puts("sched_governor_host: ALL PASSED");

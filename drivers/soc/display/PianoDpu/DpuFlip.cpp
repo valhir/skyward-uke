@@ -691,7 +691,7 @@ class KernelHw {
     if (miss.dead) return;
     if (miss.miss()) {
       deadCount = line.count();
-      note("vsync: %u waits of 25 ms in a row with no interrupt (SPI 83 count %llu, %llu strays): polled until it delivers again", miss.run,
+      note("vsync: %u vsync waits in a row with no interrupt (SPI 83 count %llu, %llu strays): polled until it delivers again", miss.run,
            (unsigned long long)deadCount, (unsigned long long)line.strays);
     }
   }
@@ -1340,12 +1340,13 @@ static bool notifyDisplayBusVote(bool active, bool ubwcEnabled)
     const uint64_t bwKbps = active
         ? muyu_bus_calc_display_bw_kbps(kPanelWidth, kPanelHeight, 4u, 120u, ubwcEnabled ? 200u : 100u)
         : 0ull;
+    const uint64_t peakKbps = active ? ((bwKbps * 3ull + 1ull) / 2ull) : 0ull;
     const uintptr_t flags = active ? 1u : 0u; // bit 0 = active, bit 1 = llcc_needed
     if (const OSSymbol *sym = OSSymbol::withCStringNoCopy("muyu-bus-vote")) {
       sent = thermal->callPlatformFunction(sym, false,
                                            reinterpret_cast<void *>(uintptr_t(MUYU_BUS_CLIENT_DISPLAY)),
                                            reinterpret_cast<void *>(uintptr_t(bwKbps)),
-                                           reinterpret_cast<void *>(uintptr_t(bwKbps)),
+                                           reinterpret_cast<void *>(uintptr_t(peakKbps)),
                                            reinterpret_cast<void *>(flags)) == kIOReturnSuccess;
       sym->release();
     }

@@ -3526,6 +3526,58 @@ static void testTurnipDpuSmmuCursor16HupcfAndSettleRecovery() {
   }
 }
 
+static void testZ45VsyncSliceAndTopIntrStatusRace() {
+  // 1. Dynamic kVsyncSliceUs: periodUs ? periodUs + 3000 : 12000.
+  CHECK(flip::vsyncSliceUs(0u) == 12000u);
+  CHECK(flip::vsyncSliceUs(8333u) == 11333u);   // 120 Hz -> ~11.3 ms
+  CHECK(flip::vsyncSliceUs(16667u) == 19667u);  // 60 Hz -> ~19.7 ms
+  CHECK(flip::vsyncSliceUs(6949u) == 9949u);    // 144 Hz -> ~9.95 ms
+
+  // 2. Verify Flipper::vsyncPeriodUs() derives exact frame period from live INTF1 VSYNC_PERIOD_F0.
+  Sm8635Model m;
+  seedCsotO81Timings(m);  // 120 Hz: 572 * 2310 = 1,321,320 clocks @ 158,558,400 Hz -> 8334 us
+  Survey s;
+  s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+  surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+  SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+
+  flip::Flipper<Sm8635Model> f(m);
+  std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+  f.pages = pageBuf.data();
+  f.cfg.level = 4;
+  CHECK(f.ladder(s, sm, false));
+  CHECK(f.vsyncPeriodUs() == 8334u);
+  CHECK(flip::vsyncSliceUs(f.vsyncPeriodUs()) == 11334u);
+
+  // Switch INTF1 VSYNC_PERIOD_F0 to 60 Hz (572 * 4620 = 2,642,640 clocks -> 16667 us).
+  const uint64_t intf1PeriodPa = kMdp + kIntfBase + kIntfStride + kIntfVsyncPeriod;
+  m.mmio[intf1PeriodPa] = 572u * 4620u;
+  CHECK(f.vsyncPeriodUs() == 16667u);
+  CHECK(flip::vsyncSliceUs(f.vsyncPeriodUs()) == 19667u);
+
+  // Zero / unreadable VSYNC_PERIOD_F0 falls back to 12000 us.
+  m.mmio[intf1PeriodPa] = 0u;
+  CHECK(f.vsyncPeriodUs() == 0u);
+  CHECK(flip::vsyncSliceUs(f.vsyncPeriodUs()) == 12000u);
+
+  // 3. Stale raw kVsyncIntf1 latched while CTL_FLUSH is still pending (mask/delivery race):
+  //    waitLatch clears kVsyncIntf1, re-checks CTL_FLUSH, and retries without counting a false irqMiss().
+  m.mmio[intf1PeriodPa] = 572u * 2310u;  // 120 Hz -> sliceUs = 11334 us
+  m.framePeriodUs = 8333;
+  f.vsyncOn();
+  // Position nextFrameUs beyond one 11334 us slice (simulate brief jitter/stretch) with stale raw kVsyncIntf1.
+  m.nextFrameUs = m.nowUsVal + 14000;
+  m.topIntrStatus |= flip::kVsyncIntf1;
+  m.ctl0Flush = f.path.flushMask;
+  const uint32_t missesBefore = m.totalMisses;
+  const flip::Latch l = f.waitLatch(m.lastVsyncSeq(), f.path.flushMask);
+  f.vsyncOff();
+  CHECK(l.ok);
+  CHECK(l.slices == 2u && l.irqs == 1u);
+  CHECK(m.totalMisses == missesBefore);  // Zero false irqMiss on raw-latched VSync race!
+  CHECK(m.irqLive());
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -3548,6 +3600,7 @@ int main() {
   testRefresh30HzAndPccUbwcCoexistence();
   testZ40CursorQosLayerActiveAnd7Modes();
   testTurnipDpuSmmuCursor16HupcfAndSettleRecovery();
+  testZ45VsyncSliceAndTopIntrStatusRace();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

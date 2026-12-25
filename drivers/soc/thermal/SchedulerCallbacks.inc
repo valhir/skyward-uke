@@ -99,7 +99,8 @@ inline bool isBgOrUtilClass(const struct perfcontrol_thread_data *thread) {
 }
 
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
-                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible) {
+                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible,
+                     uint64_t onWait = 0) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const bool validDomain = d >= 0 && unsigned(d) < schedState.domainCount;
     const bool quantum = event == QUANTUM_EXPIRY;
@@ -111,7 +112,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t curKhz = validDomain ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = validDomain ? schedState.maxKhz[d] : 0;
     // A quantum continues the same run. liveKhz() projects it from the last real switch.
-    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible);
+    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible, onWait);
     if (!validDomain || !__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE) ||
         !schedState.fcLock[d] ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
@@ -200,7 +201,8 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
         clusterPlacementStats.record(governor::selectCluster(in));
     }
     updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore),
-                    interactiveFloorEligible(oncore));
+                    interactiveFloorEligible(oncore),
+                    oncore ? oncore->scheduling_latency_at_same_basepri : 0);
 }
 
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,

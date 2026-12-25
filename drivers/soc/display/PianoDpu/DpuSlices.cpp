@@ -181,11 +181,12 @@ struct KernelIo {
   }
   bool voteModeBandwidth(const Mode &mode)
   {
-    // No MM0 RPMh provider is wired inside DpuSlices.cpp yet; verify the live MDP clock gate,
-    // scale the required scanout bandwidth & MDP clock floor linearly with mode.hz (120 Hz baseline
-    // -> 144 Hz needs 1.2x floor), and enforce the configured cap (default capped at 144 Hz).
+    // Verify the live MDP clock gate, enforce the configured bandwidth cap, and issue a
+    // live-cmd-db MM0 BCM active vote via MuyuThermal's "muyu-mm0-vote" platform function
+    // (serialized through DRV-2 piano_rpmh_write_batch). Boot-arg muyu-mm0-vote=0 opts out.
     const uint64_t frameBytes = uint64_t(kPanelWidth) * kPanelHeight * 4;
     const uint64_t needBytesPerSec = frameBytes * mode.hz;
+    const uint64_t peakBytesPerSec = (needBytesPerSec * 3ull + 1ull) / 2ull;
     const uint32_t defaultCapMBps = uint32_t((frameBytes * modes::kHighModeHz + 999999) / 1000000);
     uint32_t capMBps = defaultCapMBps;
     readBootNumber("piano-dpu-bandwidth-mbps", &capMBps, sizeof capMBps);
@@ -194,14 +195,51 @@ struct KernelIo {
     const bool rcgOk = mdpRcgCfg != 0xffffffffu && (mdpRcgCfg & (7u << 8)) != 0u;
     const uint32_t baseMdpKHz = 575000u;   // conservative boot OPP ceiling reference for scaling log
     const uint32_t scaledFloorKHz = uint32_t((uint64_t(mode.hz) * baseMdpKHz) / modes::kHighModeHz);
-    const bool ok = mode.hz <= modes::kHighModeHz && needBytesPerSec <= uint64_t(capMBps) * 1000000 &&
-                    branchOn(mdpCbcr) && rcgOk;
-    if (mode.hz == modes::kHighModeHz || !ok) {
-      note("mode: bw-check %u Hz need=%llu MB/s cap=%u MB/s mdp-cbcr=%08x rcg-cfg=%08x scaled-floor=%u kHz -> %s",
+    const bool gateOk = mode.hz <= modes::kHighModeHz && needBytesPerSec <= uint64_t(capMBps) * 1000000 &&
+                        branchOn(mdpCbcr) && rcgOk;
+    if (!gateOk) {
+      note("mode: bw-check %u Hz need=%llu MB/s cap=%u MB/s mdp-cbcr=%08x rcg-cfg=%08x scaled-floor=%u kHz -> refused",
            mode.hz, (unsigned long long)((needBytesPerSec + 999999) / 1000000), capMBps, mdpCbcr, mdpRcgCfg,
-           scaledFloorKHz, ok ? "ok" : "refused");
+           scaledFloorKHz);
+      return false;
     }
-    return ok;
+    uint32_t mm0Enabled = 1u;
+    readBootNumber("muyu-mm0-vote", &mm0Enabled, sizeof mm0Enabled);
+    uint32_t mm0Word = 0u, mm0Addr = 0u;
+    bool mm0Ok = (mm0Enabled == 0u);
+    IOReturn mm0Rc = kIOReturnSuccess;
+    if (mm0Enabled != 0u) {
+      OSDictionary *match = IOService::serviceMatching("MuyuThermal");
+      IOService *thermal = match ? IOService::copyMatchingService(match) : nullptr;
+      if (match) match->release();
+      if (thermal) {
+        if (!thermal->isInactive()) {
+          if (const OSSymbol *sym = OSSymbol::withCStringNoCopy("muyu-mm0-vote")) {
+            mm0Rc = thermal->callPlatformFunction(sym, false,
+                                                  reinterpret_cast<void *>(uintptr_t(needBytesPerSec)),
+                                                  reinterpret_cast<void *>(uintptr_t(peakBytesPerSec)),
+                                                  &mm0Word, &mm0Addr);
+            sym->release();
+            mm0Ok = (mm0Rc == kIOReturnSuccess);
+          } else {
+            mm0Rc = kIOReturnNoMemory;
+          }
+        } else {
+          mm0Rc = kIOReturnNotReady;
+        }
+        thermal->release();
+      } else {
+        mm0Rc = kIOReturnNotFound;
+      }
+    }
+    if (mode.hz == modes::kHighModeHz || !mm0Ok) {
+      note("mode: bw-vote %u Hz need=%llu MB/s peak=%llu MB/s cap=%u MB/s mdp-cbcr=%08x rcg-cfg=%08x scaled-floor=%u kHz mm0=%s(addr=%#x word=%#x rc=%#x) -> %s",
+           mode.hz, (unsigned long long)((needBytesPerSec + 999999) / 1000000),
+           (unsigned long long)((peakBytesPerSec + 999999) / 1000000), capMBps, mdpCbcr, mdpRcgCfg,
+           scaledFloorKHz, mm0Enabled ? (mm0Ok ? "ok" : "fail") : "opt-out", mm0Addr, mm0Word,
+           unsigned(mm0Rc), mm0Ok ? "ok" : "refused");
+    }
+    return mm0Ok;
   }
 };
 KernelIo gIo;
@@ -762,6 +800,10 @@ IOReturn doModeSwitch(unsigned hz, unsigned &verifiedHz)
         []() {});
   }
   if (!reread("mode switch")) return kIOReturnOffline;
+  if (gHz != modes::kHighModeHz && (hz == modes::kHighModeHz || !r.why)) {
+    if (const Mode *cur = modes::modeByHz(gHz))
+      (void)gIo.voteModeBandwidth(*cur);
+  }
   if ((gA.pcc || gA.nightShift) && (!r.why || r.reverted)) pccUpdate(true, "mode switch");
   verifiedHz = gHz;
   if (!r.why) {

@@ -74,6 +74,13 @@ constexpr uint32_t kOpModeBwcEn = 1u << 0;            // SSPP_SRC_OP_MODE MDSS_M
 constexpr uint32_t kFetchConfigReset = 0x00000087u;   // DPU_FETCH_CONFIG_RESET_VALUE
 constexpr uint32_t kUbwcErrorClear = 1u << 31;        // SSPP_UBWC_ERROR_STATUS clear bit
 constexpr uint32_t kCtlFlushSelfBit = cursor::kCtlFlushSelfBit;
+constexpr uint32_t kDefaultVsyncSliceUs = 12000u;
+constexpr uint32_t kVsyncSliceMarginUs = 3000u;
+
+constexpr uint32_t vsyncSliceUs(uint32_t periodUs)
+{
+  return periodUs ? periodUs + kVsyncSliceMarginUs : kDefaultVsyncSliceUs;
+}
 
 constexpr uint64_t alignUp64(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
@@ -773,6 +780,13 @@ class Flipper {
     return err;
   }
   uint32_t frames() { return hw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount); }
+  uint32_t vsyncPeriodUs()
+  {
+    const uint32_t periodClks = hw.rd(kMdp + kIntfBase + kIntfStride + kIntfVsyncPeriod);
+    if (!periodClks || periodClks == 0xffffffffu) return 0u;
+    const uint64_t us = (uint64_t(periodClks) * 1000000ull + kBoardLinkPixelClockHz - 1ull) / kBoardLinkPixelClockHz;
+    return (us >= 4000ull && us <= 50000ull) ? uint32_t(us) : 0u;
+  }
 
   // ------------------------------------------------------------------------------------------------- program and latch
   // Vertical downscaling raises the per-pipe clock floor by src_h / dst_h (Linux dpu_plane.c _dpu_plane_calc_clk and
@@ -864,6 +878,8 @@ class Flipper {
   {
     const uint32_t waitMask = expectedMask ? expectedMask : path.flushMask;
     Latch l;
+    const uint32_t sliceUs = vsyncSliceUs(vsyncPeriodUs());
+    bool sawRawVsyncPending = false;
     const uint64_t t0 = hw.nowUs(), limit = uint64_t(cfg.latchMs) * 1000;
     for (;;) {
       l.flush = hw.rd(path.flushPa());
@@ -889,16 +905,41 @@ class Flipper {
       }
       if (dt >= limit) return l;
       const bool live = hw.irqLive();
+      const uint64_t irqBefore = hw.irqCount();
       const uint64_t before = hw.nowUs();
       ++l.slices;
-      // 25 ms covers both 120 Hz (8.33 ms) and 60 Hz (16.67 ms) frame periods without false irqMiss().
-      constexpr uint32_t kVsyncSliceUs = 25000;
-      const bool woke = hw.waitVsync(uint32_t(limit - dt < kVsyncSliceUs ? limit - dt : kVsyncSliceUs));
+      const bool woke = hw.waitVsync(uint32_t(limit - dt < sliceUs ? limit - dt : sliceUs));
       if (woke) {
         ++l.irqs;
         hw.irqDelivered();
-      } else if (live && hw.nowUs() - before >= kVsyncSliceUs) {
-        hw.irqMiss();   // a 25 ms slice with the vsync enabled and no interrupt
+      } else if (live && hw.nowUs() - before >= sliceUs) {
+        if (hw.irqCount() != irqBefore) {
+          // VSync IRQ arrived right at the slice timeout boundary: count delivery, not a miss.
+          ++l.irqs;
+          hw.irqDelivered();
+        } else {
+          const uint32_t rawStatus = hw.rd(kMdp + kTopIntrStatus);
+          if (rawStatus & kVsyncIntf1) {
+            // Raw VSync latched without waking waitVsync: clear the latched bit and re-check
+            // CTL_FLUSH before deciding whether SPI 83 actually missed delivery.
+            hw.wr(kMdp + kTopIntrClear, kVsyncIntf1);
+            hw.barrier();
+            if (hw.rd(path.flushPa()) & waitMask) {
+              // Stale VSync / mask race before this flip latched: re-arm once without false irqMiss().
+              if (!sawRawVsyncPending) {
+                sawRawVsyncPending = true;
+                hw.vsyncArm();
+              } else {
+                hw.irqMiss();
+              }
+            } else {
+              // Flip latched on VSync while SPI 83 failed to wake waitVsync.
+              hw.irqMiss();
+            }
+          } else {
+            hw.irqMiss();
+          }
+        }
       }
     }
   }

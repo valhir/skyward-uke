@@ -637,6 +637,32 @@ static inline uint32_t buildBusSleepReleaseVotes(bool withRails, uint32_t cxAddr
     return 3u;
 }
 
+// Compute effective MM0 display bandwidth demand (bytes/sec) from display bus-arbiter
+// vote and any active mode-switch floor (e.g. 144 Hz). Releases to (0, 0) -> 0x40000000 on panel dark.
+static inline void computeDisplayMm0TargetBps(bool dark, uint64_t dispAvgKbps, uint64_t dispPeakKbps,
+                                              uint64_t modeFloorAvgBps, uint64_t modeFloorPeakBps,
+                                              uint64_t &avgBpsOut, uint64_t &peakBpsOut) {
+    if (dark) {
+        avgBpsOut = 0ull;
+        peakBpsOut = 0ull;
+        return;
+    }
+    const uint64_t dispAvgBps = (dispAvgKbps > UINT64_MAX / 1000ull) ? UINT64_MAX : (dispAvgKbps * 1000ull);
+    uint64_t dispPeakEffKbps = dispPeakKbps;
+    if (dispAvgKbps > 0ull) {
+        const uint64_t minPeakKbps = (dispAvgKbps > (UINT64_MAX - 1ull) / 3ull)
+            ? UINT64_MAX : ((dispAvgKbps * 3ull + 1ull) / 2ull);
+        if (dispPeakEffKbps < minPeakKbps)
+            dispPeakEffKbps = minPeakKbps;
+    }
+    const uint64_t dispPeakBps = (dispPeakEffKbps > UINT64_MAX / 1000ull)
+        ? UINT64_MAX : (dispPeakEffKbps * 1000ull);
+    avgBpsOut = (dispAvgBps >= modeFloorAvgBps) ? dispAvgBps : modeFloorAvgBps;
+    peakBpsOut = (dispPeakBps >= modeFloorPeakBps) ? dispPeakBps : modeFloorPeakBps;
+    if (avgBpsOut > 0ull && peakBpsOut < avgBpsOut)
+        peakBpsOut = avgBpsOut;
+}
+
 // Thermal-charge coordination hysteresis state machine (muyu-thermal-charge=1 default ON).
 // Throttles charging to 1500 mA when plugged in and (SoC >= 68.0 C || battery >= 40.0 C).
 // Restores uncapped (0 mA) only when unplugged or when (SoC <= 63.0 C && battery <= 37.0 C).

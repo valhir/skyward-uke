@@ -116,6 +116,8 @@ struct muyu_bus_decision {
 	uint64_t llcc_kbps;        /* max(llcc_avg_kbps, llcc_max_peak_kbps) */
 	uint64_t disp_kbps;
 	uint64_t gpu_kbps;
+	uint64_t disp_avg_kbps;
+	uint64_t disp_peak_kbps;
 };
 
 /* Fixed-size MuyuBus arbiter state (safe for static BSS zero-init). */
@@ -128,7 +130,7 @@ struct muyu_bus_arbiter {
 
 #define MUYU_BUS_VOTE_INIT { 0u, 0u, false, false }
 #define MUYU_BUS_DECISION_INIT \
-	{ 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }
+	{ 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }
 #define MUYU_BUS_ARBITER_INIT \
 	{ 0u, 0u, \
 	  { MUYU_BUS_VOTE_INIT, MUYU_BUS_VOTE_INIT, MUYU_BUS_VOTE_INIT, \
@@ -366,6 +368,10 @@ muyu_bus__evaluate_unlocked(const struct muyu_bus_vote clients[MUYU_BUS_CLIENT_C
 	out->llcc_kbps = llcc_kbps;
 	out->disp_kbps = muyu_bus__vote_effective_kbps(&clients[MUYU_BUS_CLIENT_DISPLAY]);
 	out->gpu_kbps = muyu_bus__vote_effective_kbps(&clients[MUYU_BUS_CLIENT_GPU]);
+	out->disp_avg_kbps = clients[MUYU_BUS_CLIENT_DISPLAY].active
+		? clients[MUYU_BUS_CLIENT_DISPLAY].avg_bw_kbps : 0u;
+	out->disp_peak_kbps = clients[MUYU_BUS_CLIENT_DISPLAY].active
+		? clients[MUYU_BUS_CLIENT_DISPLAY].peak_bw_kbps : 0u;
 }
 
 /* Initialize / reset arbiter to zero active clients (547 MHz DDR / 300 MHz LLCC). */
@@ -625,6 +631,58 @@ muyu_bus_hyst_update(struct muyu_bus_hysteresis *h,
 		h->down_pending = false;
 	}
 	return changed;
+}
+
+/* RPMh BCM command word encoding constants (dynamic unit from live cmd-db). */
+#define MUYU_BUS_BCM_COMMIT_BIT    0x40000000u
+#define MUYU_BUS_BCM_VALID_BIT     0x20000000u
+#define MUYU_BUS_BCM_VOTE_MAX      0x3fffu
+#define MUYU_BUS_BCM_X_SHIFT       14u
+#define MUYU_BUS_BCM_RELEASE_WORD  MUYU_BUS_BCM_COMMIT_BIT
+
+/* Compute 14-bit saturated BCM x (avg) and y (peak) vote fields from KB/s and
+ * a live cmd-db BCM unit (bytes/sec). Returns false if unit_bps == 0 or NULL.
+ */
+static inline bool
+muyu_bus_calc_bcm_xy_kbps(uint64_t avg_kbps, uint64_t peak_kbps,
+                          uint32_t unit_bps,
+                          uint16_t *x_out, uint16_t *y_out)
+{
+	if (unit_bps == 0u || x_out == NULL || y_out == NULL) {
+		return false;
+	}
+	uint64_t hi = 0u, lo = 0u;
+	muyu_bus__mul_u64(avg_kbps, 1000ull, &hi, &lo);
+	const uint64_t x = muyu_bus__div_ceil_u128_by_u64_sat(hi, lo, (uint64_t)unit_bps);
+	muyu_bus__mul_u64(peak_kbps, 1000ull, &hi, &lo);
+	const uint64_t y = muyu_bus__div_ceil_u128_by_u64_sat(hi, lo, (uint64_t)unit_bps);
+	*x_out = (x > MUYU_BUS_BCM_VOTE_MAX) ? (uint16_t)MUYU_BUS_BCM_VOTE_MAX : (uint16_t)x;
+	*y_out = (y > MUYU_BUS_BCM_VOTE_MAX) ? (uint16_t)MUYU_BUS_BCM_VOTE_MAX : (uint16_t)y;
+	return true;
+}
+
+/* Encode an RPMh BCM command word from KB/s and live cmd-db unit_bps.
+ * Zero avg+peak encodes COMMIT-only release (0x40000000 when commit=true);
+ * non-zero encodes COMMIT | VALID | (x << 14) | y. Returns 0 if unit_bps == 0.
+ */
+static inline uint32_t
+muyu_bus_encode_bcm_word_kbps(uint64_t avg_kbps, uint64_t peak_kbps,
+                              uint32_t unit_bps, bool commit)
+{
+	if (unit_bps == 0u) {
+		return 0u;
+	}
+	if (avg_kbps == 0u && peak_kbps == 0u) {
+		return commit ? MUYU_BUS_BCM_COMMIT_BIT : 0u;
+	}
+	uint16_t x = 0u, y = 0u;
+	if (!muyu_bus_calc_bcm_xy_kbps(avg_kbps, peak_kbps, unit_bps, &x, &y)) {
+		return 0u;
+	}
+	return (commit ? MUYU_BUS_BCM_COMMIT_BIT : 0u) |
+	       MUYU_BUS_BCM_VALID_BIT |
+	       ((uint32_t)x << MUYU_BUS_BCM_X_SHIFT) |
+	       (uint32_t)y;
 }
 
 /* Format compact powertop telemetry line:
