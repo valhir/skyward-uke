@@ -598,6 +598,141 @@ struct RpmhDynamicRails {
 };
 RpmhDynamicRails gDynamicRails{};
 
+struct RpmhDynamicMm0 {
+    bool probed = false;
+    bool valid = false;
+    muyu_rpmh::BcmAux bcm{};
+};
+RpmhDynamicMm0 gDynamicMm0{};
+static uint32_t gMm0VoteEnabled = 1u; // boot-arg muyu-mm0-vote=0 opts out
+static IOLock *gMm0Lock = nullptr;
+static uint32_t gMm0LastWord = 0u;
+static bool gMm0HasVoted = false;
+static uint64_t gMm0ModeFloorAvgBps = 0ull;
+static uint64_t gMm0ModeFloorPeakBps = 0ull;
+
+static void cacheMm0Bcm(const muyu_rpmh::BcmAux &mm0)
+{
+    if (mm0.addr == 0u || mm0.unit == 0u)
+        return;
+    IOLock *lk = __atomic_load_n(&gMm0Lock, __ATOMIC_ACQUIRE);
+    bool logged = false;
+    if (lk) {
+        IOLockLock(lk);
+        gDynamicMm0.probed = true;
+        if (!gDynamicMm0.valid) {
+            gDynamicMm0.bcm = mm0;
+            gDynamicMm0.valid = true;
+            logged = true;
+        }
+        IOLockUnlock(lk);
+    } else {
+        gDynamicMm0.probed = true;
+        if (!gDynamicMm0.valid) {
+            gDynamicMm0.bcm = mm0;
+            gDynamicMm0.valid = true;
+            logged = true;
+        }
+    }
+    if (logged) {
+        IOLog("MuyuRpmh(mm0-bcm): %s(%#x) unit=%u width=%u vcd=%u\n",
+              mm0.name, mm0.addr, mm0.unit, unsigned(mm0.width), unsigned(mm0.vcd));
+    }
+}
+
+static bool ensureMm0BcmCached()
+{
+    IOLock *lk = __atomic_load_n(&gMm0Lock, __ATOMIC_ACQUIRE);
+    if (lk) {
+        IOLockLock(lk);
+        const bool done = gDynamicMm0.probed;
+        const bool ok = gDynamicMm0.valid;
+        IOLockUnlock(lk);
+        if (done) return ok;
+    } else if (gDynamicMm0.probed) {
+        return gDynamicMm0.valid;
+    }
+
+    constexpr uint64_t kCmdDbPhys = 0x81C60000ull;
+    constexpr uint32_t kCmdDbBytes = 0x20000u;
+    IOMemoryMap *dbMap = mapMmioWindow(kCmdDbPhys, kCmdDbBytes);
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbBytes));
+    muyu_rpmh::BcmAux mm0{};
+    bool found = false;
+    const bool readOk = (dbMap != nullptr && db != nullptr);
+    if (readOk) {
+        auto *dbWords = reinterpret_cast<volatile const uint32_t *>(dbMap->getVirtualAddress());
+        for (uint32_t i = 0; i < kCmdDbBytes / 4u; ++i) {
+            const uint32_t w = dbWords[i];
+            memcpy(db + 4u * i, &w, 4u);
+        }
+        muyu_rpmh::BcmAux bcms[32] = {};
+        const unsigned bcnt = muyu_rpmh::parseBcmRange(db, kCmdDbBytes, 0x50000u, 0x50070u, bcms, 32u);
+        found = muyu_rpmh::findBcmByName(bcms, bcnt, "MM0", mm0);
+    }
+    if (db)
+        IOFreeData(db, kCmdDbBytes);
+    if (dbMap)
+        dbMap->release();
+    if (found) {
+        cacheMm0Bcm(mm0);
+    } else if (readOk) {
+        if (lk) {
+            IOLockLock(lk);
+            gDynamicMm0.probed = true;
+            IOLockUnlock(lk);
+        } else {
+            gDynamicMm0.probed = true;
+        }
+    }
+    return found;
+}
+
+static int applyMm0Vote(IOService *svc, uint64_t avgBps, uint64_t peakBps, const char *reason,
+                        uint32_t *wordOut = nullptr, uint32_t *addrOut = nullptr, bool forceWrite = false)
+{
+    if (!__atomic_load_n(&gMm0VoteEnabled, __ATOMIC_ACQUIRE)) {
+        if (wordOut) *wordOut = 0u;
+        if (addrOut) *addrOut = 0u;
+        return 0;
+    }
+    IOLock *lk = __atomic_load_n(&gMm0Lock, __ATOMIC_ACQUIRE);
+    if (!lk)
+        return -ENODEV;
+    if (!ensureMm0BcmCached())
+        return -ENODEV;
+
+    IOLockLock(lk);
+    if (!gDynamicMm0.valid) {
+        IOLockUnlock(lk);
+        return -ENODEV;
+    }
+    const muyu_rpmh::BcmAux bcm = gDynamicMm0.bcm;
+    const uint32_t word = muyu_rpmh::encodeBcmVoteBps(bcm, avgBps, peakBps, true);
+    if (wordOut) *wordOut = word;
+    if (addrOut) *addrOut = bcm.addr;
+    if (!forceWrite && gMm0HasVoted && word == gMm0LastWord) {
+        IOLockUnlock(lk);
+        return 0;
+    }
+    const MuyuRpmhCmd cmd = {bcm.addr, word, 1u};
+    const int kr = piano_rpmh_write_batch(muyu_thermal::kRpmhStateActive, &cmd, 1u);
+    if (kr == 0) {
+        gMm0LastWord = word;
+        gMm0HasVoted = true;
+    }
+    IOLockUnlock(lk);
+
+    if (svc) {
+        svc->setProperty("Mm0VoteWord", word, 32);
+        svc->setProperty("Mm0VoteResult", static_cast<uint32_t>(kr), 32);
+    }
+    IOLog("MuyuRpmh(mm0): %s addr=%#x word=%#x avg=%llu peak=%llu kr=%d\n",
+          reason ? reason : "vote", bcm.addr, word,
+          (unsigned long long)avgBps, (unsigned long long)peakBps, kr);
+    return kr;
+}
+
 static void probeSm8635RpmhBootVotesOnce(IOMemoryMap *const epssMaps[3])
 {
     static bool done = false;
@@ -652,6 +787,16 @@ static void probeSm8635RpmhBootVotesOnce(IOMemoryMap *const epssMaps[3])
 
             muyu_rpmh::BcmAux bcms[32] = {};
             const unsigned bcnt = muyu_rpmh::parseBcmRange(db, kCmdDbBytes, 0x50000u, 0x50070u, bcms, 32u);
+            muyu_rpmh::BcmAux mm0{};
+            if (muyu_rpmh::findBcmByName(bcms, bcnt, "MM0", mm0)) {
+                cacheMm0Bcm(mm0);
+            } else if (IOLock *lk = __atomic_load_n(&gMm0Lock, __ATOMIC_ACQUIRE)) {
+                IOLockLock(lk);
+                gDynamicMm0.probed = true;
+                IOLockUnlock(lk);
+            } else {
+                gDynamicMm0.probed = true;
+            }
             char bline[180] = {};
             size_t bpos = 0;
             for (unsigned i = 0; i < bcnt; ++i) {
@@ -1475,16 +1620,30 @@ static void governorThread(void *context, wait_result_t)
 
     auto applyBusSleepRelease = [service]() {
         muyu_thermal::RpmhSleepVote votes[5] = {};
-        const uint32_t voteCount = muyu_thermal::buildBusSleepReleaseVotes(
+        uint32_t voteCount = muyu_thermal::buildBusSleepReleaseVotes(
             gDynamicRails.valid, gDynamicRails.cxAddr, gDynamicRails.mxAddr, votes);
-        MuyuRpmhCmd cmds[5] = {};
+        MuyuRpmhCmd cmds[6] = {};
         for (uint32_t i = 0; i < voteCount; ++i) {
             cmds[i] = {votes[i].addr, votes[i].data, votes[i].wait};
         }
+        uint32_t mm0SleepAddr = 0u;
+        if (__atomic_load_n(&gMm0VoteEnabled, __ATOMIC_ACQUIRE)) {
+            if (IOLock *lk = __atomic_load_n(&gMm0Lock, __ATOMIC_ACQUIRE)) {
+                IOLockLock(lk);
+                if (gDynamicMm0.valid && gMm0HasVoted) {
+                    mm0SleepAddr = gDynamicMm0.bcm.addr;
+                    gMm0HasVoted = false;
+                }
+                IOLockUnlock(lk);
+            }
+        }
+        if (mm0SleepAddr != 0u) {
+            cmds[voteCount++] = {mm0SleepAddr, 0u, 1u};
+        }
         const int kr = piano_rpmh_write_batch(muyu_thermal::kRpmhStateSleep, cmds, voteCount);
         service->setProperty("BusSleepVoteResult", static_cast<uint32_t>(kr), 32);
-        IOLog("MuyuBusDcvs: sleep-set release count=%u rails=%u mc0=0 sh1=0 sh0=0 cx=0 mx=0 kr=%d\n",
-              voteCount, voteCount > 3u ? 1u : 0u, kr);
+        IOLog("MuyuBusDcvs: sleep-set release count=%u rails=%u mm0=%#x mc0=0 sh1=0 sh0=0 cx=0 mx=0 kr=%d\n",
+              voteCount, gDynamicRails.valid ? 1u : 0u, mm0SleepAddr, kr);
     };
 
     auto applyThermalChargeCap = [service](uint32_t capMa) -> bool {
@@ -1974,6 +2133,8 @@ static void governorThread(void *context, wait_result_t)
             if (gpu) __atomic_store_n(&gGpuPerfSvc, gpu, __ATOMIC_RELEASE);
         }
         // Avoid a blocking RSC transaction during the critical countdown.
+        struct muyu_bus_decision busDec = MUYU_BUS_DECISION_INIT;
+        bool haveBusDec = false;
         if (busDcvsEnabled && did6s && !protection.missingHot) {
             bool high = false, mid = false;
             if (!dark) evalBusDemand(bootWarmup, touchActive, sustainedDrag, compositorBusy, actDelta, high, mid);
@@ -1981,9 +2142,9 @@ static void governorThread(void *context, wait_result_t)
             if (useArbiter) {
                 const uint64_t cpuBwKbps = dark ? 0ull : high ? 45000000ull : mid ? 20000000ull : 0ull;
                 const struct muyu_bus_vote cpuVote = {cpuBwKbps, cpuBwKbps, cpuBwKbps != 0ull, cpuBwKbps != 0ull};
-                struct muyu_bus_decision dec = MUYU_BUS_DECISION_INIT;
-                muyu_bus_vote(&gBusArbiter, MUYU_BUS_CLIENT_CPU, &cpuVote, &dec);
-                const bool hystChanged = muyu_bus_hyst_update(&gBusHyst, &dec, nowMs);
+                muyu_bus_vote(&gBusArbiter, MUYU_BUS_CLIENT_CPU, &cpuVote, &busDec);
+                haveBusDec = true;
+                const bool hystChanged = muyu_bus_hyst_update(&gBusHyst, &busDec, nowMs);
                 const uint32_t ddrMhz = muyu_bus_ddr_table_mhz()[gBusHyst.cur_ddr_idx];
                 const BusTier nextTier = dark ? BusTier::Idle
                     : static_cast<BusTier>(muyu_bus_tier_for_ddr_mhz(ddrMhz));
@@ -1996,7 +2157,7 @@ static void governorThread(void *context, wait_result_t)
                 }
                 if (hystChanged || !busDcvsArmed || nowMs >= nextPublish) {
                     char tbuf[MUYU_BUS_TELEMETRY_MAX];
-                    if (muyu_bus_format_telemetry(&dec, tbuf, sizeof(tbuf)) > 0)
+                    if (muyu_bus_format_telemetry(&busDec, tbuf, sizeof(tbuf)) > 0)
                         service->setProperty("BusArbiter", tbuf);
                 }
             } else {
@@ -2011,6 +2172,33 @@ static void governorThread(void *context, wait_result_t)
                     applyBusTier(busDcvs.tier, !busDcvsArmed);
                     busDcvsArmed = true;
                 }
+            }
+        }
+        // Scale MM0 BCM with MUYU_BUS_CLIENT_DISPLAY / active mode floor, and release to 0x40000000 on panel dark.
+        if (!protection.missingHot && __atomic_load_n(&gMm0VoteEnabled, __ATOMIC_ACQUIRE)) {
+            if (!haveBusDec) {
+                (void)muyu_bus_evaluate(&gBusArbiter, &busDec);
+                haveBusDec = true;
+            }
+            uint64_t modeAvg = 0ull, modePeak = 0ull;
+            bool mm0Cached = false, mm0Voted = false;
+            if (IOLock *lk = __atomic_load_n(&gMm0Lock, __ATOMIC_ACQUIRE)) {
+                IOLockLock(lk);
+                modeAvg = gMm0ModeFloorAvgBps;
+                modePeak = gMm0ModeFloorPeakBps;
+                mm0Cached = gDynamicMm0.valid;
+                mm0Voted = gMm0HasVoted;
+                IOLockUnlock(lk);
+            }
+            if (dark) {
+                if (mm0Cached && mm0Voted)
+                    (void)applyMm0Vote(service, 0ull, 0ull, "panel-dark");
+            } else if (did6s || mm0Cached) {
+                uint64_t mm0AvgBps = 0ull, mm0PeakBps = 0ull;
+                muyu_thermal::computeDisplayMm0TargetBps(false, busDec.disp_avg_kbps, busDec.disp_peak_kbps,
+                                                         modeAvg, modePeak, mm0AvgBps, mm0PeakBps);
+                if (mm0AvgBps > 0ull || mm0PeakBps > 0ull || mm0Voted)
+                    (void)applyMm0Vote(service, mm0AvgBps, mm0PeakBps, "display-bus");
             }
         }
         if (changed || nowMs >= nextPublish) {
@@ -2085,13 +2273,19 @@ bool MuyuThermal::start(IOService *provider)
     gStatusLock = IOLockAlloc();
     IOLock *swLock = IOLockAlloc();
     gPressureLock = IOLockAlloc();
-    if (!wake || !gStatusLock || !swLock || !gPressureLock) {
+    IOLock *mm0Lock = IOLockAlloc();
+    if (!wake || !gStatusLock || !swLock || !gPressureLock || !mm0Lock) {
         if (wake) IOLockFree(wake);
         if (gStatusLock) IOLockFree(gStatusLock);
         if (swLock) IOLockFree(swLock);
         if (gPressureLock) { IOLockFree(gPressureLock); gPressureLock = nullptr; }
+        if (mm0Lock) IOLockFree(mm0Lock);
         return false;
     }
+    __atomic_store_n(&gMm0Lock, mm0Lock, __ATOMIC_RELEASE);
+    const uint32_t mm0VoteBoot = MuyuConfig::get("muyu-mm0-vote", uint32_t(1)) != 0u ? 1u : 0u;
+    __atomic_store_n(&gMm0VoteEnabled, mm0VoteBoot, __ATOMIC_RELEASE);
+    setProperty("muyu-mm0-vote", uint64_t(mm0VoteBoot), 32);
     gThermalService = this;
     gSymThermalWarning = OSSymbol::withCStringNoCopy(kIOPMThermalLevelWarningKey);
     gSymCpuPowerLimits = OSSymbol::withCStringNoCopy(kIOPMCPUPowerLimitsKey);
@@ -2147,6 +2341,8 @@ bool MuyuThermal::start(IOService *provider)
         IOLockFree(swLock);
         IOLockFree(gPressureLock);
         gPressureLock = nullptr;
+        __atomic_store_n(&gMm0Lock, static_cast<IOLock *>(nullptr), __ATOMIC_RELEASE);
+        IOLockFree(mm0Lock);
         OSSafeReleaseNULL(gSymThermalWarning);
         OSSafeReleaseNULL(gSymCpuPowerLimits);
         gThermalService = nullptr;
@@ -2616,6 +2812,34 @@ IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void
             }
             signalChange();
         }
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("muyu-mm0-vote")) {
+        const uint64_t avgBps = uint64_t(reinterpret_cast<uintptr_t>(p1));
+        uint64_t peakBps = uint64_t(reinterpret_cast<uintptr_t>(p2));
+        if (avgBps > 0ull && peakBps == 0ull) {
+            peakBps = (avgBps > (UINT64_MAX - 1ull) / 3ull) ? UINT64_MAX : ((avgBps * 3ull + 1ull) / 2ull);
+        }
+        auto *wordOut = static_cast<uint32_t *>(p3);
+        auto *addrOut = static_cast<uint32_t *>(p4);
+        if (!__atomic_load_n(&gMm0VoteEnabled, __ATOMIC_ACQUIRE)) {
+            if (wordOut) *wordOut = 0u;
+            if (addrOut) *addrOut = 0u;
+            return kIOReturnSuccess;
+        }
+        IOLock *lk = __atomic_load_n(&gMm0Lock, __ATOMIC_ACQUIRE);
+        if (!lk) return kIOReturnNotReady;
+        IOLockLock(lk);
+        gMm0ModeFloorAvgBps = avgBps;
+        gMm0ModeFloorPeakBps = peakBps;
+        IOLockUnlock(lk);
+        const bool parked = __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u;
+        const uint64_t effAvg = parked ? 0ull : avgBps;
+        const uint64_t effPeak = parked ? 0ull : peakBps;
+        const int kr = applyMm0Vote(this, effAvg, effPeak, "platform-fn", wordOut, addrOut);
+        if (kr == -ENODEV) return kIOReturnNotReady;
+        if (kr != 0) return kIOReturnIOError;
+        if (!parked) signalChange();
         return kIOReturnSuccess;
     }
     if (name && name->isEqualTo("muyu-bus-vote")) {

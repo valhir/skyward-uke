@@ -691,7 +691,7 @@ class KernelHw {
     if (miss.dead) return;
     if (miss.miss()) {
       deadCount = line.count();
-      note("vsync: %u waits of 25 ms in a row with no interrupt (SPI 83 count %llu, %llu strays): polled until it delivers again", miss.run,
+      note("vsync: %u vsync waits in a row with no interrupt (SPI 83 count %llu, %llu strays): polled until it delivers again", miss.run,
            (unsigned long long)deadCount, (unsigned long long)line.strays);
     }
   }
@@ -1340,12 +1340,13 @@ static bool notifyDisplayBusVote(bool active, bool ubwcEnabled)
     const uint64_t bwKbps = active
         ? muyu_bus_calc_display_bw_kbps(kPanelWidth, kPanelHeight, 4u, 120u, ubwcEnabled ? 200u : 100u)
         : 0ull;
+    const uint64_t peakKbps = active ? ((bwKbps * 3ull + 1ull) / 2ull) : 0ull;
     const uintptr_t flags = active ? 1u : 0u; // bit 0 = active, bit 1 = llcc_needed
     if (const OSSymbol *sym = OSSymbol::withCStringNoCopy("muyu-bus-vote")) {
       sent = thermal->callPlatformFunction(sym, false,
                                            reinterpret_cast<void *>(uintptr_t(MUYU_BUS_CLIENT_DISPLAY)),
                                            reinterpret_cast<void *>(uintptr_t(bwKbps)),
-                                           reinterpret_cast<void *>(uintptr_t(bwKbps)),
+                                           reinterpret_cast<void *>(uintptr_t(peakKbps)),
                                            reinterpret_cast<void *>(flags)) == kIOReturnSuccess;
       sym->release();
     }
@@ -1386,7 +1387,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   else if (cfg.cleanThreads > 1) ensureCleanWorkers(cfg.cleanThreads - 1);
   cfg.cadenceS = bootArg("piano-dpu-cadence", cfg.summaryS ? 10 : 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
-  cfg.cursorEnabled = bootArg("piano-dpu-cursor", 1) != 0;
+  cfg.cursorEnabled = bootArg("piano-dpu-cursor", 0) != 0;
   cfg.ubwcEnabled = bootArg("piano-dpu-ubwc", 2) != 0;
   cfg.cursorDiagnostics = bootArg("piano-dpu-cursor-diagnostics", 0) != 0;
   cfg.cursorRewriteCtl = bootArg("piano-dpu-cursor-rewrite-ctl", 0) != 0;

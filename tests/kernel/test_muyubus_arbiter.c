@@ -314,6 +314,44 @@ test_hysteresis_8ms_up_64ms_down(void)
 	assert(muyu_bus_tier_for_ddr_mhz(4224u) == 2u);
 }
 
+static void
+test_mm0_bcm_encoding_and_disp_peak(void)
+{
+	struct muyu_bus_arbiter arb = MUYU_BUS_ARBITER_INIT;
+	struct muyu_bus_decision dec = MUYU_BUS_DECISION_INIT;
+	assert(muyu_bus_init(&arb) == MUYU_BUS_OK);
+
+	/* 3200x2136 @ 144 Hz linear = 3,937,076 KB/s avg, 1.5x peak = 5,905,614 KB/s. */
+	const uint64_t avg144_kbps = muyu_bus_calc_display_bw_kbps(3200u, 2136u, 4u, 144u, 100u);
+	const uint64_t peak144_kbps = (avg144_kbps * 3ull + 1ull) / 2ull;
+	const struct muyu_bus_vote disp144 = { avg144_kbps, peak144_kbps, false, true };
+	assert(muyu_bus_vote(&arb, MUYU_BUS_CLIENT_DISPLAY, &disp144, &dec) == MUYU_BUS_OK);
+	assert(dec.disp_avg_kbps == avg144_kbps);
+	assert(dec.disp_peak_kbps == peak144_kbps);
+	assert(dec.disp_kbps == peak144_kbps);
+
+	/* Dynamic MM0 BCM encoding with live cmd-db unit=2,350,000 B/s:
+	 * x = 1676 (0x68c), y = 2514 (0x9d2) -> 0x61a309d2. */
+	uint16_t x = 0u, y = 0u;
+	assert(muyu_bus_calc_bcm_xy_kbps(dec.disp_avg_kbps, dec.disp_peak_kbps, 2350000u, &x, &y));
+	assert(x == 0x068cu && y == 0x09d2u);
+	assert(muyu_bus_encode_bcm_word_kbps(dec.disp_avg_kbps, dec.disp_peak_kbps, 2350000u, true) == 0x61a309d2u);
+
+	/* Release on display off -> disp_avg/peak = 0 -> COMMIT-only 0x40000000. */
+	assert(muyu_bus_release(&arb, MUYU_BUS_CLIENT_DISPLAY, &dec) == MUYU_BUS_OK);
+	assert(dec.disp_avg_kbps == 0u && dec.disp_peak_kbps == 0u);
+	assert(muyu_bus_encode_bcm_word_kbps(dec.disp_avg_kbps, dec.disp_peak_kbps, 2350000u, true) == 0x40000000u);
+	assert(muyu_bus_encode_bcm_word_kbps(0u, 0u, 2350000u, false) == 0u);
+
+	/* Saturation and error guards. */
+	assert(!muyu_bus_calc_bcm_xy_kbps(1000u, 1000u, 0u, &x, &y));
+	assert(!muyu_bus_calc_bcm_xy_kbps(1000u, 1000u, 2350000u, NULL, &y));
+	assert(muyu_bus_encode_bcm_word_kbps(1000u, 1000u, 0u, true) == 0u);
+	assert(muyu_bus_encode_bcm_word_kbps(UINT64_MAX, UINT64_MAX, 2350000u, true) ==
+	       (MUYU_BUS_BCM_COMMIT_BIT | MUYU_BUS_BCM_VALID_BIT |
+	        (MUYU_BUS_BCM_VOTE_MAX << MUYU_BUS_BCM_X_SHIFT) | MUYU_BUS_BCM_VOTE_MAX));
+}
+
 int
 main(void)
 {
@@ -323,6 +361,7 @@ main(void)
 	test_multi_client_aggregation_and_release();
 	test_overflow_and_error_safety();
 	test_hysteresis_8ms_up_64ms_down();
+	test_mm0_bcm_encoding_and_disp_peak();
 	printf("test_muyubus_arbiter: all tests passed\n");
 	return 0;
 }

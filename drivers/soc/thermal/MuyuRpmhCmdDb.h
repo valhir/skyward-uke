@@ -173,4 +173,54 @@ static inline unsigned parseBcmRange(const uint8_t *db, size_t dbBytes, uint32_t
     return written;
 }
 
+static constexpr uint32_t kBcmCommitBit = 0x40000000u;
+static constexpr uint32_t kBcmValidBit = 0x20000000u;
+static constexpr uint32_t kBcmVoteMax = 0x3fffu;
+static constexpr uint32_t kBcmXShift = 14u;
+static constexpr uint32_t kBcmReleaseWord = kBcmCommitBit;
+
+static inline bool findBcmByName(const BcmAux *bcms, unsigned count, const char *name, BcmAux &out) {
+    out = BcmAux{};
+    if (!bcms || !name)
+        return false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (strcmp(bcms[i].name, name) == 0 && bcms[i].addr != 0u && bcms[i].unit != 0u) {
+            out = bcms[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline uint32_t bcmDivCeilClamped(uint64_t bps, uint32_t unit) {
+    if (bps == 0u || unit == 0u)
+        return 0u;
+    const uint64_t u = uint64_t(unit);
+    const uint64_t q = bps / u;
+    const uint64_t r = bps % u;
+    const uint64_t v = q + (r != 0u ? 1u : 0u);
+    return v > kBcmVoteMax ? kBcmVoteMax : static_cast<uint32_t>(v);
+}
+
+// Dynamically encode an RPMh BCM command word from live cmd-db BcmAux (unit in B/s).
+// Zero avg+peak encodes COMMIT-only release (0x40000000 when commit=true).
+// Non-zero encodes COMMIT | VALID | (min(0x3fff, ceil(avgBps / unit)) << 14) | min(0x3fff, ceil(peakBps / unit)).
+static inline uint32_t encodeBcmVoteBps(const BcmAux &bcm, uint64_t avgBps, uint64_t peakBps,
+                                        bool commit = true) {
+    if (bcm.addr == 0u || bcm.unit == 0u)
+        return 0u;
+    if (avgBps == 0u && peakBps == 0u)
+        return commit ? kBcmCommitBit : 0u;
+    const uint32_t x = bcmDivCeilClamped(avgBps, bcm.unit);
+    const uint32_t y = bcmDivCeilClamped(peakBps, bcm.unit);
+    return (commit ? kBcmCommitBit : 0u) | kBcmValidBit | (x << kBcmXShift) | y;
+}
+
+static inline uint32_t encodeBcmVoteKbps(const BcmAux &bcm, uint64_t avgKbps, uint64_t peakKbps,
+                                         bool commit = true) {
+    const uint64_t avgBps = (avgKbps > UINT64_MAX / 1000ull) ? UINT64_MAX : (avgKbps * 1000ull);
+    const uint64_t peakBps = (peakKbps > UINT64_MAX / 1000ull) ? UINT64_MAX : (peakKbps * 1000ull);
+    return encodeBcmVoteBps(bcm, avgBps, peakBps, commit);
+}
+
 } // namespace muyu_rpmh
