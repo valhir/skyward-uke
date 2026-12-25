@@ -169,7 +169,8 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     }
     if (self.storageMode == MTLStorageModeMemoryless) return flags | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
     flags |= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (may(usage, MTLTextureUsageShaderWrite) && (_features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) flags |= VK_IMAGE_USAGE_STORAGE_BIT;
+    const bool storageRequested = _compressed ? ((usage & MTLTextureUsageShaderWrite) != 0) : may(usage, MTLTextureUsageShaderWrite);
+    if (storageRequested && (_features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) flags |= VK_IMAGE_USAGE_STORAGE_BIT;
     if (_codedRows) flags |= VK_IMAGE_USAGE_STORAGE_BIT;
     return flags;
 }
@@ -367,8 +368,22 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     const NSUInteger texelBytes = coded ? coded->texelBytes : info.blockBytes, texelsPerBlock = coded ? 1 : info.blockWidth;
     const bool flat = shape.type == MTLTextureType2D || (shape.type == MTLTextureType2DArray && shape.layers == 1);
     const NSUInteger rowBytes = (shape.width + texelsPerBlock - 1) / texelsPerBlock * texelBytes;
-    const bool compressed = pixels.flagsBytesPerRow;
-    const bool fits = compressed ? shape.width == IOSurfaceGetWidthOfPlane(ref, plane) && shape.height == IOSurfaceGetHeightOfPlane(ref, plane) &&
+    const bool compressed = pixels.flagsBytesPerRow != 0;
+    const uint64_t ubwcMetaOffset = compressed && pixels.offset >= pixels.flagsBytes ? pixels.offset - pixels.flagsBytes : 0;
+    const uint64_t ubwcTilesBytes = compressed ? surfaceAlign(pixels.bytesPerRow * surfaceAlign(shape.height, 16), 4096) : 0;
+    const uint64_t allocSize = IOSurfaceGetAllocSize(ref);
+    const bool ubwcValid = compressed &&
+                           pixels.flagsBytes > 0 &&
+                           pixels.offset >= pixels.flagsBytes &&
+                           shape.width >= 64 && shape.height > 0 &&
+                           shape.width <= 8192 && shape.height <= 8192 &&
+                           pixels.bytesPerRow <= 0xffff && pixels.flagsBytesPerRow <= 0xffff &&
+                           (pixels.bytesPerRow % 256) == 0 && (pixels.flagsBytesPerRow % 64) == 0 &&
+                           (ubwcMetaOffset % 4096) == 0 && (pixels.offset % 4096) == 0 &&
+                           pixels.offset <= allocSize && ubwcTilesBytes <= allocSize - pixels.offset;
+    const bool fits = compressed ? ubwcValid &&
+                                       shape.width == IOSurfaceGetWidthOfPlane(ref, plane) &&
+                                       shape.height == IOSurfaceGetHeightOfPlane(ref, plane) &&
                                        isOwnFormat(format, ref)
                                  : pixels.bytesPerRow >= rowBytes && room >= pixels.bytesPerRow * (shape.height - 1) + rowBytes;
     const bool hasAlpha = drawn && coded->second != MTLPixelFormatInvalid && plane + 1 < planes;

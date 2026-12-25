@@ -2,6 +2,7 @@
 // The class the system finds by the accelerator's MetalPluginClassName. IOGPU.framework loads this bundle, makes one for each
 // accelerator and gives Metal the device its initializer returns.
 #import "Device.h"
+#import <Foundation/Foundation.h>
 
 #include <os/log.h>
 #include <stdlib.h>
@@ -15,12 +16,27 @@ namespace {
 
 // Core Animation asks its settings and not the device whether to compress the surfaces it makes. The display reads the compositor's
 // compressed; an application's stay in plain rows, which the CPU reads as well, unless TURNIP_METAL_APP_UBWC=1 is explicitly set.
+// Use an in-memory volatile NSArgumentDomain override when plain rows are wanted (so cfprefsd / disk plists are never poisoned across
+// runs), and actively clear any legacy persisted keys when TURNIP_METAL_APP_UBWC=1 is requested.
 void keepApplicationSurfacesPlain() {
     if (!strcmp(getprogname(), "WindowServer")) return;
     const char *appUbwc = getenv("TURNIP_METAL_APP_UBWC");
-    if (appUbwc && appUbwc[0] == '1' && appUbwc[1] == '\0') return;
-    CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
-    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+    if (appUbwc && appUbwc[0] == '1' && appUbwc[1] == '\0') {
+        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), nullptr, kCFPreferencesCurrentApplication);
+        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), nullptr, kCFPreferencesCurrentApplication);
+        CFPreferencesSetValue(CFSTR("CAEnableFramebufferCompression"), nullptr, kCFPreferencesCurrentApplication,
+                              kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+        CFPreferencesSetValue(CFSTR("CAEnableIOSurfaceCompression"), nullptr, kCFPreferencesCurrentApplication,
+                              kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+        return;
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary<NSString *, id> *args = [[defaults volatileDomainForName:NSArgumentDomain] mutableCopy];
+    if (!args) args = [NSMutableDictionary dictionary];
+    args[@"CAEnableFramebufferCompression"] = @NO;
+    args[@"CAEnableIOSurfaceCompression"] = @NO;
+    [defaults setVolatileDomain:args forName:NSArgumentDomain];
 }
 
 }  // namespace
