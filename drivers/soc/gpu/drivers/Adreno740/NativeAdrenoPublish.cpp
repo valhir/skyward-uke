@@ -2213,8 +2213,25 @@ IOReturn AGXDeviceUserClient::handleGlSurfaceMethod(uint32_t selector,IOExternal
 }
 /* limit > 0 caps the connections ever granted: a plugin that crashes its host process on every launch (the process respawns and
  * loads it again) must not be able to keep a system process in a crash loop, so after the cap further opens are refused. */
+static IOLock *ensureGlSurfaceLock()
+{
+    IOLock *lk=__atomic_load_n(&gGlSurfaceLock,__ATOMIC_ACQUIRE);
+    if(lk)return lk;
+    IOLock *fresh=IOLockAlloc();
+    if(!fresh)return nullptr;
+    IOLock *expected=nullptr;
+    if(__atomic_compare_exchange_n(&gGlSurfaceLock,&expected,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+        return fresh;
+    IOLockFree(fresh);
+    return expected;
+}
+static bool isGlSurfaceOpenType(task_t owningTask,UInt32 type)
+{
+    return owningTask!=kernel_task && (type==NativeAdrenoGlSurfaceOpenType0 || type==NativeAdrenoGlSurfaceOpenType2);
+}
 extern "C" IOService *native_adreno_create_published_service(void)
 {
+    (void)ensureGlSurfaceLock();
     return new NativeAdrenoGpuPublished;
 }
 extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t owningTask,void *securityID,UInt32 type,
@@ -2223,7 +2240,9 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     if(handler)*handler=nullptr;
     if(!handler)return kIOReturnNotReady;
     if(GpuPublished()!=nullptr) {
-        if(type!=GpuOpenType)return kIOReturnUnsupported;
+        const bool glBroker=isGlSurfaceOpenType(owningTask,type);
+        if(type!=GpuOpenType && !glBroker)return kIOReturnUnsupported;
+        if(glBroker && !ensureGlSurfaceLock())return kIOReturnNoMemory;
         auto *connection=new AGXDeviceUserClient;
         if(!connection)return kIOReturnNoMemory;
         if(!connection->initWithTask(owningTask,securityID,type,properties)) {
@@ -2253,6 +2272,11 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
                 connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
                 __atomic_fetch_add(&native_adreno_metal_diag.grants,1,__ATOMIC_RELAXED);
             }
+        }
+        if(glBroker) {
+            connection->setGlSurfaceOnly(owningTask);
+            *handler=connection;
+            return kIOReturnSuccess;
         }
         const IOReturn mounted=connection->mountTurnip(owningTask);
         if(mounted) {

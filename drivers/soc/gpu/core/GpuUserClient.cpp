@@ -223,6 +223,12 @@ IOReturn GpuPublish(GpuDevice *device,GpuDeviceConfig config)
     gService=service;
     setLe32Property(service,"vendor-id",kPciVendorQualcomm);
     if(config.info.chip_id)setLe32Property(service,"device-id",config.info.chip_id);
+    /* Matches chenyuhao0628/legion-y700-gen4-macos MIT hunk (Unreal Engine device_type="sgx" discovery).
+     * Note: AppleARMIODevice base class is not present in this tree, so IOService is preserved. */
+    if(OSData *dt=OSData::withBytes("sgx",sizeof "sgx")) {
+        service->setProperty("device_type",dt);
+        dt->release();
+    }
     __atomic_store_n(&gDevice,device,__ATOMIC_RELEASE);
     service->registerService();
     return kIOReturnSuccess;

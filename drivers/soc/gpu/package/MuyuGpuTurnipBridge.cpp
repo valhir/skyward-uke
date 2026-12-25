@@ -81,15 +81,13 @@ struct TurnipBridgeState {
     IOLock *svc_lock = nullptr;
     uint32_t svc_wake = 0;
     A830Call *retire_call = nullptr;
-    volatile uint32_t suspended = 0;
-    volatile uint32_t recovering = 0;
+    MuyuGpuTurnipPowerGate power_gate;
     volatile uint32_t smmu_users = 0;
-    volatile uint32_t ring_users = 0;
     volatile uint32_t ring_failed = 0;
     volatile uint32_t timers_paused = 0;
     volatile uint32_t timer_in_tick = 0;
     volatile uint32_t dcvs_needs_resync = 0;
-    volatile uint32_t submit_count = 0;
+    volatile uint64_t submit_count = 0;
 
     /* Frame-aware SM8635 governor */
     MuyuGpuTurnipDcvs dcvs;
@@ -126,12 +124,10 @@ IOReturn smmuFault(void *, unsigned)
 
 bool spacePowerBegin(void *)
 {
-    if (__atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE))
+    if (gTurnip.power_gate.suspended() || gTurnip.power_gate.recovering())
         return false;
     __atomic_fetch_add(&gTurnip.smmu_users, 1u, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE)) {
+    if (gTurnip.power_gate.suspended() || gTurnip.power_gate.recovering()) {
         __atomic_fetch_sub(&gTurnip.smmu_users, 1u, __ATOMIC_RELEASE);
         return false;
     }
@@ -146,12 +142,12 @@ void spacePowerEnd(void *)
 bool spacePowerStill(void *)
 {
     /* If suspended, CX/GPU is quiesced and no job can run before settle() on resume. */
-    if (__atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE))
+    if (gTurnip.power_gate.suspended())
         return true;
     /* If recovering, wait briefly until recovery clears, then return false so unmap retries flush. */
-    for (unsigned i = 0; i < 500u && __atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE); ++i)
+    for (unsigned i = 0; i < 500u && gTurnip.power_gate.recovering(); ++i)
         IOSleep(1);
-    return __atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE) != 0u;
+    return gTurnip.power_gate.suspended();
 }
 
 /* ---- GpuServices callbacks ---- */
@@ -167,37 +163,25 @@ void wakeServiceThread()
 
 IOReturn svcAcquire(void *)
 {
-    if (gTurnip.device.lost())
-        return kIOReturnNotResponding;
-    if (__atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE))
-        return kIOReturnNotReady;
-    __atomic_fetch_add(&gTurnip.ring_users, 1u, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE)) {
-        __atomic_fetch_sub(&gTurnip.ring_users, 1u, __ATOMIC_RELEASE);
-        return kIOReturnNotReady;
-    }
-    if (gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie) && gTurnip.hw.ifpc_hold_gx)
-        gTurnip.hw.ifpc_hold_gx(gTurnip.hw.cookie);
-    return kIOReturnSuccess;
+    const bool ifpc = gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie);
+    return gTurnip.power_gate.acquire(gTurnip.device.lost(), ifpc, gTurnip.hw.ifpc_hold_gx, gTurnip.hw.cookie);
 }
 
 void svcRelease(void *)
 {
-    __atomic_fetch_sub(&gTurnip.ring_users, 1u, __ATOMIC_RELEASE);
+    gTurnip.power_gate.release();
 }
 
 bool svcAwake(void *)
 {
     return !gTurnip.device.lost() &&
-           !__atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE) &&
-           !__atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE);
+           !gTurnip.power_gate.suspended() &&
+           !gTurnip.power_gate.recovering();
 }
 
 void svcPlaced(void *)
 {
-    __atomic_fetch_add(&gTurnip.submit_count, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gTurnip.submit_count, 1ull, __ATOMIC_RELAXED);
     gTurnip.dcvs.noteSubmit(nowNs());
     if (gTurnip.dcvs.isIdle())
         wakeServiceThread();
@@ -452,14 +436,15 @@ bool runWalkProbe(bool data_coherent)
 
 void runHangRecovery(bool blame)
 {
-    if (gTurnip.device.lost() || __atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE))
+    if (gTurnip.device.lost() || gTurnip.power_gate.suspended())
         return;
-    if (__atomic_exchange_n(&gTurnip.recovering, 1u, __ATOMIC_ACQ_REL))
+    if (gTurnip.power_gate.recovering())
         return;
+    gTurnip.power_gate.setRecovering(true);
 
     /* Wait for any in-flight ring submission or SMMU TLBI to exit. */
     for (unsigned i = 0; i < 5000u &&
-         (__atomic_load_n(&gTurnip.ring_users, __ATOMIC_ACQUIRE) ||
+         (gTurnip.power_gate.ringUsers() ||
           __atomic_load_n(&gTurnip.smmu_users, __ATOMIC_ACQUIRE)); ++i)
         IODelay(10);
 
@@ -477,13 +462,13 @@ void runHangRecovery(bool blame)
     const IOReturn rst = gTurnip.hw.restart_gpu ? gTurnip.hw.restart_gpu(gTurnip.hw.cookie, completed) : kIOReturnUnsupported;
     if (rst != kIOReturnSuccess) {
         IOLog("MuyuGpu[turnip]: hang recovery restart failed (%#x), marking device lost\n", unsigned(rst));
-        __atomic_store_n(&gTurnip.recovering, 0u, __ATOMIC_RELEASE);
+        gTurnip.power_gate.setRecovering(false);
         gTurnip.device.lose();
         return;
     }
 
-    if (gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie) && gTurnip.hw.ifpc_hold_gx)
-        gTurnip.hw.ifpc_hold_gx(gTurnip.hw.cookie);
+    const bool ifpc = gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie);
+    gTurnip.power_gate.ensureUp(ifpc, gTurnip.hw.ifpc_hold_gx, gTurnip.hw.cookie);
 
     if (gTurnip.hw.arm_busy_counter)
         gTurnip.hw.arm_busy_counter(gTurnip.hw.cookie);
@@ -494,7 +479,7 @@ void runHangRecovery(bool blame)
 
     __atomic_store_n(&gTurnip.ring_failed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gTurnip.dcvs_needs_resync, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gTurnip.recovering, 0u, __ATOMIC_RELEASE);
+    gTurnip.power_gate.setRecovering(false);
     gTurnip.space.settle();
     gTurnip.device.halt(false);
     gTurnip.device.retired();
@@ -526,7 +511,7 @@ void turnipServiceThread(void *, wait_result_t)
     cfg.windowMs = 16u;
     cfg.idleMs = 64u;
     cfg.slumberMs = parseArg("muyu-gpu-turnip-slumber-ms", 4000u);
-    cfg.touchBoostKhz = 736000u;
+    cfg.touchBoostKhz = 900000u;
     cfg.touchHoldMs = parseArg("muyu-gpu-turnip-touch-ms", 300u);
 
     const unsigned init_lvl = gTurnip.hw.current_level ? gTurnip.hw.current_level(gTurnip.hw.cookie) : min_lvl;
@@ -563,14 +548,14 @@ void turnipServiceThread(void *, wait_result_t)
         }
 
         if (__atomic_load_n(&gTurnip.timers_paused, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE)) {
+            gTurnip.power_gate.suspended()) {
             __atomic_store_n(&gTurnip.dcvs_needs_resync, 1u, __ATOMIC_RELEASE);
             continue;
         }
 
         __atomic_fetch_add(&gTurnip.timer_in_tick, 1u, __ATOMIC_ACQ_REL);
         if (__atomic_load_n(&gTurnip.timers_paused, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&gTurnip.suspended, __ATOMIC_ACQUIRE)) {
+            gTurnip.power_gate.suspended()) {
             __atomic_fetch_sub(&gTurnip.timer_in_tick, 1u, __ATOMIC_RELEASE);
             continue;
         }
@@ -618,14 +603,15 @@ void turnipServiceThread(void *, wait_result_t)
             const bool in_flight = gTurnip.device.running();
             const MuyuGpuTurnipDcvsDecision dec = gTurnip.dcvs.step(now, dt_ns, busy_ns, in_flight);
             if (dec.voteChanged && gTurnip.hw.vote_level) {
-                const bool voted = gTurnip.hw.vote_level(gTurnip.hw.cookie, dec.wantLevel);
+                const bool voted = gTurnip.hw.vote_level(gTurnip.hw.cookie, dec.wantLevel, dec.busyPermille);
                 gTurnip.dcvs.commitVote(dec.wantLevel, now, voted);
             }
-            if (gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie)) {
+            const bool ifpc = gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie);
+            if (ifpc) {
                 if (dec.inputWake || !dec.idle || in_flight) {
-                    if (gTurnip.hw.ifpc_hold_gx) gTurnip.hw.ifpc_hold_gx(gTurnip.hw.cookie);
-                } else if (dec.wantSlumber || dec.idle) {
-                    if (gTurnip.hw.ifpc_allow_collapse) gTurnip.hw.ifpc_allow_collapse(gTurnip.hw.cookie);
+                    gTurnip.power_gate.ensureUp(true, gTurnip.hw.ifpc_hold_gx, gTurnip.hw.cookie);
+                } else if (muyuGpuTurnipShouldAllowCollapse(dec, in_flight)) {
+                    (void)gTurnip.power_gate.tryCollapse(true, gTurnip.hw.ifpc_allow_collapse, gTurnip.hw.cookie);
                 }
             }
         }
@@ -814,6 +800,7 @@ extern "C" IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops)
         return kIOReturnBusy;
 
     gTurnip.hw = *ops;
+    gTurnip.power_gate.init(ops->ifpc_enabled && ops->ifpc_enabled(ops->cookie));
     gTurnip.svc_lock = IOLockAlloc();
     gTurnip.retire_call = a830CallAllocate(retireCallBody, nullptr);
     if (!gTurnip.svc_lock || !gTurnip.retire_call)
@@ -823,8 +810,10 @@ extern "C" IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops)
     const bool io_coherent = runCoherenceProbe();
     const bool walk_coherent = runWalkProbe(io_coherent);
     const bool turnip_coherent = parseArg("muyu-gpu-turnip-coherent", 1u) != 0u;
-    /* Default 0 (write-combined / non-coherent IOSurface mapping with cache maintenance) for safe first bring-up. */
-    const bool surface_coherent = io_coherent && (parseArg("muyu-gpu-surface-coherent", 0u) == 1u);
+    /* Default 1 when runCoherenceProbe() passes (muyu-gpu-surface-coherent=0 overrides back to cache sweeps). */
+    unsigned surf_coh_arg = 1u;
+    const bool has_surf_arg = PE_parse_boot_argn("muyu-gpu-surface-coherent", &surf_coh_arg, sizeof surf_coh_arg);
+    const bool surface_coherent = muyuGpuTurnipDefaultSurfaceCoherent(io_coherent, has_surf_arg, surf_coh_arg) != 0u;
 
     gTurnip.space.setPower({nullptr, spacePowerBegin, spacePowerEnd, spacePowerStill});
 
@@ -905,6 +894,16 @@ extern "C" void muyu_gpu_turnip_set_ceiling_slot(unsigned slot, unsigned max_lev
     wakeServiceThread();
 }
 
+extern "C" uint64_t muyu_gpu_turnip_frame_dcvs_hits(void)
+{
+    return gTurnip.started ? gTurnip.dcvs.frameHits() : 0ull;
+}
+
+extern "C" uint64_t muyu_gpu_turnip_submits(void)
+{
+    return __atomic_load_n(&gTurnip.submit_count, __ATOMIC_RELAXED);
+}
+
 extern "C" int muyu_gpu_frame_wait(GpuFrame *frame)
 {
     if (!muyu_gpu_turnip_enabled())
@@ -923,8 +922,10 @@ extern "C" int muyu_gpu_frame_wait(GpuFrame *frame)
     frame->fence = run.seq;
     frame->done = run.done;
     if (status == kIOReturnSuccess && frame->wanted && run.done) {
-        gTurnip.dcvs.noteFrame(a830AbsToNs(run.since), a830AbsToNs(run.done),
-                               a830AbsToNs(frame->wanted), a830AbsToNs(frame->period));
+        const bool wake = gTurnip.dcvs.noteFrame(a830AbsToNs(run.since), a830AbsToNs(run.done),
+                                                 a830AbsToNs(frame->wanted), a830AbsToNs(frame->period));
+        if (wake || run.done > frame->wanted)
+            wakeServiceThread();
     }
     return status == kIOReturnAborted ? kIOReturnNotResponding : status;
 }
@@ -941,14 +942,14 @@ extern "C" void muyu_gpu_turnip_pm_set_paused(bool paused)
     if (!gTurnip.started)
         return;
     if (paused) {
-        __atomic_store_n(&gTurnip.suspended, 1u, __ATOMIC_RELEASE);
+        gTurnip.power_gate.setSuspended(true);
         gTurnip.device.halt(true);
         for (unsigned i = 0; i < 5000u &&
-             (__atomic_load_n(&gTurnip.ring_users, __ATOMIC_ACQUIRE) ||
+             (gTurnip.power_gate.ringUsers() ||
               __atomic_load_n(&gTurnip.smmu_users, __ATOMIC_ACQUIRE)); ++i)
             IODelay(10);
     } else {
-        __atomic_store_n(&gTurnip.suspended, 0u, __ATOMIC_RELEASE);
+        gTurnip.power_gate.setSuspended(false);
         gTurnip.space.settle();
         gTurnip.device.halt(false);
         gTurnip.device.retired();

@@ -48,6 +48,114 @@ inline GpuInfo muyuGpuBuildA735Info(const MuyuGpuTurnipInfoParams &p,uint64_t *r
     return info;
 }
 
+/* Pure policy helpers (tested directly on host). */
+inline unsigned muyuGpuTurnipDefaultIfpc(bool turnip_enabled)
+{
+    return turnip_enabled ? 0u : 1u;
+}
+
+inline unsigned muyuGpuTurnipDefaultSurfaceCoherent(bool io_coherent,bool has_override,unsigned override_val)
+{
+    if(!io_coherent)return 0u;
+    return (has_override?override_val:1u)==1u?1u:0u;
+}
+
+inline bool muyuGpuTurnipShouldAllowCollapse(const MuyuGpuTurnipDcvsDecision &dec,bool in_flight)
+{
+    return !dec.inputWake && dec.idle && !in_flight && dec.wantSlumber;
+}
+
+/* Lock-free atomic power/IFPC gate matching erhai A830PowerState::acquire().
+ * Fast path (gx_state_ == GxUp) never acquires any mutex or calls hold_gx(). */
+class MuyuGpuTurnipPowerGate {
+public:
+    enum : uint32_t {GxUp=0u,GxCollapsing=1u,GxCollapsed=2u,GxWaking=3u};
+
+    void init(bool ifpc_enabled)
+    {
+        __atomic_store_n(&suspended_,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&recovering_,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&ring_users_,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&gx_state_,ifpc_enabled?GxCollapsed:GxUp,__ATOMIC_RELEASE);
+    }
+
+    void setSuspended(bool v) {__atomic_store_n(&suspended_,v?1u:0u,__ATOMIC_SEQ_CST);}
+    void setRecovering(bool v) {__atomic_store_n(&recovering_,v?1u:0u,__ATOMIC_SEQ_CST);}
+    bool suspended() const {return __atomic_load_n(&suspended_,__ATOMIC_ACQUIRE)!=0u;}
+    bool recovering() const {return __atomic_load_n(&recovering_,__ATOMIC_ACQUIRE)!=0u;}
+    uint32_t ringUsers() const {return __atomic_load_n(&ring_users_,__ATOMIC_ACQUIRE);}
+    uint32_t gxState() const {return __atomic_load_n(&gx_state_,__ATOMIC_ACQUIRE);}
+
+    IOReturn acquire(bool lost,bool ifpc_enabled,void (*hold_gx)(void *),void *cookie)
+    {
+        for(unsigned spin=0;spin<1024u;++spin) {
+            if(lost)return kIOReturnNotResponding;
+            if(__atomic_load_n(&suspended_,__ATOMIC_ACQUIRE) ||
+               __atomic_load_n(&recovering_,__ATOMIC_ACQUIRE))
+                return kIOReturnNotReady;
+            __atomic_fetch_add(&ring_users_,1u,__ATOMIC_SEQ_CST);
+            const bool blocked=__atomic_load_n(&suspended_,__ATOMIC_SEQ_CST) ||
+                               __atomic_load_n(&recovering_,__ATOMIC_SEQ_CST);
+            const uint32_t gx=__atomic_load_n(&gx_state_,__ATOMIC_SEQ_CST);
+            if(!blocked && (gx==GxUp || !ifpc_enabled))
+                return kIOReturnSuccess;
+            __atomic_fetch_sub(&ring_users_,1u,__ATOMIC_SEQ_CST);
+            if(blocked)return kIOReturnNotReady;
+            if(!ifpc_enabled || !hold_gx)return kIOReturnNotReady;
+            uint32_t expected=GxCollapsed;
+            if(__atomic_compare_exchange_n(&gx_state_,&expected,GxWaking,false,
+                                           __ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)) {
+                hold_gx(cookie);
+                __atomic_store_n(&gx_state_,GxUp,__ATOMIC_SEQ_CST);
+                continue;
+            }
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
+        return kIOReturnNotReady;
+    }
+
+    void release()
+    {
+        __atomic_fetch_sub(&ring_users_,1u,__ATOMIC_RELEASE);
+    }
+
+    void ensureUp(bool ifpc_enabled,void (*hold_gx)(void *),void *cookie)
+    {
+        if(!ifpc_enabled || !hold_gx)return;
+        if(__atomic_load_n(&gx_state_,__ATOMIC_ACQUIRE)==GxUp)return;
+        uint32_t expected=GxCollapsed;
+        if(__atomic_compare_exchange_n(&gx_state_,&expected,GxWaking,false,
+                                       __ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)) {
+            hold_gx(cookie);
+            __atomic_store_n(&gx_state_,GxUp,__ATOMIC_SEQ_CST);
+        }
+    }
+
+    bool tryCollapse(bool ifpc_enabled,void (*allow_collapse)(void *),void *cookie)
+    {
+        if(!ifpc_enabled || !allow_collapse)return false;
+        uint32_t expected=GxUp;
+        if(!__atomic_compare_exchange_n(&gx_state_,&expected,GxCollapsing,false,
+                                        __ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST))
+            return false;
+        if(__atomic_load_n(&ring_users_,__ATOMIC_SEQ_CST)!=0u) {
+            __atomic_store_n(&gx_state_,GxUp,__ATOMIC_SEQ_CST);
+            return false;
+        }
+        allow_collapse(cookie);
+        __atomic_store_n(&gx_state_,GxCollapsed,__ATOMIC_SEQ_CST);
+        return true;
+    }
+
+private:
+    volatile uint32_t suspended_=0;
+    volatile uint32_t recovering_=0;
+    volatile uint32_t ring_users_=0;
+    volatile uint32_t gx_state_=GxUp;
+};
+
 /* Hardware callbacks provided by GpuPowerProbe.cpp so the Turnip core rides on our proven
  * SM8635 GMU/HFI/SQE/ZAP/LLCC/IRQ300/IFPC/s2idle bring-up without duplicating hardware code. */
 struct MuyuGpuTurnipHwOps {
@@ -58,7 +166,7 @@ struct MuyuGpuTurnipHwOps {
     bool (*dram_page)(void *cookie,uint64_t pa,uint32_t *out_words);
     void (*arm_busy_counter)(void *cookie);
     uint64_t (*read_busy_ticks)(void *cookie);
-    bool (*vote_level)(void *cookie,unsigned level);
+    bool (*vote_level)(void *cookie,unsigned level,uint32_t busy_permille);
     unsigned (*current_level)(void *cookie);
     void (*ifpc_hold_gx)(void *cookie);
     void (*ifpc_allow_collapse)(void *cookie);
@@ -89,6 +197,8 @@ void muyu_gpu_turnip_irq(void);
 /* Input & thermal ceiling hooks (safe to call from any thread; no-op in legacy mode). */
 void muyu_gpu_turnip_note_input(void);
 void muyu_gpu_turnip_set_ceiling_slot(unsigned slot,unsigned max_level);
+uint64_t muyu_gpu_turnip_frame_dcvs_hits(void);
+uint64_t muyu_gpu_turnip_submits(void);
 
 /* s2idle / IOPM suspend-resume hooks (called from GpuPowerProbe.cpp PM callbacks in Turnip mode). */
 void muyu_gpu_turnip_pm_set_paused(bool paused);

@@ -2237,7 +2237,9 @@ extern uint64_t gPhysSize;
 }
 void armGmuBusyCounter();
 uint64_t gpuBusyTicks();
-bool gpuVote(unsigned level);
+bool gpuVote(unsigned level, uint32_t busyPermille = 1000u);
+static bool gAbVoteSupported = false;
+static bool gAbVoteProbed = false;
 
 namespace {
 bool turnipIrqAttached(void *) { return gIrqAttached; }
@@ -2245,7 +2247,7 @@ bool turnipGpuCopyPage(void *, uint64_t src, uint64_t dst) { return gpuCopyPage(
 bool turnipDramPage(void *, uint64_t pa, uint32_t *out) { return dramPage(pa, out); }
 void turnipArmBusyCounter(void *) { armGmuBusyCounter(); }
 uint64_t turnipReadBusyTicks(void *) { return gpuBusyTicks(); }
-bool turnipVoteLevel(void *, unsigned level) { return gpuVote(level); }
+bool turnipVoteLevel(void *, unsigned level, uint32_t busyPermille) { return gpuVote(level, busyPermille); }
 unsigned turnipCurrentLevel(void *) { return native_gpu_perf_vote[0]; }
 void turnipIfpcHoldGx(void *) { ifpcHoldGx(); }
 void turnipIfpcAllowCollapse(void *) { ifpcAllowCollapse(); }
@@ -2400,6 +2402,7 @@ void gpuStart() {
         irqAndTimer();
         if (turnipMode) {
             setRow(5, "PT start");
+            probeGmuAbVote();
             if (gIfpcWanted && !gIfpcOobLock) gIfpcOobLock = IOLockAlloc();
             const MuyuGpuTurnipHwOps hwOps = {
                 nullptr, &gRing, turnipIrqAttached, turnipGpuCopyPage, turnipDramPage,
@@ -2504,14 +2507,37 @@ extern "C" void muyu_gpu_set_idle_ddr_level(uint32_t level) {
 extern "C" uint32_t muyu_gpu_llcc_mode(void) {
     return __atomic_load_n(&native_gpu_llcc[0], __ATOMIC_ACQUIRE);
 }
-bool gpuVote(unsigned level) {
+static void probeGmuAbVote() {
+    if (gAbVoteProbed) return;
+    gAbVoteProbed = true;
+    const unsigned mode = bootArg("muyu-gpu-ab-vote", 2u); /* 0=off, 1=force on, 2=auto-query GMU_AB_VOTE */
+    if (mode == 0u) {
+        gAbVoteSupported = false;
+        return;
+    }
+    if (mode == 1u) {
+        gAbVoteSupported = true;
+        return;
+    }
+    const uint32_t query[2] = {kMuyuGpuHfiValueGmuAbVote, 0u};
+    uint32_t out[16] = {}, error = 0;
+    size_t count = 0;
+    const AdrenoHfiStatus st = lockedHfiExchange(kMuyuGpuHfiGetValue, query, 2, 1000, out, 16, &count, &error);
+    gAbVoteSupported = (st == AdrenoHfiSuccess && !error && count >= 3u && out[2] == 1u);
+    IOLog("MuyuGpu: HFI AB vote %s (st=%u count=%zu val=%#x err=%#x)\n",
+          gAbVoteSupported ? "enabled" : "off", unsigned(st), count, count >= 3u ? out[2] : 0u, error);
+}
+
+bool gpuVote(unsigned level, uint32_t busyPermille) {
     unsigned bw = 1;
     level = ShengGmuPerfVote ? ShengGmuPerfVote(level, &bw) : level;
     const unsigned idleMode = __atomic_load_n(&gGpuIdleMode, __ATOMIC_RELAXED);
     const unsigned idleDdr = __atomic_load_n(&gGpuIdleDdrLevel, __ATOMIC_RELAXED);
     if (idleMode >= 1u && idleDdr >= 1u && bw < idleDdr) bw = idleDdr;
     if (bw > kGpuMaxBwIndex) bw = kGpuMaxBwIndex;
-    const uint32_t vote[3] = {1, level, bw};
+    const uint32_t bwWord = muyuGpuHfiBwWord(bw, gAbVoteSupported, busyPermille,
+                                             MuyuGpuTurnipDcvs::kBwKbps, MuyuGpuTurnipDcvs::kBwLevels);
+    const uint32_t vote[3] = {1, level, bwWord};
     uint32_t out[16], error = 0;
     size_t count = 0;
     if (lockedHfiExchange(30, vote, 3, 1000, out, 16, &count, &error) || error) return false;
@@ -2837,7 +2863,8 @@ void gpuDcvsThread(void *, wait_result_t) {
 
         if (dec.voteChanged) {
             const unsigned prevCur = dcvs.cur;
-            const bool voted = gpuVote(dec.wantLevel);
+            const uint32_t busyPermille = ns ? uint32_t(busyNs * 1000ull / ns) : 0u;
+            const bool voted = gpuVote(dec.wantLevel, busyPermille);
             const uint32_t slot = native_gpu_dcvs_log_count & 255;
             native_gpu_dcvs_log[slot][0] = nowNs / 1000;
             native_gpu_dcvs_log[slot][1] = (uint64_t)prevCur << 56 | (uint64_t)dec.wantLevel << 48 |
@@ -3253,7 +3280,7 @@ void gmuPrerequisites(const gpb_result &r) {
             gVoteInputs = {};
             gVoteInputs.chip_id = 0x43030b00;   // SM8635 Adreno 735 (gen7_11_0)
             gVoteInputs.enable_acd = bootArg("sheng-gpu-acd", 1) ? 1u : 0u;
-            gIfpcWanted = bootArg("sheng-gpu-ifpc", 1) != 0;
+            gIfpcWanted = bootArg("sheng-gpu-ifpc", muyuGpuTurnipDefaultIfpc(muyu_gpu_turnip_enabled())) != 0;
             gIfpcInterframe = gIfpcWanted && (bootArg("muyu-gpu-ifpc-interframe", 0) == 1u);
             gVoteInputs.enable_ifpc = gIfpcWanted ? 1u : 0u;
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);

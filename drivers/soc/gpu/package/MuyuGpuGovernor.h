@@ -21,7 +21,7 @@ public:
         Windows=6,                                     /* outlasts the pause that counts as idle: what a load asked for is there when it resumes */
         LateFrames=8,                                  /* in a row, for all the clock did */
         SlowFrames=8,                                  /* in a row, two refreshes apart or more */
-        ResumeKhz=700000,                              /* the desktop's full frame, 4 million cycles, inside a 120 Hz refresh */
+        ResumeKhz=900000,                              /* L8 (900 MHz, unlocks SM8635 ACV perfmode=8 / 16.50 GB/s/ch) */
     };
     static constexpr uint64_t GiveUpNs=1000000000;
 
@@ -41,10 +41,10 @@ public:
         const uint32_t target=slow?BusySlow:BusyTarget;
         asks_[next_++%Windows]={busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
     }
-    /* A frame the display wanted by due, or else a period later. From one thread, any. */
-    void frame(uint32_t khz,uint32_t top_khz,uint64_t since,uint64_t done,uint64_t due,uint64_t period)
+    /* A frame the display wanted by due, or else a period later. From one thread, any. Returns true if an upscale was requested. */
+    bool frame(uint32_t khz,uint32_t top_khz,uint64_t since,uint64_t done,uint64_t due,uint64_t period)
     {
-        if(done<=since || !period || !top_khz)return;
+        if(done<=since || !period || !top_khz)return false;
         const bool apart=since>=last_ && since-last_>=period*3/2;
         last_=since;
         const uint32_t slow=apart?__atomic_load_n(&slow_,__ATOMIC_ACQUIRE)+1:0;
@@ -55,10 +55,14 @@ public:
         if(by<soonest)by+=(soonest-by+period-1)/period*period;
         const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
         __atomic_store_n(&late_,done<=due?0:late || by==due?late+1:0,__ATOMIC_RELEASE);
-        if(by<=since)return;
+        if(by<=since)return false;
         uint64_t ask=cycles/(by-since)*FrameMargin/1000;
         if(ask>top_khz)ask=top_khz;
-        if(ask>__atomic_load_n(&frame_,__ATOMIC_ACQUIRE))__atomic_store_n(&frame_,uint32_t(ask),__ATOMIC_RELEASE);
+        if(ask>__atomic_load_n(&frame_,__ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&frame_,uint32_t(ask),__ATOMIC_RELEASE);
+            return ask>khz;
+        }
+        return false;
     }
     /* The GPU went idle: the next work starts at twice what the last asked for, until a window has measured it (Linux msm_devfreq_active).
      * An animation opens with its heaviest frame, so never below ResumeKhz. */
@@ -86,6 +90,37 @@ private:
     uint64_t deaf_until_=0;
 };
 
+/* HFI GX_BW_PERF_VOTE bandwidth-word quantization (pattern: erhai A830Dcvs::abQuantize, 4 DDR channels). */
+enum : uint32_t {
+    kMuyuGpuDdrChannels = 4u,
+    kMuyuGpuHfiBwNoAb = 0xFFFF0000u,
+    kMuyuGpuHfiGetValue = 12u,
+    kMuyuGpuHfiValueGmuAbVote = 122u,
+};
+
+inline uint32_t muyuGpuAbQuantize(uint32_t abKbps,uint32_t topKbps)
+{
+    if(!topKbps)return kMuyuGpuHfiBwNoAb;
+    const uint64_t maximum=uint64_t(topKbps)*kMuyuGpuDdrChannels;
+    uint64_t vote=uint64_t(abKbps)*65536ull/maximum;
+    if(vote>0xFFFEull)vote=0xFFFEull;
+    if(abKbps && !vote)vote=1ull;
+    return (uint32_t(vote)<<16)|(1u<<8);
+}
+
+inline uint32_t muyuGpuHfiBwWord(unsigned bwIndex,bool abSupported,uint32_t busyPermille,
+                                 const uint32_t *bwTable,unsigned bwCount)
+{
+    const uint32_t bus=uint32_t(bwIndex);
+    if(!abSupported || !bwTable || bwCount<2u)return bus;
+    if(busyPermille>1000u)busyPermille=1000u;
+    const uint32_t ddr=bwIndex<bwCount?bwTable[bwIndex]:0u;
+    const uint32_t top=bwTable[bwCount-1u];
+    if(!top)return bus;
+    const uint32_t abKbps=uint32_t(uint64_t(ddr)*kMuyuGpuDdrChannels*busyPermille/1000ull);
+    return muyuGpuAbQuantize(abKbps,top)|bus;
+}
+
 /* Pure SM8635 Adreno 735 (11-OPP / 7-BW) frame-aware DCVS controller wrapping MuyuGpuGovernor.
  * Zero IOKit dependencies so ASan/UBSan host tests exercise the exact kernel governor + OPP/ceiling/slumber logic. */
 struct MuyuGpuTurnipDcvsConfig {
@@ -94,7 +129,7 @@ struct MuyuGpuTurnipDcvsConfig {
     uint32_t windowMs=16;                              /* XO-busy measurement window */
     uint32_t idleMs=64;                                /* without a submission and nothing in flight: pause & drop to floor */
     uint32_t slumberMs=4000;                           /* idle duration before slumber request (0 disables) */
-    uint32_t touchBoostKhz=736000;                     /* L6 (736 MHz, 12.45 GB/s, avoids ACV perfmode=8) */
+    uint32_t touchBoostKhz=900000;                     /* L8 (900 MHz, 16.50 GB/s/ch, unlocks SM8635 ACV perfmode=8) */
     uint32_t touchHoldMs=300;                          /* input boost hold duration */
 };
 
@@ -111,9 +146,14 @@ struct MuyuGpuTurnipDcvsDecision {
 class MuyuGpuTurnipDcvs {
 public:
     static constexpr unsigned kLevels=11u;
+    static constexpr unsigned kBwLevels=7u;
     static constexpr unsigned kCeilingSlots=4u;
     static constexpr uint32_t kOppKhz[kLevels+1]={
         0u, 255000u, 353000u, 500000u, 633000u, 684000u, 736000u, 835000u, 900000u, 950000u, 1000000u, 1100000u
+    };
+    /* Matches ShengGmuVotesSource.h sheng_gpu_bandwidths[] (per-channel kB/s; 4 channels = 66.0 GB/s peak). */
+    static constexpr uint32_t kBwKbps[kBwLevels]={
+        0u, 2136718u, 6074218u, 6671875u, 12449218u, 14398437u, 16500000u
     };
 
     void init(const MuyuGpuTurnipDcvsConfig &cfg,uint8_t initialLevel,uint64_t nowNs)
@@ -140,6 +180,7 @@ public:
         seenSubmits_=0;
         __atomic_store_n(&inputs_,0u,__ATOMIC_RELEASE);
         seenInputs_=0;
+        __atomic_store_n(&frameHits_,0u,__ATOMIC_RELEASE);
         __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
     }
 
@@ -178,17 +219,26 @@ public:
         if(slot<kCeilingSlots)__atomic_store_n(&ceilings_[slot],maxLevel<=kLevels?maxLevel:kLevels,__ATOMIC_RELEASE);
     }
 
-    /* Frame feedback from GpuFrame (muyu-gpu-frame): times in ns. */
-    void noteFrame(uint64_t sinceNs,uint64_t doneNs,uint64_t dueNs,uint64_t periodNs)
+    /* Frame feedback from GpuFrame (muyu-gpu-frame): times in ns.
+     * Returns true when an upscale was requested or the frame missed its deadline (caller wakes service thread). */
+    bool noteFrame(uint64_t sinceNs,uint64_t doneNs,uint64_t dueNs,uint64_t periodNs)
     {
         if(sinceNs<frameDoneNs_)sinceNs=frameDoneNs_;
         if(doneNs>frameDoneNs_)frameDoneNs_=doneNs;
-        if(sinceNs<__atomic_load_n(&levelSinceNs_,__ATOMIC_ACQUIRE))return;
+        if(sinceNs<__atomic_load_n(&levelSinceNs_,__ATOMIC_ACQUIRE))return false;
         const uint32_t ran=khzOf(__atomic_load_n(&publishedLevel_,__ATOMIC_ACQUIRE));
         const uint32_t top=khzOf(effectiveCeiling());
-        if(ran && top)governor_.frame(ran,top,sinceNs,doneNs,dueNs,periodNs);
+        if(!ran || !top)return false;
+        const bool upscale=governor_.frame(ran,top,sinceNs,doneNs,dueNs,periodNs);
+        const bool late=dueNs && doneNs>dueNs;
+        if(upscale || late) {
+            __atomic_fetch_add(&frameHits_,1u,__ATOMIC_RELAXED);
+            return true;
+        }
+        return false;
     }
 
+    uint64_t frameHits() const {return __atomic_load_n(&frameHits_,__ATOMIC_ACQUIRE);}
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
     uint8_t level() const {return curLevel_;}
     const MuyuGpuGovernor &governor() const {return governor_;}
@@ -297,6 +347,7 @@ private:
     uint64_t windowBusyNs_=0;
     uint32_t submits_=0,seenSubmits_=0;
     uint32_t inputs_=0,seenInputs_=0;
+    uint64_t frameHits_=0;
     bool idle_=false;
 };
 
