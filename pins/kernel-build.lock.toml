@@ -3,6 +3,10 @@
 url = "https://github.com/Droid-VM/macOS-DroidVM.git"
 commit = "854aac22da246ae8ddacf253e19ad9b04c37d2dd"
 
+[armcpu]
+url = "https://github.com/UniXNU/ArmCpu.git"
+commit = "3c8744fc103254033712706f8c45d31d4e386a72"
+
 # The local tag of tools/build-support/Dockerfile: its suffix is the first 16 hex digits
 # of the file's SHA-256, so a changed recipe builds a new image. Change both together.
 [container]

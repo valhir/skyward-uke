@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 212 项；另有 3 个独立平台补丁，共 215 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 137 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 223 项；另有 3 个独立平台补丁，共 226 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 148 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 137 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 148 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -128,3 +128,14 @@
 - `local/muyu-sm8635-sys-pm-vx-ro.patch`（`APSL-2.0`）：对照 `muyu-stock-dtb.dtb` 核实 `sys-pm-vx@c320000`（`compatible = "qcom,sys-pm-violators", "qcom,sys-pm-cliffs"`、`reg = <0xc320000 0x400>`），新增默认关闭（`piano-sleep-vx=0`，未映射、零 MMIO 读写、`vx=off`）的严格只读 `io_map(..., VM_WIMG_IO, VM_PROT_READ, true)` 状态转储与 `osfmk/arm64/piano_sys_pm_vx.h`（无写回调、窗口校验与全 `0xffffffff` fail-closed）；新增 `piano_sys_pm_vx_emit_log()` 按 `<= 220 B`（含 `"piano-vx: <tag> "` 前缀与 `"\n"`，严格 `< 256 B`）分片输出，避免 16 个全宽 `0xdeadbeef` 项截断或丢失 `)`。
 - `local/muyu-sm8635-rtc-sdam-collision-guard.patch`（`APSL-2.0`）：在 `osfmk/arm64/piano_rtc.h` 新增 `piano_rtc_sdam_offset_valid()` 并在 `0060` RTC 启动路径拒绝落在 `[0x40, 0x80)` 之外或与 `+0x48`、`+0x4a..+0x4b`、`+0x50..+0x57`、`+0x58`、`+0x62..+0x65`、`+0x70..+0x71`、`+0x76..+0x7b` 重叠的 `piano-rtc-sdam-offset`（告警并回退 `0x72u`）；3 次进位校验读循环已在 `#129` `piano_rtc_read_count()` 实现。
 - `local/muyu-sm8635-sched-amp-prime-bias.patch`（`APSL-2.0`）：保持 `MAX_CPU_CLUSTERS=2` 不变，新增 `osfmk/kern/sched_amp_prime_bias.h` 及默认关闭启动参数/`sysctl` `muyu-amp-prime-bias`（`machdep.muyu_amp_prime_bias=0`）与 `muyu-amp-prime-mask`（`machdep.muyu_amp_prime_mask=0`，按 `topology_info.cpus[i].die_cluster_id` 最大值自动检测 SM8635 `cpu7` Prime X4），在 `sched_prim.c` idle-hint/idle fallback 与 `sched_rt.c` RT picker 三处 `pset_lock` 持锁点为 RT 与 `THREAD_GROUP_FLAGS_CRITICAL` 线程优先选择空闲 prime 核（无新锁，默认 `0` 零行为变更）。
+
+## Wave Z42 Track C（`ArmCpu @ 3c8744f` + 11 笔洁净室 XNU 12377 补丁）注记（`series` #213–#223）
+
+- `platform/armcpu-spi-counts.patch` + `platform/armcpu-cliffs-arch-irq.patch`：升级锁定 `UniXNU/ArmCpu@3c8744fc103254033712706f8c45d31d4e386a72`（`BSD-2-Clause-Patent`），引入 `armcpu_psci_debug_wake()`（修复 `cpuidle=3` 下 `Debugger synch pending`）、永久 `kSpiStormLimit=16384`、SPI 脱离 CPU0 并避开 Prime X4（`cpu7`）以及外显 PSCI 保护；两笔 SM8635 cliffs 平台补丁零 fuzz 重锚，保留 `ARMCPU_SPI_SLOTS=64`（`uint64_t gSpiRoutes`）、`machdep.gic_spi_counts`、`armcpu_spi_set_enabled()`、`sheng-smp` 回退、Gunyah 未处理 SGI/PPI 守卫，并将 7 个 `weak_import` 钩子转为 `__attribute__((weak))` 默认定义以兼容 XNU `-Wl,-static` 静态链接。
+- `local/darwin27-posix-spawnattr-layout.patch`（洁净室 `APSL-2.0`）：对齐 Darwin 27 `_posix_spawnattr` 8 字节布局（`0xac` `psa_task_security_policy`、`0xb0` `psa_use_sanitizers`、`psa_ports` `0xc0 -> 0xc8`），`copyin` 后清零 `psa_sec_flags`，并撤回 `droidvm/0011` 在 `proc_set_kqworkloop_limits()` 的 `#ifdef BCM2837` 绕过。
+- `local/pmap-batch-wimg-flush.patch` & `local/ntstat-tcp-v26-abi.patch`（改编自 `breezeczz/UniXNU-caihong@83d6ea5`，`BSD-2-Clause-Patent`）：`pmap_batch_set_cache_attributes_internal()` 在 `!APPLE_ARM64_ARCH_FAMILY` 下对齐 `pmap_sync_wimg()` 并使用 `FlushPoC_DcacheRegion()`（`DC CIVAC`）消除非一致 WCOMB 表面脏缓存行回写；`nstat_tcp_descriptor` 补齐 16 B `reserved_v26_uuid` 匹配 Darwin 26/27 360 B ABI。
+- `local/rootvnode-union-refcount.patch`、`local/native-modload-lock-order.patch`、`local/owner-compat-inject.patch`、`local/kperf-static-if-builtin-args.patch`（移植自 `UniXNU/UniXNU@4a9aab7` PR #435，`BSD-2-Clause-Patent`）：平衡 union 挂载 `/` 的 `rootvnode` 引用计数、统一 `sKextLock -> sStalledClassesLock` 锁序、按白名单注入受控兼容 dylib 及支持 `PE_builtin_boot_args` 静态键回退。
+- `local/droidvm-io-throttle-overflow.patch`（`Droid-VM-UniXNU/UniXNU-droidvm@53e6563`，`BSD-2-Clause-Patent`）：修复运行 24.9 天后 I/O throttle 定时延迟有符号 32 位溢出。
+- `local/uke-idle-timer-rearm.patch`（`TongHuaQWQ/macOS-ForUke@3cbf985`，`BSD-2-Clause-Patent`）：保留 `idle_wfe_poll` 门控并给 `cpu_idle()` 近端定时器 WFE 加上 `rtcPop + 50 us` 期限与 `ClearIdlePop(FALSE)` 重装。
+- `local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch`（改编自 `yzddmr6/onepluspad-2pro-macos@c5dee36`，`APSL-2.0`）：仅在 PSCI `INVALID_PARAMETERS (-2)` 时通过 `piano_pm_level_off()` 禁用 `cpuidle` 等级（保留 `PSCI_E_INVALID` 供 `piano_s2idle_pd_suspend()` 使用），并同步 `PIANO_INTID_SPI_IPI` `1008/+8 -> 1004/+16` 对齐 `ArmCpu@3c8744f`。
+- `local/iokit-rootdomain-lowpowermode-setting.patch`（洁净室 `APSL-2.0`）：在 `IOPMrootDomain::start()` 注册 `"LowPowerMode"` PM 设置键（`settingsArr`）并发布 `"LowPowerMode"` 特性。

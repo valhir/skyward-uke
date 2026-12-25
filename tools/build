@@ -344,7 +344,7 @@ def kernel_version(page_profile='4k'):
     if page_profile not in PAGE_PROFILES:
         raise ValueError(f'Unknown page profile: {page_profile!r}')
     root = REPO / 'kernel/patches/xnu-12377.121.6'
-    meta = {k: PIN[k] for k in ('builder', 'container', 'cltools', 'kdk', 'sdk', 'mac17j_segments')}
+    meta = {k: PIN[k] for k in ('builder', 'armcpu', 'container', 'cltools', 'kdk', 'sdk', 'mac17j_segments')}
     meta['sdam_poll_offset'] = tomllib.loads((REPO / 'boards/muyu/board.toml').read_text())['sleep']['sdam_poll_offset']
     if page_profile != '4k':
         meta['page_profile'] = page_profile
@@ -368,7 +368,7 @@ def kernel_version(page_profile='4k'):
 def kernel_toolchain_version(page_profile='4k'):
     if page_profile not in PAGE_PROFILES:
         raise ValueError(f'Unknown page profile: {page_profile!r}')
-    meta = {k: PIN[k] for k in ('builder', 'container', 'cltools', 'sdk', 'kdk')}
+    meta = {k: PIN[k] for k in ('builder', 'armcpu', 'container', 'cltools', 'sdk', 'kdk')}
     meta['sdam_poll_offset'] = tomllib.loads((REPO / 'boards/muyu/board.toml').read_text())['sleep']['sdam_poll_offset']
     meta['xnu'] = tomllib.loads((REPO / 'pins/kernel.lock.toml').read_text())['xnu']
     if page_profile != '4k':
@@ -415,7 +415,9 @@ def build_kernel_fresh(output, inputs, *, replace=False, page_profile='4k'):
     for name in ('bootstrap_cmds-linux', 'cctools-port-linux'):
         checkout(name, tool_sources[name], inputs, sources / 'toolchains/linux-sources' / name)
     for name in ('refer-libdispatch', 'refer-libplatform', 'refer-AvailabilityVersions', 'ArmCpu', 'ArmDTPlatform'):
-        pin = lock['git'][name]
+        pin = dict(lock['git'][name])
+        if name == 'ArmCpu' and 'armcpu' in PIN:
+            pin.update(PIN['armcpu'])
         checkout(name, pin, inputs, sources / pin['path'])
 
     xnu = sources / 'out/k27/xnu'

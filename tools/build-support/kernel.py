@@ -323,13 +323,31 @@ def build_kernel(incremental=False, page_profile='4k'):
             raise RuntimeError(f'XNU bootstrap failed; see {log}')
     for name, script in [('ArmDTPlatform', 'rtc'), ('ArmCpu', 'cpu')]:
         (platform / name).mkdir(parents=True, exist_ok=True)
-        recipe = (WORK / f'k27/build-platform-{script}.sh').read_text()
-        recipe = recipe.replace('--obj k27-obj', f"--obj {paths['obj_name']}")
-        recipe = recipe.replace('out/x12377/un/build/platform-12377-arm64e', paths['platform_rel'])
-        recipe = recipe.replace('out/x12377/native-kexts/', f"{paths['native_kexts_rel']}/")
-        recipe = recipe.replace('python3 scripts/build-native-kext.py',
-                                'python3 /project/tools/build-support/kernel.py --platform-compile')
-        if name == 'ArmDTPlatform':
+        if name == 'ArmCpu':
+            # UniXNU/ArmCpu @ 3c8744f absorbs the legacy DroidVM ArmCpu-*.patch
+            # series and adds ArmCpuSleep.h / ArmCpuPsciIdle.h. Stage all three
+            # source files cleanly and let --platform-compile apply our SM8635
+            # platform patches (armcpu-spi-counts.patch, armcpu-cliffs-arch-irq.patch).
+            recipe = (
+                '#!/usr/bin/env bash\n'
+                'set -euo pipefail\n'
+                f'cd "{WORK}"\n'
+                f'platform="{paths["platform_rel"]}/ArmCpu"\n'
+                'cp out/x12377/un/drivers/ArmCpu/ArmCpu.cpp "$platform/ArmCpu.cpp"\n'
+                'cp out/x12377/un/drivers/ArmCpu/ArmCpuSleep.h "$platform/ArmCpuSleep.h"\n'
+                'cp out/x12377/un/drivers/ArmCpu/ArmCpuPsciIdle.h "$platform/ArmCpuPsciIdle.h"\n'
+                'python3 /project/tools/build-support/kernel.py --platform-compile '
+                f'ArmCpu "$platform/ArmCpu.cpp" --obj "{paths["obj_name"]}"\n'
+                f'/usr/lib/llvm-21/bin/llvm-ar rcs "$platform/libArmCpu.a" '
+                f'"{paths["native_kexts_rel"]}/ArmCpu/ArmCpu.o"\n'
+            )
+        else:
+            recipe = (WORK / f'k27/build-platform-{script}.sh').read_text()
+            recipe = recipe.replace('--obj k27-obj', f"--obj {paths['obj_name']}")
+            recipe = recipe.replace('out/x12377/un/build/platform-12377-arm64e', paths['platform_rel'])
+            recipe = recipe.replace('out/x12377/native-kexts/', f"{paths['native_kexts_rel']}/")
+            recipe = recipe.replace('python3 scripts/build-native-kext.py',
+                                    'python3 /project/tools/build-support/kernel.py --platform-compile')
             power = WORK / 'patches/drivers/ArmDTPlatform-power-hierarchy.patch'
             adjusted = WORK / 'k27/ArmDTPlatform-power-hierarchy.patch'
             adjusted.write_text(power.read_text().replace('  return "()";', '  return "(\'options\')";'))
