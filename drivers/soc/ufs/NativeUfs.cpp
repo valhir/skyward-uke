@@ -570,6 +570,7 @@ static bool hostPowerPhyResetPending (void);
 static void hostPowerClearPhyReset (void);
 static bool hostPowerSetIrqEnabled (bool on);
 static bool hostPowerIrqModeActive (void);
+static void hostPowerMaskIrqController (void);
 static bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut);
 static void hostPowerClearProbeQuarantine (void);
 static void hostPowerFallbackToPolled (const char *why);
@@ -751,12 +752,12 @@ static uint32_t hostFatalStatusMask (void)
 }
 static void hostAutoHibern8Notify (bool on)
 {
-  if (gIrqLock) gAsyncEngine.setAutoHibern8 (on, hostIrqModeRaw ());
+  if (gIrqLock) gAsyncEngine.setAutoHibern8 (on, hostInterruptMode ());
   else gAsyncEngine.setAutoHibern8Unlocked (on);
 }
 static void hostManualHibern8Notify (bool on)
 {
-  if (gIrqLock) gAsyncEngine.setManualHibern8 (on, hostIrqModeRaw ());
+  if (gIrqLock) gAsyncEngine.setManualHibern8 (on, hostInterruptMode ());
   else gAsyncEngine.setManualHibern8Unlocked (on);
 }
 static bool hostAsyncSubmit (const UfsSlot &slot, uint64_t deadline, UfsAsyncCallback cb, void *ctx)
@@ -890,9 +891,15 @@ static void hostDeliverCompletions (thread_call_param_t, thread_call_param_t)
 
 static void hostTimeoutWatchdog (thread_call_param_t, thread_call_param_t)
 {
-  if (!hostPowerClocksUp ()) return;
+  if (!hostPowerClocksUp ()) {
+    gAsyncEngine.onTimeoutSkipped ();
+    return;
+  }
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
-  if (!hostPowerCanTouchMmio ()) return;
+  if (!hostPowerCanTouchMmio ()) {
+    gAsyncEngine.onTimeoutSkipped ();
+    return;
+  }
 #endif
   gAsyncEngine.checkTimeouts (mach_absolute_time ());
 }
@@ -1065,8 +1072,11 @@ static bool hostRecoverRun (const char *reason, bool coldPhy, bool startedEngine
     gHost.ready = false;
   }
   if (outAttempts) *outAttempts = attempts;
-  if (ok || stopped) (void) hostSlotsReleaseQuarantined ();
-  const unsigned rung = startedEngine ? gAsyncEngine.finishRecovery (ok, stopped) : 0U;
+  if (ok || stopped) {
+    __atomic_store_n (&gPolledOutstanding, 0U, __ATOMIC_RELEASE);
+    (void) hostSlotsReleaseQuarantined ();
+  }
+  const unsigned rung = startedEngine ? gAsyncEngine.finishRecovery (ok, stopped, !hostPowerIrqMasked ()) : 0U;
   __atomic_fetch_add (ok ? &native_ufs_recoveries : &native_ufs_recover_failures, 1, __ATOMIC_RELAXED);
   if (ok)
     hostPowerLog ("recover: %s (coldPhy=%u IS %08x HCS %08x DB %08x UIC errors %08x/%08x/%08x/%08x/%08x): host reset in %u attempt(s), %llu us; "
@@ -1175,9 +1185,19 @@ static void hostPerfDepth (int delta) { perfDepth (gPerfCommands, delta); }
 
 static void hostInterrupt (void *)
 {
-  if (!hostPowerClocksUp ()) return;
+  if (!hostPowerClocksUp ()) {
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
-  if (!hostPowerInterruptEnter ()) return;
+    __atomic_fetch_add (&gPower.spuriousBlockedIrqs, 1U, __ATOMIC_RELAXED);
+    (void) armcpu_spi_set_enabled (kUfsIrq, false);
+#endif
+    return;
+  }
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+  if (!hostPowerInterruptEnter ()) {
+    __atomic_fetch_add (&gPower.spuriousBlockedIrqs, 1U, __ATOMIC_RELAXED);
+    (void) armcpu_spi_set_enabled (kUfsIrq, false);
+    return;
+  }
 #endif
   __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
   __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
@@ -1215,6 +1235,17 @@ static bool hostPowerIrqModeActive (void)
   return hostIrqModeRaw ();
 }
 
+static void hostPowerMaskIrqController (void)
+{
+  if (!gHost.hc || !hostPowerClocksUp ()) return;
+  if (gIrqLock) gUfsAsyncPort.lockIrq ();
+  gUfsQueue.maskInterrupts ();
+  const uint32_t stale = read32 (gHost.hc, 0x20) & kUfsIrqNonFatalMask;
+  if (stale) hostWrite (0x20, stale);
+  (void) read32 (gHost.hc, 0x24);
+  if (gIrqLock) gUfsAsyncPort.unlockIrq ();
+}
+
 static bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readbackOut)
 {
   if (expectedOut) *expectedOut = 0;
@@ -1227,7 +1258,18 @@ static bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readb
   if (gIrqLock) gUfsAsyncPort.lockIrq ();
   const bool ah8Active = gAsyncEngine.isAutoHibern8 () && !gAsyncEngine.isManualHibern8 ();
   const uint32_t expected = kUfsIrqEnableMask | (ah8Active ? kUfsIrqHibern8 : 0U);
-  hostWrite (0x20, kUfsIrqUtrcs);
+  const uint32_t isRaw = read32 (gHost.hc, 0x20);
+  if (isRaw & kUfsIrqFatal) {
+    gUfsQueue.maskInterrupts ();
+    if (gIrqLock) gUfsAsyncPort.unlockIrq ();
+    if (expectedOut) *expectedOut = expected;
+    if (readbackOut) *readbackOut = 0U;
+    return false;
+  }
+  // Ensure interrupt aggregation stays disabled across s2idle/warm resume.
+  hostWrite (0x4c, 0);
+  const uint32_t stale = isRaw & kUfsIrqNonFatalMask;
+  if (stale) hostWrite (0x20, stale);
   gUfsQueue.enableInterrupts (expected);
   const uint32_t back = read32 (gHost.hc, 0x24);
   if (gIrqLock) gUfsAsyncPort.unlockIrq ();
@@ -1238,6 +1280,7 @@ static bool hostPowerEnableIrqController (uint32_t *expectedOut, uint32_t *readb
 
 static void hostPowerClearProbeQuarantine (void)
 {
+  __atomic_store_n (&gPolledOutstanding, 0U, __ATOMIC_RELEASE);
   if (gIrqLock && gTimeoutLock) gAsyncEngine.clearProbeQuarantine ();
   gHost.poisoned = false;
   gHost.ready = true;
@@ -1245,13 +1288,16 @@ static void hostPowerClearProbeQuarantine (void)
 
 static void hostPowerFallbackToPolled (const char *why)
 {
+  hostPowerMaskIrqController ();
   (void) hostPowerSetIrqEnabled (false);
   hostSetIrqModeRaw (false);
   __atomic_store_n (&native_ufs_irq_mode, 0U, __ATOMIC_RELEASE);
+  __atomic_store_n (&gPolledOutstanding, 0U, __ATOMIC_RELEASE);
   if (gIrqLock && gTimeoutLock) gAsyncEngine.clearProbeQuarantine ();
-  if (gHost.hc) {
+  if (gHost.hc && hostPowerClocksUp ()) {
     hostWrite (0x24, 0);
-    hostWrite (0x20, kUfsIrqUtrcs);
+    const uint32_t stale = read32 (gHost.hc, 0x20) & kUfsIrqNonFatalMask;
+    if (stale) hostWrite (0x20, stale);
   }
   gHost.poisoned = false;
   gHost.ready = true;
@@ -4121,14 +4167,16 @@ void NativeUfs::joinPower (void)
     IOLog ("NativeUfs: power: native-ufs-gdsc-sleep=1 refused (fail-closed): %s; staying at branch-gate only\n",
            gdscRefuseWhy ? gdscRefuseWhy : "PHY cold snapshot unavailable");
   }
+  fPowerJoined = true;
   const IOReturn r = sm8750power::join (this);
   if (r != kIOReturnSuccess) {
+    fPowerJoined = false;
+    fPowerSeenOn = false;
     IOLog ("NativeUfs: power: native-ufs-suspend=1 but registerPowerDriver failed (%#x): no part in a system sleep\n", r);
     PMstop ();
     gPowerJoin = -1;
     return;
   }
-  fPowerJoined = true;
   gPowerOwner = this;
   __atomic_store_n (&gPowerJoin, 1, __ATOMIC_RELEASE);   // after gPowerOwner: native_ufs_power_parent reads them in that order
   IOLog ("NativeUfs: power: native-ufs-suspend=1: in the power tree; a system sleep holds and drains the queue, syncs the cache, "

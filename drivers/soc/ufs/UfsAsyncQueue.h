@@ -9,12 +9,14 @@ enum : uint32_t {
   kUfsIrqUtrcs = 0x1U,             // IS/IE bit 0: UTP Transfer Request Completion Status
   kUfsIrqHibern8 = 0x60U,          // UFSHCD_UIC_HIBERN8_MASK: UHXS (bit 5) | UHES (bit 6) (Linux include/ufs/ufshci.h)
   kUfsIrqFatal = 0x71880U,         // INT_FATAL_ERRORS (Linux include/ufs/ufshci.h)
+  kUfsIrqNonFatalMask = 0x0000077fU,  // W1C non-fatal IS bits: UTRCS|UDEPRI|UE|UTMS|UPMS|UHXS|UHES|ULSS|UTMRCS|UCCS
   kUfsIrqRequiredBase = kUfsIrqUtrcs | 0x1880U,  // JESD223E SDB required bits: UTRCS | DFEE | HCFEE | SBFEE (bits 16..18 may be RO-0)
   kUfsIrqEnableMask = kUfsIrqUtrcs | kUfsIrqFatal,
   kUfsScsiTimeoutUs = 30000000U,   // 30 s, matching Linux SD_TIMEOUT
   kUfsOcsInvalid = 0x0FU,          // OCS_INVALID_COMMAND_STATUS (Linux include/ufs/ufshci.h)
   kUfsMaxSlots = 32U,
 };
+static_assert ((kUfsIrqNonFatalMask & kUfsIrqFatal) == 0U, "non-fatal IS clear mask must preserve fatal status bits");
 
 static inline uint32_t ufsIrqRequiredMask (bool ah8Active)
 {
@@ -117,6 +119,7 @@ struct UfsSdbQueue {
   void submit (uint32_t entry) { mmio.write32 (0x58, 1U << entry); }
   void submitMask (uint32_t mask) { if (mask) mmio.write32 (0x58, mask); }
   uint32_t readInterruptStatus () { return mmio.read32 (0x20); }
+  uint32_t readInterruptEnable () { return mmio.read32 (0x24); }
   void ackTransferCompletion () { mmio.write32 (0x20, kUfsIrqUtrcs); }
   void enableInterrupts (uint32_t mask = kUfsIrqEnableMask) { mmio.write32 (0x24, mask); }
   void maskInterrupts () { mmio.write32 (0x24, 0); }
@@ -212,6 +215,14 @@ class UfsAsyncEngine {
       mask &= mask - 1U;
       q.submit (entry);
     }
+  }
+  template <class Q> static auto callReadInterruptEnableImpl (Q &q, int) -> decltype (q.readInterruptEnable ())
+  {
+    return q.readInterruptEnable ();
+  }
+  template <class Q> static uint32_t callReadInterruptEnableImpl (Q &, long)
+  {
+    return 0U;
   }
 
   Queue &queue;
@@ -345,6 +356,7 @@ class UfsAsyncEngine {
 
 public:
   uint64_t irqCount = 0;
+  uint64_t spuriousIrqs = 0;
   uint64_t completions = 0;
   uint64_t timeouts = 0;
   uint64_t fatalCount = 0;
@@ -370,7 +382,7 @@ public:
     readyTail = 0;
     for (unsigned i = 0; i < 32; ++i) entryToSlot[i] = -1;
     for (unsigned s = 0; s < kUfsMaxSlots; ++s) slots[s] = {};
-    irqCount = completions = timeouts = fatalCount = recovered = requeued = 0;
+    irqCount = spuriousIrqs = completions = timeouts = fatalCount = recovered = requeued = 0;
     devTicks = irq2cbTicks = irq2cbCount = 0;
   }
 
@@ -427,6 +439,18 @@ public:
     }
     port.unlockIrq ();
     if (rearmDeadline) port.armTimeout (rearmDeadline);
+    port.unlockTimeout ();
+  }
+
+  // Called when the timeout watchdog callback had to skip MMIO/checking (e.g. clocks gated or
+  // clock-block armed during suspend/resume): clear armedDeadline so subsequent submits never
+  // see a stale past armedDeadline and skip arming the watchdog.
+  void onTimeoutSkipped ()
+  {
+    port.lockTimeout ();
+    port.lockIrq ();
+    armedDeadline = 0;
+    port.unlockIrq ();
     port.unlockTimeout ();
   }
 
@@ -515,8 +539,21 @@ public:
       return 0;
     }
     for (unsigned loops = 0; loops < maxSlots; ++loops) {
-      const uint32_t is = queue.readInterruptStatus () & activeIrqMaskLocked ();
-      if (!is) break;
+      const uint32_t activeMask = activeIrqMaskLocked ();
+      const uint32_t is = queue.readInterruptStatus () & activeMask;
+      if (!is) {
+        if (loops == 0) {
+          // Strip unexpected stray IE bits outside activeMask on a spurious entry (zero cost on
+          // real completions), without ever re-arming a controller already masked to IE == 0
+          // (e.g. an ISR racing hostPowerMaskIrqController() during hostSuspend()).
+          ++spuriousIrqs;
+          const uint32_t curIe = callReadInterruptEnableImpl (queue, 0);
+          if ((curIe & ~activeMask) != 0U) {
+            queue.enableInterrupts (curIe & activeMask);
+          }
+        }
+        break;
+      }
       if ((is & kUfsIrqFatal) || ufsAsyncAutoHibern8Error (is, autoHibern8, manualHibern8)) {
         // Preserve fatal IS bits as diagnostic evidence; mask IE to deassert level line.
         const unsigned beforeWakes = wakeCount;
@@ -723,7 +760,8 @@ public:
   // Finish an active recovery started by handleInterrupt()/checkTimeouts()/startRecovery().
   // ok=true: requeue held commands (calling prepareRequeue for taken-back slots, failing any past kUfsRequeueMax).
   // ok=false: permanently mark transport down and fail every held command (live=true if takenBack && !stopped).
-  unsigned finishRecovery (bool ok, bool stopped)
+  // enableIrq=false keeps IE masked (0) when called during suspend/resume while GIC SPI / clock block is active.
+  unsigned finishRecovery (bool ok, bool stopped, bool enableIrq = true)
   {
     DirectWakeItem wakes[kUfsMaxSlots];
     UfsAsyncCompletion cbs[kUfsMaxSlots];
@@ -778,7 +816,8 @@ public:
     requeued += preps;
     ++recovered;
     __atomic_store_n (&recovering, false, __ATOMIC_RELEASE);
-    queue.enableInterrupts (activeIrqMaskLocked ());
+    if (enableIrq) queue.enableInterrupts (activeIrqMaskLocked ());
+    else queue.maskInterrupts ();
     port.unlockIrq ();
     for (unsigned i = 0; i < wakeCount; ++i) port.wakeDirect (wakes[i].slot, wakes[i].status, wakes[i].ocs, wakes[i].live);
     for (unsigned i = 0; i < cbCount; ++i) if (cbs[i].callback) cbs[i].callback (cbs[i].ctx, cbs[i].status, cbs[i].ocs, cbs[i].live);

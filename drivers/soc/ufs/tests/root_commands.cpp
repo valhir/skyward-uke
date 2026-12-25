@@ -511,6 +511,48 @@ static void testPostSlotTakePolledFallbackAndFailClosedAsync ()
   assert (gSlotPool.isIdle ());     // Pooled slot cleanly returned before polled fallback!
 }
 
+static void testBatchPolledFallbackWhenIrqModeDrops ()
+{
+  resetModel ();
+  gSnoops = true;
+  hostSlotsInit (8, &gLockStorage);
+  gAllowedData = { 0, 16384 };
+
+  // Simulate IRQ mode dropping cleanly between hostSlotTryTakeBatch() and hostAsyncSubmitBatch().
+  // hostReadSegmentsBatch / hostTransferBatch4k must release batch slots and fall back to polled
+  // serial I/O; hostStoreSubmitPagesBatchAsync must return -1 (fallback) instead of 0 (error).
+  gMockIrqMode = true;
+  gDoorbellCount = 0;
+  // In root_commands.cpp, hostAsyncSubmitBatch always returns false unless overridden; dropping
+  // gMockIrqMode inside a custom segment callback exercises the exact transition window.
+  struct DropIrqSegments {
+    uint64_t operator() (uint64_t at, uint64_t *len)
+    {
+      if (at >= 1024ULL * 1024ULL) gMockIrqMode = false;
+      *len = 4096ULL;
+      return 0x100000000ULL + at;
+    }
+  } segs;
+
+  uint64_t doneBytes = 0;
+  bool held = false;
+  // 2 MiB (512 blocks = 2 x 1 MiB batch chunks).
+  const IOReturn r1 = hostReadSegmentsBatch (0, 0, 512, segs, 0, 0x200000000ULL, &doneBytes, &held);
+  assert (r1 == kIOReturnSuccess);
+  assert (doneBytes == 512ULL * 4096ULL);
+  assert (!held);
+  assert (gDoorbellCount == 2);
+  assert (gSlotPool.isIdle ());
+
+  // hostStoreSubmitPagesBatchAsync: IRQ drops before hostAsyncSubmitBatch -> returns -1 (fallback) & frees slots.
+  gMockIrqMode = true;
+  const int r2 = hostStoreSubmitPagesBatchAsync (
+    false, false, 0, 512, segs, 0,
+    [] (void *, int, bool) {}, nullptr);
+  assert (r2 == -1);
+  assert (gSlotPool.isIdle ());
+}
+
 }  // namespace
 
 int main ()
@@ -519,6 +561,7 @@ int main ()
   testDirectPrdtStreamingAndRetry ();
   testLiveSlotQuarantine ();
   testPostSlotTakePolledFallbackAndFailClosedAsync ();
+  testBatchPolledFallbackWhenIrqModeDrops ();
   std::puts ("root-commands: all host tests passed");
   return 0;
 }

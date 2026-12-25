@@ -1043,6 +1043,18 @@ static IOReturn hostReadSegmentsBatch (uint8_t lun, uint64_t baseLba, uint32_t t
     if (!hostAsyncSubmitBatch (items, batchCmds)) {
       hostCpuQosEnd ();
       for (unsigned j = 0; j < batchCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
+      if (!hostInterruptMode () && !gHost.poisoned && !hostAsyncPoisoned ()) {
+        const uint32_t chunk = left > maxBlocks ? maxBlocks : left;
+        bool cmdLive = false;
+        const IOReturn st = hostReadSegments (lun, baseLba + done, chunk, segments, baseOffset + done * 4096ULL, limit, &cmdLive);
+        if (st != kIOReturnSuccess) {
+          if (held && cmdLive) *held = true;
+          if (doneBytes) *doneBytes = done * 4096ULL;
+          return st;
+        }
+        done += chunk;
+        continue;
+      }
       if (doneBytes) *doneBytes = done * 4096ULL;
       return kIOReturnNotReady;
     }
@@ -1279,6 +1291,15 @@ static IOReturn hostTransferBatch4k (bool write, bool fua, uint8_t lun, uint64_t
     if (!hostAsyncSubmitBatch (items, batchCmds)) {
       hostCpuQosEnd ();
       for (unsigned j = 0; j < batchCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
+      if (!hostInterruptMode () && !gHost.poisoned && !hostAsyncPoisoned ()) {
+        const uint32_t chunk = left > maxBlocks ? maxBlocks : left;
+        void *ptr = static_cast<uint8_t *> (buf) + uint64_t (done) * 4096ULL;
+        const IOReturn st = write ? hostWrite4k (lun, baseLba + done, chunk, ptr, fua)
+                                  : hostRead4k (lun, baseLba + done, chunk, ptr);
+        if (st != kIOReturnSuccess) return st;
+        done += chunk;
+        continue;
+      }
       return kIOReturnNotReady;
     }
     for (unsigned c = 0; c < batchCmds; ++c) hostPerfDepth (1);
@@ -1640,7 +1661,7 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
       gAsyncStoreReqs[slotIdx[c]].ctx = nullptr;
       hostSlotGive (ufsSlot (slotIdx[c]), true);
     }
-    return 0;
+    return (!hostInterruptMode () && !gHost.poisoned && !hostAsyncPoisoned ()) ? -1 : 0;
   }
   for (unsigned c = 0; c < numCmds; ++c) hostPerfDepth (1);
   return static_cast<int> (numCmds);
