@@ -59,6 +59,10 @@ struct UfsPowerStatus {
   uint32_t coldRebuilds = 0;         // full controller + PHY cold rebuilds executed (spm_lvl=5 equivalent)
   uint32_t hcLosses = 0;             // resumes where HC sentinel changed (skipped DME_HIBERNATE_EXIT)
   uint32_t exitFallbacks = 0;        // resumes where Hibern8 exit/NOP failed and escalated to cold rebuild
+  uint32_t lastIeExpected = 0;       // expected UFSHCI IE (0x24) on last resume IRQ verify
+  uint32_t lastIeReadback = 0;       // actual UFSHCI IE (0x24) readback on last resume IRQ verify
+  uint32_t irqVerifyFailures = 0;    // resumes where IE readback, SPI enable, or IRQ-mode NOP failed
+  uint32_t irqPolledFallbacks = 0;   // resumes that fell back from IRQ mode to polled mode
 };
 static UfsPowerStatus gPower;
 static bool gPanicClockBlocked;
@@ -219,6 +223,21 @@ static bool hostLinkUp (const char **step, const char **why)
   return true;
 }
 
+static void hostRestoreAhit (unsigned number, const char *what)
+{
+  if (!gPower.ahitSaved) return;
+  if (hostAh8MonitorEnabled ()) hostWrite (0x20, kUfsHibern8Status);
+  hostWrite (0x18, gPower.ahitSaved);
+  const uint32_t back = read32 (gHost.hc, 0x18);
+  if (back != gPower.ahitSaved) {
+    hostWrite (0x18, 0);
+    hostAutoHibern8Notify (false);
+    hostPowerLog ("%s %u: AHIT %08x did not read back (%08x): auto-hibernate stays off", what, number, gPower.ahitSaved, back);
+  } else if (hostAh8MonitorEnabled ()) {
+    hostAutoHibern8Notify (true);
+  }
+}
+
 // Bring the link back on resume or suspend-undo.
 // SM8550/SM8635 UFS PHY does NOT retain state across true VDD_CX collapse: if HC sentinel registers
 // changed (!hcRetained), skip DME_HIBERNATE_EXIT and go straight to full controller + PHY cold rebuild
@@ -227,19 +246,6 @@ static bool hostLinkUp (const char **step, const char **why)
 // panicking (even when native-ufs-recover=0). Then restore running AHIT.
 static bool hostLinkRestore (unsigned number, const char *what, bool hcRetained = true, bool gdscCollapsed = false)
 {
-  auto restoreAhit = [&] () {
-    if (!gPower.ahitSaved) return;
-    if (hostAh8MonitorEnabled ()) hostWrite (0x20, kUfsHibern8Status);
-    hostWrite (0x18, gPower.ahitSaved);
-    const uint32_t back = read32 (gHost.hc, 0x18);
-    if (back != gPower.ahitSaved) {
-      hostWrite (0x18, 0);
-      hostAutoHibern8Notify (false);
-      hostPowerLog ("%s %u: AHIT %08x did not read back (%08x): auto-hibernate stays off", what, number, gPower.ahitSaved, back);
-    } else if (hostAh8MonitorEnabled ()) {
-      hostAutoHibern8Notify (true);
-    }
-  };
   struct LinkPort {
     unsigned number;
     const char *what;
@@ -286,7 +292,7 @@ static bool hostLinkRestore (unsigned number, const char *what, bool hcRetained 
                   what, number, static_cast<unsigned> (outcome.path), hcRetained ? 1U : 0U,
                   gdscCollapsed ? 1U : 0U, phyResetPending ? 1U : 0U, outcome.coldAttempts);
   }
-  restoreAhit ();
+  hostRestoreAhit (number, what);
   return true;
 }
 
@@ -429,9 +435,23 @@ restoreAhit:
   }
 release:
   if (__atomic_load_n (&gPower.irqDisabled, __ATOMIC_ACQUIRE)) {
-    if (gHost.hc) hostWrite (0x20, kUfsIrqUtrcs);
+    uint32_t ieExpected = 0, ieReadback = 0;
+    const bool ieOk = hostPowerEnableIrqController (&ieExpected, &ieReadback);
+    gPower.lastIeExpected = ieExpected;
+    gPower.lastIeReadback = ieReadback;
     __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
-    if (hostPowerSetIrqEnabled (true)) __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+    if (ieOk && hostPowerSetIrqEnabled (true)) {
+      __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+    } else if (hostPowerIrqModeActive ()) {
+      ++gPower.irqVerifyFailures;
+      ++gPower.irqPolledFallbacks;
+      hostPowerLog ("suspend %u rollback: IRQ re-enable FAILED (ieOk=%u IE expected=%08x readback=%08x); falling back to polled mode",
+                    number, ieOk ? 1U : 0U, ieExpected, ieReadback);
+      hostPowerFallbackToPolled ("suspend rollback IRQ re-enable failed");
+      __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+    } else {
+      __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+    }
   }
   hostCpuQosResume ();
   hostHoldSet (false);
@@ -487,18 +507,107 @@ static bool hostResume (void)
     hostLinkLost (number, "resume");
     return false;
   }
+  const bool wasGdscCollapsed = gPower.gdscCollapsed;
+  __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n (&gPower.irqDisabled, __ATOMIC_ACQUIRE)) {
+    // Unconditionally re-enable UFSHCI IE (0x24) and verify readback before unmasking GIC SPI:
+    // s2idle / CX collapse can wipe IE while HCE/UTRLBA look retained, and hostLinkUp() ran NOP polled.
+    uint32_t ieExpected = 0, ieReadback = 0;
+    const bool ieOk = hostPowerEnableIrqController (&ieExpected, &ieReadback);
+    gPower.lastIeExpected = ieExpected;
+    gPower.lastIeReadback = ieReadback;
+    const bool spiOk = ieOk && hostPowerSetIrqEnabled (true);
+    bool irqNopOk = false;
+    IOReturn irqNopRes = kIOReturnError;
+    if (hostPowerIrqModeActive ()) {
+      if (spiOk) {
+        __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+        irqNopRes = hostNop ();
+        irqNopOk = (irqNopRes == kIOReturnSuccess);
+        hostPowerLog ("resume %u: IRQ verify %s (IE expected=%08x readback=%08x, irq-NOP=%#x IS=%08x DB=%08x)",
+                      number, irqNopOk ? "OK" : "FAILED", ieExpected, ieReadback, unsigned (irqNopRes),
+                      read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x58));
+      } else {
+        hostPowerLog ("resume %u: IRQ enable FAILED (ieOk=%u spiOk=%u IE expected=%08x readback=%08x IS=%08x)",
+                      number, ieOk ? 1U : 0U, spiOk ? 1U : 0U, ieExpected, ieReadback, read32 (gHost.hc, 0x20));
+      }
+      if (!spiOk || !irqNopOk) {
+        ++gPower.irqVerifyFailures;
+        (void) hostPowerSetIrqEnabled (false);
+        __atomic_store_n (&gPower.irqDisabled, true, __ATOMIC_RELEASE);
+        const uint32_t db = read32 (gHost.hc, 0x58);
+        const uint32_t is = read32 (gHost.hc, 0x20);
+        const bool controllerHealthy = ieOk && db == 0 && !(is & hostFatalStatusMask ());
+        if (!controllerHealthy) {
+          hostPowerLog ("resume %u: IRQ verify fault (ieOk=%u DB=%08x IS=%08x); escalating to cold rebuild",
+                        number, ieOk ? 1U : 0U, db, is);
+          hostPowerClearProbeQuarantine ();
+          unsigned coldAttempts = 0;
+          ++gPower.coldRebuilds;
+          ++gPower.exitFallbacks;
+          const bool coldPhy = wasGdscCollapsed || hostPowerPhyResetPending ();
+          if (!hostColdRebuild ("resume IRQ verify", coldPhy, &coldAttempts)) {
+            gPower.lastStep = "resume IRQ cold rebuild";
+            gPower.lastWhy = "cold rebuild after IRQ verify failure failed";
+            hostLinkLost (number, "resume");
+            return false;
+          }
+          if (coldPhy) hostPowerClearPhyReset ();
+          hostRestoreAhit (number, "resume");
+          ieExpected = ieReadback = 0;
+          const bool ieRetryOk = hostPowerEnableIrqController (&ieExpected, &ieReadback);
+          gPower.lastIeExpected = ieExpected;
+          gPower.lastIeReadback = ieReadback;
+          const bool spiRetryOk = ieRetryOk && hostPowerSetIrqEnabled (true);
+          if (spiRetryOk) {
+            __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+            irqNopRes = hostNop ();
+            irqNopOk = (irqNopRes == kIOReturnSuccess);
+            hostPowerLog ("resume %u: post-rebuild IRQ verify %s (IE expected=%08x readback=%08x, irq-NOP=%#x)",
+                          number, irqNopOk ? "OK" : "FAILED", ieExpected, ieReadback, unsigned (irqNopRes));
+          } else {
+            hostPowerLog ("resume %u: post-rebuild IRQ enable FAILED (ieOk=%u spiOk=%u IE expected=%08x readback=%08x)",
+                          number, ieRetryOk ? 1U : 0U, spiRetryOk ? 1U : 0U, ieExpected, ieReadback);
+          }
+          if (!spiRetryOk || !irqNopOk) {
+            (void) hostPowerSetIrqEnabled (false);
+            __atomic_store_n (&gPower.irqDisabled, true, __ATOMIC_RELEASE);
+          }
+        }
+        if (!irqNopOk) {
+          ++gPower.irqPolledFallbacks;
+          hostPowerFallbackToPolled ("resume IRQ delivery failed");
+          __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+          if (read32 (gHost.hc, 0x58) != 0 || hostNop () != kIOReturnSuccess) {
+            unsigned coldAttempts = 0;
+            ++gPower.coldRebuilds;
+            ++gPower.exitFallbacks;
+            const bool coldPhy = wasGdscCollapsed || hostPowerPhyResetPending ();
+            if (!hostColdRebuild ("resume polled fallback", coldPhy, &coldAttempts) ||
+                hostNop () != kIOReturnSuccess) {
+              gPower.lastStep = "resume polled fallback NOP";
+              gPower.lastWhy = "polled NOP failed after IRQ fallback";
+              hostLinkLost (number, "resume");
+              return false;
+            }
+            if (coldPhy) hostPowerClearPhyReset ();
+            hostRestoreAhit (number, "resume");
+          }
+          hostPowerLog ("resume %u: IRQ fallback to polled mode verified (polled NOP OUT answered)", number);
+        }
+      }
+    } else {
+      __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+    }
+  }
   gPower.gdscCollapsed = false;
   ++gPower.resumes;
   gPower.state = UfsPower::On;
-  __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
-  if (__atomic_load_n (&gPower.irqDisabled, __ATOMIC_ACQUIRE)) {
-    if (gHost.hc) hostWrite (0x20, kUfsIrqUtrcs);
-    if (hostPowerSetIrqEnabled (true)) __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
-  }
   hostCpuQosResume ();
   hostHoldSet (false);
-  hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "
-                "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter, gPower.ahitSaved ? "on again" : "off",
+  hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, IE %08x/%08x, auto-hibernate %s, queue released (%llu "
+                "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter,
+                gPower.lastIeExpected, gPower.lastIeReadback, gPower.ahitSaved ? "on again" : "off",
                 (unsigned long long) (gHoldWaits - gPower.held), (unsigned long long) hostPowerMicros (mach_absolute_time () - t0));
   return true;
 }

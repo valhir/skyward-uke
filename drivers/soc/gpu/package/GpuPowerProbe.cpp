@@ -61,6 +61,7 @@
 #include <string.h>
 extern "C" {
 #include "GpuPowerBoard.h"
+void muyu_gpu_turnip_lose(void);
 }
 
 #include "NativeAdrenoGmuContext.h"
@@ -3533,6 +3534,7 @@ void pmCaptureDiag(void *, muyu_gpu_suspend::HfiDiag *out) {
 }
 
 void pmSetSuspendFailed(void *, bool failed) {
+    if (failed && muyu_gpu_turnip_enabled()) muyu_gpu_turnip_lose();
     if (native_adreno_suspend_set_failed) native_adreno_suspend_set_failed(failed);
 }
 
@@ -3924,6 +3926,10 @@ void pmBarrier(void *);
 void pmDelayUs(void *, uint32_t us) { IODelay(us); }
 
 void pmPostRecovery(void *, bool ok) {
+    if (muyu_gpu_turnip_enabled()) {
+        if (!ok) muyu_gpu_turnip_lose();
+        return;
+    }
     if (native_adreno_fence_page_after_recovery) native_adreno_fence_page_after_recovery(ok);
 }
 

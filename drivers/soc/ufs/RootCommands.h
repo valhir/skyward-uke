@@ -274,6 +274,7 @@ static IOReturn hostIssueAsyncDirect (const UfsSlot &slot, uint32_t direction, u
                                       uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
                                       bool dataSynced = false)
 {
+  if (!hostInterruptMode ()) return kIOReturnNotReady;
   IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds, buffer, dataSynced);
   if (prep != kIOReturnSuccess) return prep;
   if (!hostAsyncSubmitDirect (slot, *deadline)) return recordTransport (kIOReturnNotReady, *ocs, slot.index);
@@ -285,6 +286,7 @@ static IOReturn hostIssueAsync (const UfsSlot &slot, uint32_t direction, uint32_
                                 uint32_t *ocs, UfsAsyncCallback cb, void *ctx, const UfsPrd *prd = nullptr, unsigned prds = 0,
                                 const void *buffer = nullptr, bool dataSynced = false)
 {
+  if (!hostInterruptMode ()) return kIOReturnNotReady;
   IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds, buffer, dataSynced);
   if (prep != kIOReturnSuccess) return prep;
   if (!hostAsyncSubmit (slot, *deadline, cb, ctx)) return recordTransport (kIOReturnNotReady, *ocs, slot.index);
@@ -1456,15 +1458,22 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
 #endif
   }
   const uint32_t dataBytes = blocks * 4096U;
-  if (!hostInterruptMode ()) {
+  auto runPolledFallback = [&] () -> IOReturn {
     const uint64_t t0 = mach_absolute_time ();
     IOReturn status = write ? hostWrite4k (0, lba, blocks, buf, fua) : hostRead4k (0, lba, blocks, buf);
     hostAccountStoreOp (write, t0);
     cb (ctx, status == kIOReturnSuccess ? 1 : 0, false);
     return kIOReturnSuccess;
-  }
+  };
+  if (!hostInterruptMode ()) return runPolledFallback ();
   bool pooled = false;
   const UfsSlot slot = hostSlotTake (&pooled);
+  // Re-check after hostSlotTake(): a thread parked on gHostHeld during s2idle may wake after
+  // hostPowerFallbackToPolled() disabled IRQ mode; release the slot and run polled I/O instead.
+  if (!hostInterruptMode ()) {
+    hostSlotGive (slot, pooled);
+    return runPolledFallback ();
+  }
   const unsigned prds = hostBuildPrdsToTable (buf, dataBytes, nullptr);
   // Single-command async requires zero-copy PRDs beyond kDataMax; report Unsupported so
   // callers fall back to the chunked synchronous path instead of flagging a store error.

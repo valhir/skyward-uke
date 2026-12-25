@@ -871,6 +871,58 @@ void testSubmitBatchAtomicAndSingleDoorbell ()
   }
 }
 
+void testForcedStartRecoveryWithRecoveryDisabled ()
+{
+  FakeMmio mmio;
+  FakePort port (mmio);
+  UfsSdbQueue<FakeMmio> queue { mmio };
+  UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+  engine.reset (31);
+  mmio.ie.store (kUfsIrqEnableMask);
+  engine.setRecoveryEnabled (false);
+
+  // Default startRecovery(false) must still fail when recoveryEnabled == false.
+  assert (!engine.startRecovery ());
+  assert (!engine.startRecovery (false));
+  assert (!engine.isRecovering () && !engine.isPoisoned () && !engine.isDown ());
+  assert (mmio.ie.load () == kUfsIrqEnableMask);
+
+  // Forced startRecovery(true) (used by hostColdRebuild() across s2idle CX collapse) must succeed
+  // without poisoning, mask IE, hold any concurrent submit, and re-enable IE on finishRecovery(true).
+  assert (engine.startRecovery (true));
+  assert (engine.isRecovering ());
+  assert (!engine.isPoisoned () && !engine.isDown ());
+  assert (mmio.ie.load () == 0U);
+  assert (engine.submitDirect (0, 0, 900));
+  assert (engine.outstandingMask () == 0U);
+  assert (mmio.db.load () == 0U);
+  assert (engine.finishRecovery (true, true) == 1);
+  assert (!engine.isRecovering () && !engine.isPoisoned () && !engine.isDown ());
+  assert (mmio.ie.load () == kUfsIrqEnableMask);
+  assert (engine.outstandingMask () == 1U && mmio.db.load () == 1U);
+  mmio.db.store (0U);
+  mmio.is.store (kUfsIrqUtrcs);
+  assert (engine.handleInterrupt () == 1);
+  assert (port.directWakes[0].woken && port.directWakes[0].status == kUfsAsyncOk);
+  assert (engine.outstandingMask () == 0U);
+
+  // Forced startRecovery(true) -> finishRecovery(false, true) marks transport down cleanly.
+  assert (engine.startRecovery (true));
+  assert (engine.finishRecovery (false, true) == 0);
+  assert (!engine.isRecovering () && engine.isDown () && engine.isPoisoned ());
+
+  // clearProbeQuarantine() clears poisoned/down after a failed resume IRQ probe while keeping counters.
+  const uint64_t prevCompletions = engine.completions;
+  const uint64_t prevFatal = engine.fatalCount;
+  engine.clearProbeQuarantine ();
+  assert (!engine.isPoisoned () && !engine.isDown () && !engine.isRecovering ());
+  assert (mmio.ie.load () == 0U);
+  assert (engine.completions == prevCompletions && engine.fatalCount == prevFatal);
+  assert (engine.startRecovery (true));
+  assert (engine.finishRecovery (true, true) == 0);
+  assert (mmio.ie.load () == kUfsIrqEnableMask);
+}
+
 } // namespace
 
 int main ()
@@ -888,6 +940,7 @@ int main ()
   testTimeoutStressConcurrency ();
   testCpuQosLifecycle ();
   testSubmitBatchAtomicAndSingleDoorbell ();
+  testForcedStartRecoveryWithRecoveryDisabled ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;
 }
