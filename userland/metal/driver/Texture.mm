@@ -16,11 +16,14 @@
 
 namespace turnip_texture_policy {
 
-// On Adreno 735 (Mesa Turnip tu_image.cc:599-602, 739-742), setting VK_IMAGE_USAGE_HOST_TRANSFER_BIT
+// On Adreno 735 (Mesa Turnip tu_image.cc:599-602, 757-760), setting VK_IMAGE_USAGE_HOST_TRANSFER_BIT
 // forces TILE6_LINEAR + disables UBWC on swapped formats (BGRA8, BGR10A2/BGR10_XR, B5G6R5, BGR5A1,
-// A1BGR5, ABGR4) and on the RG8 family. Omit HOST_TRANSFER_BIT on those formats when GPU-optimized
-// contents are allowed (Metal default YES) so CoreAnimation/WebKit shared textures retain TILE6_3 +
-// UBWC 4.0 and CPU replaceRegion:/getBytes: safely uses Texture+Bytes.mm's GPU staging copy path.
+// A1BGR5, ABGR4) and on the RG8 family, and disables UBWC on all formats (tu_image.cc:401).
+// Keep HOST_TRANSFER_BIT enabled for flat single-mip single-slice CPU-uploaded read-only shared
+// textures (MTLStorageModeShared, !RenderTarget, !ShaderWrite, mipLevels == 1, arrayLayers == 1,
+// depth == 1) so AppKit/CoreAnimation/RenderBox replaceRegion: stays a zero-submit CPU memcpy, while
+// omitting it on RenderTarget, ShaderWrite, IOSurface/Buffer, Private, MSAA, and mipmapped/arrayed/3D
+// swapped/RG8 textures so GPU-rendered and GPU-sampled textures retain TILE6_3 + UBWC 4.0.
 inline bool hostTransferForcesLinearOnA735(VkFormat format) {
     switch (format) {
     case VK_FORMAT_B8G8R8A8_UNORM:
@@ -42,11 +45,20 @@ inline bool hostTransferForcesLinearOnA735(VkFormat format) {
 }
 
 inline bool shouldEnableHostTransfer(VkFormat format, bool allowGpuOptimized, bool hasExplicitLayout, bool copied,
-                                     bool sharedCpuAccessible, bool mayRenderTarget, uint32_t samples,
+                                     bool sharedCpuAccessible, bool mayRenderTarget, bool mayShaderWrite,
+                                     uint32_t mipLevels, uint32_t arrayLayers, uint32_t depth, uint32_t samples,
                                      VkFormatFeatureFlags2 features) {
     if (hasExplicitLayout || copied || !sharedCpuAccessible || mayRenderTarget || samples != 1) return false;
     if (!(features & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT)) return false;
-    if (allowGpuOptimized && hostTransferForcesLinearOnA735(format)) return false;
+    // GPU compute-written textures (MTLTextureUsageShaderWrite) benefit from TILE6_3 + UBWC 4.0
+    // on all formats when allowGPUOptimizedContents=YES.
+    if (allowGpuOptimized && mayShaderWrite) return false;
+    // For swapped/RG8 formats where HOST_TRANSFER_BIT forces TILE6_LINEAR on A735, keep it enabled
+    // on flat single-mip single-slice ShaderRead-only shared textures (AppKit/CA/RenderBox CPU
+    // replaceRegion: uploads) and omit it on mipmapped, arrayed/cube, or 3D textures so 3D/GPU
+    // sampling keeps TILE6_3 + UBWC 4.0.
+    const bool flatSingleImage = (mipLevels == 1 && arrayLayers == 1 && depth == 1);
+    if (allowGpuOptimized && hostTransferForcesLinearOnA735(format) && !flatSingleImage) return false;
     return true;
 }
 
@@ -248,13 +260,15 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     const bool is1D = _shape.type == MTLTextureType1D || _shape.type == MTLTextureType1DArray;
     VkImageUsageFlags usage = self.imageUsage;
     // The memory of a copy is out of the CPU's reach, which has the rows themselves.
-    // Scope VK_IMAGE_USAGE_HOST_TRANSFER_BIT away from swapped/RG8 formats when allowGPUOptimizedContents
-    // is YES (Metal default) so Turnip A735 keeps TILE6_3 + UBWC 4.0; Texture+Bytes.mm falls back to
-    // GPU staging copies (vkCmdCopyBufferToImage / vkCmdCopyImageToBuffer) when _hostTransfer is false.
+    // Keep VK_IMAGE_USAGE_HOST_TRANSFER_BIT on flat single-mip single-slice ShaderRead-only shared
+    // textures (AppKit/CA/RenderBox replaceRegion:) so CPU uploads stay direct with zero GPU submits,
+    // while keeping it off RenderTarget, ShaderWrite, IOSurface/Buffer, Private, MSAA, and mipmapped/
+    // arrayed/3D swapped/RG8 textures so GPU-rendered/sampled textures retain TILE6_3 + UBWC 4.0.
     const bool sharedCpuAccessible = self.storageMode != MTLStorageModePrivate && self.storageMode != MTLStorageModeMemoryless;
     _hostTransfer = turnip_texture_policy::shouldEnableHostTransfer(
         _format, _shape.optimizedContents != NO, layout != nullptr, _copied, sharedCpuAccessible,
-        may(_shape.usage, MTLTextureUsageRenderTarget), uint32_t(_shape.samples), _features);
+        may(_shape.usage, MTLTextureUsageRenderTarget), may(_shape.usage, MTLTextureUsageShaderWrite),
+        uint32_t(_shape.levels), uint32_t(_shape.slices()), uint32_t(_shape.depth), uint32_t(_shape.samples), _features);
     if (_hostTransfer) usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     const VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
