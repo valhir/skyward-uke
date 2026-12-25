@@ -377,6 +377,7 @@ struct Config {
   bool cursorRewriteCtl = false; // piano-dpu-cursor-rewrite-ctl=1: rewrite both LM/CTL cursor state while visible
   bool cursorCopyQos = false; // piano-dpu-cursor-copy-qos=1: DMA0/1 only, while active
   bool cursorFullClean = false; // piano-dpu-cursor-full-clean=1: clean the whole cursor backing on each use
+  bool cursorStraightAlpha = false; // piano-dpu-cursor-straight-alpha=1: A/B straight alpha (0x602) vs default premul (0x600)
   uint32_t cursorWarmupUbwcFlips = cursor::kDefaultUbwcWarmupFlips; // clean non-reuse UBWC primary flips required before HW cursor stages on UBWC
   uint32_t maxConsecutiveNonCursorUnderrun = 3; // consecutive non-cursor underruns before reverting B1b (reset on clean flip)
   uint32_t wakeGraceFlips = 6;                  // post-wake grace window armed by notePanelWake()
@@ -548,6 +549,7 @@ class Flipper {
   CursorTarget programmedCursor;
   bool programmedCursorValid = false;
   bool programmedCursorSlice[2] = {false, false};
+  bool cursorForceRewrite = false;  // force full cursor QoS/LM/CTL rewrite after power/timing discontinuity
   uint32_t ctlLayer[2] = {}, ctlLayerExt[2] = {}, ctlLayerExt2[2] = {}, ctlLayerExt4[2] = {};
   uint32_t ctlFetchActive = 0;
   uint32_t lastFlushMask = 0;
@@ -707,14 +709,43 @@ class Flipper {
     for (auto &epoch : cursorCleanEpochs) epoch = {};
   }
 
-  void invalidateCleanEpochs()
+  void invalidateCleanEpochs(bool resetCursorWarmup = false)
   {
     resetCleanEpochs();
     programmedValid = false;  // timing/power discontinuities also invalidate register assumptions
     programmedCursorValid = false;
+    if (currentCursor.active || programmedCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1])
+      cursorForceRewrite = true;
     unlatched = false;
     pendingFlushMask = 0;
-    cursorWarmup.reset();
+    if (resetCursorWarmup) cursorWarmup.reset();
+  }
+
+  // Cleanly unstage DMA0/DMA1 cursor pipes before light/cold panel sleep so VBIF AXI halt,
+  // cold::capture(), and cold::powerOn() never observe live cursor IOVAs or stale DMA fetches.
+  bool parkCursorForSleep()
+  {
+    if (state != State::ready) return true;
+    settle();
+    if (!path.cursorPlan.capable) return true;
+    const bool anyCursor = currentCursor.active || programmedCursor.active ||
+                           programmedCursorSlice[0] || programmedCursorSlice[1];
+    if (!anyCursor) {
+      cursorSlots.shown = cursorSlots.pending = -1;
+      cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
+      return true;
+    }
+    const Latch l = flushTo(current, CursorTarget{}, /*forceRestore=*/false, /*cursorOnlyReuse=*/true);
+    if (l.ok) {
+      cursorSlots.shown = cursorSlots.pending = -1;
+      cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
+      ++st.cursorHides;
+      hw.note("panel sleep: parked HW cursor (latched in %u us)", l.us);
+      return true;
+    }
+    cursorForceRewrite = true;
+    hw.note("panel sleep: HW cursor park did not latch in %u ms (flush %08x); continuing sleep", cfg.latchMs, l.flush);
+    return false;
   }
 
   // --------------------------------------------------------------------------------------------- the interrupt enables
@@ -799,7 +830,7 @@ class Flipper {
   {
     const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
     const bool restoreLinear = !t.ubwc && (forceRestore || !programmedValid || programmed.ubwc);
-    const bool rewriteCursorCtl = cfg.cursorRewriteCtl &&
+    const bool rewriteCursorCtl = (cfg.cursorRewriteCtl || cursorForceRewrite) &&
         (ct.active || currentCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1]);
     const bool cursorNeedsProgram = path.cursorPlan.capable && (forceRestore || rewriteCursorCtl ||
         (!programmedCursorValid ? (ct.active || currentCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1]) : !(programmedCursor == ct)));
@@ -858,9 +889,10 @@ class Flipper {
     if (cursorNeedsProgram) {
       const uint64_t ctlBase = kMdp + kCtlBase + kCtlStride * unsigned(path.ctl);
       const cursor::Target planned = forceRestore ? cursor::Target{} : cursor::plan(path.cursorPlan, ct);
+      const uint32_t blendOp = cfg.cursorStraightAlpha ? cursor::kBlendOpStraightAlpha : cursor::kBlendOpPremulAlpha;
       cursor::program(hw, ctlBase, path.cursorPlan, ctlLayer, ctlLayerExt, ctlLayerExt2, ctlLayerExt4,
                       ctlFetchActive, programmedCursorSlice, planned, rewriteCursorCtl, cfg.cursorCopyQos,
-                      forceRestore, flushMask);
+                      forceRestore, flushMask, blendOp);
       programmedCursor = forceRestore ? CursorTarget{} : ct;
       programmedCursorValid = true;
     }
@@ -956,6 +988,7 @@ class Flipper {
     if (l.ok) {
       current = t;
       currentCursor = forceRestore ? CursorTarget{} : ct;
+      cursorForceRewrite = false;
       unlatched = false;
       pendingFlushMask = 0;
     } else {
@@ -978,13 +1011,17 @@ class Flipper {
     } else if (programmedValid && !programmed.surface) {
       slots.shown = -1;
     }
-    if (programmedCursorValid) currentCursor = programmedCursor;
+    if (programmedCursorValid) {
+      currentCursor = programmedCursor;
+      cursorForceRewrite = false;
+    }
     if (cursorSlots.pending >= 0) {
       cursorSlots.shown = programmedCursor.active ? cursorSlots.pending : -1;
       cursorSlots.pending = -1;
     } else if (programmedCursorValid && !programmedCursor.active) {
       cursorSlots.shown = -1;
     }
+    cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, currentCursor.active, false);
     ++st.lateLatches;
   }
   void noteLatchTimeout(const Latch &l, const char *what)
@@ -1002,6 +1039,7 @@ class Flipper {
   {
     programmedValid = false;
     programmedCursorValid = false;
+    cursorForceRewrite = false;
     unlatched = false;
     pendingFlushMask = 0;
     currentCursor = CursorTarget{};
@@ -1534,7 +1572,7 @@ class Flipper {
     const bool cursorSame = (currentCursor == ct) && programmedCursorValid && (programmedCursor == ct) &&
                             (!ct.active || cs == cursorSlots.shown);
     if (!unlatched && slots.pending < 0 && cursorSlots.pending < 0 &&
-        !(cfg.cursorRewriteCtl && ct.active) && s == slots.shown && sameTarget(current, t) &&
+        !((cfg.cursorRewriteCtl || cursorForceRewrite) && ct.active) && s == slots.shown && sameTarget(current, t) &&
         programmedValid && sameTarget(programmed, t) && cursorSame) {
       ++st.reshows;
       if (cfg.cleanSkip) st.recordCleanShown(action);
@@ -1672,6 +1710,7 @@ class Flipper {
         if (restored) {
           slots.pending = -1;
           cursorSlots.pending = -1;
+          cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, currentCursor.active, false);
           ++st.ubwcTransientRefusals;
           hw.note("flip: transient UBWC error %08x (%u/%u, total %llu): error cleared, frame rejected, keeping previous safe frame",
                   ue, cursorFaults.stats.consecutiveUbwcErrors, cfg.cursorFaultPolicy.maxConsecutiveUbwcError,
@@ -1688,22 +1727,19 @@ class Flipper {
     }
     bool transientUnderrun = false;
     if (cfg.underrun && u) {
-      cursorWarmup.reset();
       if (cursorInvolved) {
         const auto act = cursorFaults.record(cursor::FaultKind::underrun, true);
         if (act == cursor::FaultAction::rejectFrame) {
-          // Hardware already latched (l.ok == true): keep slot ownership aligned with live scanout.
-          slots.shown = s;
-          slots.pending = -1;
-          cursorSlots.shown = cs;
-          cursorSlots.pending = -1;
-          ubwcCursorOnlyReuse = cursorOnlyReuse;
-          cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, ct.active, false);
-          ++st.cursorTransientRefusals;
-          hw.note("flip: transient cursor underrun %08x (%u/%u, total %llu): frame refused, staying ready",
+          // Hardware already latched (l.ok == true) and underruns() already cleared TOP INTR_CLEAR
+          // and drained IRQ-sticky bits: complete the flip as shown with kPianoDpuFlipOutTransientUnderrun
+          // (matching non-cursor transient underruns) so NativeGopDisplay stays aligned with live scanout
+          // instead of triggering bootBackAndSkip (-v console flash) on UBWC4 base frames.
+          // Leave cursorFaults consecutive counter and cursorWarmup untouched on this underrun flip.
+          transientUnderrun = true;
+          ++st.transientUnderruns;
+          hw.note("flip: transient cursor underrun %08x (%u/%u, total %llu): frame kept latched, staying ready",
                   u, cursorFaults.stats.consecutiveUnderruns, cfg.cursorFaultPolicy.maxConsecutiveUnderrun,
                   (unsigned long long)cursorFaults.stats.nonFatalUnderruns);
-          return refuse(r, kPianoDpuFlipCursorTransient);
         }
       } else {
         ++consecutiveNonCursorUnderruns;
@@ -1721,6 +1757,7 @@ class Flipper {
                   u, consecutiveNonCursorUnderruns, cap, unsigned(inWakeGrace),
                   (unsigned long long)st.transientUnderruns);
         } else {
+          cursorWarmup.reset();
           cursorFaults.record(cursor::FaultKind::underrun, false);
           cursorState = cursor::State::failed;
           hw.note("flip: underrun %08x at a flip", u);
@@ -1729,6 +1766,7 @@ class Flipper {
         }
       }
       if (!transientUnderrun) {
+        cursorWarmup.reset();
         cursorState = cursor::State::failed;
         hw.note("flip: underrun %08x at a flip", u);
         revert("an underrun at a flip");
@@ -1808,7 +1846,7 @@ class Flipper {
     }
     slots.shown = slots.pending = -1;
     cursorSlots.shown = cursorSlots.pending = -1;
-    invalidateCleanEpochs();
+    invalidateCleanEpochs(/*resetCursorWarmup=*/true);
     cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
     if (wasCursorActive) ++st.cursorHides;
     r.latched = 1;
@@ -1863,7 +1901,6 @@ class Flipper {
           revert("a UBWC decode error while a surface was shown");
         }
       } else if (cfg.underrun && u) {
-        cursorWarmup.reset();
         cursorFaults.policy = cfg.cursorFaultPolicy;
         if (cursorSlots.shown >= 0) {
           const auto act = cursorFaults.record(cursor::FaultKind::underrun, true);
@@ -1873,6 +1910,7 @@ class Flipper {
                     u, cursorFaults.stats.consecutiveUnderruns, cfg.cursorFaultPolicy.maxConsecutiveUnderrun,
                     (unsigned long long)cursorFaults.stats.nonFatalUnderruns);
           } else {
+            cursorWarmup.reset();
             cursorState = cursor::State::failed;
             hw.note("watch: underrun %08x while a surface was shown", u);
             revert("an underrun while a surface was shown");
@@ -1888,6 +1926,7 @@ class Flipper {
                     u, consecutiveNonCursorUnderruns, cap, unsigned(inWakeGrace),
                     (unsigned long long)st.transientUnderruns);
           } else {
+            cursorWarmup.reset();
             cursorFaults.record(cursor::FaultKind::underrun, false);
             cursorState = cursor::State::failed;
             hw.note("watch: underrun %08x while a surface was shown", u);
@@ -1896,6 +1935,7 @@ class Flipper {
         }
       } else {
         consecutiveNonCursorUnderruns = 0;
+        cursorFaults.resetConsecutive();
       }
     }
     summary(false);
