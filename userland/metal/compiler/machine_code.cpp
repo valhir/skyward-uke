@@ -239,7 +239,8 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
             k.read_only_input_attachments = uint16_t(~BITFIELD_MASK(TU_DYN_INPUT_ATT_OFFSET + MAX_RTS));
         }
         tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
-        if (allowRollback && k.real_wavesize != IR3_SINGLE_ONLY) saved.clones[which] = nir_shader_clone(nullptr, s);
+        if (allowRollback && (shaders.size() > 1 || k.real_wavesize != IR3_SINGLE_ONLY))
+            saved.clones[which] = nir_shader_clone(nullptr, s);
         prepareStage(s, k, stage);
     }
 
