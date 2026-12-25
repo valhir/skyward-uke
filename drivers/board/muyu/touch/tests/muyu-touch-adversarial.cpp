@@ -2918,6 +2918,45 @@ static void testBootstormRateLimitCancelAndPhantomRejection()
         CHECK(pacer.canDeliverNow(UINT64_MAX - 500ULL + 8333ULL, 8333u));
         // minIntervalUs == 0 disables pacing.
         CHECK(pacer.canDeliverNow(UINT64_MAX - 500ULL + 10ULL, 0u));
+
+        // If a cancelFrame (kSlotUntouch) was already delivered, buildCancelFromWire emits release-only (1 report).
+        ReportPacer pacer2;
+        pacer2.recordDelivered(cancelRep, 10000ULL);
+        uint8_t first[kScreenReportBytes]{};
+        uint8_t second[kScreenReportBytes]{};
+        CHECK(pacer2.buildCancelFromWire(first, second) == 1u);
+        ReportPacer::decodeReport(first, rSlots);
+        CHECK(rSlots[1].flags == kSlotValid && rSlots[1].contact == 2u);
+        CHECK(rSlots[3].flags == kSlotValid && rSlots[3].contact == 4u);
+
+        // Regression for gatekeeper #238: steady MOVE arriving while reportPacer.hasPending()
+        // with elapsed >= minIntervalUs MUST be latched (never silently dropped or anchor-shifted).
+        MoveLatchCoalescer mc;
+        uint8_t m0[kScreenReportBytes]{};
+        uint8_t m1[kScreenReportBytes]{};
+        uint8_t mOld[kScreenReportBytes]{};
+        uint8_t mOut[kScreenReportBytes]{};
+        m0[0] = kScreenReportId;
+        m0[1] = 0x07; m0[2] = 1; m0[3] = 0x10;
+        m1[0] = kScreenReportId;
+        m1[1] = 0x07; m1[2] = 1; m1[3] = 0x42;
+        mOld[0] = kScreenReportId;
+        mOld[1] = 0x07; mOld[2] = 1; mOld[3] = 0x20;
+        CHECK(mc.submitMove(m0, 100u, 10000ULL, 8333u, true));
+        CHECK(mc.lastDeliverUs == 10000ULL);
+        // Simulate reportPacer.hasPending() when MOVE arrives 15 ms later (>= 8333 us).
+        mc.latchMove(m1, 250u, 25000ULL);
+        CHECK(mc.hasPending && mc.pendingReport[3] == 0x42 && mc.pendingScanAbs == 250u);
+        CHECK(mc.lastDeliverUs == 10000ULL);  // anchor NOT shifted while queued behind pacer
+        // Small out-of-order MOVE does NOT overwrite the newer latched position.
+        mc.latchMove(mOld, 220u, 22000ULL);
+        CHECK(mc.hasPending && mc.pendingReport[3] == 0x42 && mc.pendingScanAbs == 250u);
+        // Once pacer drains (and advances lastDeliverUs to drain time), the latched MOVE flushes cleanly.
+        mc.lastDeliverUs = 26000ULL;
+        uint64_t outAbs = 0;
+        CHECK(!mc.flushDue(30000ULL, 8333u, false, mOut, outAbs));
+        CHECK(mc.flushDue(34333ULL, 8333u, false, mOut, outAbs));
+        CHECK(mOut[3] == 0x42 && outAbs == 250u && !mc.hasPending);
     }
 
     // (d) Exact live Z43b bad header ("ffff0500 ffffffff ffffffff") recovery.

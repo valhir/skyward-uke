@@ -390,6 +390,26 @@ struct MoveLatchCoalescer {
         return elapsed < 0 && elapsed >= -static_cast<int64_t>(kMaxOutOfOrderUs);
     }
 
+    // Unconditionally latch a MOVE without emitting or advancing lastDeliverUs (used while
+    // ReportPacer still holds pending edge reports, so strict FIFO order is preserved and the
+    // latest resting position is never silently dropped).
+    void latchMove(const uint8_t report[kScreenReportBytes], uint64_t scanAbs, uint64_t nowUs)
+    {
+        if (hasPending && havePendingScanUs &&
+            isSmallOutOfOrder(static_cast<int64_t>(nowUs - pendingScanUs))) {
+            __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        for (size_t i = 0; i < kScreenReportBytes; ++i) {
+            pendingReport[i] = report[i];
+        }
+        pendingScanAbs = scanAbs;
+        pendingScanUs = nowUs;
+        havePendingScanUs = true;
+        hasPending = true;
+        __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
+    }
+
     bool submitMove(const uint8_t report[kScreenReportBytes], uint64_t scanAbs,
                     uint64_t nowUs, uint32_t minIntervalUs, bool bypass)
     {
@@ -751,9 +771,11 @@ struct ReportPacer {
     }
 
     // Build a clean cancel report from lastDelivered wire state (so we never emit an unmatched
-    // cancel for a slot WindowServer never saw go DOWN). Returns 0 if no slot is touching, else 2.
-    unsigned buildCancelFromWire(uint8_t outCancel[kScreenReportBytes],
-                                 uint8_t outRelease[kScreenReportBytes]) const
+    // cancel for a slot WindowServer never saw go DOWN). If a prior cancelFrame (kSlotUntouch)
+    // was already delivered and only its release remained queued, emit only the release (1 report).
+    // Returns 0 if no slot is touching, 1 if release-only, else 2 (cancel + release).
+    unsigned buildCancelFromWire(uint8_t outFirst[kScreenReportBytes],
+                                 uint8_t outSecond[kScreenReportBytes]) const
     {
         if (!hasLastDelivered) {
             return 0u;
@@ -761,11 +783,15 @@ struct ReportPacer {
         ScreenSlot a[kScreenSlots] = {};
         ScreenSlot b[kScreenSlots] = {};
         bool any = false;
+        bool needCancel = false;
         for (unsigned s = 0; s < kScreenSlots; ++s) {
             if (!isSlotTouching(lastDelivered[s])) {
                 continue;
             }
             any = true;
+            if ((lastDelivered[s].flags & kSlotUntouch) == 0u) {
+                needCancel = true;
+            }
             a[s] = ScreenSlot{
                 static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid | kSlotUntouch),
                 static_cast<uint8_t>(s + 1u),
@@ -782,8 +808,12 @@ struct ReportPacer {
         if (!any) {
             return 0u;
         }
-        screenReport(a, outCancel);
-        screenReport(b, outRelease);
+        if (!needCancel) {
+            screenReport(b, outFirst);
+            return 1u;
+        }
+        screenReport(a, outFirst);
+        screenReport(b, outSecond);
         return 2u;
     }
 

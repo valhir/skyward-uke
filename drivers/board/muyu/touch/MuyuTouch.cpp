@@ -1465,8 +1465,8 @@ void MuyuTouchHID::submitNativeOut(const NativeOut &o, uint64_t scanAbs, uint64_
     }
     if (!bypass && o.count == 1u) {
         if (reportPacer.hasPending()) {
-            // Preserve strict FIFO ordering: hold steady MOVE in moveLatch until edge queue drains.
-            moveLatch.submitMove(o.report[0], scanAbs, frameUs, minIntervalUs, false);
+            // Preserve strict FIFO ordering without dropping the MOVE or advancing lastDeliverUs.
+            moveLatch.latchMove(o.report[0], scanAbs, frameUs);
             return;
         }
         if (moveLatch.submitMove(o.report[0], scanAbs, frameUs, minIntervalUs, false)) {
@@ -1571,15 +1571,19 @@ void MuyuTouchHID::cancelActiveTouches(bool paceRelease)
             }
             moveLatch.lastDeliverUs = nowUs;
             moveLatch.haveLastDeliver = true;
-            reportPacer.enqueue(releaseRep, 0, nowUs);
+            if (wireCount > 1u) {
+                reportPacer.enqueue(releaseRep, 0, nowUs);
+            }
         } else {
             reportPacer.enqueue(cancelRep, 0, nowUs);
-            reportPacer.enqueue(releaseRep, 0, nowUs);
+            if (wireCount > 1u) {
+                reportPacer.enqueue(releaseRep, 0, nowUs);
+            }
         }
         return;
     }
     const bool d0 = deliverRawReport(cancelRep, 0);
-    const bool d1 = deliverRawReport(releaseRep, 0);
+    const bool d1 = (wireCount > 1u) ? deliverRawReport(releaseRep, 0) : false;
     if (d0 || d1) {
         thermalPerf.notify(pianoperf::kTouch);
         notifyGpuInput();
