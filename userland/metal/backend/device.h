@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "adreno.h"
+#include "bo_cache.h"
 #include "cmd_pool.h"
 #include "tu_device.h"
 #include "tu_knl_darwin.h"
@@ -74,6 +75,7 @@ struct State : Device {
 
     Heap heap;
     Pool writeCombined, cached;
+    BoCache<Allocation, VkDeviceMemory> boCache;
     std::mutex commandsMutex;
     VkCommandPool commands;
     CommandBufferPool<VkCommandBuffer> commandPool;
@@ -89,5 +91,6 @@ inline State &state(Device *device) { return *static_cast<State *>(device); }
 
 bool makeHeap(Device *);
 uint64_t heapAddress(Device *);
+size_t drainBoCache(Device *);
 
 }  // namespace adreno

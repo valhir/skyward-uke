@@ -38,6 +38,7 @@ struct Allocation {
     uint64_t address;
     void *contents;                                    // null for Private, Memoryless and surfaces
     Block *block;                                      // null for an allocation with its own memory
+    uint8_t cacheTag = 0;                              // non-zero only for BoCache-eligible whole allocations
 };
 
 // Zeroed. Small requests share memory; large ones have their own. free may be called while the GPU still uses the memory.
