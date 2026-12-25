@@ -51,9 +51,9 @@ size_t GpuCpuPageBytes() { return 16384u; }
 bool GpuCpuPagesFit() { return true; }
 IOReturn GpuCacheMaintain(void *, size_t, GpuCacheOperation) { return kIOReturnSuccess; }
 IOReturn GpuCacheMaintainPhysical(const GpuSpan *, size_t, GpuCacheOperation) { return kIOReturnSuccess; }
-IOReturn GpuCacheSetWriteCombined(const GpuSpan *, size_t, bool) { return kIOReturnSuccess; }
-IOReturn GpuCacheReassertWriteCombined(const GpuSpan *, size_t, uint32_t *) { return kIOReturnSuccess; }
-IOReturn GpuCacheRestoreDefault(const GpuSpan *, size_t) { return kIOReturnSuccess; }
+IOReturn GpuCacheSetWriteCombined(const GpuSpan *, size_t, bool, bool) { return kIOReturnSuccess; }
+IOReturn GpuCacheReassertWriteCombined(const GpuSpan *, size_t, uint32_t *, bool) { return kIOReturnSuccess; }
+IOReturn GpuCacheRestoreDefault(const GpuSpan *, size_t, bool) { return kIOReturnSuccess; }
 bool GpuPagesUncached(const GpuSpan *, size_t) { return false; }
 
 static uint64_t gNextPhys = 0x200000000ull;

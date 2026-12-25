@@ -8,8 +8,9 @@ template<class T> static T read(const uint8_t *&at) {T v;memcpy(&v,at,sizeof v);
 IOReturn GpuDevice::start(const GpuDeviceConfig &config)
 {
     config_=config;
-    if(!pages_.init() || !lock_.init() || !scheduler_.init(config.ring) || !(sweeper_=a830CallAllocate(sweepCall,this)) ||
-        !(worker_=a830CallAllocate(workCall,this)))
+    const GpuPreemptOps *preempt=config.preempt.turn?&config.preempt:nullptr;
+    if(!pages_.init() || !lock_.init() || !scheduler_.init(config.ring,config.low_ring,preempt) ||
+        !(sweeper_=a830CallAllocate(sweepCall,this)) || !(worker_=a830CallAllocate(workCall,this)))
         return kIOReturnNoMemory;
     __atomic_store_n(&started_,true,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
@@ -405,6 +406,7 @@ IOReturn GpuDevice::submit(GpuConnection *c,const void *input,size_t bytes,uint6
         else {
             job->owner=c;++c->references;++c->unfinished;
             job->context=c->id;job->pid=c->pid;
+            job->rank=c->render_server?GpuJob::Desktop:GpuJob::Rest;
             job->value=*value=++job->queue->submitted;
             job->serial=++c->submitted;
             job->earlier=c->last;
@@ -435,7 +437,7 @@ IOReturn GpuDevice::submit(GpuConnection *c,const void *input,size_t bytes,uint6
 }
 void GpuDevice::drive()
 {
-    if(!scheduler_.pending())return;
+    if(!scheduler_.pending() && !scheduler_.needsTurn())return;
     const GpuServices &services=config_.services;
     if(services.acquire(services.context))return;      /* whatever ends that calls retired() */
     IOReturn status;
@@ -448,6 +450,22 @@ void GpuDevice::drive()
     services.release(services.context);
     if(placed)services.placed(services.context);
     if(status)services.ring_failed(services.context);
+}
+void GpuDevice::preemptCompleted()
+{
+    if(!started_ || !scheduler_.dual())return;
+    const GpuServices &services=config_.services;
+    if(services.acquire(services.context))return;
+    {
+        GpuHeld held(lock_);
+        (void)scheduler_.preemptComplete();
+    }
+    services.release(services.context);
+    retired();
+}
+void GpuDevice::pollPreempt()
+{
+    if(started_ && scheduler_.needsTurn())drive();
 }
 void GpuDevice::retireLocked(GpuJob *job)
 {

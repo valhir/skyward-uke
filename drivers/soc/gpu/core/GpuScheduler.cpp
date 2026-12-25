@@ -7,49 +7,160 @@
 
 static bool passed(uint32_t fence,uint32_t seq) {return int32_t(fence-seq)>=0;}
 
-bool GpuScheduler::init(NativeAdrenoRing *ring)
+bool GpuScheduler::init(NativeAdrenoRing *high,NativeAdrenoRing *low,const GpuPreemptOps *preempt)
 {
-    ring_=ring;
+    for(unsigned i=0;i<Lanes;++i) {
+        lanes_[i].ring=nullptr;
+        (void)lanes_[i].running.take();
+        lanes_[i].busy_since=0;
+        lanes_[i].seen=0;
+    }
+    lanes_[High].ring=high;
+    lanes_[Low].ring=low;
+    preempt_=preempt?*preempt:GpuPreemptOps{};
+    dual_=(high!=nullptr && low!=nullptr);
+    const uint32_t hi_seq=high?high->lastSubmitted():0u;
+    const uint32_t lo_seq=low?low->lastSubmitted():0u;
+    const uint32_t start_seq=int32_t(hi_seq-lo_seq)>=0?hi_seq:lo_seq;
+    __atomic_store_n(&next_seq_,start_seq,__ATOMIC_RELEASE);
+    __atomic_store_n(&seen_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&retired_count_,0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&rest_on_ring_,0u,__ATOMIC_RELEASE);
+    desktop_at_=0;
     return completion_.init();
 }
 
-bool GpuScheduler::runnable(GpuJob *job)
+void GpuScheduler::add(GpuJob *job)
+{
+    pending_.add(job);
+    if(job->rank==GpuJob::Desktop)desktop_at_=a830Now();
+    if(job->rank>=GpuJob::Before)hurry(job);
+}
+
+bool GpuScheduler::dependsOn(const GpuJob *later,const GpuJob *earlier) const
+{
+    if(!later || !earlier || later==earlier || later->skipped || earlier->skipped)return false;
+    if(earlier->queue==later->queue && earlier->value<later->value)return true;
+    for(unsigned i=0;i<later->waits;++i) {
+        const GpuMoment &m=const_cast<GpuJob *>(later)->wait()[i];
+        if(!m.timeline || m.timeline->reached()>=m.value)continue;
+        if(earlier->queue==m.timeline && earlier->value<=m.value)return true;
+        /* For explicit event signals, match the first pending job that reaches >= m.value. */
+        for(unsigned s=0;s<earlier->signals;++s) {
+            const GpuMoment &sig=const_cast<GpuJob *>(earlier)->signal()[s];
+            if(sig.timeline!=m.timeline)continue;
+            if(sig.value<=m.value)return true;
+            /* If earlier signals > m.value, promote it only if no earlier job in pending_ already reaches >= m.value. */
+            bool covered=false;
+            for(const GpuJob *k=pending_.first;k && k!=earlier;k=k->next) {
+                if(k->skipped)continue;
+                for(unsigned ks=0;ks<k->signals;++ks) {
+                    const GpuMoment &ksig=const_cast<GpuJob *>(k)->signal()[ks];
+                    if(ksig.timeline==m.timeline && ksig.value>=m.value) {covered=true;break;}
+                }
+                if(covered)break;
+            }
+            if(!covered)return true;
+        }
+    }
+    return false;
+}
+
+void GpuScheduler::hurry(GpuJob *target)
+{
+    if(!target || target->rank<GpuJob::Before)return;
+    bool changed=true;
+    while(changed) {
+        changed=false;
+        for(GpuJob *u=pending_.first;u;u=u->next) {
+            if(u->rank<GpuJob::Before || u->skipped)continue;
+            for(GpuJob *p=pending_.first;p;p=p->next) {
+                if(p==u || p->rank>=GpuJob::Before || p->skipped)continue;
+                if(dependsOn(u,p)) {
+                    p->rank=GpuJob::Before;
+                    changed=true;
+                }
+            }
+        }
+    }
+}
+
+bool GpuScheduler::desktopActive(uint64_t now) const
+{
+    return desktop_at_!=0 && now>=desktop_at_ && a830AbsToNs(now-desktop_at_)<DesktopNs;
+}
+
+bool GpuScheduler::runnable(GpuJob *job,uint8_t lane,uint64_t now)
 {
     const GpuTimeline &queue=*job->queue;
-    if(__atomic_load_n(&job->marking,__ATOMIC_ACQUIRE) || (job->cold && !job->skipped) || job->value!=queue.promised+1 ||
-       __atomic_load_n(&queue.on_ring,__ATOMIC_RELAXED)>=RingDepth)return false;
+    if(__atomic_load_n(&job->marking,__ATOMIC_ACQUIRE) || (job->cold && !job->skipped) || job->value!=queue.promised+1)
+        return false;
+    /* Keep strict per-queue FIFO order if an earlier job of this queue is still in flight on the other lane. */
+    if(dual_ && queue.promised>queue.reached() && queue.promised_lane!=lane)return false;
+    const bool ws_active=desktopActive(now);
+    const unsigned depth=(job->rank==GpuJob::Rest && ws_active)?1u:unsigned(RingDepth);
+    if(__atomic_load_n(&queue.on_ring,__ATOMIC_RELAXED)>=depth)return false;
+    if(job->rank==GpuJob::Rest && ws_active && __atomic_load_n(&rest_on_ring_,__ATOMIC_ACQUIRE)>=1u)return false;
     for(unsigned i=0;!job->skipped && i<job->waits;++i) {
         const GpuMoment &moment=job->wait()[i];
-        if(moment.timeline && moment.timeline->promised<moment.value && moment.timeline->reached()<moment.value)return false;
+        if(!moment.timeline)continue;
+        if(moment.timeline->reached()>=moment.value)continue;
+        if(moment.timeline->promised>=moment.value && (!dual_ || moment.timeline->promised_lane==lane))continue;
+        return false;
     }
     return true;
 }
 
-IOReturn GpuScheduler::emit(GpuJob *job)
+IOReturn GpuScheduler::emit(GpuJob *job,uint8_t lane)
 {
+    NativeAdrenoRing *const ring=lanes_[lane].ring;
+    if(!ring)return kIOReturnNotReady;
     size_t count=0;
+    const bool between_yield=(dual_ && lane==Low);
     for(unsigned i=0;!job->skipped && i<job->ibs;++i) {
+        if(between_yield && i>0) {
+            /* Yield marker between consecutive IBs on Low ring so High can preempt mid-submission. */
+            AdrenoPM4Type7(GPU_PM4_CP_THREAD_CONTROL,1,&words_[count++]);
+            words_[count++]=GPU_PM4_CP_THREAD_BOTH;
+            AdrenoPM4Type7(GPU_PM4_CP_CONTEXT_SWITCH_YIELD,4,&words_[count++]);
+            words_[count++]=0u;words_[count++]=0u;words_[count++]=1u;words_[count++]=0u;
+        }
         const GpuIb &ib=job->ib()[i];
         AdrenoPM4Type7(GPU_PM4_CP_INDIRECT_BUFFER,3,&words_[count++]);
         words_[count++]=uint32_t(ib.iova);words_[count++]=uint32_t(ib.iova>>32);words_[count++]=ib.dwords;
     }
     if(!count) {AdrenoPM4Type7(GPU_PM4_CP_NOP,1,&words_[count++]);words_[count++]=0;}
-    ring_->useContext(job->context);
-    const IOReturn status=ring_->submitFramed(words_,count,&job->seq);
+    ring->useContext(job->context);
+    IOReturn status=kIOReturnSuccess;
+    if(dual_) {
+        uint32_t next=__atomic_load_n(&next_seq_,__ATOMIC_RELAXED)+1u;
+        if(!next)next=1u;
+        status=ring->submitFramed(words_,count,next,&job->seq);
+    } else {
+        status=ring->submitFramed(words_,count,&job->seq);
+    }
     if(status)return status;
+    __atomic_store_n(&next_seq_,job->seq,__ATOMIC_RELEASE);
+    job->lane=lane;
     job->queue->promised=job->value;
+    job->queue->promised_lane=lane;
     for(unsigned i=0;i<job->signals;++i) {
         const GpuMoment &moment=job->signal()[i];
-        if(moment.value>moment.timeline->promised)moment.timeline->promised=moment.value;
+        if(moment.value>moment.timeline->promised) {
+            moment.timeline->promised=moment.value;
+            moment.timeline->promised_lane=lane;
+        }
     }
     __atomic_fetch_add(&job->queue->on_ring,1,__ATOMIC_RELAXED);
+    if(job->rank==GpuJob::Rest)__atomic_fetch_add(&rest_on_ring_,1u,__ATOMIC_RELEASE);
+    if(job->rank==GpuJob::Desktop)desktop_at_=a830Now();
 #if !defined(ADRENO830_HOST_TEST) && !defined(MUYU_GPU_CORE_HOST_TEST)
     MUYU_GPU_TRACE(kErhaiTraceGpuSubmit,job->seq,uint32_t(job->pid),job->context);
 #endif
     {
         GpuHeld held(completion_);
-        if(!running_.first)busy_since_=a830Now();
-        running_.add(job);
+        if(!lanes_[lane].running.first)lanes_[lane].busy_since=a830Now();
+        lanes_[lane].running.add(job);
     }
     return kIOReturnSuccess;
 }
@@ -59,49 +170,77 @@ IOReturn GpuScheduler::place(bool *placed)
     *placed=false;
     if(halted_)return kIOReturnSuccess;
     IOReturn status=kIOReturnSuccess;
+    const uint64_t now=a830Now();
     for(bool again=true;again;) {
         again=false;                                   /* a job placed can be what an earlier one waits for */
-        for(GpuJob **at=&pending_.first;*at;) {
-            GpuJob *job=*at;
-            if(!runnable(job)) {at=&job->next;continue;}
-            GpuJob *const next=job->next;
-            if((status=emit(job))) {again=false;break;}
-            *at=next;
-            if(!next)pending_.last=at;
-            again=*placed=true;
+        for(int want=int(GpuJob::Desktop);want>=int(GpuJob::Rest);--want) {
+            for(GpuJob **at=&pending_.first;*at;) {
+                GpuJob *job=*at;
+                if(int(job->rank)!=want) {at=&job->next;continue;}
+                const uint8_t lane=laneFor(job);
+                if(!runnable(job,lane,now)) {at=&job->next;continue;}
+                GpuJob *const next=job->next;
+                if((status=emit(job,lane))) {again=false;break;}
+                *at=next;
+                if(!next)pending_.last=at;
+                again=*placed=true;
+            }
+            if(status)break;
         }
     }
     complete();                                        /* a short one may have passed before it was on running_ */
-    return status==kIOReturnBusy?kIOReturnSuccess:status;   /* a full ring: its next completion places more */
+    const bool ring_full=(status==kIOReturnBusy || status==kIOReturnNoResources);
+    if((!status || ring_full) && dual_ && preempt_.turn) {
+        const IOReturn pst=preempt_.turn(preempt_.context,laneRunning(High),laneRunning(Low));
+        if(pst)status=pst;
+    }
+    return (status==kIOReturnBusy || status==kIOReturnNoResources)?kIOReturnSuccess:status;   /* a full ring: its next completion places more */
+}
+
+bool GpuScheduler::preemptComplete()
+{
+    if(!dual_ || !preempt_.complete)return false;
+    return preempt_.complete(preempt_.context,laneRunning(High),laneRunning(Low));
 }
 
 /* Under completion_. */
-void GpuScheduler::finish(GpuJob *job)
+void GpuScheduler::finish(GpuJob *job,uint64_t busy_since)
 {
     GpuTimeline &queue=*job->queue;
     if(job->skipped && queue.faults.slots)queue.faults.slots->store(queue.faults.slot,job->value);
-    queue.run={job->seq,busy_since_,a830Now()};
+    const uint64_t now=a830Now();
+    queue.run={job->seq,busy_since,now};
     queue.advance(job->value);
     for(unsigned i=0;i<job->signals;++i)job->signal()[i].timeline->advance(job->signal()[i].value);
     __atomic_fetch_sub(&queue.on_ring,1,__ATOMIC_RELAXED);
+    if(job->rank==GpuJob::Rest)__atomic_fetch_sub(&rest_on_ring_,1u,__ATOMIC_RELEASE);
+    __atomic_fetch_add(&retired_count_,1ull,__ATOMIC_RELEASE);
     done_.add(job);
 }
 
 bool GpuScheduler::complete()
 {
     GpuHeld held(completion_);
-    const volatile uint32_t *memptrs=ring_->memptrs();
-    if(!memptrs)return false;
-#if defined(__aarch64__)
-    __asm__ volatile("dsb ld" ::: "memory");
-#endif
-    const uint32_t fence=__atomic_load_n(const_cast<const uint32_t *>(&memptrs[GPU_MEMPTRS_FENCE_OFF/4]),__ATOMIC_ACQUIRE);
-#if !defined(ADRENO830_HOST_TEST) && !defined(MUYU_GPU_CORE_HOST_TEST)
-    if(fence!=seen_)MUYU_GPU_TRACE(kErhaiTraceGpuRetire,fence,seen_,0);
-#endif
-    __atomic_store_n(&seen_,fence,__ATOMIC_RELEASE);
     bool any=false;
-    for(;running_.first && passed(fence,running_.first->seq);any=true)finish(running_.pop());
+    const unsigned count=dual_?Lanes:1u;
+    for(unsigned l=0;l<count;++l) {
+        RingLane &lane=lanes_[l];
+        if(!lane.ring)continue;
+        const volatile uint32_t *memptrs=lane.ring->memptrs();
+        if(!memptrs)continue;
+#if defined(__aarch64__)
+        __asm__ volatile("dsb ld" ::: "memory");
+#endif
+        const uint32_t fence=__atomic_load_n(const_cast<const uint32_t *>(&memptrs[GPU_MEMPTRS_FENCE_OFF/4]),__ATOMIC_ACQUIRE);
+#if !defined(ADRENO830_HOST_TEST) && !defined(MUYU_GPU_CORE_HOST_TEST)
+        if(fence!=lane.seen)MUYU_GPU_TRACE(kErhaiTraceGpuRetire,fence,lane.seen,l);
+#endif
+        lane.seen=fence;
+        if(int32_t(fence-__atomic_load_n(&seen_,__ATOMIC_RELAXED))>0)
+            __atomic_store_n(&seen_,fence,__ATOMIC_RELEASE);
+        for(;lane.running.first && passed(fence,lane.running.first->seq);any=true)
+            finish(lane.running.pop(),lane.busy_since);
+    }
     return any;
 }
 
@@ -122,29 +261,55 @@ GpuJob *GpuScheduler::takeDone()
 GpuJob *GpuScheduler::rewind(bool blame,uint32_t *replayed)
 {
     complete();
-    GpuJob *skipped=nullptr,*rest;
+    const unsigned active=(dual_ && preempt_.current_lane)?(preempt_.current_lane(preempt_.context)&1u):0u;
+    GpuJob *skipped=nullptr,*rest=nullptr,*other=nullptr;
     {
         GpuHeld held(completion_);
-        rest=running_.take();
+        rest=lanes_[active].running.take();
+        const uint64_t active_since=lanes_[active].busy_since;
+        other=dual_?lanes_[active^1u].running.take():nullptr;
+        uint64_t blamed_since=active_since;
+        if(!rest && other) {
+            rest=other;other=nullptr;
+            blamed_since=lanes_[active^1u].busy_since;
+        }
         if(rest && (blame || rest->stood)) {
             skipped=rest;rest=rest->next;
             skipped->skipped=true;
-            finish(skipped);
+            finish(skipped,blamed_since);
         } else if(rest)rest->stood=true;
+        __atomic_store_n(&rest_on_ring_,0u,__ATOMIC_RELEASE);
+    }
+    /* Append other lane's unfinished jobs behind active lane's remaining jobs for replay. */
+    if(other) {
+        if(!rest)rest=other;
+        else {
+            GpuJob *tail=rest;
+            while(tail->next)tail=tail->next;
+            tail->next=other;
+        }
     }
     uint32_t count=0;
-    if(skipped)for(unsigned i=0;i<skipped->signals;++i) {
-        GpuTimeline &t=*skipped->signal()[i].timeline;
-        t.promised=t.reached();
+    if(skipped) {
+        skipped->queue->promised=skipped->queue->reached();
+        skipped->queue->promised_lane=0;
+        __atomic_store_n(&skipped->queue->on_ring,0,__ATOMIC_RELAXED);
+        for(unsigned i=0;i<skipped->signals;++i) {
+            GpuTimeline &t=*skipped->signal()[i].timeline;
+            t.promised=t.reached();
+            t.promised_lane=0;
+        }
     }
     GpuJob **last=&rest;
     for(GpuJob *job=rest;job;job=job->next) {
         count+=!skipped || job->owner!=skipped->owner;last=&job->next;
         job->queue->promised=job->queue->reached();
+        job->queue->promised_lane=0;
         __atomic_store_n(&job->queue->on_ring,0,__ATOMIC_RELAXED);
         for(unsigned i=0;i<job->signals;++i) {
             GpuTimeline &t=*job->signal()[i].timeline;
             t.promised=t.reached();
+            t.promised_lane=0;
         }
     }
     if(rest) {

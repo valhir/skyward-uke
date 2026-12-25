@@ -7,6 +7,7 @@
 #include "../gpu_abi.h"
 #include "../GpuFrame.h"
 #include "../core/GpuMemory.h"
+#include "../drivers/Adreno740/NativeAdrenoPreempt.h"
 #include "MuyuGpuGovernor.h"
 
 class NativeAdrenoRing;
@@ -52,6 +53,25 @@ inline GpuInfo muyuGpuBuildA735Info(const MuyuGpuTurnipInfoParams &p,uint64_t *r
 inline unsigned muyuGpuTurnipDefaultIfpc(bool turnip_enabled)
 {
     return turnip_enabled ? 0u : 1u;
+}
+
+/* Safe opt-in default 0 until live Z45 A/B verification; flip with muyu-gpu-turnip-preempt=1. */
+inline bool muyuGpuTurnipDefaultPreempt(bool has_override,unsigned override_val)
+{
+    return has_override && override_val==1u;
+}
+
+/* Omit IOGLBundleName=AppleMetalOpenGLRenderer by default in Turnip mode (matching erhai v0.15.0)
+ * so CGL/Safari/WallpaperLegacyExtension do not abort in GLDDeviceRec::initWithDisplayMask. */
+inline unsigned muyuGpuTurnipDefaultGl(bool turnip_enabled)
+{
+    return turnip_enabled ? 0u : 1u;
+}
+
+/* Safe opt-in default 0: avoids poisoning gColdDevice.hfi on unsupported HFI GET_VALUE(122) probes. */
+inline bool muyuGpuTurnipDefaultAbVote(bool has_override,unsigned override_val)
+{
+    return has_override && override_val==1u;
 }
 
 inline unsigned muyuGpuTurnipDefaultSurfaceCoherent(bool io_coherent,bool has_override,unsigned override_val)
@@ -196,16 +216,22 @@ struct MuyuGpuTurnipHwOps {
     uint64_t (*ram_bytes)(void *cookie);
     bool (*aux_enter)(void *cookie);
     void (*aux_exit)(void *cookie);
+    NativeAdrenoRing *ring1=nullptr;
+    NativeAdrenoPreemptIo preempt_io{};
+    uint64_t (*now_us)(void *cookie)=nullptr;
 };
 
 extern "C" {
 /* Boot-arg switch: `muyu-gpu-turnip=0|1` (default 0 = legacy NativeAdrenoMetalV2). */
 bool muyu_gpu_turnip_enabled(void);
 
+/* Boot-arg switch: `muyu-gpu-turnip-preempt=0|1` (safe opt-in default 0 = single-ring). */
+bool muyu_gpu_turnip_preempt_enabled(void);
+
 /* Stage 1 (called from gpuStart() when muyu-gpu-turnip=1): prepares GpuSpace, programs CB0 + SID 0,
- * allocates & maps the 5 kernel buffers (sqe, ring, memptrs, pwrup, scratch) at their fixed IOVAs. */
+ * allocates & maps the 5 base kernel buffers (or all 11 when muyu-gpu-turnip-preempt=1) at their fixed IOVAs. */
 IOReturn muyu_gpu_turnip_prepare_context(volatile uint8_t *smmu_base,size_t smmu_bytes,
-    NativeAdrenoGpuBuffer out_buffers[5],volatile uint8_t *out_cpu[5],NativeAdrenoGmuContextReport *report);
+    NativeAdrenoGpuBuffer out_buffers[11],volatile uint8_t *out_cpu[11],NativeAdrenoGmuContextReport *report);
 
 /* Stage 2 (called from gpuStart() after ZAP + IRQ300): runs coherence/walk probes, pairs clocks,
  * publishes GpuDevice via GpuPublish(), and starts the frame-aware MuyuGpuGovernor + watchdog thread. */
@@ -213,6 +239,12 @@ IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops);
 
 /* Called from gpuIrq() top-half when IRQ 300 fires (lock-free, no-op in legacy mode). */
 void muyu_gpu_turnip_irq(void);
+
+/* Called from deferred CP_SW thread_call when preemption context switch finishes (outside hardirq). */
+void muyu_gpu_turnip_preempt_irq(void);
+
+/* Highest monotonic fence issued across active Turnip rings (for cold restart preservation). */
+uint32_t muyu_gpu_turnip_last_submitted(void);
 
 /* Input & thermal ceiling hooks (safe to call from any thread; no-op in legacy mode). */
 void muyu_gpu_turnip_note_input(void);

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "MuyuGpuTurnipBridge.h"
+#include "MuyuGpuTurnipRings.h"
 #include "../core/GpuDevice.h"
 #include "../core/GpuSpace.h"
 #include "../core/GpuUserClient.h"
@@ -30,14 +31,25 @@ enum : unsigned {
     kTurnipSlot = 0u,
     kTurnipSid = 0u,
     kTurnipInputBits = 39u,
-    kTurnipKbufCount = 5u,
+    kTurnipBaseKbufCount = 5u,
+    kTurnipKbufCount = 11u,
 };
 
+/* 2 MiB-aligned IOVA for record1 (above record0 [0x10000000, 0x10418000), below smmu_info 0x20000000)
+ * so both 4192 KiB preemption records map their leading 4 MiB as 2 MiB L2 SMMU blocks. */
+constexpr uint64_t kTurnipPreemptRecord1Iova = UINT64_C(0x10600000);
+
 constexpr uint64_t kTurnipKbufIovas[kTurnipKbufCount] = {
-    GpuSqeIova, GpuRingIova, GpuMemptrsIova, GpuPwrupIova, GpuScratchIova
+    GpuSqeIova, GpuRingIova, GpuMemptrsIova, GpuPwrupIova, GpuScratchIova,
+    GpuPreemptRecordIova, kTurnipPreemptRecord1Iova,
+    GpuPreemptSmmuIova, GpuPreemptSmmu1Iova,
+    GpuRing1Iova, GpuMemptrs1Iova
 };
 constexpr size_t kTurnipKbufBytes[kTurnipKbufCount] = {
-    GpuSqeBytes, GpuRingBytes, GpuPageSize, GpuPageSize, GpuPageSize
+    GpuSqeBytes, GpuRingBytes, GpuPageSize, GpuPageSize, GpuPageSize,
+    GpuPreemptRecordBytes, GpuPreemptRecordBytes,
+    GpuPageSize, GpuPageSize,
+    GpuRingBytes, GpuPageSize
 };
 
 unsigned parseArg(const char *name, unsigned fallback)
@@ -55,6 +67,8 @@ uint64_t nowNs()
 struct TurnipBridgeState {
     bool prepared = false;
     bool started = false;
+    bool preempt_prepared = false;
+    bool preempt_active = false;
     unsigned output_bits = 40u;
 
     /* SMMU hardware state for CB0 + SID 0 */
@@ -71,6 +85,7 @@ struct TurnipBridgeState {
     /* Core Turnip objects (static/heap, never on stack) */
     GpuSpace space;
     GpuDevice device;
+    MuyuGpuTurnipRings rings;
     GpuMemory kbuf_mem[kTurnipKbufCount];
     GpuRange kbuf_range[kTurnipKbufCount];
 
@@ -81,6 +96,7 @@ struct TurnipBridgeState {
     IOLock *svc_lock = nullptr;
     uint32_t svc_wake = 0;
     A830Call *retire_call = nullptr;
+    A830Call *preempt_poll_call = nullptr;
     MuyuGpuTurnipPowerGate power_gate;
     volatile uint32_t smmu_users = 0;
     volatile uint32_t ring_failed = 0;
@@ -256,6 +272,27 @@ IOReturn pairClocks(uint64_t *gpu_out, uint64_t *cpu_out)
             best_gpu = gpu;
             best_cpu = asked + took / 2;
         }
+    }
+    /* PR #654 (163bff1): after the 4 BR-only CP_REG_TO_MEM attempts, when preemption is active,
+     * append CP_THREAD_CONTROL(BOTH) + CP_CONTEXT_SWITCH_YIELD and drain rptr == next before
+     * returning so the first Low-ring job never stalls the idle High ring. */
+    if (gTurnip.preempt_active) {
+        const IOReturn yst = gTurnip.hw.ring->yield();
+        if (yst != kIOReturnSuccess)
+            return yst;
+        const uint32_t want = gTurnip.hw.ring->writePointer();
+        const uint64_t wait_start = a830Now();
+        uint32_t rptr = 0;
+        do {
+            const IOReturn rst = gTurnip.hw.ring->currentRptr(&rptr);
+            if (rst != kIOReturnSuccess)
+                return rst;
+            if (rptr == want)
+                break;
+            IODelay(10);
+        } while ((a830Now() - wait_start) < patience);
+        if (rptr != want)
+            return kIOReturnTimeout;
     }
     *gpu_out = best_gpu;
     *cpu_out = best_cpu;
@@ -463,13 +500,20 @@ void runHangRecovery(bool blame)
     uint32_t replayed = 0;
     (void)gTurnip.device.rewind(blame, &replayed);
 
-    const uint32_t completed = gTurnip.hw.ring ? gTurnip.hw.ring->lastSubmitted() : 0u;
+    const uint32_t completed = gTurnip.device.lastSubmitted() ? gTurnip.device.lastSubmitted()
+        : (gTurnip.hw.ring ? gTurnip.hw.ring->lastSubmitted() : 0u);
     const IOReturn rst = gTurnip.hw.restart_gpu ? gTurnip.hw.restart_gpu(gTurnip.hw.cookie, completed) : kIOReturnUnsupported;
     if (rst != kIOReturnSuccess) {
         IOLog("MuyuGpu[turnip]: hang recovery restart failed (%#x), marking device lost\n", unsigned(rst));
         gTurnip.power_gate.setRecovering(false);
         gTurnip.device.lose();
         return;
+    }
+
+    if (gTurnip.preempt_active) {
+        const IOReturn prst = gTurnip.rings.restart(completed);
+        if (prst != kIOReturnSuccess)
+            IOLog("MuyuGpu[turnip]: warning: dual-ring preempt restart failed (%#x)\n", unsigned(prst));
     }
 
     const bool ifpc = gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie);
@@ -495,6 +539,25 @@ void runHangRecovery(bool blame)
 void retireCallBody(void *, void *)
 {
     gTurnip.device.retired();
+}
+
+void preemptPollCallBody(void *, void *)
+{
+    if (!gTurnip.started || !gTurnip.preempt_active)
+        return;
+    if (__atomic_load_n(&gTurnip.timers_paused, __ATOMIC_ACQUIRE) || gTurnip.power_gate.suspended())
+        return;
+    gTurnip.device.pollPreempt();
+}
+
+void schedulePreemptPoll(void *, uint64_t delay_ns)
+{
+    if (!gTurnip.preempt_poll_call)
+        return;
+    if (__atomic_load_n(&gTurnip.timers_paused, __ATOMIC_ACQUIRE) || gTurnip.power_gate.suspended())
+        return;
+    const uint64_t clamped = delay_ns < 500000ull ? 500000ull : delay_ns;
+    (void)a830CallEnterDelayed(gTurnip.preempt_poll_call, a830Now() + a830NsToAbs(clamped));
 }
 
 void turnipServiceThread(void *, wait_result_t)
@@ -530,6 +593,7 @@ void turnipServiceThread(void *, wait_result_t)
     uint64_t next_tick_ns = start_ns + 1000000000ull;
     uint64_t next_watchdog_ns = start_ns + 500000000ull;
     uint32_t wd_fence = 0;
+    uint64_t wd_retired = 0;
     uint64_t wd_since_ns = 0;
     bool wd_armed = false;
 
@@ -621,6 +685,10 @@ void turnipServiceThread(void *, wait_result_t)
             }
         }
 
+        /* 3b. Advance dual-ring preemption policy/nudges while rings have work. */
+        if (gTurnip.preempt_active && gTurnip.device.running())
+            gTurnip.device.pollPreempt();
+
         /* 4. 500 ms hang watchdog while jobs are on the ring. */
         bool need_hang_recovery = false;
         if (now >= next_watchdog_ns) {
@@ -628,13 +696,16 @@ void turnipServiceThread(void *, wait_result_t)
             if (gTurnip.device.running()) {
                 gTurnip.device.completed();
                 const uint32_t f = gTurnip.device.seenFence();
-                if (!wd_armed || f != wd_fence) {
+                const uint64_t rc = gTurnip.device.retiredCount();
+                if (!wd_armed || f != wd_fence || rc != wd_retired) {
                     wd_armed = true;
                     wd_fence = f;
+                    wd_retired = rc;
                     wd_since_ns = now;
                 } else if (now >= wd_since_ns && (now - wd_since_ns) >= hang_timeout_ns) {
-                    IOLog("MuyuGpu[turnip]: watchdog hang detected (fence=%u stalled >= %llums)\n",
-                          f, static_cast<unsigned long long>((now - wd_since_ns) / 1000000ull));
+                    IOLog("MuyuGpu[turnip]: watchdog hang detected (fence=%u retired=%llu stalled >= %llums)\n",
+                          f, static_cast<unsigned long long>(rc),
+                          static_cast<unsigned long long>((now - wd_since_ns) / 1000000ull));
                     need_hang_recovery = true;
                 }
             } else {
@@ -677,8 +748,21 @@ extern "C" bool muyu_gpu_turnip_enabled(void)
     return v != 0;
 }
 
+extern "C" bool muyu_gpu_turnip_preempt_enabled(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        unsigned arg = 0u;
+        const bool has = PE_parse_boot_argn("muyu-gpu-turnip-preempt", &arg, sizeof arg);
+        v = (muyu_gpu_turnip_enabled() && muyuGpuTurnipDefaultPreempt(has, arg)) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    }
+    return v != 0;
+}
+
 extern "C" IOReturn muyu_gpu_turnip_prepare_context(volatile uint8_t *smmu_base, size_t smmu_bytes,
-    NativeAdrenoGpuBuffer out_buffers[5], volatile uint8_t *out_cpu[5], NativeAdrenoGmuContextReport *report)
+    NativeAdrenoGpuBuffer out_buffers[11], volatile uint8_t *out_cpu[11], NativeAdrenoGmuContextReport *report)
 {
     if (!smmu_base || !smmu_bytes || !out_buffers || !out_cpu || !report)
         return kIOReturnBadArgument;
@@ -767,10 +851,17 @@ extern "C" IOReturn muyu_gpu_turnip_prepare_context(volatile uint8_t *smmu_base,
         return st;
     }
 
-    /* Allocate, make write-combined, reserve at fixed IOVAs, and map the 5 kernel buffers (NC/OSH). */
+    /* Allocate, make write-combined, reserve at fixed IOVAs, and map the 5 base kernel buffers
+     * (or all 11 including dual-ring preemption records/SMMU info/ring1/memptrs1 when preempt=1). */
     report->step = 6;
-    const bool priv_kbuf = parseArg("muyu-gpu-priv-kbuf", 0u) == 1u;
+    const bool preempt_wanted = muyu_gpu_turnip_preempt_enabled();
+    const unsigned kbuf_count = preempt_wanted ? kTurnipKbufCount : kTurnipBaseKbufCount;
     for (unsigned i = 0; i < kTurnipKbufCount; ++i) {
+        out_buffers[i] = {};
+        out_cpu[i] = nullptr;
+    }
+    const bool priv_kbuf = parseArg("muyu-gpu-priv-kbuf", 0u) == 1u;
+    for (unsigned i = 0; i < kbuf_count; ++i) {
         st = gTurnip.kbuf_mem[i].allocate(kTurnipKbufBytes[i], output_bits, true);
         if (!st)
             st = gTurnip.kbuf_mem[i].makeWriteCombined();
@@ -788,12 +879,14 @@ extern "C" IOReturn muyu_gpu_turnip_prepare_context(volatile uint8_t *smmu_base,
         out_cpu[i] = static_cast<volatile uint8_t *>(gTurnip.kbuf_mem[i].mapping());
     }
 
-    report->spans = kTurnipKbufCount;
+    report->spans = kbuf_count;
     report->step = 7;
     report->status = kIOReturnSuccess;
+    gTurnip.preempt_prepared = preempt_wanted;
     gTurnip.prepared = true;
-    IOLog("MuyuGpu[turnip]: GpuSpace CB0 ready root=%#llx ias=%u oas=%u\n",
-          static_cast<unsigned long long>(root_phys), kTurnipInputBits, output_bits);
+    IOLog("MuyuGpu[turnip]: GpuSpace CB0 ready root=%#llx ias=%u oas=%u kbufs=%u blocks=%llu\n",
+          static_cast<unsigned long long>(root_phys), kTurnipInputBits, output_bits, kbuf_count,
+          static_cast<unsigned long long>(gTurnip.space.pagedSpace().counters.blocks));
     return kIOReturnSuccess;
 }
 
@@ -808,7 +901,8 @@ extern "C" IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops)
     gTurnip.power_gate.init(ops->ifpc_enabled && ops->ifpc_enabled(ops->cookie));
     gTurnip.svc_lock = IOLockAlloc();
     gTurnip.retire_call = a830CallAllocate(retireCallBody, nullptr);
-    if (!gTurnip.svc_lock || !gTurnip.retire_call)
+    gTurnip.preempt_poll_call = a830CallAllocate(preemptPollCallBody, nullptr);
+    if (!gTurnip.svc_lock || !gTurnip.retire_call || !gTurnip.preempt_poll_call)
         return kIOReturnNoMemory;
 
     /* Run data coherence + SMMU walk coherence probes directly through GpuSpace. */
@@ -843,6 +937,35 @@ extern "C" IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops)
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
     };
 
+    if (gTurnip.preempt_prepared && ops->ring1 && ops->ring->preemption() && ops->ring1->preemption()) {
+        MuyuGpuTurnipRingsConfig rcfg{};
+        rcfg.ring[MuyuGpuTurnipRings::High] = ops->ring;
+        rcfg.ring[MuyuGpuTurnipRings::Low] = ops->ring1;
+        rcfg.io = ops->preempt_io;
+        rcfg.pages.record[0] = kTurnipKbufIovas[5];
+        rcfg.pages.record[1] = kTurnipKbufIovas[6];
+        rcfg.pages.smmu_info[0] = kTurnipKbufIovas[7];
+        rcfg.pages.smmu_info[1] = kTurnipKbufIovas[8];
+        rcfg.pages.record_cpu[0] = static_cast<uint8_t *>(gTurnip.kbuf_mem[5].mapping());
+        rcfg.pages.record_cpu[1] = static_cast<uint8_t *>(gTurnip.kbuf_mem[6].mapping());
+        rcfg.pages.smmu_cpu[0] = static_cast<uint8_t *>(gTurnip.kbuf_mem[7].mapping());
+        rcfg.pages.smmu_cpu[1] = static_cast<uint8_t *>(gTurnip.kbuf_mem[8].mapping());
+        rcfg.ttbr0 = gTurnip.space.rootPhysical() | (uint64_t(kTurnipAsid) << 48);
+        rcfg.asid = kTurnipAsid;
+        rcfg.now_us = ops->now_us;
+        rcfg.clock_cookie = ops->cookie;
+        rcfg.schedule_poll = schedulePreemptPoll;
+        rcfg.poll_cookie = nullptr;
+        const IOReturn pst = gTurnip.rings.init(rcfg);
+        if (pst == kIOReturnSuccess) {
+            gTurnip.preempt_active = true;
+            dev_cfg.low_ring = ops->ring1;
+            dev_cfg.preempt = gTurnip.rings.ops();
+        } else {
+            IOLog("MuyuGpu[turnip]: dual-ring preempt init failed (%#x), falling back to single ring\n", unsigned(pst));
+        }
+    }
+
     uint64_t gpu_t = 0, cpu_t = 0;
     const IOReturn pair_st = pairClocks(&gpu_t, &cpu_t);
     if (pair_st != kIOReturnSuccess) {
@@ -865,12 +988,13 @@ extern "C" IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops)
         IOLog("MuyuGpu[turnip]: warning: service thread failed to start\n");
 
     IOLog("MuyuGpu[turnip]: published A735 chip=%#x flags=%#x gmem=%#x hbb=%u ubwc=%u/%u/%u "
-          "budget=%lluMiB reserve=%lluMiB io_coh=%u walk_coh=%u surf_coh=%u\n",
+          "budget=%lluMiB reserve=%lluMiB io_coh=%u walk_coh=%u surf_coh=%u preempt=%u\n",
           info.chip_id, info.flags, info.gmem_bytes, info.highest_bank_bit,
           info.ubwc_version, info.ubwc_swizzle, info.macrotile_mode,
           static_cast<unsigned long long>(info.budget_bytes >> 20),
           static_cast<unsigned long long>(render_reserve >> 20),
-          io_coherent ? 1u : 0u, walk_coherent ? 1u : 0u, surface_coherent ? 1u : 0u);
+          io_coherent ? 1u : 0u, walk_coherent ? 1u : 0u, surface_coherent ? 1u : 0u,
+          gTurnip.preempt_active ? 1u : 0u);
     return kIOReturnSuccess;
 }
 
@@ -881,6 +1005,22 @@ extern "C" void muyu_gpu_turnip_irq(void)
     gTurnip.device.completed();
     if (gTurnip.retire_call)
         a830CallEnter(gTurnip.retire_call);
+}
+
+extern "C" void muyu_gpu_turnip_preempt_irq(void)
+{
+    if (!gTurnip.started || !gTurnip.preempt_active)
+        return;
+    gTurnip.device.preemptCompleted();
+}
+
+extern "C" uint32_t muyu_gpu_turnip_last_submitted(void)
+{
+    if (gTurnip.started) {
+        const uint32_t seq = gTurnip.device.lastSubmitted();
+        if (seq) return seq;
+    }
+    return gTurnip.hw.ring ? gTurnip.hw.ring->lastSubmitted() : 0u;
 }
 
 extern "C" void muyu_gpu_turnip_note_input(void)
@@ -1002,7 +1142,10 @@ extern "C" uint32_t muyu_gpu_turnip_pm_pending_count(void)
 extern "C" void muyu_gpu_turnip_pm_set_timers_paused(bool paused)
 {
     __atomic_store_n(&gTurnip.timers_paused, paused ? 1u : 0u, __ATOMIC_RELEASE);
-    if (!paused) {
+    if (paused) {
+        if (gTurnip.preempt_poll_call)
+            (void)a830CallCancel(gTurnip.preempt_poll_call);
+    } else {
         __atomic_store_n(&gTurnip.dcvs_needs_resync, 1u, __ATOMIC_RELEASE);
         wakeServiceThread();
     }
@@ -1062,6 +1205,12 @@ extern "C" IOReturn muyu_gpu_turnip_after_cold_restart(void)
 {
     if (!gTurnip.started)
         return kIOReturnSuccess;
+    if (gTurnip.preempt_active) {
+        const uint32_t completed = muyu_gpu_turnip_last_submitted();
+        const IOReturn prst = gTurnip.rings.restart(completed);
+        if (prst != kIOReturnSuccess)
+            IOLog("MuyuGpu[turnip]: warning: cold-restart preempt reset failed (%#x)\n", unsigned(prst));
+    }
     gTurnip.space.settle();
     uint64_t gpu_t = 0, cpu_t = 0;
     if (pairClocks(&gpu_t, &cpu_t) == kIOReturnSuccess)

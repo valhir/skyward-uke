@@ -12,11 +12,14 @@ typedef void (*A830CallFn)(void *param0,void *param1);
 
 /* Shared PM4 / fence timing constants used by core/GpuScheduler and core/GpuDevice. */
 enum : uint32_t {
-    GPU_PM4_CP_INDIRECT_BUFFER = 0x3fu,
-    GPU_PM4_CP_NOP             = 0x10u,
-    GPU_MEMPTRS_FENCE_OFF      = 4u,
-    GPU_FENCE_POLL_SLICE_US    = 200u,
-    GPU_FENCE_WAIT_SLICE_US    = 20000u,
+    GPU_PM4_CP_INDIRECT_BUFFER     = 0x3fu,
+    GPU_PM4_CP_NOP                 = 0x10u,
+    GPU_PM4_CP_THREAD_CONTROL      = 0x17u,
+    GPU_PM4_CP_THREAD_BOTH         = 3u,
+    GPU_PM4_CP_CONTEXT_SWITCH_YIELD = 0x6bu,
+    GPU_MEMPTRS_FENCE_OFF          = 4u,
+    GPU_FENCE_POLL_SLICE_US        = 200u,
+    GPU_FENCE_WAIT_SLICE_US        = 20000u,
 };
 
 #if !defined(ADRENO830_HOST_TEST) && !defined(MUYU_GPU_CORE_HOST_TEST)

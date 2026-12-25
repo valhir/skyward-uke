@@ -466,6 +466,23 @@ IOReturn NativeAdrenoRing::nudgePreemptYield(uint32_t hw_wptr)
     restore_wptr_=false;
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoRing::yield()
+{
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    uint32_t words[2u+RingYieldWords]={0};
+    const uint32_t both=RingThreadBoth;
+    const uint32_t floor[4]={0,0,1,0};
+    size_t n=packet(words,0,RingThreadControl,&both,1);
+    if(n)n=packet(words,n,RingContextSwitchYield,floor,4);
+    if(n!=2u+RingYieldWords)return poison();
+    return submitUnfenced(words,n);
+}
+IOReturn NativeAdrenoRing::currentRptr(uint32_t *out)
+{
+    if(!out)return kIOReturnBadArgument;
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    return readRptr(out);
+}
 /* CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR, WPTR 0 and CP_SCRATCH(2), then the read pointer the CP reports. */
 IOReturn NativeAdrenoRing::program()
 {

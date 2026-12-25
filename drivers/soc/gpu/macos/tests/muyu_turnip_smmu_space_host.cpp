@@ -46,26 +46,30 @@ IOReturn GpuCacheMaintainPhysical(const GpuSpan *spans, size_t count, GpuCacheOp
     ++gCacheMaintainPhysCalls;
     return kIOReturnSuccess;
 }
-IOReturn GpuCacheSetWriteCombined(const GpuSpan *spans, size_t count, bool)
+static bool gLastUniqueCpuPages = false;
+IOReturn GpuCacheSetWriteCombined(const GpuSpan *spans, size_t count, bool, bool unique)
 {
     if (!spans || !count)
         return kIOReturnBadArgument;
+    gLastUniqueCpuPages = unique;
     ++gSetWcCalls;
     return kIOReturnSuccess;
 }
-IOReturn GpuCacheReassertWriteCombined(const GpuSpan *spans, size_t count, uint32_t *reset)
+IOReturn GpuCacheReassertWriteCombined(const GpuSpan *spans, size_t count, uint32_t *reset, bool unique)
 {
     if (!spans || !count || !reset)
         return kIOReturnBadArgument;
+    gLastUniqueCpuPages = unique;
     ++gReassertWcCalls;
     if (gForceReassertDirty)
         *reset += 1;
     return kIOReturnSuccess;
 }
-IOReturn GpuCacheRestoreDefault(const GpuSpan *spans, size_t count)
+IOReturn GpuCacheRestoreDefault(const GpuSpan *spans, size_t count, bool unique)
 {
     if (!spans || !count)
         return kIOReturnBadArgument;
+    gLastUniqueCpuPages = unique;
     ++gRestoreDefCalls;
     return kIOReturnSuccess;
 }
@@ -432,17 +436,29 @@ void test16KMemoryGuards()
     kmem.release();
     assert(gSetWcCalls == 2); /* restored default on release */
 
-    /* Pageable create() refuses sub-16K size on 16K host; accepts 16K multiple, reasserts WC on wire, restores on unwire. */
+    /* Pageable create() refuses sub-16K size on 16K host; accepts 16K multiple, reasserts WC via O(N) unique path,
+     * skips redundant full-buffer GpuCacheMaintainPhysical (GpuCacheReassertWriteCombined cleans drifted pages directly). */
     GpuMemory umem;
     assert(umem.create(4096, 40, false) == kIOReturnBadArgument);
     assert(umem.create(16384, 40, false) == kIOReturnSuccess);
     assert(umem.wire() == kIOReturnSuccess);
     assert(gReassertWcCalls == 1);
-    assert(gCacheMaintainPhysCalls == 1); /* cleaned stale zero-fill lines on first wire */
+    assert(gLastUniqueCpuPages);
+    assert(gCacheMaintainPhysCalls == 0); /* no redundant full-buffer DC CIVAC sweep! */
     umem.unwire();
     assert(gRestoreDefCalls == 1); /* restored VM_WIMG_USE_DEFAULT before unwire */
     umem.release();
+
+    /* Already-WC pages (reset == 0): zero restore needed on unwire, zero redundant GpuCacheMaintainPhysical. */
     gForceReassertDirty = false;
+    GpuMemory umem2;
+    assert(umem2.create(16384, 40, false) == kIOReturnSuccess);
+    assert(umem2.wire() == kIOReturnSuccess);
+    assert(gReassertWcCalls == 2);
+    assert(gCacheMaintainPhysCalls == 0);
+    umem2.unwire();
+    assert(gRestoreDefCalls == 1);
+    umem2.release();
 }
 
 }  // namespace
