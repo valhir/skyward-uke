@@ -1,364 +1,410 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host ASan/UBSan verification for UniXNU/AppleKeyStoreState (2051df3) headers:
+//   - NativeKeyStoreCrypto.h (SHA-256, HMAC-SHA-256, PBKDF2-SHA-256, AES-256, RFC 3394 KW, BLAKE2b, Argon2id v1.3)
+//   - NativeKeyStoreKeybag.h (dual-slot 'UXKB', torn-write rollback, dual corruption fail-closed, backoff, 'UXKW')
+//   - NativeKeyStoreKeybagFile.h (VNODE_LOOKUP_NOFOLLOW_ANY attrs + F_FULLFSYNC fallback policy)
+//   - NativeKeyStoreIdentityFile.h (VNODE_LOOKUP_NOFOLLOW_ANY identity file attrs)
+//   - NativeKeyStoreRefKey.h (selector 43 DER/ACL + 'UXRK'/'UXRC')
+//   - NativeKeyStorePasscodePolicy.h (passcode-only policy + biometry/SEP rejection -14)
+#define NATIVE_AKS_HOST_TEST 1
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
-#include "../KeybagStore.h"
+
+#include "../NativeKeyStoreCrypto.h"
+#include "../NativeKeyStoreIdentityFile.h"
+#include "../NativeKeyStoreKeybag.h"
+#include "../NativeKeyStoreKeybagFile.h"
+#include "../NativeKeyStorePasscodePolicy.h"
+#include "../NativeKeyStoreRefKey.h"
+
+namespace crypto = unixnu::aks_crypto;
+namespace kb = unixnu::aks_keybag;
+namespace kbf = unixnu::aks_keybag_file;
+namespace idf = unixnu::aks_identity;
+namespace refk = unixnu::aks_refkey;
+namespace pol = unixnu::aks_policy;
 
 namespace {
 
-using namespace muyu_keybag;
+std::string toHex(const uint8_t *p, size_t n)
+{
+    static const char d[] = "0123456789abcdef";
+    std::string s;
+    s.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        s.push_back(d[p[i] >> 4]);
+        s.push_back(d[p[i] & 0xf]);
+    }
+    return s;
+}
 
-struct MockStorage {
-    bool exists = false;
-    bool readOnly = false;
-    bool failSync = false;
-    bool tornWrite = false;
-    size_t tornBytes = 123;
-    bool flipReadBack = false;
-    bool flipOnNextReadBack = false;
+std::vector<uint8_t> fromHex(const char *hex)
+{
+    auto nib = [](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+        assert(false);
+        return 0;
+    };
+    std::vector<uint8_t> out;
+    size_t len = std::strlen(hex);
+    assert((len % 2) == 0);
+    for (size_t i = 0; i < len; i += 2) {
+        out.push_back(static_cast<uint8_t>((nib(hex[i]) << 4) | nib(hex[i + 1])));
+    }
+    return out;
+}
+
+void testCryptoVectors()
+{
+    // SHA-256 ("abc")
+    uint8_t dig[32];
+    crypto::sha256(reinterpret_cast<const uint8_t *>("abc"), 3, dig);
+    assert(toHex(dig, 32) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // RFC 4231 HMAC-SHA-256 test case 2
+    crypto::hmacSha256(reinterpret_cast<const uint8_t *>("Jefe"), 4,
+                       reinterpret_cast<const uint8_t *>("what do ya want for nothing?"), 28, dig);
+    assert(toHex(dig, 32) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+    // PBKDF2-HMAC-SHA-256 (RFC 6070 pattern, 4096 iters)
+    assert(crypto::pbkdf2HmacSha256(
+        reinterpret_cast<const uint8_t *>("passwordPASSWORDpassword"), 24,
+        reinterpret_cast<const uint8_t *>("saltSALTsaltSALTsaltSALTsaltSALTsalt"), 36,
+        4096, dig, 32));
+    assert(toHex(dig, 32) == "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1");
+
+    // FIPS 197 Appendix C.3 AES-256
+    auto aesKey = fromHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    auto aesPt  = fromHex("00112233445566778899aabbccddeeff");
+    auto aesExp = fromHex("8ea2b7ca516745bfeafc49904b496089");
+    uint8_t aesCt[16], aesDec[16];
+    crypto::Aes256 aes(aesKey.data());
+    aes.encryptBlock(aesPt.data(), aesCt);
+    assert(std::memcmp(aesCt, aesExp.data(), 16) == 0);
+    aes.decryptBlock(aesCt, aesDec);
+    assert(std::memcmp(aesDec, aesPt.data(), 16) == 0);
+
+    // RFC 3394 Section 4.6 (256-bit KEK, 256-bit key)
+    auto kek = fromHex("000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F");
+    auto kwPt = fromHex("00112233445566778899AABBCCDDEEFF000102030405060708090A0B0C0D0E0F");
+    auto kwExp = fromHex("28C9F404C4B810F4CBCCB35CFB87F8263F5786E2D80ED326CBC7F0E71A99F43BFB988B9B7A02DD21");
+    uint8_t kwOut[40], kwDec[32];
+    assert(crypto::aes256KeyWrap(kek.data(), kwPt.data(), 32, kwOut));
+    assert(std::memcmp(kwOut, kwExp.data(), 40) == 0);
+    assert(crypto::aes256KeyUnwrap(kek.data(), kwOut, 40, kwDec));
+    assert(std::memcmp(kwDec, kwPt.data(), 32) == 0);
+    // Tampered wrap must fail and wipe output buffer.
+    kwOut[10] ^= 0x01;
+    std::memset(kwDec, 0xaa, sizeof(kwDec));
+    assert(!crypto::aes256KeyUnwrap(kek.data(), kwOut, 40, kwDec));
+    for (uint8_t b : kwDec) assert(b == 0);
+
+    // BLAKE2b-512 (RFC 7693)
+    uint8_t b2[64];
+    crypto::blake2b(nullptr, 0, b2, 64);
+    assert(toHex(b2, 64) ==
+           "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419"
+           "d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce");
+    crypto::blake2b(reinterpret_cast<const uint8_t *>("abc"), 3, b2, 64);
+    assert(toHex(b2, 64) ==
+           "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d1"
+           "7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923");
+
+    // Single-lane (p=1) Argon2id v1.3 (t=3, m=32 KiB, out=32 B)
+    uint8_t a2Pw[32], a2Salt[16], a2Sec[8], a2Ad[12], a2Out[32];
+    std::memset(a2Pw, 0x01, sizeof(a2Pw));
+    std::memset(a2Salt, 0x02, sizeof(a2Salt));
+    std::memset(a2Sec, 0x03, sizeof(a2Sec));
+    std::memset(a2Ad, 0x04, sizeof(a2Ad));
+    std::vector<uint8_t> scratch(crypto::argon2idScratchBytes(32));
+    assert(crypto::argon2id(a2Pw, sizeof(a2Pw), a2Salt, sizeof(a2Salt),
+                            3, 32, scratch.data(), scratch.size(),
+                            a2Out, sizeof(a2Out),
+                            a2Sec, sizeof(a2Sec), a2Ad, sizeof(a2Ad)));
+    assert(toHex(a2Out, 32) == "3c944a05c2fc9c7e9432e506c83e0a5e950a872e8d1e378ac99a8e4de6bbaba5");
+}
+
+struct MockEnv {
+    uint8_t slots[2][kb::kSlotSize] = {};
+    uint64_t now = 1000;
+    uint64_t rngCounter = 1;
+    bool failWrites = false;
     uint32_t writes = 0;
-    uint32_t syncs = 0;
-    uint64_t lastWriteOffset = 0;
-    size_t lastWriteLen = 0;
-    std::vector<uint8_t> file;
-
-    static int32_t getSize(void *ctx, uint64_t *sizeOut)
-    {
-        auto *s = static_cast<MockStorage *>(ctx);
-        if (!s->exists)
-            return kErrNotFound;
-        *sizeOut = s->file.size();
-        return kOk;
-    }
-
-    static int32_t readAt(void *ctx, uint64_t offset, uint8_t *dst, size_t len)
-    {
-        auto *s = static_cast<MockStorage *>(ctx);
-        if (!s->exists || offset > s->file.size() || len > s->file.size() - offset)
-            return kErrIo;
-        std::memcpy(dst, s->file.data() + offset, len);
-        if (s->flipReadBack && s->flipOnNextReadBack && len > 0) {
-            s->flipOnNextReadBack = false;
-            dst[len - 1] ^= 0x01;
-        }
-        return kOk;
-    }
-
-    static int32_t writeAt(void *ctx, uint64_t offset, const uint8_t *src, size_t len, bool createFull)
-    {
-        auto *s = static_cast<MockStorage *>(ctx);
-        if (s->readOnly)
-            return kErrReadOnly;
-        ++s->writes;
-        s->lastWriteOffset = offset;
-        s->lastWriteLen = len;
-        if (createFull || !s->exists) {
-            s->exists = true;
-            if (s->file.size() < offset + len)
-                s->file.resize(offset + len, 0);
-        }
-        if (offset > s->file.size() || len > s->file.size() - offset)
-            return kErrIo;
-        if (s->tornWrite) {
-            const size_t n = s->tornBytes < len ? s->tornBytes : len;
-            std::memcpy(s->file.data() + offset, src, n);
-            return kErrIo;
-        }
-        std::memcpy(s->file.data() + offset, src, len);
-        if (s->flipReadBack)
-            s->flipOnNextReadBack = true;
-        return kOk;
-    }
-
-    static int32_t sync(void *ctx)
-    {
-        auto *s = static_cast<MockStorage *>(ctx);
-        ++s->syncs;
-        return s->failSync ? kErrIo : kOk;
-    }
-
-    StorageOps ops()
-    {
-        StorageOps o{};
-        o.ctx = this;
-        o.readOnly = readOnly;
-        o.getSize = &MockStorage::getSize;
-        o.readAt = &MockStorage::readAt;
-        o.writeAt = &MockStorage::writeAt;
-        o.sync = &MockStorage::sync;
-        return o;
-    }
+    uint8_t devId[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
 };
 
-SlotHeader makeActiveHeader(uint64_t gen, uint32_t payloadBytes, uint32_t entryCount,
-                            uint64_t updatedAt, const uint8_t *tag = nullptr)
+bool mockRng(void *ctx, uint8_t *dst, size_t len)
 {
-    SlotHeader h{};
-    h.generation = gen;
-    h.flags = kFlagActive | (tag ? kFlagHasTag : 0u);
-    h.payloadBytes = payloadBytes;
-    h.entryCount = entryCount;
-    h.updatedAtSec = updatedAt;
-    if (tag)
-        std::memcpy(h.deviceTag, tag, kDeviceTagBytes);
-    return h;
+    auto *e = static_cast<MockEnv *>(ctx);
+    for (size_t off = 0; off < len; off += 32) {
+        uint8_t in[16];
+        crypto::storeLe64(in, ++e->rngCounter);
+        crypto::storeLe64(in + 8, e->now);
+        uint8_t d[32];
+        crypto::sha256(in, sizeof(in), d);
+        size_t take = (len - off < 32) ? (len - off) : 32;
+        std::memcpy(dst + off, d, take);
+    }
+    return true;
+}
+bool mockDevKey(void *ctx, uint8_t out[32])
+{
+    auto *e = static_cast<MockEnv *>(ctx);
+    crypto::sha256(e->devId, sizeof(e->devId), out);
+    return true;
+}
+uint64_t mockNow(void *ctx) { return static_cast<MockEnv *>(ctx)->now; }
+void *mockAlloc(void *, size_t n) { return std::calloc(1, n); }
+void mockFree(void *, void *p, size_t n) { crypto::wipeMemory(p, n); std::free(p); }
+bool mockWrite(void *ctx, uint32_t idx, const uint8_t data[kb::kSlotSize])
+{
+    auto *e = static_cast<MockEnv *>(ctx);
+    if (e->failWrites || idx > 1) return false;
+    std::memcpy(e->slots[idx], data, kb::kSlotSize);
+    ++e->writes;
+    return true;
+}
+
+kb::KeybagCallbacks makeCb(MockEnv &e)
+{
+    kb::KeybagCallbacks cb;
+    cb.ctx = &e;
+    cb.randomBytes = mockRng;
+    cb.deviceKey = mockDevKey;
+    cb.nowSeconds = mockNow;
+    cb.allocScratch = mockAlloc;
+    cb.freeScratch = mockFree;
+    cb.writeSlot = mockWrite;
+    return cb;
+}
+
+void testKeybagLifecycleAndCorruption()
+{
+    MockEnv env;
+    auto cb = makeCb(env);
+    kb::KeybagEngine engine;
+
+    // Fresh empty slots -> passwordless (sls=3, ss=6)
+    assert(engine.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    assert(!engine.hasPasscode() && !engine.isLocked());
+    assert(engine.lockState() == kb::kLockDisabled);
+    assert(engine.stateFlags() == (kb::kStateNoPasscode | kb::kStateUnlockedSinceBoot));
+
+    assert(engine.initPasswordless(cb) == kb::kStatusSuccess);
+    const uint8_t sampleKey[32] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+    uint8_t blobA[kb::kWrapMaxBlobBytes], blobC[kb::kWrapMaxBlobBytes], blobP[kb::kWrapMaxBlobBytes];
+    uint8_t plainOut[kb::kWrapMaxPlainBytes];
+    size_t lenA = 0, lenC = 0, lenP = 0, pLen = 0;
+
+    assert(engine.wrapKey(kb::kKeyClassA, sampleKey, sizeof(sampleKey), blobA, sizeof(blobA), lenA) == kb::kStatusSuccess);
+    assert(kb::KeybagEngine::isKeybagBlob(blobA, lenA));
+    assert(engine.wrapKey(kb::kKeyClassC, sampleKey, sizeof(sampleKey), blobC, sizeof(blobC), lenC) == kb::kStatusSuccess);
+    assert(engine.wrapKey(kb::kKeyClassAkpu, sampleKey, sizeof(sampleKey), blobP, sizeof(blobP), lenP) == kb::kStatusNotFound);
+
+    // Enable passcode with Argon2id
+    const uint8_t pw1[] = "s3cr3t-pass";
+    uint8_t salt1[kb::kSaltBytes];
+    mockRng(&env, salt1, sizeof(salt1));
+    kb::KdfParams a2Params{kb::kKdfArgon2id, 2, 32, 0};
+    kb::PreparedKey prep1;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw1, sizeof(pw1) - 1, salt1, a2Params, prep1));
+    assert(engine.commitPasscodeChange(nullptr, prep1, cb) == kb::kStatusSuccess);
+    assert(engine.hasPasscode() && !engine.isLocked() && engine.lockState() == kb::kLockUnlocked);
+    assert(engine.wrapKey(kb::kKeyClassAkpu, sampleKey, sizeof(sampleKey), blobP, sizeof(blobP), lenP) == kb::kStatusSuccess);
+
+    // Lock -> A & P blocked (0xe00002e2), C still readable
+    assert(engine.lock() == kb::kStatusSuccess);
+    assert(engine.isLocked() && engine.lockState() == kb::kLockLocked);
+    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof(plainOut), pLen) == kb::kStatusNotPermitted);
+    assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof(plainOut), pLen) == kb::kStatusNotPermitted);
+    assert(engine.unwrapKey(kb::kKeyClassC, blobC, lenC, plainOut, sizeof(plainOut), pLen) == kb::kStatusSuccess);
+    assert(pLen == sizeof(sampleKey) && std::memcmp(plainOut, sampleKey, sizeof(sampleKey)) == 0);
+
+    // Wrong passcode escalation & backoff schedule; wrap/unwrap NEVER returns 0xe007c008
+    const uint8_t badPw[] = "wrong!";
+    kb::PreparedKey badPrep;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, badPw, sizeof(badPw) - 1, engine.activeSalt(),
+                                               engine.activeKdfParams(), badPrep));
+    for (uint32_t i = 1; i <= 4; ++i) {
+        assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusWrongPasscode);
+        assert(engine.blockedRemainingSec(cb) == 0);
+    }
+    assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusBlocked);
+    assert(engine.blockedRemainingSec(cb) == 60);
+    int32_t unwrapRc = engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof(plainOut), pLen);
+    assert(unwrapRc == kb::kStatusNotPermitted && unwrapRc != kb::kStatusBlocked);
+    assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusBlocked);
+
+    assert(kb::backoffSecondsForFailures(4) == 0);
+    assert(kb::backoffSecondsForFailures(5) == 60);
+    assert(kb::backoffSecondsForFailures(6) == 300);
+    assert(kb::backoffSecondsForFailures(7) == 900);
+    assert(kb::backoffSecondsForFailures(8) == 900);
+    assert(kb::backoffSecondsForFailures(9) == 3600);
+
+    // Advance clock past backoff -> unlock succeeds and restores Class A & P
+    env.now += 61;
+    assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusSuccess);
+    assert(!engine.isLocked() && engine.failedAttempts() == 0);
+    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof(plainOut), pLen) == kb::kStatusSuccess);
+    assert(pLen == sizeof(sampleKey) && std::memcmp(plainOut, sampleKey, sizeof(sampleKey)) == 0);
+    assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof(plainOut), pLen) == kb::kStatusSuccess);
+    assert(pLen == sizeof(sampleKey) && std::memcmp(plainOut, sampleKey, sizeof(sampleKey)) == 0);
+
+    // Ownership enrollment
+    assert(!engine.hasOwnership());
+    uint8_t ownerTag[32]{};
+    ownerTag[0] = 0x42;
+    assert(engine.enrollOwnershipTag(ownerTag, cb) == kb::kStatusSuccess);
+    assert(engine.hasOwnership());
+
+    // Torn-write recovery: corrupt one slot, reload from surviving slot!
+    uint8_t savedSlot0[kb::kSlotSize], savedSlot1[kb::kSlotSize];
+    std::memcpy(savedSlot0, env.slots[0], kb::kSlotSize);
+    std::memcpy(savedSlot1, env.slots[1], kb::kSlotSize);
+    env.slots[0][100] ^= 0xff;
+    kb::KeybagEngine rebooted;
+    assert(rebooted.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    assert(rebooted.hasPasscode() && rebooted.isLocked());
+
+    // Dual-slot corruption fails closed (0xe00002e2)
+    env.slots[1][200] ^= 0xff;
+    kb::KeybagEngine corrupt;
+    assert(corrupt.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusNotPermitted);
+    assert(corrupt.isCorrupted());
+
+    // Recovery reset clears dual corruption cleanly
+    assert(corrupt.reset(cb) == kb::kStatusSuccess);
+    assert(!corrupt.isCorrupted() && !corrupt.hasPasscode());
+
+    // Restore valid slots, verify two-phase passcode change & removal
+    std::memcpy(env.slots[0], savedSlot0, kb::kSlotSize);
+    std::memcpy(env.slots[1], savedSlot1, kb::kSlotSize);
+    const uint8_t pw2[] = "new-p@ss-2026";
+    uint8_t salt2[kb::kSaltBytes];
+    mockRng(&env, salt2, sizeof(salt2));
+    kb::KdfParams pbkParams{kb::kKdfPbkdf2Sha256, 0, 0, 1000};
+    kb::PreparedKey prep2;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw2, sizeof(pw2) - 1, salt2, pbkParams, prep2));
+    assert(engine.commitPasscodeChange(&prep1, prep2, cb) == kb::kStatusSuccess);
+    assert(engine.verifyWithPrepared(prep2, cb) == kb::kStatusSuccess);
+    assert(engine.removePasscode(prep2, cb) == kb::kStatusSuccess);
+    assert(!engine.hasPasscode());
+}
+
+void testFileSafeguards()
+{
+    // NativeKeyStoreKeybagFile.h attribute checks + F_FULLFSYNC policy
+    kbf::FileAttrs a;
+    a.onExpectedDevice = true;
+    a.isRegularFile = true;
+    a.hasUid = a.hasMode = a.hasNlink = a.hasSize = true;
+    a.uid = 0;
+    a.mode = 0600;
+    a.nlink = 1;
+    a.size = kbf::kExpectedKeybagBytes;
+    assert(kbf::validateKeybagAttrs(a, false) == 0);
+
+    auto bad = a;
+    bad.onExpectedDevice = false;
+    assert(kbf::validateKeybagAttrs(bad, false) == 18);  // EXDEV
+    bad = a; bad.isRegularFile = false;
+    assert(kbf::validateKeybagAttrs(bad, false) == 18);
+    bad = a; bad.uid = 501;
+    assert(kbf::validateKeybagAttrs(bad, false) == 80);  // EAUTH
+    bad = a; bad.mode = 0644;
+    assert(kbf::validateKeybagAttrs(bad, false) == 80);
+    bad = a; bad.nlink = 2;
+    assert(kbf::validateKeybagAttrs(bad, false) == 80);
+    bad = a; bad.size = 4096;
+    assert(kbf::validateKeybagAttrs(bad, false) == 80);
+    bad = a; bad.size = 0;
+    assert(kbf::validateKeybagAttrs(bad, false) == 96);  // ENODATA
+    assert(kbf::validateKeybagAttrs(bad, true) == 0);
+
+    assert(kb::classifySyncError(0) == kb::SyncPolicy::FullOk);
+    assert(kb::classifySyncError(22) == kb::SyncPolicy::FallbackFsync);  // EINVAL
+    assert(kb::classifySyncError(25) == kb::SyncPolicy::FallbackFsync);  // ENOTTY
+    assert(kb::classifySyncError(45) == kb::SyncPolicy::FallbackFsync);  // ENOTSUP
+    assert(kb::classifySyncError(5) == kb::SyncPolicy::Error);           // EIO
+
+    // NativeKeyStoreIdentityFile.h attribute checks
+    idf::IdentityFileAttrs ia;
+    ia.onExpectedDevice = true;
+    ia.isRegularFile = true;
+    ia.hasUid = ia.hasMode = ia.hasNlink = ia.hasSize = true;
+    ia.uid = 0;
+    ia.mode = 0600;
+    ia.nlink = 1;
+    ia.size = idf::kIdentityBytes;
+    assert(idf::validateIdentityAttrs(ia, false) == 0);
+    ia.size = 0;
+    assert(idf::validateIdentityAttrs(ia, false) == 96);
+    assert(idf::validateIdentityAttrs(ia, true) == 0);
+    ia.size = 16;
+    assert(idf::validateIdentityAttrs(ia, false) == 80);
+    ia.size = idf::kIdentityBytes;
+    ia.nlink = 2;
+    assert(idf::validateIdentityAttrs(ia, false) == 80);
+    ia.nlink = 1;
+    ia.mode = 0640;
+    assert(idf::validateIdentityAttrs(ia, false) == 80);
+}
+
+void testPasscodePolicyEngine()
+{
+    MockEnv env;
+    pol::PasscodePolicyEngine policy;
+    pol::PolicyCallbacks cb{};
+    cb.ctx = &env;
+    cb.randomBytes = mockRng;
+    cb.nowSeconds = mockNow;
+    cb.hasPasscode = [](void *) -> bool { return true; };
+    cb.verifyPasscode = [](void *, const uint8_t *s, size_t n) -> int32_t {
+        return (n == 4 && std::memcmp(s, "1234", 4) == 0) ? 0 : -10;
+    };
+
+    // Hardware-only commands & restricted env keys fail closed with -14.
+    assert(policy.rejectIfHardwareOnly(pol::CommandOp::SepControl) == pol::kErrNotSupported);
+    assert(policy.rejectIfHardwareOnly(pol::CommandOp::TrmLoad) == pol::kErrNotSupported);
+    assert(pol::isRestrictedEnvKey("biometry_mode"));
+    assert(pol::isRestrictedEnvKey("SEP_state"));
+    assert(!pol::isRestrictedEnvKey("user_locale"));
+
+    uint8_t handle[pol::kHandleBytes]{};
+    assert(policy.createContext(cb, handle, 60) == pol::kErrSuccess);
+    // Reject non-passcode credential type (e.g. biometry type=16) with -14.
+    assert(policy.addCredential(handle, 16u, reinterpret_cast<const uint8_t *>("bio"), 3, cb) == pol::kErrNotSupported);
+    assert(policy.addCredential(handle, pol::kCredPassphrase, reinterpret_cast<const uint8_t *>("1234"), 4, cb) == pol::kErrSuccess);
+    assert(policy.containsCredential(handle, pol::kCredPassphrase, cb));
+
+    pol::RequirementResult res = policy.verifyPolicy(handle, pol::RequirementKind::Biometry, cb);
+    assert(res.status == pol::kErrNotSupported && res.state == pol::RequirementState::NotSatisfied);
+    res = policy.verifyPolicy(handle, pol::RequirementKind::Companion, cb);
+    assert(res.status == pol::kErrNotSupported && res.state == pol::RequirementState::NotSatisfied);
+    res = policy.verifyPolicy(handle, pol::RequirementKind::Passcode, cb);
+    assert(res.status == pol::kErrSuccess && res.state == pol::RequirementState::Satisfied);
+
+    // Expiry invalidates context.
+    env.now += 61;
+    assert(!policy.containsCredential(handle, pol::kCredPassphrase, cb));
 }
 
 }  // namespace
 
 int main()
 {
-    // 1. Path & layout constants.
-    assert(std::strcmp(kKeybagPath, "/private/var/.muyu-aks-keybag-v1") == 0);
-    assert(kSlotSize == 4096u);
-    assert(kDualSlotBytes == 8192u);
-    assert(kHeaderBytes == 64u);
-    assert(kMaxPayloadBytes == 4032u);
-
-    // 2. Known-answer IEEE 802.3 CRC-32 ("123456789" -> 0xCBF43926).
-    const uint8_t crcVec[] = "123456789";
-    assert((~crc32Update(0xffffffffu, crcVec, 9u)) == 0xcbf43926u);
-
-    // 3. Little-endian integer round-trips.
-    uint8_t le[8]{};
-    putLe16(le, 0xbeefu);
-    assert(getLe16(le) == 0xbeefu);
-    putLe32(le, 0x12345678u);
-    assert(getLe32(le) == 0x12345678u);
-    putLe64(le, 0xfedcba9876543210ULL);
-    assert(getLe64(le) == 0xfedcba9876543210ULL);
-    putLe64(le, UINT64_MAX);
-    assert(getLe64(le) == UINT64_MAX);
-
-    // 4. Slot encode/decode round-trip across boundary payload lengths.
-    const uint8_t tag[kDeviceTagBytes] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    const uint8_t wrongTag[kDeviceTagBytes] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17};
-    uint8_t slot[kSlotSize]{};
-    uint8_t maxPayload[kMaxPayloadBytes]{};
-    uint8_t outPayload[kMaxPayloadBytes]{};
-    for (size_t i = 0; i < sizeof(maxPayload); ++i)
-        maxPayload[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xffu);
-
-    for (uint32_t slotIdx : {0u, 1u}) {
-        for (uint32_t n : {0u, 1u, 33u, static_cast<uint32_t>(kMaxPayloadBytes)}) {
-            SlotHeader h = makeActiveHeader(42u, n, n ? 3u : 0u, 1793325673ULL, tag);
-            assert(encodeSlot(slotIdx, h, n ? maxPayload : nullptr, slot) == kOk);
-            SlotHeader dec{};
-            assert(decodeSlot(slot, slotIdx, &dec, outPayload, sizeof(outPayload)) == kOk);
-            assert(dec.generation == 42u);
-            assert(dec.flags == (kFlagActive | kFlagHasTag));
-            assert(dec.payloadBytes == n);
-            assert(dec.slotIndex == slotIdx);
-            assert(dec.entryCount == (n ? 3u : 0u));
-            assert(dec.updatedAtSec == 1793325673ULL);
-            assert(verifyDeviceTag(dec, tag, true) == kOk);
-            assert(verifyDeviceTag(dec, wrongTag, true) == kErrTagMismatch);
-            assert(verifyDeviceTag(dec, nullptr, false) == kErrTagMismatch);
-            if (n > 0)
-                assert(std::memcmp(outPayload, maxPayload, n) == 0);
-            // Cross-slot swap must fail.
-            assert(decodeSlot(slot, slotIdx ^ 1u, &dec, nullptr, 0u) == kErrCorrupt);
-        }
-    }
-
-    // 5. Reject malformed headers, flags, padding, oversized payloads, and bit flips.
-    {
-        SlotHeader h = makeActiveHeader(1u, 16u, 1u, 100u, nullptr);
-        assert(encodeSlot(0u, h, maxPayload, slot) == kOk);
-        assert(decodeSlot(slot, 0u, nullptr, outPayload, 15u) == kErrNoSpace);
-
-        // Single-bit flips across header, CRC, payload, and trailing pad must all fail.
-        for (size_t pos : {size_t(0), size_t(4), size_t(6), size_t(8), size_t(16), size_t(20),
-                           size_t(24), size_t(28), size_t(32), size_t(40), size_t(56), size_t(60),
-                           size_t(64), size_t(79), size_t(80), size_t(kSlotSize - 1)}) {
-            slot[pos] ^= 0x01;
-            assert(decodeSlot(slot, 0u, nullptr, nullptr, 0u) == kErrCorrupt);
-            slot[pos] ^= 0x01;
-        }
-        assert(decodeSlot(slot, 0u, nullptr, nullptr, 0u) == kOk);
-
-        // Invalid encode arguments.
-        SlotHeader bad = h;
-        bad.generation = 0;
-        assert(encodeSlot(0u, bad, maxPayload, slot) == kErrBadArg);
-        bad = h;
-        bad.payloadBytes = kMaxPayloadBytes + 1u;
-        assert(encodeSlot(0u, bad, maxPayload, slot) == kErrBadArg);
-        bad = h;
-        bad.flags = kFlagActive | kFlagWiped;
-        assert(encodeSlot(0u, bad, maxPayload, slot) == kErrBadArg);
-        bad = h;
-        bad.flags = 0u;
-        assert(encodeSlot(0u, bad, maxPayload, slot) == kErrBadArg);
-        bad = h;
-        bad.flags = kFlagActive | (1u << 15);
-        assert(encodeSlot(0u, bad, maxPayload, slot) == kErrBadArg);
-        bad = h;
-        bad.flags = kFlagWiped;
-        assert(encodeSlot(0u, bad, maxPayload, slot) == kErrBadArg);
-        bad = h;
-        bad.deviceTag[0] = 1u;  // tag bytes set without kFlagHasTag
-        assert(encodeSlot(0u, bad, maxPayload, slot) == kErrBadArg);
-        assert(encodeSlot(2u, h, maxPayload, slot) == kErrBadArg);
-    }
-
-    // 6. Dual-slot selection & fallback rules.
-    {
-        uint8_t dual[kDualSlotBytes]{};
-        DualSlotState st{};
-        assert(selectActiveSlot(dual, &st) == kErrCorrupt && st.activeSlot == -1);
-
-        // Only slot 0 valid, slot 1 zero (fresh creation).
-        assert(encodeSlot(0u, makeActiveHeader(1u, 8u, 1u, 10u), maxPayload, dual) == kOk);
-        assert(selectActiveSlot(dual, &st) == 0 && !st.fellBack && st.activeHeader.generation == 1u);
-
-        // Slot 1 corrupted (non-zero garbage) -> falls back to slot 0 with fellBack=true.
-        dual[kSlotSize + 5] = 0xde;
-        assert(selectActiveSlot(dual, &st) == 0 && st.fellBack && st.activeHeader.generation == 1u);
-
-        // Both valid, slot 1 newer -> picks slot 1.
-        assert(encodeSlot(1u, makeActiveHeader(2u, 12u, 2u, 20u), maxPayload, dual + kSlotSize) == kOk);
-        assert(selectActiveSlot(dual, &st) == 1 && !st.fellBack && st.activeHeader.generation == 2u);
-
-        // Corrupt slot 1 -> falls back to surviving slot 0!
-        dual[kSlotSize + 70] ^= 0x80;
-        assert(selectActiveSlot(dual, &st) == 0 && st.fellBack && st.activeHeader.generation == 1u);
-
-        // Corrupt slot 0, restore valid slot 1 -> falls back to surviving slot 1!
-        assert(encodeSlot(1u, makeActiveHeader(2u, 12u, 2u, 20u), maxPayload, dual + kSlotSize) == kOk);
-        dual[12] ^= 0x04;
-        assert(selectActiveSlot(dual, &st) == 1 && st.fellBack && st.activeHeader.generation == 2u);
-
-        // Equal generation with identical payload -> slot 0, ambiguousTie=false.
-        assert(encodeSlot(0u, makeActiveHeader(5u, 12u, 2u, 50u), maxPayload, dual) == kOk);
-        assert(encodeSlot(1u, makeActiveHeader(5u, 12u, 2u, 50u), maxPayload, dual + kSlotSize) == kOk);
-        assert(selectActiveSlot(dual, &st) == 0 && !st.ambiguousTie);
-
-        // Equal generation with different payload -> slot 0, ambiguousTie=true.
-        uint8_t altPayload[12]{};
-        std::memcpy(altPayload, maxPayload, sizeof(altPayload));
-        altPayload[0] ^= 0xff;
-        assert(encodeSlot(1u, makeActiveHeader(5u, 12u, 2u, 50u), altPayload, dual + kSlotSize) == kOk);
-        assert(selectActiveSlot(dual, &st) == 0 && st.ambiguousTie);
-    }
-
-    // 7. Atomic commit, alternating slots, torn-write fallback, sync failure, read-only, overflow, and wipe.
-    {
-        MockStorage store;
-        DualSlotState st{};
-        uint8_t scratch[kDualSlotBytes]{};
-        uint8_t loaded[kDualSlotBytes]{};
-
-        // Initial load sees ENOENT.
-        assert(loadDualSlots(store.ops(), loaded, &st, tag, true) == kErrNotFound);
-        assert(st.loaded && st.activeSlot == -1);
-
-        // Read-only refuses initial commit with zero writes.
-        store.readOnly = true;
-        assert(commitDualSlot(store.ops(), maxPayload, 16u, 1u, kFlagActive | kFlagHasTag,
-                              100u, tag, &st, scratch) == kErrReadOnly);
-        assert(store.writes == 0);
-        store.readOnly = false;
-
-        // Commit gen 1 creates full 8 KiB file with slot 0 active.
-        assert(commitDualSlot(store.ops(), maxPayload, 16u, 1u, kFlagActive | kFlagHasTag,
-                              100u, tag, &st, scratch) == kOk);
-        assert(store.file.size() == kDualSlotBytes && store.lastWriteOffset == 0 && store.lastWriteLen == kDualSlotBytes);
-        assert(st.activeSlot == 0 && st.activeHeader.generation == 1u);
-
-        // Commit gen 2 writes ONLY slot 1 (offset 4096, len 4096), never overwriting slot 0.
-        uint8_t p2[24];
-        std::memset(p2, 0x55, sizeof(p2));
-        assert(commitDualSlot(store.ops(), p2, sizeof(p2), 2u, kFlagActive | kFlagHasTag,
-                              200u, tag, &st, scratch) == kOk);
-        assert(store.lastWriteOffset == kSlotSize && store.lastWriteLen == kSlotSize);
-        assert(st.activeSlot == 1 && st.activeHeader.generation == 2u);
-
-        // Simulated torn write (mid-header, 40 bytes) when trying to commit gen 3 into slot 0:
-        // slot 1 MUST survive intact on reboot!
-        store.tornWrite = true;
-        store.tornBytes = 40u;
-        uint8_t p3[32];
-        std::memset(p3, 0x77, sizeof(p3));
-        assert(commitDualSlot(store.ops(), p3, sizeof(p3), 3u, kFlagActive | kFlagHasTag,
-                              300u, tag, &st, scratch) == kErrIo);
-        assert(st.activeSlot == 1 && st.activeHeader.generation == 2u);
-        store.tornWrite = false;
-
-        DualSlotState rebootSt{};
-        assert(loadDualSlots(store.ops(), loaded, &rebootSt, tag, true) == kOk);
-        assert(rebootSt.activeSlot == 1 && rebootSt.fellBack && rebootSt.activeHeader.generation == 2u);
-        SlotHeader recoveredHdr{};
-        assert(decodeSlot(loaded + kSlotSize, 1u, &recoveredHdr, outPayload, sizeof(outPayload)) == kOk);
-        assert(recoveredHdr.payloadBytes == sizeof(p2) && std::memcmp(outPayload, p2, sizeof(p2)) == 0);
-
-        // Simulated torn write (mid-payload, 70 bytes) also falls back cleanly to slot 1!
-        store.tornWrite = true;
-        store.tornBytes = 70u;
-        assert(commitDualSlot(store.ops(), p3, sizeof(p3), 3u, kFlagActive | kFlagHasTag,
-                              300u, tag, &st, scratch) == kErrIo);
-        store.tornWrite = false;
-        assert(loadDualSlots(store.ops(), loaded, &rebootSt, tag, true) == kOk);
-        assert(rebootSt.activeSlot == 1 && rebootSt.fellBack && rebootSt.activeHeader.generation == 2u);
-
-        // Wrong device tag rejected on load.
-        assert(loadDualSlots(store.ops(), loaded, &rebootSt, wrongTag, true) == kErrTagMismatch);
-
-        // Simulated sync failure leaves in-memory active state unchanged (gen 2, slot 1),
-        // even though the alternate slot bytes reached storage.
-        const auto fileBeforeSyncFail = store.file;
-        store.failSync = true;
-        assert(commitDualSlot(store.ops(), p3, sizeof(p3), 3u, kFlagActive | kFlagHasTag,
-                              300u, tag, &st, scratch) == kErrIo);
-        assert(st.activeSlot == 1 && st.activeHeader.generation == 2u);
-        store.failSync = false;
-        store.file = fileBeforeSyncFail;  // simulate power loss dropping unsynced write
-
-        // Simulated read-back bit flip rejects commit without updating active state.
-        const auto fileBeforeFlip = store.file;
-        store.flipReadBack = true;
-        assert(commitDualSlot(store.ops(), p3, sizeof(p3), 3u, kFlagActive | kFlagHasTag,
-                              300u, tag, &st, scratch) == kErrCorrupt);
-        assert(st.activeSlot == 1 && st.activeHeader.generation == 2u);
-        store.flipReadBack = false;
-        store.file = fileBeforeFlip;  // restore prior durable disk image
-
-        // Normal commit gen 3 succeeds into slot 0 (recovering over torn slot 0).
-        assert(commitDualSlot(store.ops(), p3, sizeof(p3), 3u, kFlagActive | kFlagHasTag,
-                              300u, tag, &st, scratch) == kOk);
-        assert(st.activeSlot == 0 && st.activeHeader.generation == 3u);
-
-        // Wipe writes kFlagWiped tombstone into slot 1 with gen 4 so gen 3 CANNOT resurrect.
-        assert(wipeDualSlot(store.ops(), 400u, tag, true, &st, scratch) == kOk);
-        assert(st.activeSlot == 1 && st.activeHeader.generation == 4u);
-        assert((st.activeHeader.flags & kFlagWiped) != 0);
-        assert(loadDualSlots(store.ops(), loaded, &rebootSt, tag, true) == kOk);
-        assert(rebootSt.activeSlot == 1 && (rebootSt.activeHeader.flags & kFlagWiped) != 0);
-        assert(rebootSt.activeHeader.generation == 4u);
-
-        // UINT64_MAX generation overflow refuses write without modifying storage.
-        SlotHeader maxGenHdr = makeActiveHeader(UINT64_MAX, 0u, 0u, 500u, tag);
-        assert(encodeSlot(0u, maxGenHdr, nullptr, store.file.data()) == kOk);
-        const uint32_t writesBefore = store.writes;
-        assert(commitDualSlot(store.ops(), p3, sizeof(p3), 1u, kFlagActive | kFlagHasTag,
-                              501u, tag, &st, scratch) == kErrOverflow);
-        assert(store.writes == writesBefore);
-
-        // Corrupt/truncated file sizes fail closed on load and non-recreate commit.
-        store.file.resize(4096u);
-        assert(loadDualSlots(store.ops(), loaded, &rebootSt, tag, true) == kErrCorrupt);
-        assert(commitDualSlot(store.ops(), p3, sizeof(p3), 1u, kFlagActive | kFlagHasTag,
-                              502u, tag, &st, scratch, false) == kErrCorrupt);
-
-        // Wipe recovers truncated file to a clean 8 KiB wiped dual-slot file.
-        assert(wipeDualSlot(store.ops(), 503u, tag, true, &st, scratch) == kOk);
-        assert(store.file.size() == kDualSlotBytes);
-        assert(loadDualSlots(store.ops(), loaded, &rebootSt, tag, true) == kOk);
-        assert((rebootSt.activeHeader.flags & kFlagWiped) != 0);
-    }
-
+    testCryptoVectors();
+    testKeybagLifecycleAndCorruption();
+    testFileSafeguards();
+    testPasscodePolicyEngine();
     std::printf("keybag_host: all passed\n");
     return 0;
 }

@@ -40,6 +40,7 @@ uint64_t Utility::getSynchronousClockDomain(uint64_t, uint64_t) {return 0;}
 extern "C" {
 const OSSymbol *gAppleARMFunctionCall;
 const OSSymbol *gAppleARMPEFindCoproviderKey;
+void muyu_fp_publish_platform_properties(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -48,6 +49,11 @@ struct Symbols {
     {
         gAppleARMFunctionCall = OSSymbol::withCStringNoCopy("AppleARMFunctionCall");
         gAppleARMPEFindCoproviderKey = OSSymbol::withCStringNoCopy("AppleARMPEFindCoprovider");
+        // Idempotent early FairPlayIdentity platform serial/MLB hook (no-op if platform root
+        // is not yet attached, or disabled by fp-identity=0 / platform-serial=0 / missing chip-id).
+        if (&muyu_fp_publish_platform_properties) {
+            muyu_fp_publish_platform_properties();
+        }
     }
 } gSymbols;   // OSKext::start runs the constructors before any kext that lists this one as a library starts
 }

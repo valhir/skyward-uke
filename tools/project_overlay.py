@@ -222,6 +222,25 @@ DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
             },
         ),
     },
+    {
+        "name": "securetoken-disable",
+        "source_dir": "userland/launchdaemons",
+        "build_cmd": (
+            "python3",
+            "userland/launchdaemons/generate.py",
+            "--stage-root",
+            "<out>/securetoken-disable",
+        ),
+        "signed_macho": False,
+        "entries": (
+            {
+                "artifact": "securetoken-disable/Library/LaunchDaemons/org.unixnu.securetoken-disable.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchDaemons/org.unixnu.securetoken-disable.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/LaunchDaemons/org.unixnu.securetoken-disable.plist",
+            },
+        ),
+    },
 )
 
 # Mach-O and code-signing constants.

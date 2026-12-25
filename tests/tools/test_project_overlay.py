@@ -1267,7 +1267,14 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
         self.assertEqual(manifest["build_id"], "z40-16k-daily")
         self.assertEqual(
             manifest["components"],
-            ["muyu-osk", "MuyuControl", "muyu-battery-limit", "PianoMicNS.driver", "airplay-config"],
+            [
+                "muyu-osk",
+                "MuyuControl",
+                "muyu-battery-limit",
+                "PianoMicNS.driver",
+                "airplay-config",
+                "securetoken-disable",
+            ],
         )
         self.assertEqual(
             manifest["mounts"],
@@ -1288,6 +1295,14 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
         self.assertIn("Library/Audio/Plug-Ins/HAL/PianoMicNS.driver/Contents/MacOS/PianoMicNS", paths)
         self.assertIn("Library/Application Support/Muyu/share/preferences/com.apple.airplay.plist", paths)
         self.assertIn("Library/Application Support/Muyu/share/preferences/com.apple.coremedia.plist", paths)
+        self.assertIn(
+            "Library/Application Support/Muyu/LaunchDaemons/org.unixnu.securetoken-disable.plist",
+            paths,
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/LaunchDaemons/org.unixnu.securetoken-disable.plist"],
+            "/Library/Application Support/Muyu/LaunchDaemons/org.unixnu.securetoken-disable.plist",
+        )
         for entry in manifest["entries"]:
             if entry["mode"] == "0755":
                 self.assertEqual(entry.get("codesign_pagesize"), 16384)

@@ -440,9 +440,18 @@ int main()
         IOExternalMethodArguments lkArgs{&userWrap[0], 1, &lockOut2, 1};
         assert(secd->externalMethod(7, &lkArgs) == kAksError);
     }
-    for (uint32_t sel : {1u, 8u, 15u, 16u, 18u, 36u, 43u, 73u, 74u, 78u, 142u, 1000u}) {
+    for (uint32_t sel : {1u, 16u, 18u, 36u, 73u, 1000u}) {
         IOExternalMethodArguments x{wrapIn, 2, &wrapOut, 1, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &x) == kAksError);
+    }
+    // Opt-in AppleKeyStoreState selectors fail closed when aks-keybag=0 / aks-refkey=0 / sep=0.
+    for (uint32_t sel : {15u, 34u, 42u, 43u, 74u, 76u, 78u, 84u, 85u, 88u, 94u, 105u, 107u, 139u, 142u}) {
+        IOExternalMethodArguments x{wrapIn, 2, &wrapOut, 1, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(sel, &x) == kAksUnsupported);
+    }
+    {
+        IOExternalMethodArguments peer{};
+        assert(secd->externalMethod(57u, &peer) == kIOReturnNotReady);
     }
 
     // 4. Per-user session secd (UID 501 & UID 502): deterministic single bag per UID, class & UID isolation.
@@ -797,5 +806,282 @@ int main()
         svc->free();
         svc->release();
     }
+
+    // 9. macOS Lock Screen soft screen-lock (sel 8, sel 32, sel 9).
+    {
+        auto *svc = new AppleKeyStore;
+        assert(svc->start(nullptr));
+        IOUserClient *ca = openAs(svc, coreauthd, 0);
+        uint64_t bag0 = 0, bagNeg6 = static_cast<uint64_t>(static_cast<int64_t>(-6));
+        uint64_t bag501 = static_cast<uint64_t>(static_cast<int64_t>(-501));
+
+        // Per-user bag handle returns kIOReturnNotFound on sel 8 / sel 32.
+        IOExternalMethodArguments lock501{&bag501, 1, nullptr, 0};
+        assert(ca->externalMethod(8u, &lock501) == kIOReturnNotFound);
+        assert(ca->externalMethod(32u, &lock501) == kIOReturnNotFound);
+
+        // Lock system handle -> empty-passcode sel 9 returns kIOReturnNotPermitted (0xe00002e2).
+        IOExternalMethodArguments lock0{&bag0, 1, nullptr, 0};
+        assert(ca->externalMethod(8u, &lock0) == kIOReturnSuccess);
+        IOExternalMethodArguments unlockEmpty{};
+        assert(ca->externalMethod(9u, &unlockEmpty) == kIOReturnNotPermitted);
+
+        // Non-empty passcode clears soft lock latch -> subsequent empty sel 9 succeeds.
+        const char pass[] = "pass1234";
+        IOExternalMethodArguments unlockPass{nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, pass, 8};
+        assert(ca->externalMethod(9u, &unlockPass) == kIOReturnSuccess);
+        assert(ca->externalMethod(9u, &unlockEmpty) == kIOReturnSuccess);
+
+        // sel 32 on -6 also latches soft screen-lock.
+        IOExternalMethodArguments lockNow6{&bagNeg6, 1, nullptr, 0};
+        assert(ca->externalMethod(32u, &lockNow6) == kIOReturnSuccess);
+        assert(ca->externalMethod(9u, &unlockEmpty) == kIOReturnNotPermitted);
+        uint64_t unlockScalars[3] = {0, 0x1000, 4};
+        IOExternalMethodArguments unlockSc{unlockScalars, 3, nullptr, 0};
+        assert(ca->externalMethod(9u, &unlockSc) == kIOReturnSuccess);
+        assert(ca->externalMethod(9u, &unlockEmpty) == kIOReturnSuccess);
+
+        // Disabling aks-screen-lock makes sel 8/32 return kAksUnsupported.
+        gHostAks.softScreenLock = 0;
+        assert(ca->externalMethod(8u, &lock0) == kAksUnsupported);
+        gHostAks.softScreenLock = 1;
+
+        ca->release();
+        destroyService(svc);
+    }
+
+    // 10. AppleKeyStoreState (aks-keybag=1): real native_aks_keybag_load_slots(), Argon2id sel 15,
+    //     sel 42 verify + backoff (0xe007c008), RFC 3394 'UXKW' wrap/unwrap + legacy compat, sel 84/74/76/78/85/142.
+    {
+        static uint8_t sDiskSlots[2][4096]{};
+        std::memset(sDiskSlots, 0, sizeof(sDiskSlots));
+        gHostAks.keybagEnabled = 1;
+        gHostAks.passcodeReset = 0;
+        gHostAks.nowSeconds = 5000;
+        gHostAks.writeSlotFn = [](uint32_t idx, const uint8_t data[4096]) -> bool {
+            if (idx > 1u) return false;
+            std::memcpy(sDiskSlots[idx], data, 4096u);
+            return true;
+        };
+        gHostAks.copyinFn = [](uint64_t uaddr, void *dst, size_t len) -> int {
+            if (!uaddr || !dst) return 14;
+            std::memcpy(dst, reinterpret_cast<const void *>(static_cast<uintptr_t>(uaddr)), len);
+            return 0;
+        };
+
+        assert(native_aks_keybag_load_slots(sDiskSlots[0], sDiskSlots[1]) == 0);
+        auto *svc = new AppleKeyStore;
+        assert(svc->start(nullptr));
+
+        // When aks-keybag=1, loginwindow & laRemote gain narrow least-privilege caps.
+        IOUserClient *lwClient = openAs(svc, loginwindow, 0);
+        IOUserClient *laClient = openAs(svc, laRemote, 501);
+        IOUserClient *secdKb = openAs(svc, systemSecd, 0);
+
+        // loginwindow cannot wrap keys, laRemote cannot wrap keys or lock screen.
+        uint64_t wTest[2] = {0, 6}, wOut = 0;
+        uint8_t kIn[32]{1, 2, 3}, kOut[128]{};
+        IOExternalMethodArguments denyW{wTest, 2, &wOut, 1, kOut, sizeof(kOut), nullptr, 0, kIn, sizeof(kIn)};
+        assert(lwClient->externalMethod(10u, &denyW) == kIOReturnNotPermitted);
+        assert(laClient->externalMethod(10u, &denyW) == kIOReturnNotPermitted);
+        uint64_t b0 = 0;
+        IOExternalMethodArguments denyLock{&b0, 1, nullptr, 0};
+        assert(laClient->externalMethod(8u, &denyLock) == kIOReturnNotPermitted);
+
+        // Set passcode via sel 15 (uses Argon2id v1.3 under the hood).
+        const char *pw = "muyu-2026!";
+        uint64_t chgIn[12]{};
+        chgIn[0] = 0;
+        chgIn[5] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pw));
+        chgIn[6] = std::strlen(pw);
+        uint64_t chgOut = 99;
+        IOExternalMethodArguments chgArgs{chgIn, 12, &chgOut, 1};
+        assert(secdKb->externalMethod(15u, &chgArgs) == kIOReturnSuccess && chgOut == 0);
+
+        // Verify RFC 3394 'UXKW' wrapping + legacy kExpectedBlob unwrap compatibility!
+        uint8_t kwBlob[128]{}, kwBack[64]{};
+        uint64_t classA[2] = {0, 6};
+        IOExternalMethodArguments wA{classA, 2, &wOut, 1, kwBlob, sizeof(kwBlob), nullptr, 0, plain40, 40};
+        assert(secdKb->externalMethod(10u, &wA) == kIOReturnSuccess);
+        assert(unixnu::aks_keybag::KeybagEngine::isKeybagBlob(kwBlob, wA.structureOutputSize));
+        IOExternalMethodArguments uA{classA, 2, nullptr, 0, kwBack, sizeof(kwBack), nullptr, 0, kwBlob, wA.structureOutputSize};
+        assert(secdKb->externalMethod(11u, &uA) == kIOReturnSuccess && uA.structureOutputSize == 40);
+        assert(std::memcmp(kwBack, plain40, 40) == 0);
+
+        // Legacy SHA-256 wrapped blob MUST still unwrap cleanly in keybag mode.
+        IOExternalMethodArguments uLeg{wrapIn, 2, nullptr, 0, kwBack, sizeof(kwBack), nullptr, 0, blob, 48};
+        assert(secdKb->externalMethod(11u, &uLeg) == kIOReturnSuccess && uLeg.structureOutputSize == 40);
+        assert(std::memcmp(kwBack, plain40, 40) == 0);
+
+        // Lock via loginwindow sel 8 -> class A unwrap returns kIOReturnNotPermitted (0xe00002e2).
+        assert(lwClient->externalMethod(8u, &denyLock) == kIOReturnSuccess);
+        assert(secdKb->externalMethod(11u, &uA) == kIOReturnNotPermitted);
+
+        // sel 42 verify password (correct & wrong + per-user -501 returns kIOReturnNotFound).
+        uint8_t packedGood[32]{};
+        unixnu::aks_crypto::storeLe32(packedGood, static_cast<uint32_t>(std::strlen(pw)));
+        std::memcpy(packedGood + 4, pw, std::strlen(pw));
+        uint64_t vIn[5] = {0, 0, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(packedGood)),
+                           static_cast<uint64_t>(4 + std::strlen(pw)), 0};
+        IOExternalMethodArguments vGood{vIn, 5, nullptr, 0};
+        assert(laClient->externalMethod(42u, &vGood) == kIOReturnSuccess);
+
+        uint64_t v501[5] = {static_cast<uint64_t>(static_cast<int64_t>(-501)), 0, vIn[2], vIn[3], 0};
+        IOExternalMethodArguments vUser{v501, 5, nullptr, 0};
+        assert(laClient->externalMethod(42u, &vUser) == kIOReturnNotFound);
+
+        // Unlock via sel 9 with passcode restores class A unwrap.
+        IOExternalMethodArguments uPass{nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, pw, static_cast<uint32_t>(std::strlen(pw))};
+        assert(lwClient->externalMethod(9u, &uPass) == kIOReturnSuccess);
+        assert(secdKb->externalMethod(11u, &uA) == kIOReturnSuccess && std::memcmp(kwBack, plain40, 40) == 0);
+
+        // sel 84 (aks_fv_owners_exist / grant ownership / sidp status) + sel 74/76/78/85/142.
+        uint8_t fvDer[256]{};
+        uint64_t fvExistIn[4] = {17, 0, 0, 0};
+        IOExternalMethodArguments fvEx{fvExistIn, 4, nullptr, 0, fvDer, sizeof(fvDer)};
+        assert(secdKb->externalMethod(84u, &fvEx) == kIOReturnNotFound);
+
+        const uint8_t ownerDoc[8] = {0x30, 0x06, 0x04, 0x04, 'M', 'U', 'Y', 'U'};
+        uint64_t fvGrantIn[4] = {16, 0, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ownerDoc)), sizeof(ownerDoc)};
+        IOExternalMethodArguments fvGr{fvGrantIn, 4, nullptr, 0, fvDer, sizeof(fvDer)};
+        assert(secdKb->externalMethod(84u, &fvGr) == kIOReturnSuccess);
+        assert(secdKb->externalMethod(84u, &fvEx) == kIOReturnSuccess && fvDer[4] == 1u);
+
+        uint64_t fvSzIn = 0, fvSzOut = 0;
+        IOExternalMethodArguments fvSz{&fvSzIn, 1, &fvSzOut, 1};
+        assert(secdKb->externalMethod(78u, &fvSz) == kIOReturnSuccess && fvSzOut == 68u);
+
+        uint8_t intStateBuf[384]{};
+        IOExternalMethodArguments intSt{&b0, 1, nullptr, 0, intStateBuf, sizeof(intStateBuf)};
+        assert(secdKb->externalMethod(142u, &intSt) == kIOReturnSuccess);
+        std::map<std::string, int64_t> intMap;
+        std::map<std::string, std::string> intOcts;
+        assert(decodeDerDict(intStateBuf, intSt.structureOutputSize, intMap, &intOcts));
+        assert(intMap.size() == 17 && intOcts["uuuid"] == kExpectedUuid);
+
+        // sel 3/6 4 KiB 'UXKB' slot export & validate.
+        std::vector<uint8_t> exportedSlot(4096, 0);
+        IOExternalMethodArguments expSlot{&b0, 1, nullptr, 0, exportedSlot.data(), static_cast<uint32_t>(exportedSlot.size())};
+        assert(secdKb->externalMethod(3u, &expSlot) == kIOReturnSuccess && expSlot.structureOutputSize == 4096u);
+        uint64_t loadedSlotH = 99;
+        IOExternalMethodArguments valSlot{nullptr, 0, &loadedSlotH, 1, nullptr, 0, nullptr, 0,
+                                          exportedSlot.data(), static_cast<uint32_t>(exportedSlot.size())};
+        assert(secdKb->externalMethod(6u, &valSlot) == kIOReturnSuccess && loadedSlotH == 0);
+
+        // Reset keybag cleanly via passcode-reset=1.
+        gHostAks.passcodeReset = 1;
+        assert(native_aks_keybag_load_slots(sDiskSlots[0], sDiskSlots[1]) == 0);
+        gHostAks.passcodeReset = 0;
+        gHostAks.keybagEnabled = 0;
+
+        lwClient->release();
+        laClient->release();
+        secdKb->release();
+        destroyService(svc);
+    }
+
+    // 11. Selector 43 (aks_ref_key_*) gated by aks-refkey=1.
+    {
+        gHostAks.refKeyEnabled = 1;
+        auto *svc = new AppleKeyStore;
+        assert(svc->start(nullptr));
+        IOUserClient *secdRk = openAs(svc, systemSecd, 0);
+        uint64_t bag0 = 0;
+
+        auto makeOcReq = [](int64_t keyClass, uint8_t *out, size_t cap) -> size_t {
+            uint8_t opRaw[16], bcRaw[16], ktRaw[16], scratch[128];
+            unixnu::aks_refkey::DerBuf opBuf{opRaw, sizeof(opRaw)};
+            unixnu::aks_refkey::DerBuf bcBuf{bcRaw, sizeof(bcRaw)};
+            unixnu::aks_refkey::DerBuf ktBuf{ktRaw, sizeof(ktRaw)};
+            unixnu::aks_refkey::writeUtf8(opBuf, "oc");
+            unixnu::aks_refkey::writeInt(bcBuf, keyClass);
+            unixnu::aks_refkey::writeInt(ktBuf, unixnu::aks_refkey::kKeyTypeSym);
+            const unixnu::aks_refkey::DictEntrySpec entries[3] = {
+                {"o", {opBuf.data, opBuf.len}},
+                {"bc", {bcBuf.data, bcBuf.len}},
+                {"kt", {ktBuf.data, ktBuf.len}},
+            };
+            unixnu::aks_refkey::DerBuf reqBuf{out, cap};
+            assert(unixnu::aks_refkey::writeSortedDict(reqBuf, entries, 3, scratch, sizeof(scratch)));
+            return reqBuf.len;
+        };
+
+        // {"o": "oc", "bc": 12 (akpu), "kt": 0} -> MUST reject with kIOReturnNotFound!
+        uint8_t akpuReq[128];
+        const size_t akpuLen = makeOcReq(12, akpuReq, sizeof(akpuReq));
+        uint8_t rkOut[512]{};
+        IOExternalMethodArguments rkAkpu{&bag0, 1, nullptr, 0, rkOut, sizeof(rkOut), nullptr, 0,
+                                         akpuReq, static_cast<uint32_t>(akpuLen)};
+        assert(secdRk->externalMethod(43u, &rkAkpu) == kIOReturnNotFound);
+
+        // Valid symmetric ref-key creation on class 8 (AfterFirstUnlock) succeeds!
+        uint8_t okReq[128];
+        const size_t okLen = makeOcReq(8, okReq, sizeof(okReq));
+        IOExternalMethodArguments rkOk{&bag0, 1, nullptr, 0, rkOut, sizeof(rkOut), nullptr, 0,
+                                       okReq, static_cast<uint32_t>(okLen)};
+        assert(secdRk->externalMethod(43u, &rkOk) == kIOReturnSuccess && rkOk.structureOutputSize > 0);
+
+        gHostAks.refKeyEnabled = 0;
+        secdRk->release();
+        destroyService(svc);
+    }
+
+    // 12. MinimalAppleSEP bridge integration (sep=3): sel 42 forwarding + live sfa/sb in sel 17/35/142.
+    {
+        static uint32_t sSepFailed = 3, sSepBackoff = 45;
+        static int32_t sLastHandle = -1;
+        static uint32_t sLastIsAcm = 0;
+        gHostAks.sepMode = 3;
+        gHostAks.sepVerifyFn = [](int32_t handle, uint32_t, uint32_t isAcm,
+                                  const uint8_t *rawIn, size_t rawLen) -> int32_t {
+            sLastHandle = handle;
+            sLastIsAcm = isAcm;
+            return (rawIn && rawLen == 6u && std::memcmp(rawIn, "ABCDEF", 6u) == 0)
+                       ? kMinimalSepStatusSuccess
+                       : kMinimalSepStatusBadSecret;
+        };
+        gHostAks.sepQueryStateFn = [](int32_t handle, MinimalSepKeybagState *outState) -> int32_t {
+            if (handle != kMinimalSepKeybagSession) return kMinimalSepStatusNotFound;
+            outState->handle = handle;
+            outState->configured = 1;
+            outState->unlocked = 0;
+            outState->failedCount = sSepFailed;
+            outState->backoffSec = sSepBackoff;
+            return kMinimalSepStatusSuccess;
+        };
+
+        auto *svc = new AppleKeyStore;
+        assert(svc->start(nullptr));
+        IOUserClient *ca = openAs(svc, coreauthd, 0);
+
+        uint64_t sepVIn[5] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0, 0, 0, 1};
+        const char goodSec[] = "ABCDEF";
+        IOExternalMethodArguments vOk{sepVIn, 5, nullptr, 0, nullptr, 0, nullptr, 0, goodSec, 6};
+        assert(ca->externalMethod(42u, &vOk) == kIOReturnSuccess);
+        assert(sLastHandle == -3 && sLastIsAcm == 1u);
+
+        const char badSec[] = "WRONG!";
+        IOExternalMethodArguments vBad{sepVIn, 5, nullptr, 0, nullptr, 0, nullptr, 0, badSec, 6};
+        assert(ca->externalMethod(42u, &vBad) == kMinimalSepStatusBadSecret);
+
+        // sel 17, 35, and 142 reflect live MinimalAppleSEP sfa=3, sb=45.
+        uint64_t b0 = 0;
+        uint8_t stBuf[384]{};
+        for (uint32_t sel : {17u, 35u, 142u}) {
+            IOExternalMethodArguments stArgs{&b0, 1, nullptr, 0, stBuf, sizeof(stBuf)};
+            assert(ca->externalMethod(sel, &stArgs) == kIOReturnSuccess);
+            std::map<std::string, int64_t> m;
+            std::map<std::string, std::string> o;
+            assert(decodeDerDict(stBuf, stArgs.structureOutputSize, m, &o));
+            assert(m["sfa"] == 3 && m["sb"] == 45);
+        }
+
+        gHostAks.sepMode = 0;
+        gHostAks.sepVerifyFn = nullptr;
+        gHostAks.sepQueryStateFn = nullptr;
+        ca->release();
+        destroyService(svc);
+    }
+
     return 0;
 }
