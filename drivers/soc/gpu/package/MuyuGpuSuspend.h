@@ -288,6 +288,34 @@ struct Ops {
 static constexpr uint32_t kGpbCcCxCfgGdscr = GPB_CC_CX_GDSCR + 4u;
 static constexpr uint32_t kGpbGdscPowerUpComplete = (1u << 16);
 
+// Pure policy helpers for pmAcquireGx / pmReleaseGx OOB_GPU_SET management:
+// - When IFPC is enabled (`ifpcWanted == true`), GX may collapse at any time so pmAcquireGx()
+//   must always assert OOB_GPU_SET and pmReleaseGx() must clear it afterward.
+// - When IFPC is disabled (`ifpcWanted == false`, Turnip mode default), OOB_GPU_SET is the
+//   sole vote keeping GX powered during Active state: avoid redundant OOB_GPU_SET asserts when
+//   GX is already on, and NEVER drop OOB_GPU_SET in pmReleaseGx() (otherwise Machine::resume()
+//   step 4 clears OOB_GPU_SET right after pmColdRestart()/pmWakeGmu() acquired it!).
+inline bool shouldIssueOobGxOnAcquire(bool ifpcWanted, bool gxCurrentlyOn) {
+    return ifpcWanted || !gxCurrentlyOn;
+}
+inline bool shouldDropOobGxOnRelease(bool ifpcWanted) {
+    return ifpcWanted;
+}
+
+// Pure helper: check whether CX GDSC is powered on, consistent with restoreCxGdsc()
+// (accepts either GDS_HW_CTRL bit 31 PWR_ON or CFG_GDSCR bit 16 POWER_UP_COMPLETE).
+inline bool isCxPoweredOn(const gpb_io *io, uint32_t *hwCtrlOut = nullptr, uint32_t *cfgOut = nullptr) {
+    if (hwCtrlOut) *hwCtrlOut = 0u;
+    if (cfgOut) *cfgOut = 0u;
+    if (!io || !io->read32) return false;
+    uint32_t hw = 0u, cfg = 0u;
+    const bool hwOk = (io->read32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDS_HW_CTRL, &hw) == 0);
+    const bool cfgOk = (io->read32(io->cookie, GPB_WIN_GPUCC, kGpbCcCxCfgGdscr, &cfg) == 0);
+    if (hwCtrlOut) *hwCtrlOut = hw;
+    if (cfgOut) *cfgOut = cfg;
+    return (hwOk && gpb_gdsc_on(hw)) || (cfgOk && (cfg & kGpbGdscPowerUpComplete) != 0u);
+}
+
 // Pure helper: park a single GPUCC RCG on XO (src_sel=0, hid_div=0, mode=0),
 // matching Linux clk_rcg2_shared_disable & Sm8750GpuPower.c::park():
 // assert GPB_RCG_ROOT_EN before switching CFG to XO + UPDATE so the RCG latches even when

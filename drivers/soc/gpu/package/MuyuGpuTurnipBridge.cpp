@@ -1094,6 +1094,11 @@ extern "C" void muyu_gpu_turnip_pm_set_paused(bool paused)
               __atomic_load_n(&gTurnip.smmu_users, __ATOMIC_ACQUIRE)); ++i)
             IODelay(10);
     } else {
+        /* When IFPC is enabled, suspend/cold-restart dropped OOB_GPU_SET/OOB_PERF so GX may
+         * already be collapsed; reset power_gate to GxCollapsed so the next submit re-wakes GX. */
+        const bool ifpc = gTurnip.hw.ifpc_enabled && gTurnip.hw.ifpc_enabled(gTurnip.hw.cookie);
+        if (ifpc)
+            gTurnip.power_gate.setGxStateForTest(MuyuGpuTurnipPowerGate::GxCollapsed);
         gTurnip.power_gate.setSuspended(false);
         gTurnip.space.settle();
         gTurnip.device.halt(false);
@@ -1170,15 +1175,27 @@ extern "C" IOReturn muyu_gpu_turnip_reprogram_smmu_after_collapse(void)
     if (smmuVerify(nullptr, kTurnipBank) == kIOReturnSuccess)
         return kIOReturnSuccess;
 
+    /* Save prior stream_state before clearing for ArmSmmu4KAttachStreams(): it refuses any state
+     * with attempted/attached/poisoned set (ArmSmmu4KBusy), which caused deterministic err=15 fs=10
+     * cold-restart failures on Turnip after CX collapse. */
+    const ArmSmmu4KStreamState saved_stream = gTurnip.stream_state;
+    const uint64_t saved_cb_off = gTurnip.cb_prog.context_offset;
+
     /* Restore global sCR0 if CX collapse wiped it, clear sGFSR, fault slot 0, and reprogram CB0 + SID 0. */
     constexpr uint32_t kScr0PolicyMask = 0x407u;
     constexpr uint32_t kScr0PolicyValue = 0x406u;
-    uint32_t scr0 = 0, gfsr = 0;
-    if (gTurnip.smmu_io.read32(gTurnip.smmu_io.cookie, 0x0u, &scr0) ||
+    constexpr uint32_t kScr0ExidsBit = 8u;
+    constexpr uint32_t kId0ExidsBit = 1u << 8;
+    uint32_t id0 = 0, scr0 = 0, gfsr = 0;
+    if (gTurnip.smmu_io.read32(gTurnip.smmu_io.cookie, 0x20u, &id0) ||
+        gTurnip.smmu_io.read32(gTurnip.smmu_io.cookie, 0x0u, &scr0) ||
         gTurnip.smmu_io.read32(gTurnip.smmu_io.cookie, 0x48u, &gfsr))
         return kIOReturnIOError;
-    if ((scr0 & kScr0PolicyMask) != kScr0PolicyValue && gTurnip.stream_state.scr0) {
-        (void)gTurnip.smmu_io.write32(gTurnip.smmu_io.cookie, 0x0u, gTurnip.stream_state.scr0);
+    const bool exids_now = (id0 & kId0ExidsBit) != 0u;
+    const bool scr0_ok = ((scr0 & kScr0PolicyMask) == kScr0PolicyValue) &&
+                         (((scr0 & kScr0ExidsBit) != 0u) == exids_now);
+    if (!scr0_ok && saved_stream.scr0) {
+        (void)gTurnip.smmu_io.write32(gTurnip.smmu_io.cookie, 0x0u, saved_stream.scr0);
         (void)gTurnip.smmu_io.barrier(gTurnip.smmu_io.cookie);
     }
     if (gfsr) {
@@ -1188,17 +1205,27 @@ extern "C" IOReturn muyu_gpu_turnip_reprogram_smmu_after_collapse(void)
     (void)smmuFault(nullptr, kTurnipBank);
 
     /* Ensure SCTLR.M is clear before ArmSmmu4KProgramDisabledContext. */
-    if (gTurnip.cb_prog.context_offset) {
-        (void)gTurnip.smmu_io.write32(gTurnip.smmu_io.cookie, size_t(gTurnip.cb_prog.context_offset), 0u);
+    if (saved_cb_off) {
+        (void)gTurnip.smmu_io.write32(gTurnip.smmu_io.cookie, size_t(saved_cb_off), 0u);
         (void)gTurnip.smmu_io.barrier(gTurnip.smmu_io.cookie);
     }
 
     const ArmSmmu4KStatus pst = ArmSmmu4KProgramDisabledContext(&gTurnip.smmu_io, kTurnipBank, &gTurnip.cb_cfg, 1000u, &gTurnip.cb_prog);
-    if (pst != ArmSmmu4KSuccess)
+    if (pst != ArmSmmu4KSuccess) {
+        IOLog("MuyuGpu[turnip]: SMMU CB0 program failed after collapse st=%u ph=%u scr0=%#x gfsr=%#x\n",
+              unsigned(pst), gTurnip.cb_prog.phase, scr0, gfsr);
         return kIOReturnIOError;
+    }
+    gTurnip.stream_state = {};
     const ArmSmmu4KStatus ast = ArmSmmu4KAttachStreams(&gTurnip.smmu_io, &gTurnip.stream_state, &gTurnip.stream0, 1u,
                                                        kTurnipBank, &gTurnip.cb_cfg, &gTurnip.stream_res);
-    return ast == ArmSmmu4KSuccess ? kIOReturnSuccess : kIOReturnIOError;
+    if (ast != ArmSmmu4KSuccess) {
+        gTurnip.stream_state = saved_stream;
+        IOLog("MuyuGpu[turnip]: SMMU CB0 stream attach failed after collapse st=%u ph=%u scr0=%#x gfsr=%#x\n",
+              unsigned(ast), gTurnip.stream_res.phase, scr0, gfsr);
+        return kIOReturnIOError;
+    }
+    return kIOReturnSuccess;
 }
 
 extern "C" IOReturn muyu_gpu_turnip_after_cold_restart(void)

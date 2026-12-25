@@ -3706,9 +3706,10 @@ bool pmIsGxOn(void *) {
 
 bool pmAcquireGx(void *) {
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
-    const bool ok = gmuSetOobGpuSet() && gxOn();
+    const bool needOob = muyu_gpu_suspend::shouldIssueOobGxOnAcquire(gIfpcWanted, gxOn());
+    const bool ok = needOob ? (gmuSetOobGpuSet() && gxOn()) : true;
     if (!ok) {
-        gmuClearOobGpuSet();
+        if (needOob) gmuClearOobGpuSet();
         if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
         return false;
     }
@@ -3716,7 +3717,8 @@ bool pmAcquireGx(void *) {
 }
 
 void pmReleaseGx(void *) {
-    gmuClearOobGpuSet();
+    if (muyu_gpu_suspend::shouldDropOobGxOnRelease(gIfpcWanted))
+        gmuClearOobGpuSet();
     if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
 }
 
@@ -3968,12 +3970,13 @@ int pmColdRestart(void *) {
         // ShengGmuColdStart() releases the Cortex-M3 to fetch icache/log/hfi.
         NativeAdrenoSmmuCollapseDiag gmuSmmuDiag{};
         if (NativeAdrenoGmuContextReprogramAfterCollapse) {
-            uint32_t cxHw = 0u, smmuClk = 0u;
-            const bool cxOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_CX_GDS_HW_CTRL, &cxHw) == 0) && gpb_gdsc_on(cxHw);
+            gpb_io cxIo{nullptr, rd, wr, delayUs};
+            uint32_t cxHw = 0u, cxCfg = 0u, smmuClk = 0u;
+            const bool cxOn = muyu_gpu_suspend::isCxPoweredOn(&cxIo, &cxHw, &cxCfg);
             const bool smmuOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &smmuClk) == 0) && gpb_clock_on(smmuClk);
             if (!cxOn || !smmuOn) {
-                IOLog("MuyuGpu: pm cold-restart SMMU prereq off try=%u cx_hw=%#x smmu_clk=%#x\n",
-                      attempt, cxHw, smmuClk);
+                IOLog("MuyuGpu: pm cold-restart SMMU prereq off try=%u cx_hw=%#x cx_cfg=%#x smmu_clk=%#x\n",
+                      attempt, cxHw, cxCfg, smmuClk);
                 return -1;
             }
             const IOReturn gmuSmmuRc = NativeAdrenoGmuContextReprogramAfterCollapse(&gmuSmmuDiag);
@@ -4021,9 +4024,10 @@ int pmColdRestart(void *) {
         const AdrenoHfiStartupResult &p = gColdResult.protocol;
         uint32_t q0rw = 0u, q1rw = 0u;
         pmReadHfiQueueRw(&q0rw, &q1rw);
-        uint32_t failScr0 = 0u, failGfsr = 0u, failCxHw = 0u, failSmmuClk = 0u, failPll1 = 0u;
+        uint32_t failScr0 = 0u, failGfsr = 0u, failCxHw = 0u, failCxCfg = 0u, failSmmuClk = 0u, failPll1 = 0u;
         uint32_t failHubCfg = 0u, failGmuCfg = 0u, failGpll0 = 0u, failGxGdsc = 0u;
-        const bool failCxOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_CX_GDS_HW_CTRL, &failCxHw) == 0) && gpb_gdsc_on(failCxHw);
+        gpb_io failCxIo{nullptr, rd, wr, delayUs};
+        const bool failCxOn = muyu_gpu_suspend::isCxPoweredOn(&failCxIo, &failCxHw, &failCxCfg);
         const bool failSmmuOn = (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &failSmmuClk) == 0) && gpb_clock_on(failSmmuClk);
         if (failCxOn && failSmmuOn) {
             (void)rd(nullptr, GPB_WIN_SMMU, GPB_SMMU_SCR0, &failScr0);

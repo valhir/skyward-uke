@@ -1418,6 +1418,242 @@ static void testGpbGmuClocksOnSmmuVoteClk() {
     puts("PASS: Z35-C gpb_gmu_clocks_on enables GPB_CC_SMMU_VOTE_CLK and polls CLK_OFF==0");
 }
 
+static void testZ46TurnipSuspendOobAndCxPowerHelpers() {
+    // 1. Exhaustive truth table for shouldIssueOobGxOnAcquire / shouldDropOobGxOnRelease.
+    assert(shouldIssueOobGxOnAcquire(/*ifpcWanted=*/true, /*gxCurrentlyOn=*/true) == true);
+    assert(shouldIssueOobGxOnAcquire(/*ifpcWanted=*/true, /*gxCurrentlyOn=*/false) == true);
+    assert(shouldIssueOobGxOnAcquire(/*ifpcWanted=*/false, /*gxCurrentlyOn=*/true) == false);
+    assert(shouldIssueOobGxOnAcquire(/*ifpcWanted=*/false, /*gxCurrentlyOn=*/false) == true);
+    assert(shouldDropOobGxOnRelease(/*ifpcWanted=*/true) == true);
+    assert(shouldDropOobGxOnRelease(/*ifpcWanted=*/false) == false);
+
+    // 2. isCxPoweredOn() matches restoreCxGdsc() (accepts GDS_HW_CTRL bit 31 OR CFG_GDSCR bit 16).
+    {
+        MockCc cc{};
+        gpb_io io{&cc, ccRead, ccWrite, nullptr};
+        uint32_t hw = 0, cfg = 0;
+
+        // Both off -> false.
+        cc.regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = 0u;
+        cc.regs[kGpbCcCxCfgGdscr / 4u] = 0u;
+        assert(!isCxPoweredOn(&io, &hw, &cfg));
+        assert(hw == 0u && cfg == 0u);
+
+        // GDS_HW_CTRL bit 31 == 0 while CFG_GDSCR bit 16 (POWER_UP_COMPLETE) == 1 -> true.
+        cc.hwCtrlStuckZeroOnWake = true;
+        cc.regs[kGpbCcCxCfgGdscr / 4u] = kGpbGdscPowerUpComplete;
+        assert(isCxPoweredOn(&io, &hw, &cfg));
+        assert(hw == 0u && cfg == kGpbGdscPowerUpComplete);
+        cc.hwCtrlStuckZeroOnWake = false;
+
+        // GDS_HW_CTRL bit 31 == 1 while CFG_GDSCR == 0 -> true.
+        cc.regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = GPB_GDSC_PWR_ON;
+        cc.regs[kGpbCcCxCfgGdscr / 4u] = 0u;
+        assert(isCxPoweredOn(&io, &hw, &cfg));
+        assert(hw == GPB_GDSC_PWR_ON && cfg == 0u);
+
+        // Null io -> fail-closed false.
+        assert(!isCxPoweredOn(nullptr, &hw, &cfg));
+    }
+
+    // 3. Reproduce exact Z43b telemetry signature: sus=1 res=0 fail=1 err=15 fs=10
+    //    (suspend succeeds with CX collapse, resume restoreCxAndClocks succeeds, wakeGmu fails,
+    //    coldRestart fails e.g. Turnip SMMU ArmSmmu4KBusy -> FailColdRestart / ColdRestartFailed).
+    {
+        MockRig rig;
+        rig.cxWillCollapse = true;
+        rig.wakeRc = -1;
+        rig.coldRestartRc = -1;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        bool collapsed = false;
+        assert(m.suspend(rig.ops(), &rig, &collapsed) == ErrorCode::Ok);
+        assert(collapsed && m.phase() == Phase::Suspended);
+
+        bool cold = false;
+        assert(m.resume(rig.ops(), &rig, &cold) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(!m.isPaused() && !rig.isPaused);  // CX restored -> never strand clientClose()
+        assert(rig.suspendFailed);
+
+        const Stats &s = m.stats();
+        assert(s.suspends == 1u && s.resumes == 0u && s.failures == 1u);
+        assert(s.last_err == 15 && s.fail_stage == 10u);
+        assert(s.first_err == 15 && s.first_fail_stage == 10u);
+        char line[512] = {};
+        Machine::formatStatsLine(line, sizeof line, s);
+        assert(strstr(line, "sus=1 res=0 fail=1") != nullptr);
+        assert(strstr(line, "err=15") != nullptr);
+        assert(strstr(line, "fs=10") != nullptr);
+        assert(strstr(line, "ferr=15 ffs=10") != nullptr);
+    }
+
+    // 4. Full Turnip-mode (ifpcWanted=false) vs IFPC-enabled (ifpcWanted=true) suspend->resume
+    //    simulation verifying OOB_GPU_SET ownership across pmAcquireGx/pmReleaseGx and 3 cycles.
+    struct TurnipOobRig : MockRig {
+        bool ifpcWanted = false;
+        bool oobGpuSetHeld = true;
+        uint32_t oobSetCalls = 0;
+        uint32_t oobClearCalls = 0;
+
+        bool keepGxOnAfterRelease = false;
+
+        static void sRelOob(void *c) {
+            auto *r = static_cast<TurnipOobRig *>(c);
+            ++r->oobReleases;
+            r->oobGpuSetHeld = false;
+            ++r->oobClearCalls;
+            if (!r->keepGxOnAfterRelease) r->gxOn = false;
+            r->log.push_back("oob_release");
+        }
+        static void sResOob(void *c) {
+            auto *r = static_cast<TurnipOobRig *>(c);
+            ++r->oobRestores;
+            if (!r->ifpcWanted) {
+                // Must re-assert OOB_GPU_SET unconditionally on rollback even if gxOn() still
+                // reads true microseconds after pmReleaseOobVotes() dropped OOB_GPU_SET (#312).
+                r->oobGpuSetHeld = true;
+                ++r->oobSetCalls;
+                r->gxOn = true;
+            }
+            r->log.push_back("oob_restore");
+        }
+        static bool sAcqGx(void *c) {
+            auto *r = static_cast<TurnipOobRig *>(c);
+            const bool need = shouldIssueOobGxOnAcquire(r->ifpcWanted, r->gxOn);
+            if (need) {
+                r->oobGpuSetHeld = true;
+                ++r->oobSetCalls;
+                r->gxOn = true;
+            }
+            return r->gxOn;
+        }
+        static void sRelGx(void *c) {
+            auto *r = static_cast<TurnipOobRig *>(c);
+            if (shouldDropOobGxOnRelease(r->ifpcWanted)) {
+                r->oobGpuSetHeld = false;
+                ++r->oobClearCalls;
+                r->gxOn = false;
+            }
+        }
+        static int sColdOk(void *c) {
+            auto *r = static_cast<TurnipOobRig *>(c);
+            ++r->coldRestarts;
+            // Mirrors pmColdRestart(): acquires OOB_GPU_SET for hw_init; drops it only if ifpcWanted.
+            r->oobGpuSetHeld = true;
+            ++r->oobSetCalls;
+            r->gxOn = true;
+            if (r->ifpcWanted) {
+                r->oobGpuSetHeld = false;
+                ++r->oobClearCalls;
+                r->gxOn = false;
+            }
+            r->log.push_back("cold_restart");
+            return 0;
+        }
+        Ops turnipOps() const {
+            Ops o = ops();
+            o.releaseOobVotes = sRelOob;
+            o.restoreOobVotes = sResOob;
+            o.acquireGx = sAcqGx;
+            o.releaseGx = sRelGx;
+            o.coldRestart = sColdOk;
+            return o;
+        }
+    };
+
+    // 4a. Turnip default (ifpcWanted=false): 3 full CX-collapse cycles keep OOB_GPU_SET held after resume!
+    {
+        TurnipOobRig rig;
+        rig.ifpcWanted = false;
+        rig.oobGpuSetHeld = true;
+        rig.gxOn = true;
+        rig.cxWillCollapse = true;
+        rig.wakeRc = -1;  // CX collapsed -> always goes through coldRestart
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        for (unsigned cycle = 1u; cycle <= 3u; ++cycle) {
+            const uint32_t setsBefore = rig.oobSetCalls;
+            const uint32_t clearsBefore = rig.oobClearCalls;
+            bool collapsed = false;
+            assert(m.suspend(rig.turnipOps(), &rig, &collapsed) == ErrorCode::Ok);
+            assert(collapsed && !rig.oobGpuSetHeld && !rig.gxOn);
+            // During suspend with !ifpcWanted: 0 redundant OOB sets in acquireGx, exactly 1 clear in releaseOobVotes.
+            assert(rig.oobSetCalls == setsBefore);
+            assert(rig.oobClearCalls == clearsBefore + 1u);
+
+            bool cold = false;
+            assert(m.resume(rig.turnipOps(), &rig, &cold) == ErrorCode::Ok);
+            assert(cold && m.phase() == Phase::Active);
+            // CRITICAL: after resume with !ifpcWanted, OOB_GPU_SET MUST stay HELD and GX ON!
+            assert(rig.oobGpuSetHeld && rig.gxOn);
+            assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+            assert(rig.oobSetCalls == setsBefore + 1u);      // only coldRestart acquired it
+            assert(rig.oobClearCalls == clearsBefore + 1u);  // pmReleaseGx did NOT drop it!
+        }
+        assert(m.stats().suspends == 3u && m.stats().resumes == 3u && m.stats().failures == 0u);
+        assert(m.stats().cold_restarts == 3u && m.stats().cx_collapsed == 3u);
+    }
+
+    // 4b. IFPC enabled (ifpcWanted=true): 3 full CX-collapse cycles acquire OOB for RBBM restore and release it!
+    {
+        TurnipOobRig rig;
+        rig.ifpcWanted = true;
+        rig.oobGpuSetHeld = false;
+        rig.gxOn = false;
+        rig.cxWillCollapse = true;
+        rig.wakeRc = -1;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        for (unsigned cycle = 1u; cycle <= 3u; ++cycle) {
+            bool collapsed = false;
+            assert(m.suspend(rig.turnipOps(), &rig, &collapsed) == ErrorCode::Ok);
+            assert(collapsed && !rig.oobGpuSetHeld && !rig.gxOn);
+
+            bool cold = false;
+            assert(m.resume(rig.turnipOps(), &rig, &cold) == ErrorCode::Ok);
+            assert(cold && m.phase() == Phase::Active);
+            // With IFPC enabled, pmReleaseGx drops OOB_GPU_SET after restoring RBBM_INT_0_MASK.
+            assert(!rig.oobGpuSetHeld && !rig.gxOn);
+            assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+        }
+        assert(m.stats().suspends == 3u && m.stats().resumes == 3u && m.stats().failures == 0u);
+    }
+
+    // 4c. Regression for #312: !ifpcWanted suspend rollback when hfiPrepareSlumber fails (-2)
+    //     microseconds after releaseOobVotes() while gxOn() STILL reads true:
+    //     restoreOobVotes() MUST unconditionally re-assert OOB_GPU_SET so GX cannot collapse later!
+    {
+        TurnipOobRig rig;
+        rig.ifpcWanted = false;
+        rig.oobGpuSetHeld = true;
+        rig.gxOn = true;
+        rig.keepGxOnAfterRelease = true;  // GX has not collapsed yet right after releaseOobVotes()
+        rig.hfiRc = -2;                   // BusyHfiPending -> rollbackBeforeCxGate(needGmuWake=false)
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.turnipOps(), &rig) == ErrorCode::HfiFailed);
+        assert(m.phase() == Phase::Active);
+        assert(rig.oobReleases == 1u && rig.oobRestores == 1u);
+        assert(rig.oobGpuSetHeld && rig.gxOn);
+        assert(rig.oobClearCalls == 1u && rig.oobSetCalls == 1u);
+        assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+    }
+    puts("PASS: Z46 Turnip err=15/fs=10 repro, OOB_GPU_SET hold on !ifpc, HFI -2 rollback, IFPC release, and isCxPoweredOn");
+}
+
 int main() {
     testDefaultOffZeroWrites();
     testDrainTimeoutAndPoisonAbort();
@@ -1436,6 +1672,7 @@ int main() {
     testPauseTimersBeforeDrainAndPoisonRecovery();
     testZ35bColdRestartDiagPostRecoveryAndTransientStop();
     testGpbGmuClocksOnSmmuVoteClk();
+    testZ46TurnipSuspendOobAndCxPowerHelpers();
     puts("ALL MuyuGpuSuspend host tests passed");
     return 0;
 }
