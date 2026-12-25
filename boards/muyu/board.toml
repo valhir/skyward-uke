@@ -44,6 +44,14 @@ lp-sip0 = 10
 [adt.chosen.asmb.u32]
 lp-sip1 = 1
 
+[adt.chosen.erhai-boot.u64]
+sdam-ppid = 0x071
+sdam-offset = 0x4a
+sdam-stage-offset = 0x70
+
+[adt.chosen.erhai-boot.u32]
+installed-os = 0
+
 [adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 0
