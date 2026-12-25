@@ -31,6 +31,27 @@
       "IOMatchCategory": "MuyuKeyboardActivity",
       "IOPropertyMatch": {"PrimaryUsagePage": 1, "PrimaryUsage": 6}
     },
+    "MuyuMouseActivity": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoInput",
+      "IOClass": "MuyuPointerActivity",
+      "IOProviderClass": "IOHIDEventService",
+      "IOMatchCategory": "MuyuMouseActivity",
+      "IOPropertyMatch": {"PrimaryUsagePage": 1, "PrimaryUsage": 2}
+    },
+    "MuyuPointerActivity": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoInput",
+      "IOClass": "MuyuPointerActivity",
+      "IOProviderClass": "IOHIDEventService",
+      "IOMatchCategory": "MuyuPointerActivity",
+      "IOPropertyMatch": {"PrimaryUsagePage": 1, "PrimaryUsage": 1}
+    },
+    "MuyuTrackpadActivity": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoInput",
+      "IOClass": "MuyuPointerActivity",
+      "IOProviderClass": "IOHIDEventService",
+      "IOMatchCategory": "MuyuTrackpadActivity",
+      "IOPropertyMatch": {"PrimaryUsagePage": 13, "PrimaryUsage": 5}
+    },
     "PianoInputButtonsEventDriver": {
       "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
       "IOClass": "IOHIDEventDriver",

@@ -187,7 +187,7 @@ index 66658b1..91d8c04 100644
  static uint64_t muyu_preempt_cd_abs = 0;
  static uint64_t muyu_last_preempt_ipi_abs[MAX_CPUS];
  
-+TUNABLE_WRITEABLE(uint32_t, muyu_amp_prime_bias, "muyu-amp-prime-bias", 0);
++TUNABLE_WRITEABLE(uint32_t, muyu_amp_prime_bias, "muyu-amp-prime-bias", 1);
 +TUNABLE_WRITEABLE(uint64_t, muyu_amp_prime_mask, "muyu-amp-prime-mask", 0);
 +
 +#if __AMP__

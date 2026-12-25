@@ -264,6 +264,56 @@ test_overflow_and_error_safety(void)
 	assert(tiny[sizeof(tiny) - 1u] == '\0');
 }
 
+static void
+test_hysteresis_8ms_up_64ms_down(void)
+{
+	struct muyu_bus_arbiter arb = MUYU_BUS_ARBITER_INIT;
+	struct muyu_bus_hysteresis hyst = MUYU_BUS_HYST_INIT;
+	struct muyu_bus_decision dec;
+	assert(muyu_bus_init(&arb) == MUYU_BUS_OK);
+	muyu_bus_hyst_init(&hyst);
+
+	/* Initial arm snaps directly to floor (547 MHz -> Idle tier 0). */
+	assert(muyu_bus_evaluate(&arb, &dec) == MUYU_BUS_OK);
+	assert(muyu_bus_hyst_update(&hyst, &dec, 1000u));
+	assert(hyst.cur_ddr_idx == 0u && hyst.cur_llcc_idx == 0u);
+	assert(muyu_bus_tier_for_ddr_mhz(muyu_bus_ddr_table_mhz()[hyst.cur_ddr_idx]) == 0u);
+
+	/* Display 3200x2136@120Hz UBWC=2.0 + High CPU vote -> DDR High (tier 2). */
+	assert(muyu_bus_vote_display_scanout(&arb, 3200u, 2136u, 4u, 120u, 200u,
+	                                     false, true, &dec) == MUYU_BUS_OK);
+	const struct muyu_bus_vote cpu_hi = { 45000000ull, 45000000ull, true, true };
+	assert(muyu_bus_vote(&arb, MUYU_BUS_CLIENT_CPU, &cpu_hi, &dec) == MUYU_BUS_OK);
+	assert(muyu_bus_tier_for_ddr_mhz(dec.ddr_mhz) == 2u);
+
+	/* Ramp-up holds until >= 8 ms elapsed. */
+	assert(!muyu_bus_hyst_update(&hyst, &dec, 1010u));
+	assert(hyst.up_pending && hyst.cur_ddr_idx == 0u);
+	assert(!muyu_bus_hyst_update(&hyst, &dec, 1017u));
+	assert(hyst.up_pending && hyst.cur_ddr_idx == 0u);
+	assert(muyu_bus_hyst_update(&hyst, &dec, 1018u));
+	assert(!hyst.up_pending && hyst.cur_ddr_idx == dec.ddr_idx && hyst.cur_llcc_idx == dec.llcc_idx);
+	assert(muyu_bus_tier_for_ddr_mhz(muyu_bus_ddr_table_mhz()[hyst.cur_ddr_idx]) == 2u);
+
+	/* Drop back to display-only (547 MHz -> Idle tier 0): holds until >= 64 ms elapsed. */
+	assert(muyu_bus_release(&arb, MUYU_BUS_CLIENT_CPU, &dec) == MUYU_BUS_OK);
+	assert(dec.ddr_idx == 0u);
+	assert(!muyu_bus_hyst_update(&hyst, &dec, 2000u));
+	assert(hyst.down_pending && hyst.cur_ddr_idx != 0u);
+	assert(!muyu_bus_hyst_update(&hyst, &dec, 2063u));
+	assert(hyst.down_pending && hyst.cur_ddr_idx != 0u);
+	assert(muyu_bus_hyst_update(&hyst, &dec, 2064u));
+	assert(!hyst.down_pending && hyst.cur_ddr_idx == 0u && hyst.cur_llcc_idx == 0u);
+
+	/* Tier mapping boundaries. */
+	assert(muyu_bus_tier_for_ddr_mhz(547u) == 0u);
+	assert(muyu_bus_tier_for_ddr_mhz(768u) == 0u);
+	assert(muyu_bus_tier_for_ddr_mhz(1555u) == 1u);
+	assert(muyu_bus_tier_for_ddr_mhz(2092u) == 1u);
+	assert(muyu_bus_tier_for_ddr_mhz(2736u) == 2u);
+	assert(muyu_bus_tier_for_ddr_mhz(4224u) == 2u);
+}
+
 int
 main(void)
 {
@@ -272,6 +322,7 @@ main(void)
 	test_sm8635_opp_snapping();
 	test_multi_client_aggregation_and_release();
 	test_overflow_and_error_safety();
+	test_hysteresis_8ms_up_64ms_down();
 	printf("test_muyubus_arbiter: all tests passed\n");
 	return 0;
 }

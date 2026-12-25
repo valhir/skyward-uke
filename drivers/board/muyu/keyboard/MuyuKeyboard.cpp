@@ -31,6 +31,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <PianoPerfInput.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSBoolean.h>
@@ -432,6 +433,7 @@ class MuyuKeyboardHid : public IOHIDDevice {
   IOCommandGate *fGate = nullptr;
   IOBufferMemoryDescriptor *fInputReport = nullptr;
   MuyuTrackpadHid *fTrackpad = nullptr;
+  pianoperf::InputNotifier fPerf;
   bool fGateAdded = false;
   bool fStopping = false;
   bool fReporting = false;
@@ -462,15 +464,18 @@ void MuyuKeyboardHid::deliver(const uint8_t *bytes, uint32_t length) {
 }
 
 void MuyuKeyboardHid::submitKeyboard(const uint8_t report[kCoverKeyboardReportBytes]) {
+  fPerf.notify(pianoperf::kKeyboard);
   deliver(report, kCoverKeyboardReportBytes);
 }
 
 void MuyuKeyboardHid::submitConsumer(const uint8_t report[kCoverConsumerReportBytes]) {
+  fPerf.notify(pianoperf::kKeyboard);
   deliver(report, kCoverConsumerReportBytes);
 }
 
 void MuyuKeyboardHid::submitTrackpadBatch(const MtBatch &batch) {
   if (!fTrackpad || fStopping) return;
+  if (batch.count > 0) fPerf.notify(pianoperf::kPointer);
   for (unsigned i = 0; i < batch.count; ++i) {
     fTrackpad->deliver(batch.data[i], batch.length[i]);
   }
@@ -521,7 +526,9 @@ bool MuyuKeyboardHid::start(IOService *provider) {
     IOLog("MuyuKeyboard: cover trackpad did not start; keyboard only\n");
   }
 
+  if (!fPerf.prepare()) return false;
   if (!IOHIDDevice::start(provider)) {
+    fPerf.finish();
     if (fTrackpad) {
       fTrackpad->terminate();
       OSSafeReleaseNULL(fTrackpad);
@@ -542,6 +549,7 @@ void MuyuKeyboardHid::stop(IOService *provider) {
     fTrackpad->terminate();
     OSSafeReleaseNULL(fTrackpad);
   }
+  fPerf.finish();
   IOHIDDevice::stop(provider);
 }
 
