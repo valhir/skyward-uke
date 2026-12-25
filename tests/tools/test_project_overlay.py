@@ -8,8 +8,10 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import runpy
+import shutil
 import struct
 import subprocess
 import sys
@@ -1331,6 +1333,358 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
             loaded = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(loaded["pagesize"], 16384)
             self.assertEqual(loaded["build_id"], "z40-cli")
+
+
+PROJECT_LINKS_SCRIPT = REPO_ROOT / "image" / "bringup" / "project-links.sh"
+PROJECT_LINKS_PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.project-links.plist"
+
+
+class ProjectLinksFreshSeedTests(unittest.TestCase):
+    """Contract and sandboxed execution tests for fresh-Data self-healing in project-links.sh."""
+
+    def _make_stub_exe(self, path: Path, body: str) -> Path:
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _run_sandbox(
+        self,
+        root: Path,
+        *,
+        disabled_jobs: Path,
+        launchctl: Path,
+        killall: Path,
+        ssh_keygen: Path,
+        sys_root: Path | None = None,
+        data_root: Path | None = None,
+        ssh_marker: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["MUYU_SYS_ROOT"] = str(sys_root if sys_root is not None else root / "sys")
+        env["MUYU_DATA_ROOT"] = str(data_root if data_root is not None else root / "data")
+        env["MUYU_LAUNCHCTL"] = str(launchctl)
+        env["MUYU_KILLALL"] = str(killall)
+        env["MUYU_SSH_KEYGEN"] = str(ssh_keygen)
+        env["MUYU_GUI_UIDS"] = "501"
+        env.pop("MUYU_DISABLED_JOBS_STATE_DIR", None)
+        if ssh_marker is not None:
+            env["MUYU_SSH_MARKER"] = str(ssh_marker)
+        else:
+            env.pop("MUYU_SSH_MARKER", None)
+        return subprocess.run(
+            ["/bin/sh", str(PROJECT_LINKS_SCRIPT), str(disabled_jobs)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_project_links_syntax_contract_and_plist(self) -> None:
+        subprocess.run(["/bin/sh", "-n", str(PROJECT_LINKS_SCRIPT)], check=True)
+        script_text = PROJECT_LINKS_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("BSD-2-Clause-Patent", script_text)
+        self.assertNotIn("/Users/", script_text)
+
+        code_lines = [
+            line for line in script_text.splitlines()
+            if not line.lstrip().startswith("#")
+        ]
+        code_body = "\n".join(code_lines)
+        for forbidden in ("python3", "python ", "bootout", "kickstart"):
+            self.assertNotIn(forbidden, code_body, f"forbidden token in project-links.sh: {forbidden!r}")
+
+        for required in (
+            "/System/Library/Extensions/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2",
+            "/Library/GPUBundles",
+            ".legacy-seed-retired",
+            "/usr/bin/killall",
+            "-TERM WindowServer",
+            "/private/var/db",
+            ".muyu-ssh-bootstrapped",
+            "/private/etc/ssh",
+            "ssh_host_ed25519_key",
+            "/usr/bin/ssh-keygen",
+            "system/com.openssh.sshd",
+            "/System/Library/LaunchDaemons/ssh.plist",
+            "bootstrap system",
+        ):
+            self.assertIn(required, code_body)
+
+        if shutil.which("plutil"):
+            subprocess.run(["plutil", "-lint", str(PROJECT_LINKS_PLIST)], check=True, capture_output=True)
+        plist_data = plistlib.loads(PROJECT_LINKS_PLIST.read_bytes())
+        self.assertEqual(plist_data["Label"], "org.muyu.project-links")
+        self.assertEqual(
+            plist_data["ProgramArguments"],
+            ["/bin/sh", "/Library/Application Support/Muyu/bin/project-links.sh"],
+        )
+        self.assertTrue(plist_data["RunAtLoad"])
+        self.assertTrue(plist_data["LaunchOnlyOnce"])
+        self.assertNotIn("UserName", plist_data)
+
+    def test_step_a_retires_stale_bundle_preserves_cache_handles_collision_and_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = root / "sys"
+            data_root = root / "data"
+            bins = root / "bin"
+            bins.mkdir()
+
+            lctl_log = root / "launchctl.log"
+            kill_log = root / "killall.log"
+            keygen_log = root / "keygen.log"
+            lctl_log.write_text("")
+            kill_log.write_text("")
+            keygen_log.write_text("")
+
+            lctl = self._make_stub_exe(bins / "launchctl", f'printf "%s\\n" "$*" >> "{lctl_log}"\nexit 0\n')
+            killall = self._make_stub_exe(bins / "killall", f'printf "%s\\n" "$*" >> "{kill_log}"\nexit 0\n')
+            keygen = self._make_stub_exe(bins / "ssh-keygen", f'printf "%s\\n" "$*" >> "{keygen_log}"\nexit 0\n')
+
+            # Pre-seed SSH marker so Step B does not run in this test.
+            ssh_marker = data_root / "private/var/db/.muyu-ssh-bootstrapped"
+            ssh_marker.parent.mkdir(parents=True)
+            ssh_marker.write_text("")
+
+            # Populate stale 4K seed bundle, publish marker, and NativeAdrenoMetal.cache.
+            gpu_dir = data_root / "Library/GPUBundles"
+            stale_bin = gpu_dir / "NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2"
+            stale_bin.parent.mkdir(parents=True)
+            stale_bin.write_bytes(b"STALE4K")
+            stale_pub = gpu_dir / "NativeAdrenoMetalV2.publish"
+            stale_pub.write_bytes(b"")
+            cache_file = gpu_dir / "NativeAdrenoMetal.cache/shader0.nmac"
+            cache_file.parent.mkdir(parents=True)
+            cache_file.write_bytes(b"CACHE-KEEP")
+
+            empty_jobs = root / "empty-disabled-jobs"
+            empty_jobs.write_text("")
+
+            # 1) Guard: when /System/Library/Extensions binary is missing, do nothing.
+            (sys_root / "System/Library/Extensions/NativeAdrenoMetalV2.bundle/Contents/MacOS").mkdir(parents=True)
+            res_guard = self._run_sandbox(
+                root, disabled_jobs=empty_jobs, launchctl=lctl, killall=killall, ssh_keygen=keygen
+            )
+            self.assertEqual(res_guard.returncode, 0, res_guard.stderr)
+            self.assertTrue(stale_bin.is_file())
+            self.assertTrue(stale_pub.is_file())
+            self.assertFalse((gpu_dir / ".legacy-seed-retired").exists())
+            self.assertEqual(kill_log.read_text(), "")
+            self.assertEqual(cache_file.read_bytes(), b"CACHE-KEEP")
+
+            # 2) Mount valid SLE binary -> retires both bundle and publish, preserves cache, signals WS once.
+            sle_bin = sys_root / "System/Library/Extensions/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2"
+            sle_bin.write_bytes(b"VALID16K")
+            res1 = self._run_sandbox(
+                root, disabled_jobs=empty_jobs, launchctl=lctl, killall=killall, ssh_keygen=keygen
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertFalse((gpu_dir / "NativeAdrenoMetalV2.bundle").exists())
+            self.assertFalse(stale_pub.exists())
+            retired_dir = gpu_dir / ".legacy-seed-retired"
+            self.assertEqual(
+                (retired_dir / "NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2").read_bytes(),
+                b"STALE4K",
+            )
+            self.assertTrue((retired_dir / "NativeAdrenoMetalV2.publish").is_file())
+            self.assertEqual(cache_file.read_bytes(), b"CACHE-KEEP")
+            self.assertEqual(kill_log.read_text().splitlines(), ["-TERM WindowServer"])
+
+            # 3) Second run is an idempotent no-op (no WindowServer restart).
+            kill_log.write_text("")
+            res2 = self._run_sandbox(
+                root, disabled_jobs=empty_jobs, launchctl=lctl, killall=killall, ssh_keygen=keygen
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(kill_log.read_text(), "")
+            self.assertEqual(cache_file.read_bytes(), b"CACHE-KEEP")
+
+            # 4) Pre-existing retired copy collides safely via suffix (never nested into subdirectory).
+            stale_bin.parent.mkdir(parents=True)
+            stale_bin.write_bytes(b"STALE4K-SECOND")
+            stale_pub.write_bytes(b"pub2")
+            res3 = self._run_sandbox(
+                root, disabled_jobs=empty_jobs, launchctl=lctl, killall=killall, ssh_keygen=keygen
+            )
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertFalse((gpu_dir / "NativeAdrenoMetalV2.bundle").exists())
+            self.assertFalse(stale_pub.exists())
+            self.assertFalse((retired_dir / "NativeAdrenoMetalV2.bundle/NativeAdrenoMetalV2.bundle").exists())
+            self.assertEqual(
+                (retired_dir / "NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2").read_bytes(),
+                b"STALE4K",
+            )
+            self.assertEqual(
+                (retired_dir / "NativeAdrenoMetalV2.bundle.1/Contents/MacOS/NativeAdrenoMetalV2").read_bytes(),
+                b"STALE4K-SECOND",
+            )
+            self.assertEqual((retired_dir / "NativeAdrenoMetalV2.publish.1").read_bytes(), b"pub2")
+            self.assertEqual(cache_file.read_bytes(), b"CACHE-KEEP")
+            self.assertEqual(kill_log.read_text().splitlines(), ["-TERM WindowServer"])
+
+    def test_step_b_one_shot_ssh_bootstrap_retries_failures_and_respects_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = root / "sys"
+            data_root = root / "data"
+            bins = root / "bin"
+            bins.mkdir()
+
+            ssh_plist = sys_root / "System/Library/LaunchDaemons/ssh.plist"
+            ssh_plist.parent.mkdir(parents=True)
+            ssh_plist.write_text("<plist/>")
+            ssh_dir = data_root / "private/etc/ssh"
+            ssh_dir.mkdir(parents=True)
+
+            lctl_log = root / "launchctl.log"
+            kill_log = root / "killall.log"
+            keygen_log = root / "keygen.log"
+            lctl_log.write_text("")
+            kill_log.write_text("")
+            keygen_log.write_text("")
+
+            killall = self._make_stub_exe(bins / "killall", f'printf "%s\\n" "$*" >> "{kill_log}"\nexit 0\n')
+            keygen_fail = self._make_stub_exe(
+                bins / "ssh-keygen-fail", f'printf "%s\\n" "$*" >> "{keygen_log}"\nexit 1\n'
+            )
+            keygen_ok = self._make_stub_exe(
+                bins / "ssh-keygen-ok",
+                f'printf "%s\\n" "$*" >> "{keygen_log}"\n'
+                f'mkdir -p "{ssh_dir}"\n'
+                f'printf "FAKEKEY\\n" > "{ssh_dir}/ssh_host_ed25519_key"\n'
+                "exit 0\n",
+            )
+            lctl_fail_enable = self._make_stub_exe(
+                bins / "launchctl-fail-enable",
+                f'printf "%s\\n" "$*" >> "{lctl_log}"\n'
+                'if [ "$1" = "enable" ] && [ "$2" = "system/com.openssh.sshd" ]; then exit 1; fi\n'
+                "exit 0\n",
+            )
+            lctl_fail_bootstrap = self._make_stub_exe(
+                bins / "launchctl-fail-bootstrap",
+                f'printf "%s\\n" "$*" >> "{lctl_log}"\n'
+                'if [ "$1" = "bootstrap" ]; then exit 5; fi\n'
+                "exit 0\n",
+            )
+            lctl_ok = self._make_stub_exe(bins / "launchctl-ok", f'printf "%s\\n" "$*" >> "{lctl_log}"\nexit 0\n')
+
+            empty_jobs = root / "empty-disabled-jobs"
+            empty_jobs.write_text("")
+            marker = data_root / "private/var/db/.muyu-ssh-bootstrapped"
+
+            # 1) If ssh-keygen fails and ed25519 key is absent, marker must NOT be written.
+            res_nokey = self._run_sandbox(
+                root, disabled_jobs=empty_jobs, launchctl=lctl_ok, killall=killall, ssh_keygen=keygen_fail
+            )
+            self.assertEqual(res_nokey.returncode, 0, res_nokey.stderr)
+            self.assertFalse(marker.exists())
+            self.assertEqual(len(keygen_log.read_text().splitlines()), 1)
+
+            # 2) If launchctl enable fails (even after keygen creates key), marker must NOT be written.
+            lctl_log.write_text("")
+            keygen_log.write_text("")
+            res_noen = self._run_sandbox(
+                root, disabled_jobs=empty_jobs, launchctl=lctl_fail_enable, killall=killall, ssh_keygen=keygen_ok
+            )
+            self.assertEqual(res_noen.returncode, 0, res_noen.stderr)
+            self.assertTrue((ssh_dir / "ssh_host_ed25519_key").is_file())
+            self.assertFalse(marker.exists())
+            self.assertEqual(lctl_log.read_text().splitlines(), ["enable system/com.openssh.sshd"])
+            self.assertEqual(keygen_log.read_text().splitlines(), [f"-A -f {data_root}"])
+
+            # 3) Retry when enable succeeds (even if bootstrap returns rc=5 already-loaded):
+            #    keygen is skipped (key exists), enable + bootstrap run, marker IS written.
+            lctl_log.write_text("")
+            keygen_log.write_text("")
+            res_ok = self._run_sandbox(
+                root, disabled_jobs=empty_jobs, launchctl=lctl_fail_bootstrap, killall=killall, ssh_keygen=keygen_ok
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertTrue(marker.is_file())
+            self.assertEqual(keygen_log.read_text(), "")
+            self.assertEqual(
+                lctl_log.read_text().splitlines(),
+                [
+                    "enable system/com.openssh.sshd",
+                    f"bootstrap system {ssh_plist}",
+                ],
+            )
+            for call in lctl_log.read_text().splitlines():
+                self.assertNotIn("kickstart", call)
+
+            # 4) Subsequent run with marker present is a strict no-op (respects user toggling Remote Login off).
+            lctl_log.write_text("")
+            keygen_log.write_text("")
+            res_noop = self._run_sandbox(
+                root, disabled_jobs=empty_jobs, launchctl=lctl_ok, killall=killall, ssh_keygen=keygen_ok
+            )
+            self.assertEqual(res_noop.returncode, 0, res_noop.stderr)
+            self.assertEqual(lctl_log.read_text(), "")
+            self.assertEqual(keygen_log.read_text(), "")
+
+    def test_fresh_seed_boot1_completes_gpu_retire_and_ssh_even_if_gui_job_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = root / "sys"
+            data_root = root / "data"
+            bins = root / "bin"
+            bins.mkdir()
+
+            sle_bin = sys_root / "System/Library/Extensions/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2"
+            sle_bin.parent.mkdir(parents=True)
+            sle_bin.write_bytes(b"VALID16K")
+            ssh_plist = sys_root / "System/Library/LaunchDaemons/ssh.plist"
+            ssh_plist.parent.mkdir(parents=True)
+            ssh_plist.write_text("<plist/>")
+
+            gpu_dir = data_root / "Library/GPUBundles"
+            stale_bin = gpu_dir / "NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2"
+            stale_bin.parent.mkdir(parents=True)
+            stale_bin.write_bytes(b"STALE4K")
+            (gpu_dir / "NativeAdrenoMetalV2.publish").write_bytes(b"")
+            cache_file = gpu_dir / "NativeAdrenoMetal.cache/pack.nmac"
+            cache_file.parent.mkdir(parents=True)
+            cache_file.write_bytes(b"PACK")
+
+            ssh_dir = data_root / "private/etc/ssh"
+            ssh_dir.mkdir(parents=True)
+
+            lctl_log = root / "launchctl.log"
+            kill_log = root / "killall.log"
+            lctl_log.write_text("")
+            kill_log.write_text("")
+
+            killall = self._make_stub_exe(bins / "killall", f'printf "%s\\n" "$*" >> "{kill_log}"\nexit 0\n')
+            keygen = self._make_stub_exe(
+                bins / "ssh-keygen",
+                f'printf "ED25519\\n" > "{ssh_dir}/ssh_host_ed25519_key"\nexit 0\n',
+            )
+            lctl = self._make_stub_exe(
+                bins / "launchctl",
+                f'printf "%s\\n" "$*" >> "{lctl_log}"\n'
+                'case "$2" in gui/*) exit 113 ;; esac\n'
+                "exit 0\n",
+            )
+
+            jobs = root / "disabled-jobs"
+            jobs.write_text("com.apple.watchdogd\ngui/com.apple.ModelCatalogAgent\n")
+
+            res = self._run_sandbox(
+                root, disabled_jobs=jobs, launchctl=lctl, killall=killall, ssh_keygen=keygen
+            )
+            # gui/501 fails on early boot -> non-zero exit so disabled-jobs retries later,
+            # while Step A (GPU retirement + WS restart) and Step B (SSH bootstrap) both completed!
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse((gpu_dir / "NativeAdrenoMetalV2.bundle").exists())
+            self.assertTrue((gpu_dir / ".legacy-seed-retired/NativeAdrenoMetalV2.bundle").is_dir())
+            self.assertEqual(cache_file.read_bytes(), b"PACK")
+            self.assertEqual(kill_log.read_text().splitlines(), ["-TERM WindowServer"])
+            self.assertTrue((ssh_dir / "ssh_host_ed25519_key").is_file())
+            self.assertTrue((data_root / "private/var/db/.muyu-ssh-bootstrapped").is_file())
+            calls = lctl_log.read_text().splitlines()
+            self.assertEqual(calls[0], "enable system/com.openssh.sshd")
+            self.assertEqual(calls[1], f"bootstrap system {ssh_plist}")
+            self.assertIn("disable system/com.apple.watchdogd", calls)
 
 
 if __name__ == "__main__":
