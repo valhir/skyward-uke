@@ -125,6 +125,17 @@ static void testStageADirectScanout() {
   ubwc.metaRowBytes += kUbwcMetaRowAlign;
   d = tr.step(cfg, ubwc);
   CHECK(d.bypassGpu && !d.fastFlip);
+
+  // Sub-macrotile UBWC4 (< 64 px wide or < 16 px tall) must be rejected.
+  Candidate tinyUbwc = ubwc;
+  tinyUbwc.width = tinyUbwc.srcW = tinyUbwc.dstW = 48;
+  tinyUbwc.height = tinyUbwc.srcH = tinyUbwc.dstH = 64;
+  tinyUbwc.rowBytes = 256;
+  tinyUbwc.metaRowBytes = 64;
+  CHECK(evaluate(cfg, tinyUbwc, nullptr, 48, 64).reason == RejectReason::geometryInvalid);
+  tinyUbwc.width = tinyUbwc.srcW = tinyUbwc.dstW = 64;
+  tinyUbwc.height = tinyUbwc.srcH = tinyUbwc.dstH = 8;
+  CHECK(evaluate(cfg, tinyUbwc, nullptr, 64, 8).reason == RejectReason::geometryInvalid);
 }
 
 // ---------------------------------------------------------------------------------------------------- Stage b tests

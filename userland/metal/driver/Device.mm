@@ -279,8 +279,11 @@ void startThread(const char *name, std::function<void()> run) {
     if (!descriptor) return nil;
     const format::Info &info = format::info(descriptor.pixelFormat);
     if (descriptor.textureType != MTLTextureType2D || descriptor.mipmapLevelCount != 1 || info.blockWidth != 1 || !info.blockBytes) return nil;
-    // Opt-in UBWC 4.0 layout for framebufferOnly (RenderTarget-only) 4 Bpp swapchain drawables (gated by TURNIP_METAL_APP_UBWC=1).
-    if (appUbwcEnabled() && descriptor.usage == MTLTextureUsageRenderTarget && descriptor.width >= 64 && info.blockBytes == 4) {
+    // Opt-in UBWC 4.0 layout for single-sample framebufferOnly (RenderTarget-only) 4 Bpp swapchain drawables
+    // (gated by TURNIP_METAL_APP_UBWC=1). Enforce SM8635 A735 / DPU 10.0.1 macrotile and 16-bit stride bounds.
+    if (appUbwcEnabled() && descriptor.usage == MTLTextureUsageRenderTarget && descriptor.sampleCount == 1 &&
+        descriptor.width >= 64 && descriptor.width <= 8192 &&
+        descriptor.height >= 16 && descriptor.height <= 8192 && info.blockBytes == 4) {
         if (const uint32_t fourCC = ubwcSurfaceFourCC(descriptor.pixelFormat)) {
             const uint64_t width = descriptor.width, height = descriptor.height;
             const uint64_t flagsRow = surfaceAlign(surfaceAlign(width, 16) / 16, 64);
@@ -288,36 +291,39 @@ void startThread(const char *name, std::function<void()> run) {
             const uint64_t row = surfaceAlign(width * 4, 256);
             const uint64_t tilesBytes = surfaceAlign(row * surfaceAlign(height, 16), 4096);
             const uint64_t allocSize = flagsBytes + tilesBytes;
-            const SurfacePixels check = surfacePixels({
-                .offset = 0,
-                .width = width,
-                .height = height,
-                .bytesPerRow = row,
-                .bytesPerElement = 4,
-                .elementPixels = 1,
-                .compressionType = SurfaceCompressionAgx,
-                .planes = 1,
-                .surfaceBytes = allocSize,
-            });
-            if (check.flagsBytesPerRow == flagsRow && check.flagsBytes == flagsBytes) {
-                NSDictionary *plane = @{
-                    (__bridge NSString *)kIOSurfacePlaneWidth: @(width),
-                    (__bridge NSString *)kIOSurfacePlaneHeight: @(height),
-                    (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @(4),
-                    (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(row),
-                    (__bridge NSString *)kIOSurfacePlaneOffset: @(0),
-                    (__bridge NSString *)kIOSurfacePlaneSize: @(allocSize),
-                    @"IOSurfacePlaneCompressionType": @(SurfaceCompressionAgx),
-                };
-                return @{
-                    (__bridge NSString *)kIOSurfaceWidth: @(width),
-                    (__bridge NSString *)kIOSurfaceHeight: @(height),
-                    (__bridge NSString *)kIOSurfacePixelFormat: @(fourCC),
-                    (__bridge NSString *)kIOSurfaceBytesPerElement: @(4),
-                    (__bridge NSString *)kIOSurfaceBytesPerRow: @(row),
-                    (__bridge NSString *)kIOSurfaceAllocSize: @(allocSize),
-                    (__bridge NSString *)kIOSurfacePlaneInfo: @[plane],
-                };
+            if (row <= 0xffff && flagsRow <= 0xffff && flagsBytes > 0 && tilesBytes > 0) {
+                const SurfacePixels check = surfacePixels({
+                    .offset = 0,
+                    .width = width,
+                    .height = height,
+                    .bytesPerRow = row,
+                    .bytesPerElement = 4,
+                    .elementPixels = 1,
+                    .compressionType = SurfaceCompressionAgx,
+                    .planes = 1,
+                    .surfaceBytes = allocSize,
+                });
+                if (check.flagsBytesPerRow == flagsRow && check.flagsBytes == flagsBytes &&
+                    check.bytesPerRow == row && check.offset == flagsBytes) {
+                    NSDictionary *plane = @{
+                        (__bridge NSString *)kIOSurfacePlaneWidth: @(width),
+                        (__bridge NSString *)kIOSurfacePlaneHeight: @(height),
+                        (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @(4),
+                        (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(row),
+                        (__bridge NSString *)kIOSurfacePlaneOffset: @(0),
+                        (__bridge NSString *)kIOSurfacePlaneSize: @(allocSize),
+                        @"IOSurfacePlaneCompressionType": @(SurfaceCompressionAgx),
+                    };
+                    return @{
+                        (__bridge NSString *)kIOSurfaceWidth: @(width),
+                        (__bridge NSString *)kIOSurfaceHeight: @(height),
+                        (__bridge NSString *)kIOSurfacePixelFormat: @(fourCC),
+                        (__bridge NSString *)kIOSurfaceBytesPerElement: @(4),
+                        (__bridge NSString *)kIOSurfaceBytesPerRow: @(row),
+                        (__bridge NSString *)kIOSurfaceAllocSize: @(allocSize),
+                        (__bridge NSString *)kIOSurfacePlaneInfo: @[plane],
+                    };
+                }
             }
         }
     }

@@ -54,6 +54,14 @@ struct MockIo {
   bool forceGdscDownTimeout = false;
   bool forceGdscUpTimeout = false;
   bool forceVbifHaltTimeout = false;
+  uint32_t vbifHaltDelayUs = 0;        // simulate slow AXI drain (e.g. 10 ms > legacy 4 ms)
+  bool vbifStuckUntilCtlReset = false; // require CTL_SW_RESET before VBIF AXI halt acks
+  bool ctlSwResetSeen = false;
+  uint32_t ctlSwResetCount = 0;
+  uint64_t lastCtlSwResetWriteIdx = 0;
+  uint64_t vbifHaltAssertUs = 0;
+  uint32_t vbifHaltDeassertCount = 0;
+  uint32_t ctlFlushDrainPolls = 0;     // non-zero: CTL0 FLUSH stays pending for N reads before draining
   bool forceRscDropFail = false;
   bool forceVddioOffFail = false;
   bool forceLinkBranchOffFail = false;
@@ -109,7 +117,18 @@ struct MockIo {
     }
     if (pa == kVbif + kVbifAxiHalt1) {
       if (forceVbifHaltTimeout) return 0u;
-      return regs[kVbif + kVbifAxiHalt0] & 1u;
+      if (vbifStuckUntilCtlReset && !ctlSwResetSeen) return 0u;
+      if ((regs[kVbif + kVbifAxiHalt0] & 1u) == 0u) return 0u;
+      if (vbifHaltDelayUs && (us - vbifHaltAssertUs) < vbifHaltDelayUs) return 0u;
+      return 1u;
+    }
+    if (pa == slices::ctlReg(0u, kCtlFlush) && ctlFlushDrainPolls > 0u) {
+      --ctlFlushDrainPolls;
+      if (ctlFlushDrainPolls == 0u) regs[pa] = 0u;
+      return ctlFlushDrainPolls > 0u ? (regs[pa] | 1u) : 0u;
+    }
+    if (pa == slices::ctlReg(0u, kCtlSwReset)) {
+      return 0u;   // self-cleared CTL_SW_RESET
     }
     for (unsigned i = 1u; i <= 2u; ++i) {
       if (pa == slices::intfReg(i, kIntfStatus)) {
@@ -167,6 +186,16 @@ struct MockIo {
     }
     ++writeSeq;
     if (pa == slices::ctlReg(0u, kCtlFlush)) lastCtlFlushWriteIdx = writeSeq;
+    if (pa == slices::ctlReg(0u, kCtlSwReset) && (v & 1u)) {
+      ctlSwResetSeen = true;
+      ++ctlSwResetCount;
+      lastCtlSwResetWriteIdx = writeSeq;
+      regs[slices::ctlReg(0u, kCtlFlush)] = 0u;
+    }
+    if (pa == kVbif + kVbifAxiHalt0) {
+      if (v & 1u) vbifHaltAssertUs = us;
+      else ++vbifHaltDeassertCount;
+    }
     for (unsigned i = 0; i < 2u; ++i) {
       if (pa == slices::intfReg(i + 1u, kIntfEn)) {
         intfEnWriteIdx[i] = writeSeq;
@@ -1355,6 +1384,91 @@ void testLivenessSelfCheckStallFails()
   }
 }
 
+void testZ47VbifHaltRecoveryAndCleanRollback()
+{
+  // 1. Slow AXI drain (10 ms > legacy 4 ms, < 20 ms initial window): succeeds without CTL reset.
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    io.vbifHaltDelayUs = 10000u;
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(off.ok);
+    CHECK(off.reached == kMdssDepth);
+    CHECK(!off.vbifRetryUsed && !off.ctlResetAttempted && io.ctlSwResetCount == 0u);
+    CHECK(off.rscVoteDropped && !io.rscVoteState && !io.vddioState);
+  }
+
+  // 2. Underrun-wedged CTL stalls VBIF halt until CTL_SW_RESET: mdssOff() releases halt, resets CTL,
+  //    retries up to 50 ms, and completes cold sleep cleanly!
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    io.vbifStuckUntilCtlReset = true;
+    io.vbifHaltDelayUs = 25000u;  // post-reset drain takes 25 ms (< 50 ms retry timeout)
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(off.ok);
+    CHECK(off.reached == kMdssDepth);
+    CHECK(off.vbifRetryUsed && off.ctlResetAttempted);
+    CHECK(io.ctlSwResetCount == 1u && io.vbifHaltDeassertCount >= 1u);
+    CHECK(off.rscVoteDropped && !io.rscVoteState && !io.vddioState);
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(on.ok && !on.snapshotMismatch);
+  }
+
+  // 3. Permanent VBIF AXI halt failure: must NOT advance reached to kMdssDepth, must clear
+  //    VBIF_AXI_HALT_CTRL0 back to 0 and restore VBIF_CLK_ON, must roll back cleanly from kLink
+  //    (never touching GDSC/PLLs/MMCX), re-flush active CTLs, and restart INTF1/2!
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    io.forceVbifHaltTimeout = true;
+    io.lastCtlFlushWriteIdx = io.intfEnWriteIdx[0] = io.intfEnWriteIdx[1] = 0u;
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(!off.ok);
+    CHECK(off.failed && strcmp(off.failed, "VBIF AXI port did not halt") == 0);
+    CHECK(off.vbifRetryUsed && off.ctlResetAttempted && io.ctlSwResetCount == 1u);
+    CHECK(off.reached == kLink);
+    CHECK(io.regs[kVbif + kVbifAxiHalt0] == 0u);
+    CHECK(io.regs[kVbif + kVbifClkOn] == snap.vbifClkOn);
+    CHECK(off.rollbackAttempted && off.rollbackOk && off.fallbackToLight);
+    CHECK(io.rscVoteState && io.vddioState);
+    CHECK(io.lastCtlFlushWriteIdx > io.lastCtlSwResetWriteIdx);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 1u && io.regs[slices::intfReg(2u, kIntfEn)] == 1u);
+    CHECK(io.intfEnWriteIdx[0] > io.lastCtlFlushWriteIdx && io.intfEnWriteIdx[1] > io.lastCtlFlushWriteIdx);
+  }
+
+  // 4. stopIntfsBeforeCold drains pending CTL_FLUSH before disabling INTF1/2.
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    io.regs[slices::ctlReg(0u, kCtlFlush)] = 0x3u;
+    io.ctlFlushDrainPolls = 5u;
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    CHECK(io.ctlFlushDrainPolls == 0u);
+    CHECK(io.regs[slices::ctlReg(0u, kCtlFlush)] == 0u);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 0u && io.regs[slices::intfReg(2u, kIntfEn)] == 0u);
+  }
+}
+
 }  // namespace
 
 int main()
@@ -1371,6 +1485,7 @@ int main()
   testStopIntfBeforeCaptureAndNoDs();
   testO81Lp11AndLongWrite39();
   testLivenessSelfCheckStallFails();
+  testZ47VbifHaltRecoveryAndCleanRollback();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

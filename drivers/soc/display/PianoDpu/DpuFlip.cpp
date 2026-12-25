@@ -1337,8 +1337,12 @@ static bool notifyDisplayBusVote(bool active, bool ubwcEnabled)
   if (!thermal) return false;
   bool sent = false;
   if (!thermal->isInactive()) {
+    // Provision worst-case 1.0x uncompressed display bandwidth even with UBWC4 enabled:
+    // high-entropy WebGL2/Canvas2D frames compress near 1.0x (plus metadata fetch), so
+    // assuming 2.0x compression under-votes DDR/MM0 under heavy GPU contention.
+    (void)ubwcEnabled;
     const uint64_t bwKbps = active
-        ? muyu_bus_calc_display_bw_kbps(kPanelWidth, kPanelHeight, 4u, 120u, ubwcEnabled ? 200u : 100u)
+        ? muyu_bus_calc_display_bw_kbps(kPanelWidth, kPanelHeight, 4u, 120u, 100u)
         : 0ull;
     const uint64_t peakKbps = active ? ((bwKbps * 3ull + 1ull) / 2ull) : 0ull;
     const uintptr_t flags = active ? 1u : 0u; // bit 0 = active, bit 1 = llcc_needed
@@ -1537,7 +1541,9 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     if (labRearmed) busVoteSent = notifyDisplayBusVote(true, cfg.ubwcEnabled);
     if (!busVoteSent && !failedAfterRearm) busVoteSent = notifyDisplayBusVote(true, cfg.ubwcEnabled);
     if (failedAfterRearm && !labRearmed) {
-      if (busVoteSent) notifyDisplayBusVote(false, false);
+      // Panel remains awake scanning the linear boot framebuffer after B1b revert: keep the
+      // uncompressed active display bus vote instead of dropping it to zero.
+      if (busVoteSent) notifyDisplayBusVote(true, false);
       IOLockLock(lock);
       gFlipper.summary(true);
       IOLockUnlock(lock);

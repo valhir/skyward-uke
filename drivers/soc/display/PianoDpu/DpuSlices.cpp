@@ -960,8 +960,9 @@ bool panelSleep()
       piano_s2idle_set_display_quiesced(true);
       gColdFailReasonBuf[0] = '\0';
       gColdMismatchBuf[0] = '\0';
-      note("panel: cold sleep ok (depth=%u, rscDropped=%u, dcs=%u, nods=%u, intfEn=%x/%x, stores=%u, refused=%u, %llu us)",
+      note("panel: cold sleep ok (depth=%u, rscDropped=%u, dcs=%u, nods=%u, vbifRetry=%u, ctlReset=%u, intfEn=%x/%x, stores=%u, refused=%u, %llu us)",
            off.reached, unsigned(off.rscVoteDropped), off.dcsSent, unsigned(gColdCfg.noDeepStandby),
+           unsigned(off.vbifRetryUsed), unsigned(off.ctlResetAttempted),
            savedIntfEn[0], savedIntfEn[1], off.stores, off.refused, (unsigned long long)off.us);
       publish();
       return true;
@@ -978,8 +979,9 @@ bool panelSleep()
                           ? gColdRt.lastError
                           : (off.failed && off.failed[0]) ? off.failed : gColdRt.lastError;
     gColdMismatchBuf[0] = '\0';
-    note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, rollback=%u/%u, mmcxBusy=%u, stores=%u, refused=%u)",
-         off.step, why ? why : "?", off.reached, off.lastDcs, off.dcsWhy, unsigned(off.rollbackAttempted),
+    note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, vbifRetry=%u, ctlReset=%u, rollback=%u/%u, mmcxBusy=%u, stores=%u, refused=%u)",
+         off.step, why ? why : "?", off.reached, off.lastDcs, off.dcsWhy, unsigned(off.vbifRetryUsed),
+         unsigned(off.ctlResetAttempted), unsigned(off.rollbackAttempted),
          unsigned(off.rollbackOk), unsigned(gColdRt.lastMmcxBusy), off.stores, off.refused);
     if ((off.rollbackAttempted && !off.rollbackOk) || !restartOk) {
       gPanelBroken = true;

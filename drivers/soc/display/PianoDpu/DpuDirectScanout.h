@@ -184,6 +184,10 @@ inline Decision evaluate(const Config &cfg, const Candidate &c, const DirectLayo
       d.reason = RejectReason::planesInvalid;
       return d;
     }
+    if (c.width < 64u || c.height < 16u) {
+      d.reason = RejectReason::geometryInvalid;
+      return d;
+    }
     const uint64_t minRow = alignUp(uint64_t(c.width) * 4ull, kUbwcDataRowAlign);
     const uint64_t minMetaRow = alignUp((uint64_t(c.width) + 15ull) / 16ull, kUbwcMetaRowAlign);
     if (c.rowBytes > 0xffffu || c.rowBytes < minRow || (c.rowBytes % kUbwcDataRowAlign) ||

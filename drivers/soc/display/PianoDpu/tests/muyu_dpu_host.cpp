@@ -3578,6 +3578,101 @@ static void testZ45VsyncSliceAndTopIntrStatusRace() {
   CHECK(m.irqLive());
 }
 
+static void testZ47WatchUnderrunToleranceAndUbwcBounds() {
+  // 1. Steady-state watch() (wakeGraceFlips == 0) tolerates 1..2 transient non-cursor underruns
+  //    (matching flipSurface() maxConsecutiveNonCursorUnderrun=3), resets on a clean watch window,
+  //    and escalates to revert("an underrun while a surface was shown") on the 3rd consecutive hit.
+  {
+    Sm8635Model m;
+    m.useVigSplash();
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+
+    flip::Flipper<Sm8635Model> f(m);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    f.cfg.ubwcEnabled = true;
+    CHECK(f.ladder(s, sm, false));
+    CHECK(f.wakeGraceFlips == 0u);
+
+    int s0 = 1, m0 = 10;
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    req.surface = &s0;
+    req.memory = &m0;
+    req.format = flip::kFourccBgra;
+    req.planes = 2;
+    req.flags = kPianoDpuFlipFlagUbwc4;
+    req.width = kPanelWidth;
+    req.height = kPanelHeight;
+    req.rowBytes = 12800;
+    req.metaRowBytes = 256;
+    req.metaOffset = 0;
+    req.offset = 0x22000;
+    CHECK(f.request(req, true) == kPianoDpuFlipShown);
+    CHECK(f.state == flip::State::ready && f.slots.shown == 0 && f.current.ubwc);
+
+    // Hit 1 in watch() outside wakeGraceFlips: stays ready, clears status.
+    m.topIntrStatus |= 1u << 26;
+    f.watch();
+    CHECK(f.state == flip::State::ready && f.smmuOn);
+    CHECK((m.topIntrStatus & flip::kUnderrunBits) == 0u);
+    CHECK(f.consecutiveNonCursorUnderruns == 1u && f.st.transientUnderruns == 1u);
+
+    // Clean watch() tick resets consecutiveNonCursorUnderruns to 0.
+    f.watch();
+    CHECK(f.state == flip::State::ready && f.consecutiveNonCursorUnderruns == 0u);
+
+    // 2 consecutive watch() underruns stay ready; 3rd consecutive watch() underrun reverts!
+    m.topIntrStatus |= 1u << 26;
+    f.watch();
+    CHECK(f.state == flip::State::ready && f.consecutiveNonCursorUnderruns == 1u);
+    m.stickyBits |= 1u << 28;
+    f.watch();
+    CHECK(f.state == flip::State::ready && f.consecutiveNonCursorUnderruns == 2u);
+    m.topIntrStatus |= 1u << 26;
+    f.watch();
+    CHECK(f.state == flip::State::failed && !f.smmuOn && f.revertComplete);
+    CHECK(f.failure && strcmp(f.failure, "an underrun while a surface was shown") == 0);
+    CHECK(f.st.transientUnderruns == 3u);
+  }
+
+  // 2. checkSurface() UBWC4 macrotile minimum dimension guards (width >= 64, height >= 16).
+  {
+    PianoDpuFlipRequest r{};
+    r.size = sizeof(r);
+    r.version = kPianoDpuFlipVersion;
+    r.format = flip::kFourccBgra;
+    r.planes = 2;
+    r.flags = kPianoDpuFlipFlagUbwc4;
+    r.width = 48;
+    r.height = 64;
+    r.sourceWidth = 48;
+    r.sourceHeight = 64;
+    r.rowBytes = 256;
+    r.metaRowBytes = 64;
+    r.metaOffset = 0;
+    r.offset = 4096;
+    CHECK(flip::checkSurface(r, true).result == kPianoDpuFlipSize);
+
+    r.width = 64;
+    r.height = 8;
+    r.sourceWidth = 64;
+    r.sourceHeight = 8;
+    CHECK(flip::checkSurface(r, true).result == kPianoDpuFlipSize);
+
+    r.width = 64;
+    r.height = 16;
+    r.sourceWidth = 64;
+    r.sourceHeight = 16;
+    CHECK(flip::checkSurface(r, true).result == kPianoDpuFlipShown);
+  }
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -3601,6 +3696,7 @@ int main() {
   testZ40CursorQosLayerActiveAnd7Modes();
   testTurnipDpuSmmuCursor16HupcfAndSettleRecovery();
   testZ45VsyncSliceAndTopIntrStatusRace();
+  testZ47WatchUnderrunToleranceAndUbwcBounds();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

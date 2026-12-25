@@ -271,12 +271,12 @@ inline Need checkSurface(const PianoDpuFlipRequest &r, bool ubwcEnabled = false)
   if (isUbwc) {
     if (!ubwcEnabled || r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
     else if (r.planes != 2) n.result = kPianoDpuFlipPlanes;
-    else if (!w || !h || w > 8192 || h > 8192 || r.width > 8192 || r.height > 8192 ||
+    else if (!w || !h || w > 8192 || h > 8192 || r.width < 64 || r.height < 16 || r.width > 8192 || r.height > 8192 ||
              uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height)
       n.result = kPianoDpuFlipSize;
     else {
-      const uint64_t minRow = alignUp64(r.width * 4, 256);
-      const uint64_t minMetaRow = alignUp64((r.width + 15) / 16, 64);
+      const uint64_t minRow = alignUp64(uint64_t(r.width) * 4ull, 256);
+      const uint64_t minMetaRow = alignUp64((uint64_t(r.width) + 15ull) / 16ull, 64);
       if (r.rowBytes > 0xffff || r.rowBytes < minRow || (r.rowBytes % 256) ||
           r.metaRowBytes > 0xffff || r.metaRowBytes < minMetaRow || (r.metaRowBytes % 64))
         n.result = kPianoDpuFlipStride;
@@ -1877,26 +1877,25 @@ class Flipper {
             hw.note("watch: underrun %08x while a surface was shown", u);
             revert("an underrun while a surface was shown");
           }
-        } else if (wakeGraceFlips > 0) {
+        } else {
           ++consecutiveNonCursorUnderruns;
-          --wakeGraceFlips;
+          const bool inWakeGrace = wakeGraceFlips > 0;
+          if (inWakeGrace) --wakeGraceFlips;
           const uint32_t cap = cfg.maxConsecutiveNonCursorUnderrun;
           if (cap > 1 && consecutiveNonCursorUnderruns < cap) {
             ++st.transientUnderruns;
-            hw.note("watch: transient underrun %08x (%u/%u, wake=1, total %llu): staying ready",
-                    u, consecutiveNonCursorUnderruns, cap, (unsigned long long)st.transientUnderruns);
+            hw.note("watch: transient underrun %08x (%u/%u, wake=%u, total %llu): staying ready",
+                    u, consecutiveNonCursorUnderruns, cap, unsigned(inWakeGrace),
+                    (unsigned long long)st.transientUnderruns);
           } else {
             cursorFaults.record(cursor::FaultKind::underrun, false);
             cursorState = cursor::State::failed;
             hw.note("watch: underrun %08x while a surface was shown", u);
             revert("an underrun while a surface was shown");
           }
-        } else {
-          cursorFaults.record(cursor::FaultKind::underrun, false);
-          cursorState = cursor::State::failed;
-          hw.note("watch: underrun %08x while a surface was shown", u);
-          revert("an underrun while a surface was shown");
         }
+      } else {
+        consecutiveNonCursorUnderruns = 0;
       }
     }
     summary(false);
