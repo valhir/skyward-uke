@@ -878,7 +878,8 @@ volatile uint32_t native_gpu_fault_irq[8];
 volatile uint32_t native_gpu_ifpc_irq_timeouts;
 }
 static void finishPreemption(thread_call_param_t, thread_call_param_t) {
-    if (&native_adreno_preempt_irq) (void)native_adreno_preempt_irq();
+    if (muyu_gpu_turnip_enabled()) muyu_gpu_turnip_preempt_irq();
+    else if (&native_adreno_preempt_irq) (void)native_adreno_preempt_irq();
 }
 static void logFaultIrq(thread_call_param_t, thread_call_param_t);
 // Synchronizes gpuIrq() against gpuRestart()'s GX reset window (only set AFTER RBBM_INT_0_MASK = 0 and
@@ -996,7 +997,7 @@ void irqAndTimer() {
     // set, so a working line fires as soon as it is enabled; one more fence (CP_NOP) must fire it again.
     uint32_t readback = 0;
     uint64_t router = ~0ull;
-    if (&native_adreno_preempt_irq && !gPreemptCall)
+    if ((&native_adreno_preempt_irq || muyu_gpu_turnip_preempt_enabled()) && !gPreemptCall)
         gPreemptCall = thread_call_allocate_with_options(finishPreemption, nullptr,
             THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
     if (!gFaultLogCall)
@@ -2340,10 +2341,10 @@ void gpuStart() {
      gRing.setTimeline(timeline != 0); gTimelineWanted = timeline != 0;}
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);   // rbmemptr(bv_rptr)
     // Foreground interactive apps and WindowServer share Ring 0 by default (mode 1) to avoid dual-ring preempt stall;
-    // low/background work uses Ring 1. TurnipMetal uses a single ring (GpuScheduler RingDepth=2 provides fairness).
+    // low/background work uses Ring 1. In Turnip mode, dual-ring preemption is opt-in (muyu-gpu-turnip-preempt=1, safe default 0).
     if (turnipMode) {
-        gPreemptWanted = false;
-        gPreemptMode = 0;
+        gPreemptWanted = muyu_gpu_turnip_preempt_enabled();
+        gPreemptMode = gPreemptWanted ? 1u : 0u;
     } else {
         unsigned preempt = 1; PE_parse_boot_argn("sheng-gpu-preempt", &preempt, sizeof preempt); gPreemptWanted = preempt == 1 || preempt == 2; gPreemptMode = preempt == 2 ? 2 : 1;
     }
@@ -2405,11 +2406,15 @@ void gpuStart() {
             setRow(5, "PT start");
             probeGmuAbVote();
             if (gIfpcWanted && !gIfpcOobLock) gIfpcOobLock = IOLockAlloc();
+            const NativeAdrenoPreemptIo turnipPreemptIo{
+                nullptr, preemptWrite, ringRead, ringBarrier, nullptr, gmuWrAt, gmuRdAt
+            };
             const MuyuGpuTurnipHwOps hwOps = {
                 nullptr, &gRing, turnipIrqAttached, turnipGpuCopyPage, turnipDramPage,
                 turnipArmBusyCounter, turnipReadBusyTicks, turnipVoteLevel, turnipCurrentLevel,
                 turnipIfpcHoldGx, turnipIfpcAllowCollapse, turnipIfpcEnabled, turnipRestartGpu,
                 turnipSetActlr, turnipRamBytes, turnipAuxEnter, turnipAuxExit,
+                gPreemptWanted ? &gRing1 : nullptr, turnipPreemptIo, ringNow
             };
             const IOReturn pub = muyu_gpu_turnip_start(&hwOps);
             snprintf(row, sizeof row, "PT s%x fsr%x", unsigned(pub), gpuFsr());
@@ -3922,7 +3927,7 @@ int pmColdRestart(void *) {
     __atomic_store_n(&gGpuStartComplete, 0u, __ATOMIC_RELEASE);
     // Preserve monotonic fence seqno across cold restart (NEVER reset to 0!).
     const bool turnipMode = muyu_gpu_turnip_enabled();
-    const uint32_t completed = turnipMode ? gRing.lastSubmitted() : gSubmit.lastIssuedFence();
+    const uint32_t completed = turnipMode ? muyu_gpu_turnip_last_submitted() : gSubmit.lastIssuedFence();
     // Clear software IFPC state without writing write-only HOST2GMU_INTR_SET (0x1f994):
     // gmuClearOobPerf() (1<<29) / gmuClearOobGpuSet() (1<<31) latch pending HOST2GMU IRQs
     // that are NOT cleared by kG2hClr and trigger cm3=0x8000 (fwinit=0, lph=5) on CM3 boot.

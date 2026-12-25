@@ -135,6 +135,11 @@ public:
     /* Wakes an idle SQE parked at RPTR == WPTR == hw_wptr with STOP armed: flushes deferred words when next_ != hw_wptr,
      * or appends a bare 5-dword CP_CONTEXT_SWITCH_YIELD and advances CP_RB_WPTR when next_ == hw_wptr. */
     IOReturn nudgePreemptYield(uint32_t hw_wptr);
+    /* Emits CP_THREAD_CONTROL(BOTH) + CP_CONTEXT_SWITCH_YIELD (7 dwords) unfenced, used after unfenced BR-only packets
+     * (such as pairClocks()) so the idle High ring yields cleanly before the first Low-ring switch (PR #654). */
+    IOReturn yield();
+    /* Reads the current CP read pointer (hardware register or RPTR shadow in preempt/secondary/IFPC modes). */
+    IOReturn currentRptr(uint32_t *out);
     /* Fills this ring's preemption record (msm's a6xx_preempt_record): its base, its read-pointer shadow, its BV shadow, its CP_RB_CNTL
      * and the write pointer the CP resumes at. */
     IOReturn writePreemptRecord(uint8_t *record) const;

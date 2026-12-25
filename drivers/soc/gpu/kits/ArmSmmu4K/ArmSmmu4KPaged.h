@@ -35,7 +35,8 @@ extern "C" {
  * Every function serializes on the caller's lock for the space (and the owner's for a shared subtree). No MMIO, TLB operation,
  * cache maintenance (only the publish hook), allocation besides the hooks, or libc. A publish failure poisons the space (every
  * later change refuses; the caller retains every page). The host tests are not hardware qualification. */
-enum {ArmSmmu4KPagedTlbPageLimit=512};   /* = ArmSmmu4KTlbPageLimitLegacy (ArmSmmu4KProgram.h) */
+enum {ArmSmmu4KPagedTlbPageLimit=512,ArmSmmu4KPagedBlockPages=512};   /* = ArmSmmu4KTlbPageLimitLegacy (ArmSmmu4KProgram.h) */
+#define ARM_SMMU_4K_BLOCK_SIZE UINT64_C(0x200000)
 
 typedef struct {
     void *cookie;
@@ -66,7 +67,7 @@ typedef struct {
 typedef struct {uint64_t head,tail;size_t pages;} ArmSmmu4KPagedReservation;
 typedef struct {
     uint64_t table_pages,table_pages_peak,level_pages[4];   /* owned tables linked (root included, shared slots not) */
-    uint64_t leaves,leaves_peak;                            /* valid leaves this space wrote */
+    uint64_t leaves,leaves_peak,blocks;                     /* valid leaves (4 KiB-equivalent) and L2 2 MiB blocks this space wrote */
     uint64_t retired_pending;                               /* unlinked, waiting for Release */
     uint64_t maps,unmaps,trims,refusals,rollbacks;
     uint64_t reserved,allocations,allocation_failures,cancelled,released;
@@ -101,7 +102,7 @@ typedef enum {
     ArmSmmu4KPagedAuditBadTable,ArmSmmu4KPagedAuditTableCount,ArmSmmu4KPagedAuditLeafCount,ArmSmmu4KPagedAuditRuns
 } ArmSmmu4KPagedAuditWhy;
 typedef struct {
-    size_t tables,empty_tables,leaves,descriptor_reads;
+    size_t tables,empty_tables,leaves,blocks,descriptor_reads;
     ArmSmmu4KPagedAuditWhy why;
     uint64_t iova;              /* where the first finding is (the table's first address for a table finding) */
 } ArmSmmu4KPagedAuditResult;
@@ -109,6 +110,8 @@ typedef struct {
 /* The leaf descriptor for a page at physical (AF, nG, PXN/UXN unless Execute, AP[1] unless
  * Privileged, AP[2] unless Write, SH, AttrIndx 1 for write-back). Attributes are not validated here. */
 uint64_t ArmSmmu4KPagedLeaf(const ArmSmmu4KPagedAttrs *,uint64_t physical);
+/* Level-2 2 MiB block descriptor (bits [1:0] = 0b01; physical must be 2 MiB aligned). */
+uint64_t ArmSmmu4KPagedBlock(const ArmSmmu4KPagedAttrs *,uint64_t physical);
 /* An empty space: one zeroed, published root page. The space must be zero-initialized. Capacity when the allocator refuses. */
 ArmSmmu4KStatus ArmSmmu4KPagedInit(ArmSmmu4KPagedSpace *,const ArmSmmu4KPagedConfig *,const ArmSmmu4KPagedPages *);
 /* Read-only: the table pages a map of [iova, iova + bytes) needs now; Overlap when a leaf there is valid. */

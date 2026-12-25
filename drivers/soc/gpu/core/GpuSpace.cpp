@@ -4,7 +4,7 @@
 #include <string.h>
 
 namespace {
-enum : uint64_t {PoolAlign=0x10000,Line=UINT64_C(1)<<32};
+enum : uint64_t {PoolAlign=0x10000,BlockAlign=ARM_SMMU_4K_BLOCK_SIZE,Line=UINT64_C(1)<<32};
 enum : unsigned {SyncBudget=262144};                   /* TLBSTATUS reads before the SMMU is given up */
 constexpr uint64_t alignUp(uint64_t v,uint64_t a) {return (v+a-1)&~(a-1);}
 
@@ -146,13 +146,14 @@ IOReturn GpuSpace::reserve(GpuRange *range,uint64_t bytes,uint64_t kept)
     if(range->bytes || !bytes || bytes%GpuPageSize || bytes>GpuMemoryMaxBytes)return kIOReturnBadArgument;
     GpuHeld held(lock_);
     if(taken_+bytes+kept>config_.pool_end-config_.pool_start)return kIOReturnNoResources;
-    uint64_t iova=hint_;
+    const uint64_t align=bytes>=BlockAlign?BlockAlign:PoolAlign;
+    uint64_t iova=alignUp(hint_,align);
     size_t at=after(iova);
     for(;;) {
         if((iova^(iova+bytes-1))>=Line) {iova=alignUp(iova+1,Line);at=after(iova);}
         if(iova>=config_.pool_end || bytes>config_.pool_end-iova)return kIOReturnNoResources;
         if(at==count_ || ranges_[at]->iova>=iova+bytes)break;
-        const uint64_t end=alignUp(ranges_[at]->iova+ranges_[at]->bytes,PoolAlign);
+        const uint64_t end=alignUp(ranges_[at]->iova+ranges_[at]->bytes,align);
         if(end>iova)iova=end;
         ++at;
     }

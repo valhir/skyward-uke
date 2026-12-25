@@ -40,6 +40,9 @@ struct GpuView {
 struct GpuJob;
 struct GpuJobList {
     GpuJob *first=nullptr,**last=&first;
+    GpuJobList()=default;
+    GpuJobList(const GpuJobList &)=delete;
+    GpuJobList &operator=(const GpuJobList &)=delete;
     void add(GpuJob *);
     void add(GpuJobList &others) {if(!others.first)return;*last=others.first;last=others.last;others.take();}
     GpuJob *pop();
@@ -56,6 +59,7 @@ struct GpuTimeline {
     uint32_t references=1;
     uint64_t value=0;                                  /* written under the completion lock */
     uint64_t promised=0;                               /* what the work already on the ring will bring it to */
+    uint8_t promised_lane=0;                           /* which ring lane (0=High, 1=Low) holds promised */
     uint64_t coming=0;                                 /* what the jobs in the line will bring it to */
     GpuJobList held;                                   /* jobs not in the line, for want of a value of this one */
     GpuView *views=nullptr;                            /* written under the device's and the completion lock */

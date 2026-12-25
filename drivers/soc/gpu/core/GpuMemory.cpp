@@ -55,10 +55,17 @@ IOReturn GpuMemory::allocate(size_t bytes,unsigned bits,bool contiguous)
     if(!whole || whole>GpuMemoryMaxBytes)return kIOReturnBadArgument;
     IOOptionBits options=IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryMapperNone);
     if(contiguous)options|=kIOMemoryPhysicallyContiguous;
-    buffer_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,whole,
-        ((UINT64_C(1)<<bits)-1)&~uint64_t(cpu_page-1));
+    const uint64_t base_mask=(UINT64_C(1)<<bits)-1;
+    if(contiguous && whole>=size_t(0x200000)) {
+        buffer_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,whole,
+            base_mask&~uint64_t(0x1fffff));
+    }
+    if(!buffer_) {
+        buffer_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,whole,
+            base_mask&~uint64_t(cpu_page-1));
+    }
     if(!buffer_)return kIOReturnNoMemory;
-    bytes_=bytes;alloc_bytes_=whole;bits_=bits;
+    bytes_=bytes;alloc_bytes_=whole;bits_=bits;spans_unique_cpu_pages_=true;
     IOReturn status=buffer_->prepare();
     if(status) {release();return status;}
     wired_=true;
@@ -77,7 +84,7 @@ IOReturn GpuMemory::makeWriteCombined()
 {
     if(!buffer_ || !wired_ || write_combined_)return kIOReturnNotReady;
     IOReturn status=GpuCacheMaintain(mapping_,alloc_bytes_?alloc_bytes_:bytes_,GpuCacheCleanInvalidate);
-    if(!status)status=GpuCacheSetWriteCombined(spans_,span_count_,true);
+    if(!status)status=GpuCacheSetWriteCombined(spans_,span_count_,true,spans_unique_cpu_pages_);
     if(!status)write_combined_=true;
     return status;
 }
@@ -92,7 +99,7 @@ IOReturn GpuMemory::create(size_t bytes,unsigned bits,bool cached)
         (cached?0:kIOMapWriteCombineCache);
     shared_=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,bytes,cpu_page);
     if(!shared_)return kIOReturnNoMemory;
-    bytes_=bytes;alloc_bytes_=bytes;bits_=bits;pageable_wc_=!cached;
+    bytes_=bytes;alloc_bytes_=bytes;bits_=bits;pageable_wc_=!cached;spans_unique_cpu_pages_=true;
     return kIOReturnSuccess;
 }
 
@@ -138,12 +145,13 @@ IOReturn GpuMemory::wire()
     if(status) {shared_->complete(kIODirectionNone);return status;}
     if(pageable_wc_) {
         /* Guard against XNU leaving stale zero-fill cache lines or default pmap attributes
-         * on newly wired write-combined pageable BOs (16 KiB host pages). */
+         * on newly wired write-combined pageable BOs (16 KiB host pages). GpuCacheReassertWriteCombined
+         * runs O(N) for whole-CPU-page GpuBoNew allocations and clean-invalidates ONLY pages whose
+         * pmap attribute was not already VM_WIMG_WCOMB, avoiding redundant full-buffer DC CIVAC sweeps. */
         uint32_t reset=0;
-        (void)GpuCacheReassertWriteCombined(spans_,span_count_,&reset);
-        if(reset)wc_reasserted_=true;
-        if(!wc_cleaned_) {
-            (void)GpuCacheMaintainPhysical(spans_,span_count_,GpuCacheCleanInvalidate);
+        (void)GpuCacheReassertWriteCombined(spans_,span_count_,&reset,spans_unique_cpu_pages_);
+        if(reset) {
+            wc_reasserted_=true;
             wc_cleaned_=true;
         }
     }
@@ -156,7 +164,7 @@ void GpuMemory::unwire()
     if(!wired_)return;
     wired_=false;
     if(wc_reasserted_ && spans_ && span_count_) {
-        (void)GpuCacheRestoreDefault(spans_,span_count_);
+        (void)GpuCacheRestoreDefault(spans_,span_count_,spans_unique_cpu_pages_);
         wc_reasserted_=false;
     }
     forgetSpans();
@@ -181,11 +189,11 @@ void GpuMemory::settlePurge()
 
 void GpuMemory::release()
 {
-    if(write_combined_ && spans_ && span_count_)GpuCacheSetWriteCombined(spans_,span_count_,false);
+    if(write_combined_ && spans_ && span_count_)GpuCacheSetWriteCombined(spans_,span_count_,false,spans_unique_cpu_pages_);
     unwire();
     if(buffer_)buffer_->release();
     if(shared_)shared_->release();
     buffer_=nullptr;shared_=nullptr;mapping_=nullptr;
     bytes_=alloc_bytes_=first_=0;bits_=0;
-    read_only_=write_combined_=pageable_wc_=wc_reasserted_=wc_cleaned_=false;
+    read_only_=write_combined_=pageable_wc_=wc_reasserted_=wc_cleaned_=spans_unique_cpu_pages_=false;
 }

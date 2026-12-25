@@ -26,11 +26,12 @@ IOReturn GpuCacheMaintain(void *mapping,size_t bytes,GpuCacheOperation);
 /* Whole 4 KiB-aligned physical spans through the kernel physical aperture. */
 IOReturn GpuCacheMaintainPhysical(const GpuSpan *,size_t count,GpuCacheOperation);
 /* Every CPU mapping of the spans' host pages becomes write-combined, or cacheable again. */
-IOReturn GpuCacheSetWriteCombined(const GpuSpan *,size_t count,bool write_combined);
-/* Reasserts VM_WIMG_WCOMB on any host page in spans whose pmap attribute drifted back to default. */
-IOReturn GpuCacheReassertWriteCombined(const GpuSpan *,size_t count,uint32_t *reset);
+IOReturn GpuCacheSetWriteCombined(const GpuSpan *,size_t count,bool write_combined,bool spans_unique_cpu_pages=false);
+/* Reasserts VM_WIMG_WCOMB on any host page in spans whose pmap attribute drifted back to default,
+ * clean-invalidating only those drifted pages to flush stale cacheable lines. */
+IOReturn GpuCacheReassertWriteCombined(const GpuSpan *,size_t count,uint32_t *reset,bool spans_unique_cpu_pages=false);
 /* Restores VM_WIMG_USE_DEFAULT on any host page in spans not already at VM_WIMG_DEFAULT. */
-IOReturn GpuCacheRestoreDefault(const GpuSpan *,size_t count);
+IOReturn GpuCacheRestoreDefault(const GpuSpan *,size_t count,bool spans_unique_cpu_pages=false);
 /* True when every managed page in spans carries a non-cacheable pmap attribute (WC/NC/device). */
 bool GpuPagesUncached(const GpuSpan *,size_t count);
 /* The kernel runs on a supported ARM64 page granule (4 KiB or 16 KiB). */
@@ -48,7 +49,7 @@ class GpuMemory final {
     size_t bytes_=0,alloc_bytes_=0,first_=0,span_count_=0,span_capacity_=0;
     unsigned bits_=0;
     bool wired_=false,read_only_=false,write_combined_=false;
-    bool pageable_wc_=false,wc_reasserted_=false,wc_cleaned_=false;
+    bool pageable_wc_=false,wc_reasserted_=false,wc_cleaned_=false,spans_unique_cpu_pages_=false;
     IOReturn lookUp(IOMemoryDescriptor *,bool contiguous);
     void forgetSpans();
 public:

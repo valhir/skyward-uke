@@ -37,6 +37,8 @@ struct GpuDeviceConfig {
     unsigned output_bits;
     uint64_t render_reserve;                           /* what of the budget only the render server may take */
     bool surface_coherent=false;                       /* muyu-gpu-surface-coherent=1 && coherenceProbe() passed */
+    NativeAdrenoRing *low_ring=nullptr;                /* secondary Low ring when muyu-gpu-turnip-preempt=1 */
+    GpuPreemptOps preempt{};                           /* dual-ring preemption policy callbacks when low_ring != nullptr */
 };
 
 struct GpuBuffer {
@@ -149,6 +151,10 @@ public:
     void completed() {if(started_)scheduler_.complete();}
     /* Soon after it, on a thread: references go, waiting jobs get their turn. */
     void retired();
+    /* Deferred CP_SW preemption completion interrupt handler (called outside hardirq). */
+    void preemptCompleted();
+    /* Advances preemption slice expiration / A7XX idle-stuck nudges while rings have work. */
+    void pollPreempt();
     /* About once a second: surfaces nothing used since the last tick give their pages back, and a lost interrupt is made good. */
     void tick();
 
@@ -159,6 +165,7 @@ public:
     bool lost() const {return __atomic_load_n(&lost_,__ATOMIC_ACQUIRE);}
     bool running() const {return started_ && scheduler_.running();}
     uint32_t seenFence() const {return started_?scheduler_.seenFence():0u;}
+    uint32_t lastSubmitted() const {return started_?scheduler_.lastSubmitted():0u;}
     void faulted(uint64_t iova);
     /* The GPU's counter and mach_absolute_time at one instant; again after the GPU was off. */
     void setClock(uint64_t gpu,uint64_t cpu);

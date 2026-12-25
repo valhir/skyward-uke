@@ -54,3 +54,40 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/ArmSmmu4KContext.o" \
   -o "$TMP/z44_kmd_dcvs_host"
 "$TMP/z44_kmd_dcvs_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
+  -DMUYU_GPU_CORE_HOST_TEST=1 \
+  -I "$GPU_DIR/macos/tests/stubs_turnip" \
+  -I "$GPU_DIR/macos/tests/stubs_mem" \
+  -I "$GPU_DIR" \
+  -I "$GPU_DIR/core" \
+  -I "$GPU_DIR/package" \
+  -I "$GPU_DIR/drivers/Adreno740" \
+  -I "$GPU_DIR/kits/AdrenoPM4" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  "$TESTS_DIR/z45_kmd_host.cpp" \
+  "$GPU_DIR/core/GpuDevice.cpp" \
+  "$GPU_DIR/core/GpuResidency.cpp" \
+  "$GPU_DIR/core/GpuScheduler.cpp" \
+  "$GPU_DIR/core/GpuSpace.cpp" \
+  "$GPU_DIR/core/GpuMemory.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoRing.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoPreempt.cpp" \
+  "$TMP/AdrenoPM4.o" \
+  "$TMP/ArmSmmu4KPaged.o" \
+  "$TMP/ArmSmmu4KProgram.o" \
+  "$TMP/ArmSmmu4KContext.o" \
+  -o "$TMP/z45_kmd_host"
+"$TMP/z45_kmd_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
+  -DMUYU_GPU_CORE_HOST_TEST=1 \
+  -I "$GPU_DIR/macos/tests/stubs_turnip" \
+  -I "$GPU_DIR/macos/tests/stubs_mem" \
+  -I "$GPU_DIR" \
+  -I "$GPU_DIR/core" \
+  "$TESTS_DIR/z45_gpu_cache_host.cpp" \
+  "$GPU_DIR/core/GpuCache.cpp" \
+  "$GPU_DIR/core/GpuMemory.cpp" \
+  -o "$TMP/z45_gpu_cache_host"
+"$TMP/z45_gpu_cache_host"
