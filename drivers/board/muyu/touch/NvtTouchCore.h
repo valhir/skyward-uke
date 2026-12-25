@@ -56,6 +56,15 @@
 #define NVT_UP_THRESHOLD        220
 #define NVT_COORDINATE_REDUCE   25
 #define NVT_PALM_MIN_NODES      60
+// Frames a recently-canceled palm suppresses new DOWN creation within TRACK_RADIUS of its centre,
+// preventing 59<->60 node palm-flap storms without delaying real 1-frame palm rejection.
+#define NVT_PALM_COOLDOWN_FRAMES 24
+#define NVT_MAX_PALM_GUARDS     NVT_SLOTS
+// Global common-mode / EMI spike gate: a real multi-finger gesture (even 8 fingers + palm) occupies
+// well under 25% of the 2400-node panel. Frames at or above this threshold skip peak/contact extraction;
+// if sustained for NVT_REBASELINE_FRAMES consecutive frames, the reference baseline is reset.
+#define NVT_MAX_ACTIVE_NODES    (NVT_NODES / 4)
+#define NVT_REBASELINE_FRAMES   24
 // The reference follows the slow drift of the panel: in a frame without a node at the peak threshold
 // every node moves 1/NVT_REFERENCE_RATE of the way to its value (nodes near a finger are left alone:
 // absorbing its fringe would shift its centroid). A reference taken once at startup drifted far enough
@@ -101,6 +110,13 @@ enum {
     NVT_MISS_KINDS,
 };
 
+struct nvt_palm_guard {
+    int active;
+    int x;
+    int y;
+    int frames_left;
+};
+
 struct nvt_touch_core {
     int16_t reference[NVT_NODES];
     int have_reference;
@@ -121,6 +137,12 @@ struct nvt_touch_core {
     unsigned long peaks_max;
     unsigned long peak_overflows;
     unsigned long reference_frames;
+    // Global spike / baseline-corruption defense and palm-flap suppression counters.
+    unsigned noise_spike_frames;
+    unsigned long noise_frames;
+    unsigned long rebaselines;
+    unsigned long palm_suppressed;
+    struct nvt_palm_guard palm_guards[NVT_MAX_PALM_GUARDS];
     // Fingers that went unseen and came back within NVT_HOLD_FRAMES, fingers lifted per miss reason,
     // and frames by type (2 / 4).
     unsigned long holds_bridged;

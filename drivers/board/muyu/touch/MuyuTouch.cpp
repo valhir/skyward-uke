@@ -491,7 +491,7 @@ private:
         int lastY = -1;
         uint64_t nextPropMs = 0;
         uint64_t nextDiagMs = 0;
-        char lastLive[192] = {};
+        char lastLive[224] = {};
     };
 
     static bool eventServicePublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
@@ -526,8 +526,10 @@ private:
     void unpublishNative();
     bool deliverRawReport(const uint8_t bytes[kScreenReportBytes], uint64_t scanAbs);
     void deliverNative(const NativeOut &o, uint64_t scanAbs = 0);
+    void submitNativeOut(const NativeOut &o, uint64_t scanAbs, uint64_t frameUs, uint32_t minIntervalUs, bool bypass);
     void flushPendingMove(uint64_t nowUs, bool force);
-    void cancelActiveTouches();
+    uint32_t pendingWaitTimeoutUs(uint64_t nowUs, uint32_t minIntervalUs, uint32_t maxWaitMs) const;
+    void cancelActiveTouches(bool paceRelease = false);
     void notifyGpuInput();
     bool clockOn();
     bool clockOff();
@@ -599,9 +601,13 @@ private:
     LidFeedGate lidGate{};
     volatile uint32_t statAuxDropped = 0;
     volatile uint32_t statLidDropped = 0;
+    volatile uint64_t statNoiseFrames = 0;
+    volatile uint64_t statRebaselines = 0;
+    volatile uint64_t statPalmSuppressed = 0;
     NativeRouter nativeRouter{};
     ActiveMoveDivider activeMoveDiv{};
     MoveLatchCoalescer moveLatch{};
+    ReportPacer reportPacer{};
     ReportTimingStats reportStats{};
     uint32_t lastActiveMask = 0;
     uint32_t rotMode = 0;
@@ -777,7 +783,9 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
              "jitter_frames=%llu jitter_max=%d smoothed_max=%d merges=%llu holds_bridged=%llu bad_hdr=%u "
              "active_div=%u active_coalesced=%llu native_sent=%u dup_skipped=%llu "
              "min_interval_us=%u min_inter_report_us=%llu bursts_under_6ms=%llu reports_per_sec=%u "
-             "deadband=%u use_hw_ts=%u aux_dropped=%u lid_dropped=%u",
+             "deadband=%u use_hw_ts=%u aux_dropped=%u lid_dropped=%u "
+             "downs=%u ups=%u palms=%u cancels=%u pacer_q=%llu pacer_drop=%llu "
+             "noise_frames=%llu rebaselines=%llu palm_supp=%llu",
              spiOn ? 1u : 0u,
              static_cast<unsigned long long>(__atomic_load_n(&spiIrqs, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&spiTimeouts, __ATOMIC_RELAXED)),
@@ -807,7 +815,16 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
              __atomic_load_n(&gDeadband, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gUseHwTs, __ATOMIC_ACQUIRE),
              __atomic_load_n(&statAuxDropped, __ATOMIC_RELAXED),
-             __atomic_load_n(&statLidDropped, __ATOMIC_RELAXED));
+             __atomic_load_n(&statLidDropped, __ATOMIC_RELAXED),
+             nativeRouter.downs,
+             nativeRouter.ups,
+             nativeRouter.palms,
+             nativeRouter.cancels,
+             static_cast<unsigned long long>(__atomic_load_n(&reportPacer.queued, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&reportPacer.dropped, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&statNoiseFrames, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&statRebaselines, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&statPalmSuppressed, __ATOMIC_RELAXED)));
 }
 
 int MuyuTouchHID::spiIrqSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
@@ -941,7 +958,7 @@ int MuyuTouchHID::statsSysctl(struct sysctl_oid *, void *arg1, int, struct sysct
     if (!self) {
         return ENODEV;
     }
-    char buf[768];
+    char buf[1024];
     self->formatStats(buf, sizeof(buf));
     return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
@@ -1311,6 +1328,7 @@ bool MuyuTouchHID::publishNative(const char *uuid)
     }
     s->registerService();
     nativeReset(nativeRouter);
+    reportPacer.reset();
     IOLockLock(screenLock);
     screen = s;
     IOLockUnlock(screenLock);
@@ -1406,7 +1424,9 @@ bool MuyuTouchHID::deliverRawReport(const uint8_t bytes[kScreenReportBytes], uin
     __atomic_add_fetch(&nativeSent, 1u, __ATOMIC_RELAXED);
     uint64_t deliverNs = 0;
     absolutetime_to_nanoseconds(now, &deliverNs);
-    reportStats.recordDelivery(deliverNs / 1000ULL);
+    const uint64_t deliverUs = deliverNs / 1000ULL;
+    reportPacer.recordDelivered(bytes, deliverUs);
+    reportStats.recordDelivery(deliverUs);
     if (rc == kIOReturnSuccess) {
         return true;
     }
@@ -1430,6 +1450,57 @@ void MuyuTouchHID::deliverNative(const NativeOut &o, uint64_t scanAbs)
     }
 }
 
+void MuyuTouchHID::submitNativeOut(const NativeOut &o, uint64_t scanAbs, uint64_t frameUs,
+                                   uint32_t minIntervalUs, bool bypass)
+{
+    if (o.count == 0u) {
+        return;
+    }
+    // Live A/B toggle: minIntervalUs == 0 disables both MoveLatchCoalescer and ReportPacer.
+    if (minIntervalUs == 0u) {
+        moveLatch.hasPending = false;
+        reportPacer.clearPending();
+        deliverNative(o, scanAbs);
+        return;
+    }
+    if (!bypass && o.count == 1u) {
+        if (reportPacer.hasPending()) {
+            // Preserve strict FIFO ordering without dropping the MOVE or advancing lastDeliverUs.
+            moveLatch.latchMove(o.report[0], scanAbs, frameUs);
+            return;
+        }
+        if (moveLatch.submitMove(o.report[0], scanAbs, frameUs, minIntervalUs, false)) {
+            if (deliverRawReport(o.report[0], scanAbs)) {
+                thermalPerf.notify(pianoperf::kTouch);
+                notifyGpuInput();
+            }
+        }
+        return;
+    }
+    // Edge / multi-report transition (DOWN, UP, Palm cancel+release, mask change):
+    // drop any stale latched MOVE so it can never be emitted after an edge, and enforce
+    // >= minIntervalUs spacing across ALL reports (never sending report[0]+report[1] 40 us apart).
+    moveLatch.hasPending = false;
+    moveLatch.pendingScanAbs = 0;
+    moveLatch.pendingScanUs = 0;
+    moveLatch.havePendingScanUs = false;
+    const uint64_t nowUs = nowNs() / 1000ULL;
+    unsigned startIdx = 0u;
+    if (!reportPacer.hasPending() && reportPacer.canDeliverNow(nowUs, minIntervalUs)) {
+        const bool sent = deliverRawReport(o.report[0], scanAbs);
+        if (sent) {
+            thermalPerf.notify(pianoperf::kTouch);
+            notifyGpuInput();
+        }
+        moveLatch.lastDeliverUs = nowUs;
+        moveLatch.haveLastDeliver = true;
+        startIdx = 1u;
+    }
+    for (unsigned i = startIdx; i < o.count; ++i) {
+        reportPacer.enqueue(o.report[i], scanAbs, frameUs);
+    }
+}
+
 void MuyuTouchHID::flushPendingMove(uint64_t nowUs, bool force)
 {
 #ifdef KERNEL
@@ -1439,6 +1510,17 @@ void MuyuTouchHID::flushPendingMove(uint64_t nowUs, bool force)
 #endif
     uint8_t report[kScreenReportBytes];
     uint64_t scanAbs = 0;
+    if (reportPacer.hasPending()) {
+        if (reportPacer.popDue(nowUs, minIntervalUs, force, report, scanAbs)) {
+            if (deliverRawReport(report, scanAbs)) {
+                thermalPerf.notify(pianoperf::kTouch);
+                notifyGpuInput();
+            }
+            moveLatch.lastDeliverUs = nowUs;
+            moveLatch.haveLastDeliver = true;
+        }
+        return;
+    }
     if (moveLatch.flushDue(nowUs, minIntervalUs, force, report, scanAbs)) {
         if (deliverRawReport(report, scanAbs)) {
             thermalPerf.notify(pianoperf::kTouch);
@@ -1447,19 +1529,66 @@ void MuyuTouchHID::flushPendingMove(uint64_t nowUs, bool force)
     }
 }
 
-void MuyuTouchHID::cancelActiveTouches()
+uint32_t MuyuTouchHID::pendingWaitTimeoutUs(uint64_t nowUs, uint32_t minIntervalUs, uint32_t maxWaitMs) const
+{
+    if (reportPacer.hasPending()) {
+        return reportPacer.waitTimeoutUs(nowUs, minIntervalUs, maxWaitMs);
+    }
+    if (moveLatch.hasPending) {
+        return moveLatch.waitTimeoutUs(nowUs, minIntervalUs, maxWaitMs);
+    }
+    return maxWaitMs > (0xffffffffu / 1000u) ? 0xffffffffu : (maxWaitMs * 1000u);
+}
+
+void MuyuTouchHID::cancelActiveTouches(bool paceRelease)
 {
     activeMoveDiv.reset();
     moveLatch.reset();
     lastActiveMask = 0u;
-    if (nativeIdle(nativeRouter)) {
+    reportPacer.clearPending();
+    uint8_t cancelRep[kScreenReportBytes] = {};
+    uint8_t releaseRep[kScreenReportBytes] = {};
+    const unsigned wireCount = reportPacer.buildCancelFromWire(cancelRep, releaseRep);
+    if (!nativeIdle(nativeRouter)) {
+        NativeOut no;
+        nativeCancel(nativeRouter, no);
+    }
+    if (wireCount == 0u) {
+        reportPacer.reset();
         return;
     }
-    NativeOut no;
-    nativeCancel(nativeRouter, no);
-    if (no.count) {
-        deliverNative(no);
+#ifdef KERNEL
+    const uint32_t minIntervalUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
+#else
+    const uint32_t minIntervalUs = MoveLatchCoalescer::kDefaultMinIntervalUs;
+#endif
+    if (paceRelease && minIntervalUs > 0u) {
+        const uint64_t nowUs = nowNs() / 1000ULL;
+        if (reportPacer.canDeliverNow(nowUs, minIntervalUs)) {
+            if (deliverRawReport(cancelRep, 0)) {
+                thermalPerf.notify(pianoperf::kTouch);
+                notifyGpuInput();
+            }
+            moveLatch.lastDeliverUs = nowUs;
+            moveLatch.haveLastDeliver = true;
+            if (wireCount > 1u) {
+                reportPacer.enqueue(releaseRep, 0, nowUs);
+            }
+        } else {
+            reportPacer.enqueue(cancelRep, 0, nowUs);
+            if (wireCount > 1u) {
+                reportPacer.enqueue(releaseRep, 0, nowUs);
+            }
+        }
+        return;
     }
+    const bool d0 = deliverRawReport(cancelRep, 0);
+    const bool d1 = (wireCount > 1u) ? deliverRawReport(releaseRep, 0) : false;
+    if (d0 || d1) {
+        thermalPerf.notify(pianoperf::kTouch);
+        notifyGpuInput();
+    }
+    reportPacer.reset();
 }
 
 bool MuyuTouchHID::clockOn()
@@ -1884,11 +2013,11 @@ void MuyuTouchHID::publishLiveStats(PumpStats &st, uint64_t now)
         return;
     }
     st.nextPropMs = now + kLiveStatsIntervalMs;
-    char live[192];
+    char live[224];
     snprintf(live, sizeof(live),
-             "pk=%u dr=%u pw=%u bad=%u fr=%u ty=%u err=%u mn=%d mx=%d d=%d..%d downs=%u ups=%u sent=%u hErr=%u xy=%d,%d",
+             "pk=%u dr=%u pw=%u bad=%u fr=%u ty=%u err=%u mn=%d mx=%d d=%d..%d downs=%u ups=%u palms=%u cancels=%u sent=%u hErr=%u xy=%d,%d",
              st.peeks, st.directReads, chip.page_writes, st.badHdr, st.frames, st.lastType, st.errors, st.lastMn, st.lastMx,
-             st.peakDmin, st.peakDmax, nativeRouter.downs, nativeRouter.ups,
+             st.peakDmin, st.peakDmax, nativeRouter.downs, nativeRouter.ups, nativeRouter.palms, nativeRouter.cancels,
              __atomic_load_n(&nativeSent, __ATOMIC_RELAXED),
              __atomic_load_n(&nativeErrors, __ATOMIC_RELAXED), st.lastX, st.lastY);
     if (strcmp(live, st.lastLive) != 0) {
@@ -1903,19 +2032,20 @@ void MuyuTouchHID::handleBadHeader(const uint8_t *header, PumpStats &st)
 #ifdef KERNEL
     __atomic_store_n(&statBadHdr, st.badHdr, __ATOMIC_RELAXED);
 #endif
-    if (st.badHdr == 1) {
+    if (st.badHdr == 1 || (st.badHdr % 100u) == 0u) {
         char hb[80];
         snprintf(hb, sizeof(hb), "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
                  header[0], header[1], header[2], header[3], header[4], header[5],
                  header[6], header[7], header[8], header[9], header[10], header[11]);
         setProperty("MuyuTouchBadHdr", hb);
-        IOLog("MuyuTouch: bad hdr %s\n", hb);
+        IOLog("MuyuTouch: bad hdr #%u %s\n", st.badHdr, hb);
     }
-    if (!st.frames && st.peeks >= kClockFallbackDlPeeks && st.fallbackStep == 0) {
+    const unsigned badAttempts = st.peeks + st.directReads;
+    if (!st.frames && badAttempts >= kClockFallbackDlPeeks && st.fallbackStep == 0) {
         st.fallbackStep = 1;
         geni_spi_set_clock(&spi, TM_SPI_DL_HZ, TM_SPI_HZ, 0);
         IOLog("MuyuTouch: no valid frame at 19.2 MHz, stepping down to %u kHz\n", TM_SPI_DL_HZ / 1000u);
-    } else if (!st.frames && st.peeks >= kClockFallbackIdPeeks && st.fallbackStep == 1) {
+    } else if (!st.frames && badAttempts >= kClockFallbackIdPeeks && st.fallbackStep == 1) {
         st.fallbackStep = 2;
         geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0);
         IOLog("MuyuTouch: no valid frame at 4.8 MHz, stepping down to %u kHz\n", TM_SPI_ID_HZ / 1000u);
@@ -1926,11 +2056,11 @@ void MuyuTouchHID::handlePumpFault(RecoveryPolicy &recovery, uint64_t now, unsig
                                    unsigned &lastCounter, uint64_t &lastFrameNs)
 {
     if (recovery.shouldCancelTouches()) {
-        cancelActiveTouches();
+        cancelActiveTouches(true);
     }
     if (recovery.shouldRecover(now, frames > 0)) {
         recovery.onRecoveryAttempt(now);
-        cancelActiveTouches();
+        cancelActiveTouches(false);
         IOLog("MuyuTouch: recovery #%u after %s\n", recovery.recoveryCount, reason);
         if (reinitHardware()) {
             lastCounter = 0xffffffffu;
@@ -2048,6 +2178,7 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
         }
     }
 
+    const unsigned long prevRebaselines = core->rebaselines;
     struct nvt_contact contacts[NVT_SLOTS];
     const int n = nvt_touch_process_dt(core, matrix, type, dtUs, contacts, NVT_SLOTS);
 #ifdef KERNEL
@@ -2056,7 +2187,13 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
     __atomic_store_n(&statSmoothedMax, static_cast<int32_t>(core->smoothed_max), __ATOMIC_RELAXED);
     __atomic_store_n(&statMerges, static_cast<uint64_t>(core->merges), __ATOMIC_RELAXED);
     __atomic_store_n(&statHoldsBridged, static_cast<uint64_t>(core->holds_bridged), __ATOMIC_RELAXED);
+    __atomic_store_n(&statNoiseFrames, static_cast<uint64_t>(core->noise_frames), __ATOMIC_RELAXED);
+    __atomic_store_n(&statRebaselines, static_cast<uint64_t>(core->rebaselines), __ATOMIC_RELAXED);
+    __atomic_store_n(&statPalmSuppressed, static_cast<uint64_t>(core->palm_suppressed), __ATOMIC_RELAXED);
 #endif
+    if (core->rebaselines != prevRebaselines) {
+        cancelActiveTouches(true);
+    }
     if (outDeltaWake) {
         *outDeltaWake = (core->have_reference && core->last_max_delta >= NVT_NOISE_THRESHOLD);
     }
@@ -2109,9 +2246,7 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
         lastActiveMask = activeMask;
         if (activeMoveDiv.shouldDeliver(activeDiv, no.count, no.noteCount, activeMask)) {
             const bool bypass = stateChange || (activeMask == 0u) || (no.count > 1u);
-            if (moveLatch.submitMove(no.report[no.count - 1u], scanAbs, frameUs, minIntervalUs, bypass)) {
-                deliverNative(no, scanAbs);
-            }
+            submitNativeOut(no, scanAbs, frameUs, minIntervalUs, bypass);
         } else {
             flushPendingMove(frameUs, false);
         }
@@ -2257,11 +2392,11 @@ void MuyuTouchHID::pump()
                 const uint32_t maxWaitUs = waitMs > (0xffffffffu / 1000u) ? 0xffffffffu : (waitMs * 1000u);
                 uint32_t capUs = maxWaitUs;
                 bool waitForLatchDeadline = false;
-                if (moveLatch.hasPending) {
-                    capUs = moveLatch.waitTimeoutUs(preUs, minUs, waitMs);
+                if (reportPacer.hasPending() || moveLatch.hasPending) {
+                    capUs = pendingWaitTimeoutUs(preUs, minUs, waitMs);
                     if (capUs == 0u) {
                         // Already flushed above; avoid arming/clearing irqPin so unread GPIO 54 edges are never lost.
-                        if (moveLatch.hasPending) {
+                        if (reportPacer.hasPending() || moveLatch.hasPending) {
                             IOSleep(1u);
                         }
                         continue;
@@ -2384,12 +2519,12 @@ void MuyuTouchHID::pump()
                 flushPendingMove(pollUs, false);
                 const unsigned sleepMs = IrqPumpPolicy::clampWaitMs(preActive ? kActivePollMs : kIdlePollMs);
 #ifdef KERNEL
-                if (moveLatch.hasPending) {
+                if (reportPacer.hasPending() || moveLatch.hasPending) {
                     const uint32_t minUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
-                    const uint32_t capUs = moveLatch.waitTimeoutUs(pollUs, minUs, sleepMs);
+                    const uint32_t capUs = pendingWaitTimeoutUs(pollUs, minUs, sleepMs);
                     const uint32_t maxSleepUs = sleepMs > (0xffffffffu / 1000u) ? 0xffffffffu : (sleepMs * 1000u);
                     if (capUs == 0u) {
-                        if (moveLatch.hasPending) {
+                        if (reportPacer.hasPending() || moveLatch.hasPending) {
                             IOSleep(1u);
                         }
                         continue;
@@ -2463,7 +2598,7 @@ void MuyuTouchHID::pump()
         // Suppress touch processing while Hall lid is closed (referencing UniXNU-sheng TouchLid.h).
         const LidFeedAction lidAct = lidGate.step(isLidClosed(now));
         if (lidAct == LidFeedAction::Lift) {
-            cancelActiveTouches();
+            cancelActiveTouches(true);
             ++st.lidDropped;
 #ifdef KERNEL
             __atomic_store_n(&statLidDropped, st.lidDropped, __ATOMIC_RELAXED);

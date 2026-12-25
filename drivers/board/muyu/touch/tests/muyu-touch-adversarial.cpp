@@ -2766,6 +2766,321 @@ static void testAuxIsolationAndLidGate()
     CHECK(gate.step(false) == LidFeedAction::Feed);
 }
 
+static void addSizedBlob(int16_t matrix[NVT_NODES], int16_t baseVal, int r0, int c0, int rows, int cols, int delta)
+{
+    const int cr = r0 + rows / 2;
+    const int cc = c0 + cols / 2;
+    for (int r = r0; r < r0 + rows; ++r) {
+        for (int c = c0; c < c0 + cols; ++c) {
+            if (r >= 0 && r < NVT_ROWS && c >= 0 && c < NVT_COLUMNS) {
+                const int dr = r > cr ? r - cr : cr - r;
+                const int dc = c > cc ? c - cc : cc - c;
+                // Strictly decreasing radial slope so steepest ascent merges all nodes into one peak.
+                const int slope = 300 - (dr * 15 + dc * 15);
+                matrix[r * NVT_COLUMNS + c] = static_cast<int16_t>(baseVal + delta + (slope > 0 ? slope : 0));
+            }
+        }
+    }
+}
+
+static void testBootstormRateLimitCancelAndPhantomRejection()
+{
+    std::printf("[11] Z44 bootstorm: ReportPacer, pathIndex consistency, ffff0500 bad hdr & phantom rejection\n");
+
+    // (a) 2-report Palm cancel + release MUST be paced >= 8333 us apart (zero 40 us bursts, zero bursts < 6 ms).
+    {
+        NativeRouter r;
+        NativeOut o;
+        ReportPacer pacer;
+        ReportTimingStats stats;
+        DriverModel dm;
+        std::vector<uint64_t> times;
+        auto deliver = [&](const uint8_t rep[kScreenReportBytes], uint64_t nowUs) {
+            Collection col;
+            (void)dm.report(rep, col);
+            pacer.recordDelivered(rep, nowUs);
+            stats.recordDelivery(nowUs);
+            times.push_back(nowUs);
+        };
+        auto submit = [&](const NativeOut &out, uint64_t nowUs, uint32_t minUs) {
+            unsigned start = 0u;
+            if (!pacer.hasPending() && pacer.canDeliverNow(nowUs, minUs)) {
+                deliver(out.report[0], nowUs);
+                start = 1u;
+            }
+            for (unsigned i = start; i < out.count; ++i) {
+                pacer.enqueue(out.report[i], nowUs, nowUs);
+            }
+        };
+
+        const NativeContact finger{1, false, 10000, 8000};
+        const NativeContact palm{1, true, 10000, 8000};
+        nativeUpdate(r, &finger, 1, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+        CHECK(o.count == 1);
+        submit(o, 100000ULL, MoveLatchCoalescer::kDefaultMinIntervalUs);
+
+        // Palm arrives 50 ms later -> emits 2 reports: cancel NOW, release deferred +8333 us.
+        nativeUpdate(r, &palm, 1, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+        CHECK(o.count == 2);
+        submit(o, 150000ULL, MoveLatchCoalescer::kDefaultMinIntervalUs);
+        CHECK(times.size() == 2u && times[1] == 150000ULL);
+        CHECK(pacer.hasPending());
+        CHECK(pacer.waitTimeoutUs(150040ULL, 8333u, 500u) == 8293u);
+
+        uint8_t flushed[kScreenReportBytes]{};
+        uint64_t fAbs = 0;
+        CHECK(!pacer.popDue(150040ULL, 8333u, false, flushed, fAbs));
+        CHECK(!pacer.popDue(158332ULL, 8333u, false, flushed, fAbs));
+        CHECK(pacer.popDue(158333ULL, 8333u, false, flushed, fAbs));
+        deliver(flushed, 158333ULL);
+        CHECK(!pacer.hasPending());
+        CHECK(stats.burstsUnder6ms == 0u);
+        CHECK(stats.minInterReportUs == 8333ULL);
+        CHECK(dm.overloads == 0u);
+
+        // (b) Rapid 240 Hz DOWN -> UP -> DOWN -> PALM bounce storm stays strictly >= 8333 us apart.
+        for (int step = 0; step < 60; ++step) {
+            const uint64_t nowUs = 200000ULL + static_cast<uint64_t>(step) * 4167ULL;
+            if (pacer.hasPending()) {
+                if (pacer.popDue(nowUs, 8333u, false, flushed, fAbs)) {
+                    deliver(flushed, nowUs);
+                }
+            }
+            const int phase = step % 4;
+            if (phase == 0) {
+                nativeUpdate(r, &finger, 1, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+            } else if (phase == 1) {
+                nativeUpdate(r, &palm, 1, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+            } else if (phase == 2) {
+                nativeUpdate(r, &finger, 1, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+            } else {
+                nativeUpdate(r, nullptr, 0, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+            }
+            if (o.count > 0u) {
+                submit(o, nowUs, 8333u);
+            }
+        }
+        uint64_t drainUs = 500000ULL;
+        while (pacer.hasPending()) {
+            if (pacer.popDue(drainUs, 8333u, false, flushed, fAbs)) {
+                deliver(flushed, drainUs);
+            }
+            drainUs += 8333ULL;
+        }
+        CHECK(stats.burstsUnder6ms == 0u);
+        CHECK(stats.minInterReportUs >= 8333ULL);
+        CHECK(pacer.dropped > 0u);  // storm triggered bounded wire-consistent compaction
+        CHECK(dm.overloads == 0u);
+    }
+
+    // (c) ReportPacer compaction & pathIndex consistency + UINT64_MAX wraparound + minIntervalUs==0 bypass.
+    {
+        ScreenSlot prev[kScreenSlots] = {};
+        ScreenSlot target[kScreenSlots] = {};
+        ScreenSlot nextWire[kScreenSlots] = {};
+        uint8_t rep[kScreenReportBytes]{};
+
+        // prev: empty, target: slot 2 has unmatched Valid-only lift -> MUST synthesize nothing!
+        target[2] = ScreenSlot{kSlotValid, 3u, 1000u, 2000u};
+        CHECK(!ReportPacer::synthesizeTransition(prev, target, rep, nextWire));
+
+        // prev: slot 0 & slot 1 touching; target: slot 0 gone, slot 1 moved, slot 3 down.
+        prev[0] = ScreenSlot{kSlotTip | kSlotInRange | kSlotValid, 1u, 100u, 200u};
+        prev[1] = ScreenSlot{kSlotTip | kSlotInRange | kSlotValid, 2u, 300u, 400u};
+        target[0] = ScreenSlot{};
+        target[1] = ScreenSlot{kSlotTip | kSlotInRange | kSlotValid, 2u, 350u, 450u};
+        target[3] = ScreenSlot{kSlotTip | kSlotInRange | kSlotValid, 4u, 900u, 800u};
+        CHECK(ReportPacer::synthesizeTransition(prev, target, rep, nextWire));
+        CHECK(nextWire[0].flags == kSlotValid && nextWire[0].contact == 1u && nextWire[0].x == 100u);
+        CHECK(nextWire[1].flags == (kSlotTip | kSlotInRange | kSlotValid) && nextWire[1].x == 350u);
+        CHECK(nextWire[2].flags == 0u && nextWire[2].contact == 0u);
+        CHECK(nextWire[3].flags == (kSlotTip | kSlotInRange | kSlotValid) && nextWire[3].contact == 4u);
+
+        // buildCancelFromWire emits cancel only for slots that were actually delivered as DOWN.
+        ReportPacer pacer;
+        pacer.recordDelivered(rep, UINT64_MAX - 500ULL);
+        uint8_t cancelRep[kScreenReportBytes]{};
+        uint8_t releaseRep[kScreenReportBytes]{};
+        CHECK(pacer.buildCancelFromWire(cancelRep, releaseRep) == 2u);
+        ScreenSlot cSlots[kScreenSlots]{};
+        ScreenSlot rSlots[kScreenSlots]{};
+        ReportPacer::decodeReport(cancelRep, cSlots);
+        ReportPacer::decodeReport(releaseRep, rSlots);
+        CHECK(cSlots[0].flags == 0u);  // slot 0 was already lifted, must NOT cancel!
+        CHECK(cSlots[1].flags == (kSlotTip | kSlotInRange | kSlotValid | kSlotUntouch) && cSlots[1].contact == 2u);
+        CHECK(rSlots[1].flags == kSlotValid && rSlots[1].contact == 2u);
+        CHECK(cSlots[3].flags == (kSlotTip | kSlotInRange | kSlotValid | kSlotUntouch) && cSlots[3].contact == 4u);
+        CHECK(rSlots[3].flags == kSlotValid && rSlots[3].contact == 4u);
+
+        // UINT64_MAX wraparound safety.
+        CHECK(!pacer.canDeliverNow(UINT64_MAX - 500ULL + 4000ULL, 8333u));
+        CHECK(pacer.remainingUs(UINT64_MAX - 500ULL + 4000ULL, 8333u) == 4333u);
+        CHECK(pacer.canDeliverNow(UINT64_MAX - 500ULL + 8333ULL, 8333u));
+        // minIntervalUs == 0 disables pacing.
+        CHECK(pacer.canDeliverNow(UINT64_MAX - 500ULL + 10ULL, 0u));
+
+        // If a cancelFrame (kSlotUntouch) was already delivered, buildCancelFromWire emits release-only (1 report).
+        ReportPacer pacer2;
+        pacer2.recordDelivered(cancelRep, 10000ULL);
+        uint8_t first[kScreenReportBytes]{};
+        uint8_t second[kScreenReportBytes]{};
+        CHECK(pacer2.buildCancelFromWire(first, second) == 1u);
+        ReportPacer::decodeReport(first, rSlots);
+        CHECK(rSlots[1].flags == kSlotValid && rSlots[1].contact == 2u);
+        CHECK(rSlots[3].flags == kSlotValid && rSlots[3].contact == 4u);
+
+        // Regression for gatekeeper #238: steady MOVE arriving while reportPacer.hasPending()
+        // with elapsed >= minIntervalUs MUST be latched (never silently dropped or anchor-shifted).
+        MoveLatchCoalescer mc;
+        uint8_t m0[kScreenReportBytes]{};
+        uint8_t m1[kScreenReportBytes]{};
+        uint8_t mOld[kScreenReportBytes]{};
+        uint8_t mOut[kScreenReportBytes]{};
+        m0[0] = kScreenReportId;
+        m0[1] = 0x07; m0[2] = 1; m0[3] = 0x10;
+        m1[0] = kScreenReportId;
+        m1[1] = 0x07; m1[2] = 1; m1[3] = 0x42;
+        mOld[0] = kScreenReportId;
+        mOld[1] = 0x07; mOld[2] = 1; mOld[3] = 0x20;
+        CHECK(mc.submitMove(m0, 100u, 10000ULL, 8333u, true));
+        CHECK(mc.lastDeliverUs == 10000ULL);
+        // Simulate reportPacer.hasPending() when MOVE arrives 15 ms later (>= 8333 us).
+        mc.latchMove(m1, 250u, 25000ULL);
+        CHECK(mc.hasPending && mc.pendingReport[3] == 0x42 && mc.pendingScanAbs == 250u);
+        CHECK(mc.lastDeliverUs == 10000ULL);  // anchor NOT shifted while queued behind pacer
+        // Small out-of-order MOVE does NOT overwrite the newer latched position.
+        mc.latchMove(mOld, 220u, 22000ULL);
+        CHECK(mc.hasPending && mc.pendingReport[3] == 0x42 && mc.pendingScanAbs == 250u);
+        // Once pacer drains (and advances lastDeliverUs to drain time), the latched MOVE flushes cleanly.
+        mc.lastDeliverUs = 26000ULL;
+        uint64_t outAbs = 0;
+        CHECK(!mc.flushDue(30000ULL, 8333u, false, mOut, outAbs));
+        CHECK(mc.flushDue(34333ULL, 8333u, false, mOut, outAbs));
+        CHECK(mOut[3] == 0x42 && outAbs == 250u && !mc.hasPending);
+    }
+
+    // (d) Exact live Z43b bad header ("ffff0500 ffffffff ffffffff") recovery.
+    {
+        uint8_t badHdr[NVT_THP_PEEK_LEN] = {};
+        std::memset(badHdr, 0xff, sizeof(badHdr));
+        badHdr[2] = 0x05;
+        badHdr[3] = 0x00;
+        CHECK(nvt_peek_valid(badHdr) == 0);
+        std::vector<uint8_t> badFrame(NVT_THP_FRAME_LEN + 1u, 0u);
+        std::memcpy(badFrame.data() + NVT_THP_HEADER_LEN, badHdr, NVT_THP_PEEK_LEN);
+        CHECK(nvt_frame_header_valid(badFrame.data()) == 0);
+
+        // 1..4 transient bad headers do NOT cancel an active drag; 5th cancels; valid frame resets.
+        RecoveryPolicy rp;
+        for (unsigned i = 0; i < RecoveryPolicy::kCancelBadHdrThreshold - 1u; ++i) {
+            rp.onBadHeader();
+            CHECK(!rp.shouldCancelTouches());
+        }
+        rp.onValidFrame();
+        CHECK(rp.consecutiveBadHdr == 0u && !rp.shouldCancelTouches());
+        for (unsigned i = 0; i < RecoveryPolicy::kCancelBadHdrThreshold; ++i) {
+            rp.onBadHeader();
+        }
+        CHECK(rp.shouldCancelTouches());
+        rp.onValidFrame();
+        CHECK(rp.consecutiveBadHdr == 0u);
+    }
+
+    // (e) 59 <-> 60 node palm-flap oscillation MUST NOT create a down/palm storm!
+    {
+        auto *core = new struct nvt_touch_core;
+        nvt_touch_reset(core);
+        NativeRouter router;
+        nativeReset(router);
+        int16_t base[NVT_NODES];
+        int16_t mat[NVT_NODES];
+        for (int i = 0; i < NVT_NODES; ++i) {
+            base[i] = 10000;
+        }
+        struct nvt_contact contacts[NVT_SLOTS];
+        CHECK(nvt_touch_process_dt(core, base, NVT_FRAME_TYPE_BASELINE, 8333, contacts, NVT_SLOTS) == -1);
+
+        auto step = [&](const int16_t m[NVT_NODES]) {
+            const int n = nvt_touch_process_dt(core, m, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS);
+            if (n < 0) {
+                return;
+            }
+            NativeContact nc[NVT_SLOTS];
+            unsigned outCount = 0;
+            for (int i = 0; i < n && outCount < NVT_SLOTS; ++i) {
+                const uint8_t id = static_cast<uint8_t>((contacts[i].tracking_id & 0x7f) + 1);
+                const bool palm = contacts[i].area >= NVT_PALM_MIN_NODES;
+                nc[outCount++] = NativeContact{id, palm, contacts[i].x, contacts[i].y};
+            }
+            NativeOut no;
+            nativeUpdate(router, nc, outCount, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, no);
+        };
+
+        // Start a 59-node contact (6x10=60 minus 1 corner = 59), then alternate 60 <-> 59 for 200 frames.
+        for (int f = 0; f < 200; ++f) {
+            std::memcpy(mat, base, sizeof(mat));
+            addSizedBlob(mat, 10000, 10, 15, 6, 10, 200);
+            if ((f < 4) || (f % 2 == 1)) {
+                mat[10 * NVT_COLUMNS + 15] = 10000;  // 59 nodes
+            }
+            step(mat);
+        }
+        // Only the initial down + immediate palm cancel fired; all 98 subsequent flaps suppressed!
+        CHECK(router.downs == 1u && router.palms == 1u && core->palm_suppressed > 0u);
+
+        // Meanwhile a real finger far away at (30, 48) succeeds immediately!
+        for (int f = 0; f < 3; ++f) {
+            std::memcpy(mat, base, sizeof(mat));
+            addSizedBlob(mat, 10000, 10, 15, 6, 10, 200);
+            addFingerBlob(mat, 30, 48, 600);
+            step(mat);
+        }
+        CHECK(router.downs == 2u && !nativeIdle(router));
+        delete core;
+    }
+
+    // (f) Global common-mode spike & corrupted startup baseline (-700 dip) auto-rebaseline.
+    {
+        auto *core = new struct nvt_touch_core;
+        nvt_touch_reset(core);
+        int16_t corruptedBase[NVT_NODES];
+        int16_t quiet[NVT_NODES];
+        int16_t spike[NVT_NODES];
+        for (int i = 0; i < NVT_NODES; ++i) {
+            corruptedBase[i] = 9300;  // -700 transient dip across entire panel
+            quiet[i] = 10000;
+            spike[i] = 10000;
+        }
+        // Transient global spike on 800 nodes (>= 600) produces 0 phantom contacts.
+        struct nvt_contact contacts[NVT_SLOTS];
+        CHECK(nvt_touch_process_dt(core, quiet, NVT_FRAME_TYPE_BASELINE, 8333, contacts, NVT_SLOTS) == -1);
+        for (int i = 0; i < 800; ++i) {
+            spike[i] = 10500;
+        }
+        CHECK(nvt_touch_process_dt(core, spike, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS) == 0);
+        CHECK(core->noise_frames == 1u && core->rebaselines == 0u);
+
+        // Corrupted -700 startup baseline followed by normal quiet frames triggers auto-rebaseline!
+        nvt_touch_reset(core);
+        CHECK(nvt_touch_process_dt(core, corruptedBase, NVT_FRAME_TYPE_BASELINE, 8333, contacts, NVT_SLOTS) == -1);
+        for (int f = 0; f < NVT_REBASELINE_FRAMES; ++f) {
+            const int n = nvt_touch_process_dt(core, quiet, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS);
+            CHECK(n == (f == NVT_REBASELINE_FRAMES - 1 ? -1 : 0));  // ZERO phantom touches!
+        }
+        CHECK(core->rebaselines == 1u && core->have_reference == 0);
+        // Feed fresh quiet startup frames -> recalibrates cleanly and tracks a real finger.
+        for (int f = 0; f < NVT_STARTUP_FRAMES; ++f) {
+            CHECK(nvt_touch_process_dt(core, quiet, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS) == -1);
+        }
+        CHECK(core->have_reference == 1);
+        std::memcpy(spike, quiet, sizeof(spike));
+        addFingerBlob(spike, 20, 30, 600);
+        CHECK(nvt_touch_process_dt(core, spike, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS) == 0);  // age 1
+        CHECK(nvt_touch_process_dt(core, spike, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS) == 1);  // age 2
+        delete core;
+    }
+}
+
 int main(int argc, char **argv)
 {
     const std::string fwPath = resolveFirmwarePath(argc, argv);
@@ -2780,6 +3095,7 @@ int main(int argc, char **argv)
     testDedupLatchAndTiming();
     testCoalescerBeatDriftAndSafety();
     testAuxIsolationAndLidGate();
+    testBootstormRateLimitCancelAndPhantomRejection();
     testEndToEndWithRealFirmware(fwPath.c_str());
     if (gFailures) {
         std::printf("MUYU TOUCH ADVERSARIAL SUITE: %d FAILURE(S)\n", gFailures);

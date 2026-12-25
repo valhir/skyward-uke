@@ -390,6 +390,26 @@ struct MoveLatchCoalescer {
         return elapsed < 0 && elapsed >= -static_cast<int64_t>(kMaxOutOfOrderUs);
     }
 
+    // Unconditionally latch a MOVE without emitting or advancing lastDeliverUs (used while
+    // ReportPacer still holds pending edge reports, so strict FIFO order is preserved and the
+    // latest resting position is never silently dropped).
+    void latchMove(const uint8_t report[kScreenReportBytes], uint64_t scanAbs, uint64_t nowUs)
+    {
+        if (hasPending && havePendingScanUs &&
+            isSmallOutOfOrder(static_cast<int64_t>(nowUs - pendingScanUs))) {
+            __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        for (size_t i = 0; i < kScreenReportBytes; ++i) {
+            pendingReport[i] = report[i];
+        }
+        pendingScanAbs = scanAbs;
+        pendingScanUs = nowUs;
+        havePendingScanUs = true;
+        hasPending = true;
+        __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
+    }
+
     bool submitMove(const uint8_t report[kScreenReportBytes], uint64_t scanAbs,
                     uint64_t nowUs, uint32_t minIntervalUs, bool bypass)
     {
@@ -497,6 +517,309 @@ struct MoveLatchCoalescer {
     uint32_t waitTimeoutUs(uint64_t nowUs, uint32_t minIntervalUs, uint32_t maxWaitMs) const
     {
         if (!hasPending) {
+            return 0u;
+        }
+        const uint32_t remUs = remainingUs(nowUs, minIntervalUs);
+        const uint32_t maxWaitUs = maxWaitMs > (0xffffffffu / 1000u) ? 0xffffffffu : (maxWaitMs * 1000u);
+        return remUs < maxWaitUs ? remUs : maxWaitUs;
+    }
+};
+
+// Unified minimum-interval HID report pacer (enforces minIntervalUs across ALL report types,
+// including 2-report Palm/Cancel sequences and rapid flapping DOWN/UP/PALM edges):
+//   - Normal steady-state 120 Hz / 240 Hz MOVE drags still go through MoveLatchCoalescer so
+//     exact VSync deadline anchoring is preserved with zero drift.
+//   - When an edge burst arrives (e.g. anyPalm emitting [cancel, release] or a flapping contact
+//     bouncing faster than minIntervalUs), report[0] delivers immediately if spaced >= minIntervalUs
+//     from the last delivery, and follow-up reports are FIFO-queued at >= minIntervalUs spacing.
+//   - If a sustained storm fills the bounded FIFO ring, it compacts to a single wire-state
+//     transition synthesized directly from lastDelivered -> latestTarget, guaranteeing zero
+//     unmatched UP/Valid events for paths WindowServer never saw go DOWN.
+//   - Setting minIntervalUs == 0 disables pacing for live A/B comparison.
+struct ReportPacer {
+    static constexpr unsigned kCapacity = 8u;
+    static constexpr uint64_t kMaxOutOfOrderUs = 1000000ULL;
+
+    struct Entry {
+        uint8_t report[kScreenReportBytes] = {};
+        uint64_t scanAbs = 0;
+        uint64_t scanUs = 0;
+    };
+
+    Entry queue[kCapacity] = {};
+    unsigned head = 0;
+    unsigned count = 0;
+    bool compacted = false;
+    uint8_t compactTarget[kScreenReportBytes] = {};
+    uint64_t compactScanAbs = 0;
+    uint64_t compactScanUs = 0;
+
+    ScreenSlot lastDelivered[kScreenSlots] = {};
+    bool hasLastDelivered = false;
+    uint64_t lastDeliverUs = 0;
+    bool haveLastDeliver = false;
+    uint64_t lastWallUs = 0;
+    bool haveLastWall = false;
+
+    volatile uint64_t queued = 0;
+    volatile uint64_t dropped = 0;
+
+    bool hasPending() const
+    {
+        return count > 0u || compacted;
+    }
+
+    void reset()
+    {
+        head = 0;
+        count = 0;
+        compacted = false;
+        compactScanAbs = 0;
+        compactScanUs = 0;
+        for (unsigned s = 0; s < kScreenSlots; ++s) {
+            lastDelivered[s] = ScreenSlot{};
+        }
+        hasLastDelivered = false;
+        lastDeliverUs = 0;
+        haveLastDeliver = false;
+        lastWallUs = 0;
+        haveLastWall = false;
+    }
+
+    void clearPending()
+    {
+        head = 0;
+        count = 0;
+        compacted = false;
+        compactScanAbs = 0;
+        compactScanUs = 0;
+    }
+
+    static void decodeReport(const uint8_t report[kScreenReportBytes], ScreenSlot out[kScreenSlots])
+    {
+        for (unsigned s = 0; s < kScreenSlots; ++s) {
+            const uint8_t *p = report + 1u + s * kScreenSlotBytes;
+            out[s].flags = static_cast<uint8_t>(p[0] & 0x0fu);
+            out[s].contact = p[1];
+            out[s].x = static_cast<uint16_t>(p[2] | (static_cast<uint16_t>(p[3]) << 8));
+            out[s].y = static_cast<uint16_t>(p[4] | (static_cast<uint16_t>(p[5]) << 8));
+        }
+    }
+
+    static bool isSlotTouching(const ScreenSlot &slot)
+    {
+        return (slot.flags & kSlotTip) != 0u && (slot.flags & kSlotValid) != 0u && slot.contact != 0u;
+    }
+
+    // Build a pathIndex-consistent single report transitioning from prev wire state to target.
+    // Returns false if nothing needs to be emitted (identical wire state).
+    static bool synthesizeTransition(const ScreenSlot prev[kScreenSlots],
+                                     const ScreenSlot target[kScreenSlots],
+                                     uint8_t outReport[kScreenReportBytes],
+                                     ScreenSlot outWire[kScreenSlots])
+    {
+        bool changed = false;
+        for (unsigned s = 0; s < kScreenSlots; ++s) {
+            const bool wasDown = isSlotTouching(prev[s]);
+            const bool wantDown = isSlotTouching(target[s]);
+            if (wantDown) {
+                outWire[s] = ScreenSlot{
+                    static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid),
+                    static_cast<uint8_t>(s + 1u),
+                    target[s].x,
+                    target[s].y,
+                };
+            } else if (wasDown) {
+                outWire[s] = ScreenSlot{
+                    static_cast<uint8_t>(kSlotValid),
+                    static_cast<uint8_t>(s + 1u),
+                    prev[s].x,
+                    prev[s].y,
+                };
+            } else {
+                outWire[s] = ScreenSlot{};
+            }
+            if (outWire[s].flags != prev[s].flags ||
+                outWire[s].contact != prev[s].contact ||
+                outWire[s].x != prev[s].x ||
+                outWire[s].y != prev[s].y) {
+                changed = true;
+            }
+        }
+        if (!changed) {
+            return false;
+        }
+        screenReport(outWire, outReport);
+        return true;
+    }
+
+    void recordDelivered(const uint8_t report[kScreenReportBytes], uint64_t nowUs)
+    {
+        decodeReport(report, lastDelivered);
+        hasLastDelivered = true;
+        if (!haveLastDeliver ||
+            static_cast<int64_t>(nowUs - lastDeliverUs) >= 0 ||
+            static_cast<int64_t>(nowUs - lastDeliverUs) < -static_cast<int64_t>(kMaxOutOfOrderUs)) {
+            lastDeliverUs = nowUs;
+            haveLastDeliver = true;
+        }
+        if (!haveLastWall ||
+            static_cast<int64_t>(nowUs - lastWallUs) >= 0 ||
+            static_cast<int64_t>(nowUs - lastWallUs) < -static_cast<int64_t>(kMaxOutOfOrderUs)) {
+            lastWallUs = nowUs;
+            haveLastWall = true;
+        }
+    }
+
+    uint32_t remainingUs(uint64_t nowUs, uint32_t minIntervalUs) const
+    {
+        if (minIntervalUs == 0u || (!haveLastDeliver && !haveLastWall)) {
+            return 0u;
+        }
+        uint32_t best = 0u;
+        auto consider = [&](uint64_t anchor, bool valid) {
+            if (!valid) {
+                return;
+            }
+            const int64_t elapsed = static_cast<int64_t>(nowUs - anchor);
+            if (elapsed < -static_cast<int64_t>(kMaxOutOfOrderUs) ||
+                elapsed >= static_cast<int64_t>(minIntervalUs)) {
+                return;
+            }
+            const uint32_t rem = (elapsed < 0)
+                ? minIntervalUs
+                : static_cast<uint32_t>(minIntervalUs - static_cast<uint64_t>(elapsed));
+            if (rem > best) {
+                best = rem;
+            }
+        };
+        consider(lastDeliverUs, haveLastDeliver);
+        consider(lastWallUs, haveLastWall);
+        return best;
+    }
+
+    bool canDeliverNow(uint64_t nowUs, uint32_t minIntervalUs) const
+    {
+        return remainingUs(nowUs, minIntervalUs) == 0u;
+    }
+
+    void enqueue(const uint8_t report[kScreenReportBytes], uint64_t scanAbs, uint64_t scanUs)
+    {
+        if (compacted) {
+            for (size_t i = 0; i < kScreenReportBytes; ++i) {
+                compactTarget[i] = report[i];
+            }
+            compactScanAbs = scanAbs;
+            compactScanUs = scanUs;
+            __atomic_fetch_add(&dropped, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        if (count >= kCapacity) {
+            // Compact sustained edge storm to a single wire-consistent transition.
+            __atomic_fetch_add(&dropped, static_cast<uint64_t>(count), __ATOMIC_RELAXED);
+            head = 0;
+            count = 0;
+            compacted = true;
+            for (size_t i = 0; i < kScreenReportBytes; ++i) {
+                compactTarget[i] = report[i];
+            }
+            compactScanAbs = scanAbs;
+            compactScanUs = scanUs;
+            return;
+        }
+        const unsigned tail = (head + count) % kCapacity;
+        for (size_t i = 0; i < kScreenReportBytes; ++i) {
+            queue[tail].report[i] = report[i];
+        }
+        queue[tail].scanAbs = scanAbs;
+        queue[tail].scanUs = scanUs;
+        ++count;
+        __atomic_fetch_add(&queued, 1u, __ATOMIC_RELAXED);
+    }
+
+    bool popDue(uint64_t nowUs, uint32_t minIntervalUs, bool force,
+                uint8_t outReport[kScreenReportBytes], uint64_t &outScanAbs)
+    {
+        if (!hasPending()) {
+            return false;
+        }
+        if (!force && !canDeliverNow(nowUs, minIntervalUs)) {
+            return false;
+        }
+        if (count > 0u) {
+            Entry &e = queue[head];
+            for (size_t i = 0; i < kScreenReportBytes; ++i) {
+                outReport[i] = e.report[i];
+            }
+            outScanAbs = e.scanAbs;
+            head = (head + 1u) % kCapacity;
+            --count;
+            recordDelivered(outReport, nowUs);
+            return true;
+        }
+        // Compacted storm target: synthesize wire-consistent transition from lastDelivered.
+        compacted = false;
+        ScreenSlot target[kScreenSlots] = {};
+        ScreenSlot nextWire[kScreenSlots] = {};
+        decodeReport(compactTarget, target);
+        if (!synthesizeTransition(lastDelivered, target, outReport, nextWire)) {
+            return false;
+        }
+        outScanAbs = compactScanAbs;
+        recordDelivered(outReport, nowUs);
+        return true;
+    }
+
+    // Build a clean cancel report from lastDelivered wire state (so we never emit an unmatched
+    // cancel for a slot WindowServer never saw go DOWN). If a prior cancelFrame (kSlotUntouch)
+    // was already delivered and only its release remained queued, emit only the release (1 report).
+    // Returns 0 if no slot is touching, 1 if release-only, else 2 (cancel + release).
+    unsigned buildCancelFromWire(uint8_t outFirst[kScreenReportBytes],
+                                 uint8_t outSecond[kScreenReportBytes]) const
+    {
+        if (!hasLastDelivered) {
+            return 0u;
+        }
+        ScreenSlot a[kScreenSlots] = {};
+        ScreenSlot b[kScreenSlots] = {};
+        bool any = false;
+        bool needCancel = false;
+        for (unsigned s = 0; s < kScreenSlots; ++s) {
+            if (!isSlotTouching(lastDelivered[s])) {
+                continue;
+            }
+            any = true;
+            if ((lastDelivered[s].flags & kSlotUntouch) == 0u) {
+                needCancel = true;
+            }
+            a[s] = ScreenSlot{
+                static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid | kSlotUntouch),
+                static_cast<uint8_t>(s + 1u),
+                lastDelivered[s].x,
+                lastDelivered[s].y,
+            };
+            b[s] = ScreenSlot{
+                static_cast<uint8_t>(kSlotValid),
+                static_cast<uint8_t>(s + 1u),
+                lastDelivered[s].x,
+                lastDelivered[s].y,
+            };
+        }
+        if (!any) {
+            return 0u;
+        }
+        if (!needCancel) {
+            screenReport(b, outFirst);
+            return 1u;
+        }
+        screenReport(a, outFirst);
+        screenReport(b, outSecond);
+        return 2u;
+    }
+
+    uint32_t waitTimeoutUs(uint64_t nowUs, uint32_t minIntervalUs, uint32_t maxWaitMs) const
+    {
+        if (!hasPending()) {
             return 0u;
         }
         const uint32_t remUs = remainingUs(nowUs, minIntervalUs);
