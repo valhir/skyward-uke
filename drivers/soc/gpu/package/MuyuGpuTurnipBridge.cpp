@@ -993,7 +993,7 @@ extern "C" IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops)
         rcfg.cancel_poll = cancelPreemptPoll;
         const IOReturn pst = gTurnip.rings.init(rcfg);
         if (pst == kIOReturnSuccess) {
-            gTurnip.preempt_active = true;
+            __atomic_store_n(&gTurnip.preempt_active, true, __ATOMIC_RELEASE);
             dev_cfg.low_ring = ops->ring1;
             dev_cfg.preempt = gTurnip.rings.ops();
         } else {
@@ -1014,7 +1014,7 @@ extern "C" IOReturn muyu_gpu_turnip_start(const MuyuGpuTurnipHwOps *ops)
         return pub_st;
     }
     gTurnip.device.setClock(gpu_t, cpu_t);
-    gTurnip.started = true;
+    __atomic_store_n(&gTurnip.started, true, __ATOMIC_RELEASE);
 
     thread_t svc_thread = nullptr;
     if (kernel_thread_start(turnipServiceThread, nullptr, &svc_thread) == KERN_SUCCESS)
@@ -1073,6 +1073,47 @@ extern "C" void muyu_gpu_turnip_fault_diag(MuyuGpuTurnipFaultDiag *out)
         out->r1_fence = m1 ? __atomic_load_n(const_cast<const uint32_t *>(&m1[1]), __ATOMIC_ACQUIRE) : 0u;
     }
     out->ttbr0 = readCb0Ttbr0();
+}
+
+extern "C" void muyu_gpu_turnip_preempt_stats(MuyuGpuTurnipPreemptStats *out)
+{
+    if (!out)
+        return;
+    *out = {};
+    if (!__atomic_load_n(&gTurnip.started, __ATOMIC_ACQUIRE))
+        return;
+    out->turnip_active = 1u;
+    if (!__atomic_load_n(&gTurnip.preempt_active, __ATOMIC_ACQUIRE))
+        return;
+    MuyuGpuTurnipRingsSnapshot snap{};
+    gTurnip.rings.statsSnapshot(&snap);
+    out->preempt_active = snap.active;
+    out->ring = snap.ring;
+    out->in_flight = snap.in_flight;
+    out->preempt_sw = snap.switches;
+    out->ok = snap.completed;
+    out->hi = snap.high_preempts;
+    out->ulow = snap.uncontested_low;
+    out->clow = snap.contested_low;
+    out->nudge = snap.nudges;
+    out->to = snap.timeouts;
+    out->fail = snap.trigger_failures;
+}
+
+extern "C" int muyu_gpu_turnip_preempt_stats_string(char *buf, size_t size)
+{
+    if (!buf || !size)
+        return -1;
+    MuyuGpuTurnipPreemptStats st{};
+    muyu_gpu_turnip_preempt_stats(&st);
+    return static_cast<int>(muyuGpuTurnipFormatPreemptStats(st, buf, size));
+}
+
+extern "C" size_t muyu_gpu_turnip_describe_append_preempt(char *buf, size_t used, size_t capacity)
+{
+    MuyuGpuTurnipPreemptStats st{};
+    muyu_gpu_turnip_preempt_stats(&st);
+    return muyuGpuTurnipAppendDescribePreempt(buf, used, capacity, st);
 }
 
 extern "C" uint32_t muyu_gpu_turnip_last_submitted(void)
