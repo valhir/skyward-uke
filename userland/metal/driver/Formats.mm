@@ -173,12 +173,16 @@ const Info &info(MTLPixelFormat metal) {
 }
 
 MTLPixelFormat twin(MTLPixelFormat metal) {
+    // Do NOT implicitly pair R8Unorm <-> R8Unorm_sRGB when PixelFormatView is unset:
+    // Mesa fd6_ubwc_compat_mode() omits PIPE_FORMAT_R8_*, so a 2-format mutable list strips 8bpp UBWC
+    // on all R8Unorm masks/glyphs despite A735 has_8bpp_ubwc=True. Textures with MTLTextureUsagePixelFormatView
+    // still receive the full 5-format R8 family via format::mutableFormatList() in TextureFormats.h.
     switch (metal) {
-    case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm:
     case MTLPixelFormatBC1_RGBA: case MTLPixelFormatBC2_RGBA: case MTLPixelFormatBC3_RGBA: case MTLPixelFormatBC7_RGBAUnorm:
     case MTLPixelFormatEAC_RGBA8: case MTLPixelFormatETC2_RGB8: case MTLPixelFormatETC2_RGB8A1:
         return MTLPixelFormat(metal + 1);
-    case MTLPixelFormatR8Unorm_sRGB: case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatRGBA8Unorm_sRGB:
     case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatBC1_RGBA_sRGB: case MTLPixelFormatBC2_RGBA_sRGB:
     case MTLPixelFormatBC3_RGBA_sRGB: case MTLPixelFormatBC7_RGBAUnorm_sRGB: case MTLPixelFormatEAC_RGBA8_sRGB:
     case MTLPixelFormatETC2_RGB8_sRGB: case MTLPixelFormatETC2_RGB8A1_sRGB:

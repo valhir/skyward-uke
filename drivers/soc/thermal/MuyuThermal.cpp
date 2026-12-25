@@ -1,4 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#ifdef MUYU_THERMAL_POLICY_HOST_TEST
+#include <stdint.h>
+#include "MuyuRpmhCmdDb.h"
+#include "MuyuThermalGuard.h"
+#include "../../common/power/MuyuBusArbiter.h"
+#else
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
@@ -32,6 +38,176 @@
 #include <sys/kauth.h>
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
+#endif
+
+// Pure freestanding policy helpers compiled identically in MuyuThermal kext and host ASan/UBSan tests.
+namespace muyu_thermal_policy {
+
+// Demand-aware dark-park gate (Rank #2 fix):
+// When the panel blanks (`displaysleep=10`) while `!gSystemSleeping`, macOS `SystemWillSleep`
+// wakes Safari/WebKit/WindowServer/powerd (or SSH remains active). Pinning CPUs to OPP0 and
+// DDR/LLCC to Idle immediately starves sleep preparation and drives load to 36..124.
+// Keep CPUs/bus demand-driven until CPU busy/PELT settles quietly for kQuietSettleMs (1500 ms)
+// or gSystemSleeping enters, and unpark if heavy work arrives later while !gSystemSleeping.
+struct DarkParkPolicy {
+    static constexpr uint64_t kQuietSettleMs = 1500ull;
+    static constexpr uint8_t kSettleBusyEPct = 25u;
+    static constexpr uint8_t kSettleBusyPPct = 15u;
+    static constexpr uint8_t kSettleBusyXPct = 15u;
+    static constexpr uint8_t kWakeBusyEPct = 40u;
+    static constexpr uint8_t kWakeBusyPPct = 25u;
+    static constexpr uint8_t kWakeBusyXPct = 25u;
+    static constexpr uint32_t kSettlePeltPermille = 250u;
+    static constexpr uint32_t kWakePeltPermille = 450u;
+
+    bool parked = false;
+    bool quietTracking = false;
+    uint64_t quietSinceMs = 0ull;
+
+    static inline bool isBusy(const muyu_thermal::CoreActivityDelta &act,
+                              uint32_t maxPeltPermille, bool wakeThreshold) {
+        const uint32_t peltLim = wakeThreshold ? kWakePeltPermille : kSettlePeltPermille;
+        if (maxPeltPermille >= peltLim) return true;
+        if (act.hasBusyPct) {
+            const uint8_t eLim = wakeThreshold ? kWakeBusyEPct : kSettleBusyEPct;
+            const uint8_t pLim = wakeThreshold ? kWakeBusyPPct : kSettleBusyPPct;
+            const uint8_t xLim = wakeThreshold ? kWakeBusyXPct : kSettleBusyXPct;
+            return act.eBusyPct >= eLim || act.pBusyPct >= pLim || act.xBusyPct >= xLim;
+        }
+        const uint64_t dt = act.dtMs ? act.dtMs : 1ull;
+        const uint64_t eRate = (uint64_t(act.eEvents) * 1000ull) / dt;
+        const uint64_t pRate = (uint64_t(act.pEvents) * 1000ull) / dt;
+        const uint64_t xRate = (uint64_t(act.xEvents) * 1000ull) / dt;
+        if (wakeThreshold)
+            return eRate >= 4000ull || pRate >= 1800ull || xRate >= 180ull;
+        return eRate >= 2600ull || pRate >= 1000ull || xRate >= 80ull;
+    }
+
+    bool update(bool panelDark, bool systemSleeping, uint64_t nowMs,
+                const muyu_thermal::CoreActivityDelta &act, uint32_t maxPeltPermille) {
+        if (!panelDark) {
+            parked = false;
+            quietTracking = false;
+            quietSinceMs = 0ull;
+            return false;
+        }
+        if (systemSleeping) {
+            parked = true;
+            quietTracking = false;
+            quietSinceMs = 0ull;
+            return true;
+        }
+        if (parked) {
+            if (isBusy(act, maxPeltPermille, true)) {
+                parked = false;
+                quietTracking = false;
+                quietSinceMs = 0ull;
+            }
+            return parked;
+        }
+        if (isBusy(act, maxPeltPermille, false)) {
+            quietTracking = false;
+            quietSinceMs = 0ull;
+            return false;
+        }
+        if (!quietTracking) {
+            quietTracking = true;
+            quietSinceMs = nowMs;
+            return false;
+        }
+        if (nowMs >= quietSinceMs && (nowMs - quietSinceMs) >= kQuietSettleMs) {
+            parked = true;
+            quietTracking = false;
+        }
+        return parked;
+    }
+};
+
+// SM8635 full 9-OPP DDR (547..4224 MHz) & 6-OPP LLCC (300..1066 MHz) DRV-2 BCM vote encoder.
+// Uses live cmd-db MC0/SH0 aux units when valid, with silicon-verified SM8635 fallbacks
+// (MC0 unit=4,200,000 B/s, SH0 unit=1,050,000 B/s). Strictly clamps indices to live OPP bounds.
+static constexpr uint32_t kDefaultMc0UnitBps = 4200000u;
+static constexpr uint32_t kDefaultSh0UnitBps = 1050000u;
+static constexpr uint32_t kMinPlausibleBusBcmUnitBps = 100000u;
+static constexpr uint32_t kSh1ActiveWord = 0x20000001u;
+
+struct BusOppVote {
+    uint32_t ddrIdx = 0u;
+    uint32_t llccIdx = 0u;
+    uint32_t ddrMhz = MUYU_BUS_DDR_FLOOR_MHZ;
+    uint32_t llccMhzX10 = MUYU_BUS_LLCC_FLOOR_X10;
+    uint32_t mc0Addr = muyu_thermal::kBcmMc0Addr;
+    uint32_t sh0Addr = muyu_thermal::kBcmSh0Addr;
+    uint32_t sh1Addr = muyu_thermal::kBcmSh1Addr;
+    uint32_t mc0Data = 0u;
+    uint32_t sh0Data = 0u;
+    uint32_t sh1Data = kSh1ActiveWord;
+    muyu_thermal::BusTier railTier = muyu_thermal::BusTier::Idle;
+};
+
+static inline bool isValidBusBcmAux(const muyu_rpmh::BcmAux &bcm) {
+    return bcm.addr != 0u && bcm.unit >= kMinPlausibleBusBcmUnitBps;
+}
+
+static inline muyu_thermal::BusTier railTierForBusOpps(uint32_t ddrIdx, uint32_t llccIdx) {
+    const uint32_t cDdr = ddrIdx < MUYU_BUS_DDR_LEVEL_COUNT ? ddrIdx : (MUYU_BUS_DDR_LEVEL_COUNT - 1u);
+    const uint32_t cLlcc = llccIdx < MUYU_BUS_LLCC_LEVEL_COUNT ? llccIdx : (MUYU_BUS_LLCC_LEVEL_COUNT - 1u);
+    const uint32_t ddrTier = muyu_bus_tier_for_ddr_mhz(muyu_bus_ddr_table_mhz()[cDdr]);
+    const uint32_t llccTier = (cLlcc <= 1u) ? 0u : (cLlcc <= 3u ? 1u : 2u);
+    const uint32_t t = ddrTier >= llccTier ? ddrTier : llccTier;
+    return static_cast<muyu_thermal::BusTier>(t > 2u ? 2u : t);
+}
+
+static inline BusOppVote encodeBusOppVote(uint32_t ddrIdx, uint32_t llccIdx,
+                                          const muyu_rpmh::BcmAux *mc0Opt = nullptr,
+                                          const muyu_rpmh::BcmAux *sh0Opt = nullptr) {
+    static constexpr muyu_rpmh::BcmAux kDefaultMc0 = {
+        {'M', 'C', '0', '\0'}, muyu_thermal::kBcmMc0Addr, kDefaultMc0UnitBps, 16u, 0u
+    };
+    static constexpr muyu_rpmh::BcmAux kDefaultSh0 = {
+        {'S', 'H', '0', '\0'}, muyu_thermal::kBcmSh0Addr, kDefaultSh0UnitBps, 16u, 1u
+    };
+    const muyu_rpmh::BcmAux mc0 = (mc0Opt && isValidBusBcmAux(*mc0Opt)) ? *mc0Opt : kDefaultMc0;
+    const muyu_rpmh::BcmAux sh0 = (sh0Opt && isValidBusBcmAux(*sh0Opt)) ? *sh0Opt : kDefaultSh0;
+
+    BusOppVote out{};
+    out.ddrIdx = ddrIdx < MUYU_BUS_DDR_LEVEL_COUNT ? ddrIdx : (MUYU_BUS_DDR_LEVEL_COUNT - 1u);
+    out.llccIdx = llccIdx < MUYU_BUS_LLCC_LEVEL_COUNT ? llccIdx : (MUYU_BUS_LLCC_LEVEL_COUNT - 1u);
+    out.ddrMhz = muyu_bus_ddr_table_mhz()[out.ddrIdx];
+    out.llccMhzX10 = muyu_bus_llcc_table_mhz_x10()[out.llccIdx];
+    out.mc0Addr = mc0.addr;
+    out.sh0Addr = sh0.addr;
+    out.sh1Addr = muyu_thermal::kBcmSh1Addr;
+    out.sh1Data = kSh1ActiveWord;
+
+    const uint64_t mc0PeakBps = muyu_bus_ddr_capacity_kbps(out.ddrMhz) * 1000ull;
+    const uint64_t mc0AvgBps = mc0PeakBps / 5ull; // ~20% AB ratio (matches verified SM8635 presets)
+    const uint64_t sh0PeakBps = muyu_bus_llcc_capacity_kbps(out.llccMhzX10) * 1000ull;
+    const uint64_t sh0AvgBps = sh0PeakBps / 6ull; // ~16.7% AB ratio
+
+    out.mc0Data = muyu_rpmh::encodeBcmVoteBps(mc0, mc0AvgBps, mc0PeakBps, true);
+    out.sh0Data = muyu_rpmh::encodeBcmVoteBps(sh0, sh0AvgBps, sh0PeakBps, true);
+    out.railTier = railTierForBusOpps(out.ddrIdx, out.llccIdx);
+    return out;
+}
+
+static inline uint64_t computeCpuBusVoteKbps(bool darkPark, bool high, bool mid,
+                                             const muyu_thermal::CoreActivityDelta &act) {
+    if (darkPark) return 0ull;
+    if (high) {
+        if (act.hasBusyPct && act.pBusyPct >= 85u && act.xBusyPct >= 85u)
+            return 60000000ull; // saturated P+Prime -> 4224 MHz DDR headroom
+        return 45000000ull;     // 3187 MHz alone; 3686/4224 MHz with concurrent display/GPU/UFS
+    }
+    if (mid) return 20000000ull; // 1555 MHz alone; 1708 MHz with display
+    if (act.hasBusyPct && (act.eBusyPct >= 25u || act.pBusyPct >= 10u || act.xBusyPct >= 10u))
+        return 10000000ull;      // 768 MHz DDR / 806 MHz LLCC light-active step
+    return 0ull;
+}
+
+} // namespace muyu_thermal_policy
+
+#ifndef MUYU_THERMAL_POLICY_HOST_TEST
 
 SYSCTL_DECL(_kern);
 SYSCTL_DECL(_machdep);
@@ -267,6 +443,7 @@ static int gTimerGovLoopSlot = -1;
 static struct muyu_cpuidle_gov gCpuidleGov;
 static struct muyu_timer_registry gTimerRegistry = MUYU_TIMER_REGISTRY_INIT;
 static uint32_t gParked = 0;
+static uint32_t gPanelDark = 0;
 static int gCpuCapEff = 0;   // 0 = use boot-arg muyu-cpufreq; 15..100 overrides dom0 (E-A520) ceiling
 static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..100 overrides dom1 (P-A720) ceiling
 static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..100 overrides dom2 (Prime-X4) ceiling
@@ -598,6 +775,14 @@ struct RpmhDynamicRails {
 };
 RpmhDynamicRails gDynamicRails{};
 
+struct RpmhDynamicBusBcms {
+    bool validMc0 = false;
+    bool validSh0 = false;
+    muyu_rpmh::BcmAux mc0{};
+    muyu_rpmh::BcmAux sh0{};
+};
+RpmhDynamicBusBcms gDynamicBusBcms{};
+
 struct RpmhDynamicMm0 {
     bool probed = false;
     bool valid = false;
@@ -787,6 +972,20 @@ static void probeSm8635RpmhBootVotesOnce(IOMemoryMap *const epssMaps[3])
 
             muyu_rpmh::BcmAux bcms[32] = {};
             const unsigned bcnt = muyu_rpmh::parseBcmRange(db, kCmdDbBytes, 0x50000u, 0x50070u, bcms, 32u);
+            muyu_rpmh::BcmAux mc0{}, sh0{};
+            if (muyu_rpmh::findBcmByName(bcms, bcnt, "MC0", mc0) && muyu_thermal_policy::isValidBusBcmAux(mc0)) {
+                gDynamicBusBcms.mc0 = mc0;
+                gDynamicBusBcms.validMc0 = true;
+            }
+            if (muyu_rpmh::findBcmByName(bcms, bcnt, "SH0", sh0) && muyu_thermal_policy::isValidBusBcmAux(sh0)) {
+                gDynamicBusBcms.sh0 = sh0;
+                gDynamicBusBcms.validSh0 = true;
+            }
+            if (gDynamicBusBcms.validMc0 || gDynamicBusBcms.validSh0) {
+                IOLog("MuyuRpmh(bus-bcm): mc0=%u(%#x/u%u) sh0=%u(%#x/u%u)\n",
+                      gDynamicBusBcms.validMc0 ? 1u : 0u, gDynamicBusBcms.mc0.addr, gDynamicBusBcms.mc0.unit,
+                      gDynamicBusBcms.validSh0 ? 1u : 0u, gDynamicBusBcms.sh0.addr, gDynamicBusBcms.sh0.unit);
+            }
             muyu_rpmh::BcmAux mm0{};
             if (muyu_rpmh::findBcmByName(bcms, bcnt, "MM0", mm0)) {
                 cacheMm0Bcm(mm0);
@@ -1353,6 +1552,8 @@ static int32_t gBusArbiterEnabled = 1;
 static struct muyu_bus_arbiter gBusArbiter = MUYU_BUS_ARBITER_INIT;
 static struct muyu_bus_hysteresis gBusHyst = MUYU_BUS_HYST_INIT;
 static uint32_t gBusArbiterAppliedTier = uint32_t(muyu_thermal::BusTier::High);
+static uint32_t gBusArbiterAppliedDdrIdx = 6u;  // 3187 MHz boot baseline
+static uint32_t gBusArbiterAppliedLlccIdx = 4u; // 933 MHz boot baseline
 
 static void publish(IOService *svc, const Snapshot &s)
 {
@@ -1579,6 +1780,56 @@ static void governorThread(void *context, wait_result_t)
     uint32_t busTransitions = 0;
     bool firstSuccess[3] = {};
 
+    auto applyBusOpp = [service, &busTransitions, &firstSuccess](uint32_t ddrIdx, uint32_t llccIdx, bool forceLog) {
+        const auto v = muyu_thermal_policy::encodeBusOppVote(
+            ddrIdx, llccIdx,
+            gDynamicBusBcms.validMc0 ? &gDynamicBusBcms.mc0 : nullptr,
+            gDynamicBusBcms.validSh0 ? &gDynamicBusBcms.sh0 : nullptr);
+        MuyuRpmhCmd cmds[5] = {
+            {v.mc0Addr, v.mc0Data, 1u},
+            {v.sh1Addr, v.sh1Data, 0u},
+            {v.sh0Addr, v.sh0Data, 1u},
+            {0u, 0u, 0u},
+            {0u, 0u, 0u},
+        };
+        uint32_t cmdCount = 3u;
+        const unsigned tierIdx = static_cast<unsigned>(v.railTier);
+        const bool withRails = gDynamicRails.valid && (tierIdx < 3u);
+        if (withRails) {
+            cmds[3] = {gDynamicRails.cxAddr, gDynamicRails.cxHlvl[tierIdx], 1u};
+            cmds[4] = {gDynamicRails.mxAddr, gDynamicRails.mxHlvl[tierIdx], 1u};
+            cmdCount = 5u;
+        }
+        const int kr = piano_rpmh_write_batch(muyu_thermal::kRpmhStateActive, cmds, cmdCount);
+        service->setProperty("BusVoteResult", static_cast<uint32_t>(kr), 32);
+        if (!kr) {
+            service->setProperty("BusTier", muyu_thermal::busParamsForTier(v.railTier).tag);
+            service->setProperty("BusDdrIdx", v.ddrIdx, 32);
+            service->setProperty("BusDdrMHz", v.ddrMhz, 32);
+            service->setProperty("BusLlccIdx", v.llccIdx, 32);
+            service->setProperty("BusLlccMHzX10", v.llccMhzX10, 32);
+        }
+        ++busTransitions;
+        const bool firstSuccessfulTier = kr == 0 && tierIdx < 3u && !firstSuccess[tierIdx];
+        if (kr == 0 && tierIdx < 3u)
+            firstSuccess[tierIdx] = true;
+        if (forceLog || busTransitions <= 12u || kr != 0 || firstSuccessfulTier) {
+            if (withRails) {
+                IOLog("MuyuBusDcvs: ddr[%u]=%uMHz llcc[%u]=%u.%uMHz mc0=%#x sh0=%#x cx=hlvl%u(%u) mx=hlvl%u(%u) kr=%d (n=%u)\n",
+                      v.ddrIdx, v.ddrMhz, v.llccIdx, v.llccMhzX10 / 10u, v.llccMhzX10 % 10u,
+                      v.mc0Data, v.sh0Data,
+                      gDynamicRails.cxHlvl[tierIdx], gDynamicRails.cxVlvl[tierIdx],
+                      gDynamicRails.mxHlvl[tierIdx], gDynamicRails.mxVlvl[tierIdx],
+                      kr, busTransitions);
+            } else {
+                IOLog("MuyuBusDcvs: ddr[%u]=%uMHz llcc[%u]=%u.%uMHz mc0=%#x sh0=%#x kr=%d (n=%u)\n",
+                      v.ddrIdx, v.ddrMhz, v.llccIdx, v.llccMhzX10 / 10u, v.llccMhzX10 % 10u,
+                      v.mc0Data, v.sh0Data, kr, busTransitions);
+            }
+        }
+        return v.railTier;
+    };
+
     auto applyBusTier = [service, &busTransitions, &firstSuccess](muyu_thermal::BusTier tier, bool forceLog) {
         const auto p = muyu_thermal::busParamsForTier(tier);
         MuyuRpmhCmd cmds[5] = {
@@ -1701,7 +1952,8 @@ static void governorThread(void *context, wait_result_t)
     service->setProperty("ThermalChargeThrottled", false);
     service->setProperty("ThermalChargeCapMa", uint64_t(0), 32);
     bool emergencyVoted = false;
-    bool halted = false, low = false, dark = false;
+    bool halted = false, low = false, panelDark = false, darkPark = false;
+    muyu_thermal_policy::DarkParkPolicy darkParkPolicy{};
     uint64_t nextSample = 0, nextPower = 0, nextPublish = 0, nextLoad = 0;
     uint64_t selfTicks[8] = {};
     CoreActivityDelta actDelta{};
@@ -1741,7 +1993,13 @@ static void governorThread(void *context, wait_result_t)
             nextSample = nextPower = nextPublish = nextLoad = 0;
             lastLoopMs = prevFramePoll = uptimeMs();
             if (busDcvsEnabled && (busDcvsArmed || did6s)) {
-                applyBusTier(busDcvs.tier, true);
+                if (__atomic_load_n(&gBusArbiterEnabled, __ATOMIC_RELAXED) != 0) {
+                    const uint32_t rDdr = __atomic_load_n(&gBusArbiterAppliedDdrIdx, __ATOMIC_RELAXED);
+                    const uint32_t rLlcc = __atomic_load_n(&gBusArbiterAppliedLlccIdx, __ATOMIC_RELAXED);
+                    busDcvs.tier = applyBusOpp(rDdr, rLlcc, true);
+                } else {
+                    applyBusTier(busDcvs.tier, true);
+                }
                 busDcvsArmed = true;
             }
             IOLog("MuyuThermal: resumed from sleep #%u (poll restored, busTier=%s)\n",
@@ -1753,24 +2011,25 @@ static void governorThread(void *context, wait_result_t)
         applyBgOffPrimePolicy(service);
         const uint64_t nowMs = uptimeMs();
         const uint64_t elapsedMs = nowMs - startMs;
-        const bool wasDark = dark;
+        const bool wasPanelDark = panelDark;
+        const bool wasDarkPark = darkPark;
         const bool manualBlanked = __atomic_load_n(&gBlanked, __ATOMIC_ACQUIRE) == 1;
-        dark = muyu_thermal::effectiveDark(gDisplay.dark(), manualBlanked, elapsedMs);
-        const bool enteringDark = dark && !wasDark;
-        __atomic_store_n(&gParked, uint32_t(dark), __ATOMIC_RELEASE);
-        if (dark != wasDark) {
+        panelDark = muyu_thermal::effectiveDark(gDisplay.dark(), manualBlanked, elapsedMs);
+        __atomic_store_n(&gPanelDark, uint32_t(panelDark), __ATOMIC_RELEASE);
+        if (panelDark != wasPanelDark) {
             __atomic_store_n(&gLastFrameMs, 0ull, __ATOMIC_RELEASE);
-            if (dark) {
+            if (panelDark) {
                 __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&tracker.bootWarmupUntilAbs, 0ull, __ATOMIC_RELEASE);
                 frameRoleTracker.resetLeases();
                 tracker.resetDeadlineActive();
+            } else {
+                havePrevIdle = false;
             }
-            touchActiveUntilMs = dark ? 0 : nowMs + 600;
+            touchActiveUntilMs = panelDark ? 0 : nowMs + 600;
             sustainedDragUntilMs = wsBusyUntilMs = 0;
             touchBurstCount = 0;
-            havePrevIdle = false;
             nextLoad = nextSample = nextPower = 0;
         }
         const int govMode = __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED);
@@ -1778,6 +2037,77 @@ static void governorThread(void *context, wait_result_t)
         const int capEffOvr = __atomic_load_n(&gCpuCapEff, __ATOMIC_RELAXED);
         const int capPerfOvr = __atomic_load_n(&gCpuCapPerf, __ATOMIC_RELAXED);
         const int capPrimeOvr = __atomic_load_n(&gCpuCapPrime, __ATOMIC_RELAXED);
+
+        // Sample CPU activity continuously (including while panelDark with !gSystemSleeping)
+        // so DarkParkPolicy sees SystemWillSleep/SSH bursts instead of pinning OPP0 blindly.
+        const uint64_t dtMs = nowMs > lastLoopMs ? nowMs - lastLoopMs : 1ull;
+        if (nowMs >= nextLoad) {
+            nextLoad = nowMs + (darkPark ? 900ull : 50ull);
+            lastLoopMs = nowMs;
+            actDelta = {};
+            uint32_t curCoreEv[8] = {};
+            snapshotCoreActivity(curCoreEv);
+            actDelta.dtMs = dtMs;
+            for (unsigned c = 0; c < 3u; ++c)
+                actDelta.eEvents += uint32_t(curCoreEv[c] - prevCoreEv[c]);
+            for (unsigned c = 3u; c < 7u; ++c)
+                actDelta.pEvents += uint32_t(curCoreEv[c] - prevCoreEv[c]);
+            actDelta.xEvents = uint32_t(curCoreEv[7] - prevCoreEv[7]);
+            for (unsigned c = 0; c < 8u; ++c)
+                prevCoreEv[c] = curCoreEv[c];
+            if (&piano_cpuidle_snapshot_ticks != nullptr) {
+                uint64_t curIdleNow = 0;
+                uint64_t curIdleTicks[8] = {};
+                const bool valid = piano_cpuidle_snapshot_ticks(&curIdleNow, curIdleTicks) != 0;
+                const uint64_t mach = mach_absolute_time();
+                if (valid) {
+                    if (havePrevIdle && curIdleNow > prevIdleNow && mach > prevMach && dtMs <= 2500ull) {
+                        const uint64_t dtTicks = curIdleNow - prevIdleNow;
+                        auto clusterBusyPct = [&](unsigned lo, unsigned hi) -> uint8_t {
+                            uint64_t busySum = 0;
+                            const uint64_t count = uint64_t(hi - lo);
+                            for (unsigned c = lo; c < hi; ++c) {
+                                const uint64_t dIdle = (curIdleTicks[c] >= prevIdleTicks[c]) ? (curIdleTicks[c] - prevIdleTicks[c]) : 0ull;
+                                busySum += adjustedBusy(dtTicks, dIdle, mach - prevMach, selfTicks[c]);
+                            }
+                            return static_cast<uint8_t>(busySum / count);
+                        };
+                        actDelta.hasBusyPct = true;
+                        actDelta.eBusyPct = clusterBusyPct(0u, 3u);
+                        actDelta.pBusyPct = clusterBusyPct(3u, 7u);
+                        actDelta.xBusyPct = clusterBusyPct(7u, 8u);
+                    }
+                    prevMach = mach;
+                    prevIdleNow = curIdleNow;
+                    for (unsigned c = 0; c < 8u; ++c)
+                        prevIdleTicks[c] = curIdleTicks[c];
+                }
+                havePrevIdle = valid;
+            }
+            for (auto &ticks : selfTicks) ticks = 0;
+        }
+        uint32_t maxPeltPermille = 0u;
+        if (panelDark && govMode == 1 && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE)) {
+            const uint64_t peltNowAbs = mach_absolute_time();
+            for (unsigned d = 0; d < 3u; ++d) {
+                const uint32_t maxK = schedState.maxKhz[d];
+                if (!maxK) continue;
+                const uint32_t curK = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
+                for (uint64_t m = schedState.domainMask[d]; m; m &= m - 1) {
+                    const unsigned cpu = unsigned(__builtin_ctzll(m));
+                    const uint32_t reqK = tracker.liveKhz(cpu, peltNowAbs, curK, maxK);
+                    const uint32_t pm = uint32_t((uint64_t(reqK) * 1000ull) / maxK);
+                    if (pm > maxPeltPermille) maxPeltPermille = pm;
+                }
+            }
+        }
+        const bool sysSleeping = __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u;
+        darkPark = darkParkPolicy.update(panelDark, sysSleeping, nowMs, actDelta, maxPeltPermille);
+        const bool enteringDarkPark = darkPark && !wasDarkPark;
+        __atomic_store_n(&gParked, uint32_t(darkPark), __ATOMIC_RELEASE);
+        if (darkPark != wasDarkPark) {
+            nextLoad = 0;
+        }
         const uint32_t runEffPct = resolveCpuCapOverride(capEffOvr, basePct);
         const uint32_t runPerfPct = resolveCpuCapOverride(capPerfOvr, perfPct);
         const uint32_t runPrimePct = resolveCpuCapOverride(capPrimeOvr, primePct);
@@ -1792,7 +2122,7 @@ static void governorThread(void *context, wait_result_t)
         }
         if (__atomic_exchange_n(&gForceThermalSample, 0u, __ATOMIC_ACQ_REL) != 0)
             nextSample = 0;
-        bool changed = first || dark != wasDark;
+        bool changed = first || darkPark != wasDarkPark || panelDark != wasPanelDark;
         bool trip = false;
         if (thermalEnabled && nowMs >= nextSample) {
             auto &sample = status.sample;
@@ -1801,7 +2131,7 @@ static void governorThread(void *context, wait_result_t)
                 tsens1 != nullptr, [tsens1](uint32_t off) { return tsens1[off / 4u]; },
                 tsens2 != nullptr, [tsens2](uint32_t off) { return tsens2[off / 4u]; });
             const bool perfThermal =
-                (applyPowerMode(profile(status.power, dark, low), powerMode) == Profile::Performance);
+                (applyPowerMode(profile(status.power, darkPark, low), powerMode) == Profile::Performance);
             const auto decision = thermal.update(sample, thermalBasePct);
             thermalDomainCaps = smoothThermal.update(sample, decision, perfThermal);
             trip = protection.update(nowMs, sample, decision.stage, smoothThermal.band);
@@ -1815,7 +2145,7 @@ static void governorThread(void *context, wait_result_t)
             status.band = smoothThermal.band;
             status.critical = protection.sustained;
             status.fallback = decision.unreadableFallback;
-            status.interval = protection.intervalMs(dark);
+            status.interval = protection.intervalMs(darkPark);
             nextSample = nowMs + status.interval;
             if (!protection.missingHot && sample.socMaxDeci < kEmergSocExit) emergencyVoted = false;
             if (!effBasePct && (protection.missingHot || sample.socMaxDeci >= kEmergSocEnter)) {
@@ -1876,9 +2206,9 @@ static void governorThread(void *context, wait_result_t)
                           desiredCapMa, unsigned(status.power.ac), status.sample.socMaxDeci, status.power.battery);
                 }
             }
-            nextPower = nowMs + (dark ? 5000 : 1000);
+            nextPower = nowMs + (darkPark ? 5000 : 1000);
         }
-        const Profile mode = applyPowerMode(profile(status.power, dark, low), powerMode);
+        const Profile mode = applyPowerMode(profile(status.power, darkPark, low), powerMode);
         if (thermalEnabled && status.mode == Profile::Performance && mode != Profile::Performance) {
             // Immediately tighten caps when leaving Performance mode and re-sample on next wake.
             if (status.sample.validCount > 0u && isValidTempDeci(status.sample.socMaxDeci)) {
@@ -1896,57 +2226,8 @@ static void governorThread(void *context, wait_result_t)
         changed |= mode != status.mode;
         status.mode = mode;
 
-        const uint64_t dtMs = nowMs > lastLoopMs ? nowMs - lastLoopMs : 1ull;
-        if (dark) {
-            actDelta = {};
-        } else if (nowMs >= nextLoad) {
-            nextLoad = nowMs + 50;
-            lastLoopMs = nowMs;
-            actDelta = {};
-            uint32_t curCoreEv[8] = {};
-            snapshotCoreActivity(curCoreEv);
-            actDelta.dtMs = dtMs;
-            for (unsigned c = 0; c < 3u; ++c)
-                actDelta.eEvents += uint32_t(curCoreEv[c] - prevCoreEv[c]);
-            for (unsigned c = 3u; c < 7u; ++c)
-                actDelta.pEvents += uint32_t(curCoreEv[c] - prevCoreEv[c]);
-            actDelta.xEvents = uint32_t(curCoreEv[7] - prevCoreEv[7]);
-            for (unsigned c = 0; c < 8u; ++c)
-                prevCoreEv[c] = curCoreEv[c];
-            if (&piano_cpuidle_snapshot_ticks != nullptr) {
-                uint64_t curIdleNow = 0;
-                uint64_t curIdleTicks[8] = {};
-                const bool valid = piano_cpuidle_snapshot_ticks(&curIdleNow, curIdleTicks) != 0;
-                const uint64_t mach = mach_absolute_time();
-                if (valid) {
-                    if (havePrevIdle && curIdleNow > prevIdleNow && mach > prevMach && dtMs <= 1500) {
-                        const uint64_t dtTicks = curIdleNow - prevIdleNow;
-                        auto clusterBusyPct = [&](unsigned lo, unsigned hi) -> uint8_t {
-                            uint64_t busySum = 0;
-                            const uint64_t count = uint64_t(hi - lo);
-                            for (unsigned c = lo; c < hi; ++c) {
-                                const uint64_t dIdle = (curIdleTicks[c] >= prevIdleTicks[c]) ? (curIdleTicks[c] - prevIdleTicks[c]) : 0ull;
-                                busySum += adjustedBusy(dtTicks, dIdle, mach - prevMach, selfTicks[c]);
-                            }
-                            return static_cast<uint8_t>(busySum / count);
-                        };
-                        actDelta.hasBusyPct = true;
-                        actDelta.eBusyPct = clusterBusyPct(0u, 3u);
-                        actDelta.pBusyPct = clusterBusyPct(3u, 7u);
-                        actDelta.xBusyPct = clusterBusyPct(7u, 8u);
-                    }
-                    prevMach = mach;
-                    prevIdleNow = curIdleNow;
-                    for (unsigned c = 0; c < 8u; ++c)
-                        prevIdleTicks[c] = curIdleTicks[c];
-                }
-                havePrevIdle = valid;
-            }
-            for (auto &ticks : selfTicks) ticks = 0;
-        }
-
         const uint32_t curTouch = __atomic_load_n(&gTouchEvents, __ATOMIC_ACQUIRE);
-        if (dark) prevTouch = curTouch;
+        if (panelDark) prevTouch = curTouch;
         if (curTouch != prevTouch) {
             const uint32_t touchDiff = uint32_t(curTouch - prevTouch);
             prevTouch = curTouch;
@@ -1966,7 +2247,7 @@ static void governorThread(void *context, wait_result_t)
         const uint64_t wsSub = __atomic_load_n(&gSubmits, __ATOMIC_ACQUIRE);
         const uint32_t frames = __atomic_load_n(&gFrameEvents, __ATOMIC_ACQUIRE);
         const uint64_t lastFrame = __atomic_load_n(&gLastFrameMs, __ATOMIC_ACQUIRE);
-        if (!dark && lastFrame && nowMs >= lastFrame && lastFrame + frameHoldMs > wsBusyUntilMs)
+        if (!panelDark && lastFrame && nowMs >= lastFrame && lastFrame + frameHoldMs > wsBusyUntilMs)
             wsBusyUntilMs = lastFrame + frameHoldMs;
         if (frames != prevFrames || muyu_thermal::frameDemand(prevWsSub, wsSub, frameDt, 6u))
             wsBusyUntilMs = nowMs + frameHoldMs;
@@ -1979,11 +2260,11 @@ static void governorThread(void *context, wait_result_t)
             prevDispSwaps = dispSwaps;
         }
 
-        const bool bootWarmup = muyu_thermal::isBootWarmup(dark, elapsedMs);
-        const bool touchActive = !dark && (bootWarmup || nowMs < touchActiveUntilMs);
-        const bool sustainedDrag = !dark && nowMs < sustainedDragUntilMs;
-        const bool realCompositorBusy = !dark && (nowMs < wsBusyUntilMs);
-        const bool compositorBusy = !dark && (bootWarmup || realCompositorBusy);
+        const bool bootWarmup = muyu_thermal::isBootWarmup(panelDark, elapsedMs);
+        const bool touchActive = !panelDark && (bootWarmup || nowMs < touchActiveUntilMs);
+        const bool sustainedDrag = !panelDark && nowMs < sustainedDragUntilMs;
+        const bool realCompositorBusy = !panelDark && (nowMs < wsBusyUntilMs);
+        const bool compositorBusy = !panelDark && (bootWarmup || realCompositorBusy);
         const bool smp = pendingSmp && !first && (elapsedMs >= 500 || __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE));
         const bool at6 = !did6s && elapsedMs >= 6000 && !protection.fast;
         const bool at30 = !did30s && elapsedMs >= 30000 && !protection.fast;
@@ -2011,7 +2292,7 @@ static void governorThread(void *context, wait_result_t)
             desired = ceilingTargets;
             const bool critical = protection.missingHot || status.stage >= 3u;
             const uint64_t nowAbs = mach_absolute_time();
-            if (!critical && !dark) {
+            if (!critical && !panelDark) {
                 uint64_t holdAbs = 0;
                 nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &holdAbs);
                 if (bootWarmup)
@@ -2026,7 +2307,7 @@ static void governorThread(void *context, wait_result_t)
             }
             // Drop Prime-X4 (dom2) before P-A720 (dom1) when parking or clamping so APC1 SRB=1
             // releases the shared rail vote cleanly before lowering the sibling domain.
-            const bool steppingDown = critical || dark;
+            const bool steppingDown = critical || darkPark;
             for (unsigned i = 0; i < 3u; ++i) {
                 const unsigned d = steppingDown ? (2u - i) : i;
                 const auto &dom = schedState.domains[d];
@@ -2035,10 +2316,10 @@ static void governorThread(void *context, wait_result_t)
                 const unsigned ceilingIdx = muyu_thermal::targetLutIndex(dom.count, ceilingTargets.pct[d]);
                 const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
                 const uint32_t thermalCapKhz = dom.levels[ceilingIdx].khz;
-                const uint32_t roleFloor = (!critical && !dark && edgeFrameRoleActive())
+                const uint32_t roleFloor = (!critical && !panelDark && edgeFrameRoleActive())
                     ? frameRoleTracker.activeFloorKhz(d, nowAbs, schedState.maxKhz[d], thermalCapKhz)
                     : 0u;
-                const uint32_t reqKhz = (!critical && !dark)
+                const uint32_t reqKhz = (!critical && !darkPark)
                     ? tracker.domainDemandKhz(schedState.domainMask[d], nowAbs, curKhz,
                                               schedState.maxKhz[d], thermalCapKhz, d,
                                               deadlineDvfsActive(), roleFloor)
@@ -2052,7 +2333,7 @@ static void governorThread(void *context, wait_result_t)
                     __atomic_store_n(&ds.maxLevel, uint32_t(ceilingIdx), __ATOMIC_RELEASE);
                     const unsigned current = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
                     const unsigned demandIdx = ds.clampLevel(governor::slowestAtLeast(dom, reqKhz));
-                    const unsigned checkTarget = critical ? ceilingIdx : (dark ? 0u : demandIdx);
+                    const unsigned checkTarget = critical ? ceilingIdx : (darkPark ? 0u : demandIdx);
                     regs = schedState.ep[d].regs;
                     bool hwSlotAbove = false;
                     for (unsigned s = 0; s < schedState.ep[d].slots && s < 4u; ++s) {
@@ -2069,8 +2350,8 @@ static void governorThread(void *context, wait_result_t)
                     const bool hwLiveAbove = (hwLiveLval > targetLval);
                     bool useClamp = false;
                     const unsigned target = governor::resolveLoopTarget(
-                        critical, dark, current, ceilingIdx, demandIdx,
-                        useClamp, enteringDark, hwSlotAbove, hwLiveAbove);
+                        critical, darkPark, current, ceilingIdx, demandIdx,
+                        useClamp, enteringDarkPark, hwSlotAbove, hwLiveAbove);
                     const auto req = useClamp ? governor::FastRequest::Clamp : governor::FastRequest::Demand;
                     governor::CommitResult res = governor::CommitResult::Skipped;
                     const int committed = ds.commitEpss(schedState.ep[d], dom, target, mach_absolute_time, req, &res);
@@ -2082,7 +2363,7 @@ static void governorThread(void *context, wait_result_t)
                     } else {
                         __atomic_fetch_add(&schedState.commitSkip[d], 1u, __ATOMIC_RELAXED);
                     }
-                    shouldDumpFloor = dark && hwLiveAbove;
+                    shouldDumpFloor = darkPark && hwLiveAbove;
                 }
                 if (shouldDumpFloor) {
                     dumpEpssFloorRegistersOnce(d, regs, hwLiveMhz, targetMhz, elapsedMs >= 30000);
@@ -2137,22 +2418,26 @@ static void governorThread(void *context, wait_result_t)
         bool haveBusDec = false;
         if (busDcvsEnabled && did6s && !protection.missingHot) {
             bool high = false, mid = false;
-            if (!dark) evalBusDemand(bootWarmup, touchActive, sustainedDrag, compositorBusy, actDelta, high, mid);
+            if (!darkPark) evalBusDemand(bootWarmup, touchActive, sustainedDrag, compositorBusy, actDelta, high, mid);
             const bool useArbiter = __atomic_load_n(&gBusArbiterEnabled, __ATOMIC_RELAXED) != 0;
             if (useArbiter) {
-                const uint64_t cpuBwKbps = dark ? 0ull : high ? 45000000ull : mid ? 20000000ull : 0ull;
+                const uint64_t cpuBwKbps = muyu_thermal_policy::computeCpuBusVoteKbps(darkPark, high, mid, actDelta);
                 const struct muyu_bus_vote cpuVote = {cpuBwKbps, cpuBwKbps, cpuBwKbps != 0ull, cpuBwKbps != 0ull};
                 muyu_bus_vote(&gBusArbiter, MUYU_BUS_CLIENT_CPU, &cpuVote, &busDec);
                 haveBusDec = true;
                 const bool hystChanged = muyu_bus_hyst_update(&gBusHyst, &busDec, nowMs);
-                const uint32_t ddrMhz = muyu_bus_ddr_table_mhz()[gBusHyst.cur_ddr_idx];
-                const BusTier nextTier = dark ? BusTier::Idle
-                    : static_cast<BusTier>(muyu_bus_tier_for_ddr_mhz(ddrMhz));
-                const uint32_t prevTier = __atomic_load_n(&gBusArbiterAppliedTier, __ATOMIC_RELAXED);
-                if (!busDcvsArmed || prevTier != uint32_t(nextTier)) {
-                    busDcvs.tier = nextTier;
-                    __atomic_store_n(&gBusArbiterAppliedTier, uint32_t(nextTier), __ATOMIC_RELEASE);
-                    applyBusTier(nextTier, !busDcvsArmed);
+                const uint32_t nextDdrIdx = darkPark ? 0u
+                    : (gBusHyst.cur_ddr_idx < MUYU_BUS_DDR_LEVEL_COUNT ? gBusHyst.cur_ddr_idx : (MUYU_BUS_DDR_LEVEL_COUNT - 1u));
+                const uint32_t nextLlccIdx = darkPark ? 0u
+                    : (gBusHyst.cur_llcc_idx < MUYU_BUS_LLCC_LEVEL_COUNT ? gBusHyst.cur_llcc_idx : (MUYU_BUS_LLCC_LEVEL_COUNT - 1u));
+                const uint32_t prevDdrIdx = __atomic_load_n(&gBusArbiterAppliedDdrIdx, __ATOMIC_RELAXED);
+                const uint32_t prevLlccIdx = __atomic_load_n(&gBusArbiterAppliedLlccIdx, __ATOMIC_RELAXED);
+                if (!busDcvsArmed || prevDdrIdx != nextDdrIdx || prevLlccIdx != nextLlccIdx) {
+                    const BusTier railTier = applyBusOpp(nextDdrIdx, nextLlccIdx, !busDcvsArmed);
+                    busDcvs.tier = railTier;
+                    __atomic_store_n(&gBusArbiterAppliedTier, uint32_t(railTier), __ATOMIC_RELEASE);
+                    __atomic_store_n(&gBusArbiterAppliedDdrIdx, nextDdrIdx, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gBusArbiterAppliedLlccIdx, nextLlccIdx, __ATOMIC_RELEASE);
                     busDcvsArmed = true;
                 }
                 if (hystChanged || !busDcvsArmed || nowMs >= nextPublish) {
@@ -2162,7 +2447,7 @@ static void governorThread(void *context, wait_result_t)
                 }
             } else {
                 const auto old = busDcvs.tier;
-                if (dark) {
+                if (darkPark) {
                     busDcvs.tier = BusTier::Idle;
                 } else {
                     busDcvs.update(nowMs, high, mid);
@@ -2190,7 +2475,7 @@ static void governorThread(void *context, wait_result_t)
                 mm0Voted = gMm0HasVoted;
                 IOLockUnlock(lk);
             }
-            if (dark) {
+            if (panelDark) {
                 if (mm0Cached && mm0Voted)
                     (void)applyMm0Vote(service, 0ull, 0ull, "panel-dark");
             } else if (did6s || mm0Cached) {
@@ -2202,12 +2487,14 @@ static void governorThread(void *context, wait_result_t)
             }
         }
         if (changed || nowMs >= nextPublish) {
-            nextPublish = nowMs + (dark ? 1000 : 250);
+            nextPublish = nowMs + (darkPark ? 1000 : 250);
             status.activity = actDelta;
             const unsigned busy[] = {actDelta.eBusyPct, actDelta.pBusyPct, actDelta.xBusyPct};
             for (unsigned d = 0; d < 3; ++d)
                 observeDomain(status.dom[d], epssMaps[d], d, nowMs, actDelta.hasBusyPct && busy[d] >= 50);
             publish(service, status);
+            service->setProperty("PanelDark", panelDark);
+            service->setProperty("DarkPark", darkPark);
             service->setProperty("Cpu0TargetPct", desired.pct[0], 32);
             service->setProperty("Cpu1TargetPct", desired.pct[1], 32);
             service->setProperty("Cpu2TargetPct", desired.pct[2], 32);
@@ -2237,18 +2524,18 @@ static void governorThread(void *context, wait_result_t)
         }
         first = false;
         const bool interactive = touchActive || sustainedDrag || compositorBusy;
-        uint64_t deadline = nowMs + (dark ? 1000 : interactive ? 50 : 250);
+        uint64_t deadline = nowMs + (darkPark ? 1000 : interactive ? 50 : 250);
         if (busDcvsEnabled && did6s && __atomic_load_n(&gBusArbiterEnabled, __ATOMIC_RELAXED) != 0) {
             if (gBusHyst.up_pending && deadline > nowMs + MUYU_BUS_HYST_UP_MS)
                 deadline = nowMs + MUYU_BUS_HYST_UP_MS;
             else if (gBusHyst.down_pending && deadline > nowMs + MUYU_BUS_HYST_DOWN_MS)
                 deadline = nowMs + MUYU_BUS_HYST_DOWN_MS;
         }
-        // nextSample uses Protection::intervalMs(): 15 ms emergency, 100 ms Band >= 1, 500 ms active, 1000 ms dark.
+        // nextSample uses Protection::intervalMs(): 15 ms emergency, 100 ms Band >= 1, 500 ms active, 1000 ms darkPark.
         if (thermalEnabled && deadline > nextSample) deadline = nextSample;
         // Only attribute runtime to a core when both endpoints agree. Never bind or wake remote CPUs.
         const uint64_t end = thread_get_runtime_self();
-        if (!dark && runningCpu < 8 && runningCpu == unsigned(cpu_number()) && end >= began)
+        if (runningCpu < 8 && runningCpu == unsigned(cpu_number()) && end >= began)
             selfTicks[runningCpu] += end - began;
         if (__atomic_load_n(&gTimerRegistryEnable, __ATOMIC_RELAXED) != 0 && gTimerGovLoopSlot >= 0)
             muyu_timer_record_fire(&gTimerRegistry, gTimerGovLoopSlot);
@@ -2833,13 +3120,13 @@ IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void
         gMm0ModeFloorAvgBps = avgBps;
         gMm0ModeFloorPeakBps = peakBps;
         IOLockUnlock(lk);
-        const bool parked = __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u;
-        const uint64_t effAvg = parked ? 0ull : avgBps;
-        const uint64_t effPeak = parked ? 0ull : peakBps;
+        const bool panelIsDark = __atomic_load_n(&gPanelDark, __ATOMIC_ACQUIRE) != 0u;
+        const uint64_t effAvg = panelIsDark ? 0ull : avgBps;
+        const uint64_t effPeak = panelIsDark ? 0ull : peakBps;
         const int kr = applyMm0Vote(this, effAvg, effPeak, "platform-fn", wordOut, addrOut);
         if (kr == -ENODEV) return kIOReturnNotReady;
         if (kr != 0) return kIOReturnIOError;
-        if (!parked) signalChange();
+        if (!panelIsDark) signalChange();
         return kIOReturnSuccess;
     }
     if (name && name->isEqualTo("muyu-bus-vote")) {
@@ -2860,3 +3147,4 @@ IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void
     }
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
+#endif // !MUYU_THERMAL_POLICY_HOST_TEST
