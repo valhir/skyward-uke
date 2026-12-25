@@ -63,6 +63,7 @@ struct GpuSurface {
     uint32_t handles=0,jobs=0;                         /* unfinished jobs that name it, and one while its pages are Asked or Leaving */
     GpuSurfacePages pages=GpuSurfacePages::Cold;
     bool for_render_server=false;                      /* it asked for them, too */
+    bool want_pin=false;                               /* asked again while Leaving; re-ask as soon as unpin() finishes */
     bool owner_uncached=false;                         /* pmap marks every page WC/NC: never map WB-IS */
     bool cached=false;                                 /* mapped WB-IS in the GPU SMMU */
     uint32_t idle_since=0;                             /* the tick its last job ended in */
@@ -177,13 +178,17 @@ public:
 
 private:
     enum : uint32_t {MaxHandles=65536,MaxIbDwords=0xfffff};   /* CP_INDIRECT_BUFFER's IB_SIZE, bits 0..19 (adreno_pm4.xml) */
+    enum : unsigned {NumWorkers=4};                           /* concurrent surface pinning workers */
     static constexpr uint64_t RenderAddresses=UINT64_C(64)<<30;   /* of the space's 512 GiB, what only the render server may take */
+    struct WorkerSlot {GpuDevice *device;unsigned index;};
     GpuDeviceConfig config_{};
     /* pages_ serializes what wires buffers and what gives pages back; lock_ everything else. pages_ comes first, then lock_, the scheduler's
      * and the space's. */
     GpuMutex pages_,lock_;
     GpuScheduler scheduler_;
-    A830Call *sweeper_=nullptr,*worker_=nullptr;
+    A830Call *sweeper_=nullptr,*workers_[NumWorkers]={};
+    WorkerSlot worker_slots_[NumWorkers]={};
+    uint32_t worker_busy_=0;
     GpuConnection *connections_=nullptr;
     GpuSurface *surfaces_=nullptr;
     GpuSurface *asked_=nullptr,**asked_last_=&asked_;  /* in the order they were asked for */
@@ -217,7 +222,12 @@ private:
     void unback(GpuBuffer *);
     void destroy(GpuBuffer *);
     IOReturn importSurface(GpuConnection *,void *task,uint32_t id,GpuBoCreated *);
-    void askLocked(GpuSurface *,bool render_server);
+    void askLocked(GpuSurface *,bool render_server,bool urgent=false);
+    void wakeWorkerLocked();
+    uint64_t softSurfaceCap() const;
+    uint64_t orphanSurfaceCap() const;
+    bool underPressureLocked() const;
+    bool hasOpenConnectionLocked() const;
     IOReturn pin(GpuSurface *);
     void unpin(GpuSurface *);
     void destroy(GpuSurface *);
@@ -230,15 +240,15 @@ private:
     GpuJob *skipLocked(GpuConnection *);
     void mark(GpuJob *);
     void prepareSurfaceCache(GpuJob *);
-    void letGoLocked(GpuJob *);
-    void retireLocked(GpuJob *);
+    bool letGoLocked(GpuJob *);
+    bool retireLocked(GpuJob *);
     void drive();
-    void work();
-    bool giveBack();
-    void sweep();
+    void work(unsigned slot);
+    bool giveBack(bool reclaim=false);
+    void sweep(bool reclaim=false);
     IOReturn waitMoment(const GpuMoment &,uint64_t deadline,GpuRun *run);
     static void sweepCall(void *self,void *);
-    static void workCall(void *self,void *) {static_cast<GpuDevice *>(self)->work();}
+    static void workCall(void *self,void *);
     /* deadline: mach_absolute_time, UINT64_MAX for none. ready() is looked at once the thread is counted and about to sleep, so a wake in
      * between is not lost. Aborted when *closed or the GPU is gone. Signals end only a program's own waits, those with closed: nobody
      * calls the others again. */
