@@ -60,10 +60,12 @@ struct GpuSurface {
     GpuMemory memory;
     GpuRange range;
     void *watch=nullptr;
+    uint32_t surface_id=0;                             /* IOSurfaceID from importSurface() */
     uint32_t handles=0,jobs=0;                         /* unfinished jobs that name it, and one while its pages are Asked or Leaving */
     GpuSurfacePages pages=GpuSurfacePages::Cold;
     bool for_render_server=false;                      /* it asked for them, too */
     bool want_pin=false;                               /* asked again while Leaving; re-ask as soon as unpin() finishes */
+    bool pinned_once=false;                            /* true once this tracked GpuSurface has been pinned */
     bool owner_uncached=false;                         /* pmap marks every page WC/NC: never map WB-IS */
     bool cached=false;                                 /* mapped WB-IS in the GPU SMMU */
     uint32_t idle_since=0;                             /* the tick its last job ended in */
@@ -122,6 +124,105 @@ struct GpuTimes {
     }
 };
 
+/* Lock-free atomic phase latency counters for surface pinning. */
+struct GpuPinPhaseStats {
+    uint64_t total_us=0;
+    uint64_t count=0;
+    uint64_t ms1_5=0;                                  /* 1000 <= us < 5000 */
+    uint64_t ms5_plus=0;                               /* us >= 5000 */
+    uint32_t max_us=0;
+    void add(uint32_t us)
+    {
+        __atomic_fetch_add(&total_us,uint64_t(us),__ATOMIC_RELAXED);
+        __atomic_fetch_add(&count,1ull,__ATOMIC_RELAXED);
+        if(us>=5000u)__atomic_fetch_add(&ms5_plus,1ull,__ATOMIC_RELAXED);
+        else if(us>=1000u)__atomic_fetch_add(&ms1_5,1ull,__ATOMIC_RELAXED);
+        uint32_t prev=__atomic_load_n(&max_us,__ATOMIC_RELAXED);
+        while(us>prev && !__atomic_compare_exchange_n(&max_us,&prev,us,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+    }
+};
+
+struct GpuPinPhaseSnapshot {
+    uint64_t total_us=0;
+    uint64_t count=0;
+    uint64_t ms1_5=0;
+    uint64_t ms5_plus=0;
+    uint32_t max_us=0;
+};
+
+/* Lock-free snapshot of surface pin observability counters (safe for sysctl & describe()). */
+struct GpuPinStatsSnapshot {
+    uint64_t new_surface_id=0;                         /* never-seen IOSurfaceID (in bounded 512-ID ring) first pinned */
+    uint64_t repin_same_id=0;                          /* previously-seen IOSurfaceID evicted/destroyed and re-pinned */
+    uint64_t repin_same_ptr=0;                         /* same tracked GpuSurface / IOSurface * unwired and re-pinned */
+    uint64_t pin_failures=0;                           /* pin() calls that failed */
+    GpuPinPhaseSnapshot lock_wait{};
+    GpuPinPhaseSnapshot prepare{};
+    GpuPinPhaseSnapshot segments{};
+    GpuPinPhaseSnapshot map{};
+    uint64_t pages_4k=0;
+    uint64_t blocks_64k=0;
+    uint64_t blocks_2m=0;
+};
+
+/* Bounded 512-entry FIFO hash set of recently-pinned IOSurfaceIDs.
+ * Zero heap allocations, O(1) lookup/insert/evict via backward-shift deletion. Accessed under lock_. */
+class GpuSeenSurfaceIds {
+public:
+    static constexpr uint32_t kRingSize=512u;
+    static constexpr uint32_t kTableSize=1024u;        /* power of 2, load factor <= 0.5 */
+
+    bool contains(uint32_t id) const
+    {
+        uint32_t idx=hash(id);
+        while(uint16_t slot=slots_[idx]) {
+            if(ring_[slot-1u].id==id)return true;
+            idx=(idx+1u)&(kTableSize-1u);
+        }
+        return false;
+    }
+
+    /* Returns true if id was already in the bounded set; otherwise inserts id (evicting oldest if full). */
+    bool see(uint32_t id)
+    {
+        if(contains(id))return true;
+        const uint32_t pos=head_;
+        if(ring_[pos].used)eraseSlot(ring_[pos].id,uint16_t(pos+1u));
+        ring_[pos]={id,true};
+        uint32_t idx=hash(id);
+        while(slots_[idx])idx=(idx+1u)&(kTableSize-1u);
+        slots_[idx]=uint16_t(pos+1u);
+        head_=(head_+1u)&(kRingSize-1u);
+        return false;
+    }
+
+private:
+    struct Entry {uint32_t id=0;bool used=false;};
+    Entry ring_[kRingSize]{};
+    uint16_t slots_[kTableSize]{};                     /* 0 = empty, >0 = ring index + 1 */
+    uint32_t head_=0;
+
+    static constexpr uint32_t hash(uint32_t id)
+    {
+        return ((id*UINT32_C(2654435761))>>22)&(kTableSize-1u);
+    }
+
+    void eraseSlot(uint32_t id,uint16_t target)
+    {
+        uint32_t idx=hash(id);
+        while(slots_[idx] && slots_[idx]!=target)idx=(idx+1u)&(kTableSize-1u);
+        if(slots_[idx]!=target)return;
+        for(uint32_t next=(idx+1u)&(kTableSize-1u);slots_[next];next=(next+1u)&(kTableSize-1u)) {
+            const uint32_t nh=hash(ring_[slots_[next]-1u].id);
+            if(((idx-nh)&(kTableSize-1u))<((next-nh)&(kTableSize-1u))) {
+                slots_[idx]=slots_[next];
+                idx=next;
+            }
+        }
+        slots_[idx]=0u;
+    }
+};
+
 class GpuDevice final {
 public:
     IOReturn start(const GpuDeviceConfig &);
@@ -174,6 +275,7 @@ public:
     void setClock(uint64_t gpu,uint64_t cpu);
 
     size_t describe(char *out,size_t size);
+    void pinStats(GpuPinStatsSnapshot *out) const;
     uint64_t wiredBytes() const {return __atomic_load_n(&wired_,__ATOMIC_RELAXED);}
     GpuSpace &space() {return *config_.space;}
 
@@ -194,6 +296,20 @@ private:
     GpuSurface *surfaces_=nullptr;
     GpuSurface *asked_=nullptr,**asked_last_=&asked_;  /* in the order they were asked for */
     GpuTimes submits_,arrivals_;                       /* of a submission's call; from asking for a surface's pages until they are the GPU's */
+    struct GpuPinCounters {
+        uint64_t new_surface_id=0;
+        uint64_t repin_same_id=0;
+        uint64_t repin_same_ptr=0;
+        uint64_t pin_failures=0;
+        GpuPinPhaseStats lock_wait{};
+        GpuPinPhaseStats prepare{};
+        GpuPinPhaseStats segments{};
+        GpuPinPhaseStats map{};
+        uint64_t pages_4k=0;
+        uint64_t blocks_64k=0;
+        uint64_t blocks_2m=0;
+    } pin_stats_{};
+    GpuSeenSurfaceIds seen_surface_ids_{};             /* bounded 512-ID seen set, under lock_ */
     uint32_t longest_[3]={};                           /* the longest submission's parts, us: its place in the line, the marks, the ring */
     uint32_t next_id_=1,ticks_=0,faults_=0;
     uint64_t wired_=0,surface_bytes_=0;                /* all pages the GPU holds, and the surfaces' part */
@@ -230,7 +346,7 @@ private:
     uint64_t orphanSurfaceCap() const;
     bool underPressureLocked() const;
     bool hasOpenConnectionLocked() const;
-    IOReturn pin(GpuSurface *);
+    IOReturn pin(GpuSurface *,uint64_t *lock_wait_abs=nullptr);
     void unpin(GpuSurface *);
     void destroy(GpuSurface *);
     static GpuJob *newJob(size_t ibs,size_t surfaces,size_t waits,size_t signals);

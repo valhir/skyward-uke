@@ -39,6 +39,13 @@ bool GpuCpuPagesFit();
 
 enum class GpuPurge {Keep,Volatile,Empty};
 
+/* Optional timing breakdown populated by GpuMemory::wire() when non-null (zero overhead when omitted). */
+struct GpuWireTiming {
+    uint64_t (*now)(void)=nullptr;
+    uint64_t prepare_abs=0;
+    uint64_t segments_abs=0;
+};
+
 /* Pages the GPU reaches: the driver's own (kernel mapped), a client's (a named entry, pageable while the GPU does not need it), or
  * somebody else's (a task's range, an IOSurface's memory). The physical runs exist while the pages are wired. */
 class GpuMemory final {
@@ -65,7 +72,7 @@ public:
     IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned bits);
     /* Pages [offset, offset + bytes) of a descriptor; takes a reference. */
     IOReturn import(IOMemoryDescriptor *,size_t offset,size_t bytes,unsigned bits);
-    IOReturn wire();
+    IOReturn wire(GpuWireTiming *timing=nullptr);
     void unwire();
     /* The state the pages were in. Volatile and Empty need them unwired. */
     GpuPurge purge(GpuPurge);

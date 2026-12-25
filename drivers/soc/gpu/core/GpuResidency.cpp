@@ -24,6 +24,11 @@ enum : uint32_t {
 constexpr uint64_t SoftSurfaceCapBytes=UINT64_C(2560)<<20;
 constexpr uint64_t OrphanSurfaceCapBytes=UINT64_C(1024)<<20;
 constexpr uint64_t pageUp(uint64_t bytes) {return (bytes+GpuPageSize-1)&~uint64_t(GpuPageSize-1);}
+inline uint32_t absToUsSat(uint64_t abs_ticks)
+{
+    const uint64_t us=a830AbsToNs(abs_ticks)/1000ull;
+    return us>UINT32_MAX?UINT32_MAX:uint32_t(us);
+}
 }
 
 /* ---- buffers */
@@ -231,6 +236,7 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
         while(s && s->surface!=surface)s=s->next;
         if(s) {
             hit=true;
+            if(!s->surface_id && id)s->surface_id=id;
             ++s->handles;
             s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
             s->last_use_seq=++surface_use_seq_;
@@ -257,12 +263,13 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
             if(!status)status=config_.space->reserve(&s->range,s->memory.bytes(),c->render_server?0:RenderAddresses);
             if(status) {s->memory.release();delete s;}
             else {
-                s->surface=surface;s->watch=watch;surface=nullptr;
+                s->surface=surface;s->watch=watch;s->surface_id=id;surface=nullptr;
                 s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
                 s->next=surfaces_;surfaces_=s;
             }
         }
         if(!status) {
+            if(!s->surface_id && id)s->surface_id=id;
             ++s->handles;
             s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
             s->last_use_seq=++surface_use_seq_;
@@ -337,8 +344,11 @@ void GpuDevice::work(unsigned slot)
         GpuSurface *s=nullptr;
         bool render_server=false;
         bool skipped_dead=false;
+        uint64_t lock_wait_abs=0;
         {
+            const uint64_t lw0=a830Now();
             GpuHeld held(lock_);
+            lock_wait_abs+=a830Now()-lw0;
             if(!(s=asked_)) {
                 worker_busy_&=~(1u<<slot);
                 break;
@@ -356,15 +366,32 @@ void GpuDevice::work(unsigned slot)
             } else render_server=s->for_render_server;
         }
         if(skipped_dead) {a830CallEnter(sweeper_);continue;}
+        const uint64_t ch0=a830Now();
         IOReturn status=charge(s->memory.bytes(),render_server);
-        if(!status && (status=pin(s)))refund(s->memory.bytes());
+        lock_wait_abs+=a830Now()-ch0;
+        if(!status && (status=pin(s,&lock_wait_abs)))refund(s->memory.bytes());
         bool unblocked=false;
         bool need_sweep=false;
         {
+            const uint64_t lw1=a830Now();
             GpuHeld held(lock_);
+            lock_wait_abs+=a830Now()-lw1;
             s->pages=status?GpuSurfacePages::Cold:GpuSurfacePages::Wired;
             s->for_render_server=false;
-            if(!status)surface_bytes_+=s->memory.bytes();
+            if(!status) {
+                surface_bytes_+=s->memory.bytes();
+                if(s->pinned_once) {
+                    __atomic_fetch_add(&pin_stats_.repin_same_ptr,1ull,__ATOMIC_RELAXED);
+                } else {
+                    s->pinned_once=true;
+                    if(seen_surface_ids_.see(s->surface_id))
+                        __atomic_fetch_add(&pin_stats_.repin_same_id,1ull,__ATOMIC_RELAXED);
+                    else
+                        __atomic_fetch_add(&pin_stats_.new_surface_id,1ull,__ATOMIC_RELAXED);
+                }
+            } else {
+                __atomic_fetch_add(&pin_stats_.pin_failures,1ull,__ATOMIC_RELAXED);
+            }
             unsigned lost=0;
             if(s->jobs>1) {
                 scheduler_.eachPending([&](GpuJob *job) {
@@ -379,7 +406,7 @@ void GpuDevice::work(unsigned slot)
                 snprintf(line,sizeof line,"a surface's pages cannot be the GPU's (%#x): skipped %u jobs",unsigned(status),lost);
                 config_.services.log(line);
             }
-            const auto took=uint32_t(a830AbsToNs(a830Now()-s->asked)/1000);
+            const auto took=absToUsSat(a830Now()-s->asked);
             if(arrivals_.add(took) && took>arrivals_.longest)arrivals_.longest=took;
             if(!--s->jobs) {
                 s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
@@ -387,24 +414,70 @@ void GpuDevice::work(unsigned slot)
                 if(!s->handles)need_sweep=true;
             }
         }
+        pin_stats_.lock_wait.add(absToUsSat(lock_wait_abs));
         if(need_sweep)a830CallEnter(sweeper_);
         if(unblocked)drive();
     }
     drive();
 }
-IOReturn GpuDevice::pin(GpuSurface *s)
+IOReturn GpuDevice::pin(GpuSurface *s,uint64_t *lock_wait_abs)
 {
-    IOReturn status=s->memory.wire();
-    if(status)return status;
+    GpuWireTiming wire_timing{};
+    wire_timing.now=a830Now;
+    IOReturn status=s->memory.wire(&wire_timing);
+    pin_stats_.prepare.add(absToUsSat(wire_timing.prepare_abs));
+    if(status) {
+        if(wire_timing.segments_abs)pin_stats_.segments.add(absToUsSat(wire_timing.segments_abs));
+        return status;
+    }
     /* Never map an owner-uncached (WC/NC) IOSurface as WB-IS, and gate WB-IS surface mapping on
      * config_.surface_coherent (muyu-gpu-surface-coherent=1 && coherenceProbe() passed). */
+    const uint64_t cache0=a830Now();
     s->owner_uncached=GpuPagesUncached(s->memory.spans(),s->memory.spanCount());
     s->cached=config_.surface_coherent && !s->owner_uncached;
     if(!s->cached && !s->owner_uncached)
         (void)GpuCacheMaintainPhysical(s->memory.spans(),s->memory.spanCount(),GpuCacheCleanInvalidate);
+    const uint64_t cache_abs=a830Now()-cache0;
+    pin_stats_.segments.add(absToUsSat(wire_timing.segments_abs+cache_abs));
+
     const GpuAccess access={ArmSmmu4KRead|ArmSmmu4KWrite,s->cached};
-    if((status=config_.space->map(&s->range,s->memory,access)))s->memory.unwire();
+    GpuMapStats map_stats{};
+    map_stats.now=a830Now;
+    status=config_.space->map(&s->range,s->memory,access,&map_stats);
+    if(lock_wait_abs)*lock_wait_abs+=map_stats.lock_wait_abs;
+    pin_stats_.map.add(absToUsSat(map_stats.map_abs));
+    if(status) {
+        s->memory.unwire();
+        return status;
+    }
+    __atomic_fetch_add(&pin_stats_.pages_4k,map_stats.pages_4k,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&pin_stats_.blocks_64k,map_stats.blocks_64k,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&pin_stats_.blocks_2m,map_stats.blocks_2m,__ATOMIC_RELAXED);
     return status;
+}
+void GpuDevice::pinStats(GpuPinStatsSnapshot *out) const
+{
+    if(!out)return;
+    const auto loadPhase=[](const GpuPinPhaseStats &src)->GpuPinPhaseSnapshot {
+        GpuPinPhaseSnapshot dst{};
+        dst.total_us=__atomic_load_n(&src.total_us,__ATOMIC_RELAXED);
+        dst.count=__atomic_load_n(&src.count,__ATOMIC_RELAXED);
+        dst.ms1_5=__atomic_load_n(&src.ms1_5,__ATOMIC_RELAXED);
+        dst.ms5_plus=__atomic_load_n(&src.ms5_plus,__ATOMIC_RELAXED);
+        dst.max_us=__atomic_load_n(&src.max_us,__ATOMIC_RELAXED);
+        return dst;
+    };
+    out->new_surface_id=__atomic_load_n(&pin_stats_.new_surface_id,__ATOMIC_RELAXED);
+    out->repin_same_id=__atomic_load_n(&pin_stats_.repin_same_id,__ATOMIC_RELAXED);
+    out->repin_same_ptr=__atomic_load_n(&pin_stats_.repin_same_ptr,__ATOMIC_RELAXED);
+    out->pin_failures=__atomic_load_n(&pin_stats_.pin_failures,__ATOMIC_RELAXED);
+    out->lock_wait=loadPhase(pin_stats_.lock_wait);
+    out->prepare=loadPhase(pin_stats_.prepare);
+    out->segments=loadPhase(pin_stats_.segments);
+    out->map=loadPhase(pin_stats_.map);
+    out->pages_4k=__atomic_load_n(&pin_stats_.pages_4k,__ATOMIC_RELAXED);
+    out->blocks_64k=__atomic_load_n(&pin_stats_.blocks_64k,__ATOMIC_RELAXED);
+    out->blocks_2m=__atomic_load_n(&pin_stats_.blocks_2m,__ATOMIC_RELAXED);
 }
 void GpuDevice::unpin(GpuSurface *s)
 {

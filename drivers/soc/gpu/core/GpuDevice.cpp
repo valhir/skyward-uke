@@ -606,6 +606,25 @@ size_t GpuDevice::describe(char *out,size_t size)
         static_cast<unsigned long long>(a830AbsToNs(a830Now()-clock_at_)/1000000),clock_drift_<0?"-":"",static_cast<unsigned long long>(drift),
         static_cast<unsigned long long>(a830AbsToNs(clock_span_)/1000000));
     times("surfaces' pages",arrivals_);
+    GpuPinStatsSnapshot ps{};
+    pinStats(&ps);
+    line("  pin ids: new=%llu repin_id=%llu repin_ptr=%llu fail=%llu | smmu: 4k=%llu 64k=%llu 2m=%llu\n",
+        static_cast<unsigned long long>(ps.new_surface_id),
+        static_cast<unsigned long long>(ps.repin_same_id),
+        static_cast<unsigned long long>(ps.repin_same_ptr),
+        static_cast<unsigned long long>(ps.pin_failures),
+        static_cast<unsigned long long>(ps.pages_4k),
+        static_cast<unsigned long long>(ps.blocks_64k),
+        static_cast<unsigned long long>(ps.blocks_2m));
+    line("  pin phases (us/n/1-5ms/>=5ms/max): lock=%llu/%llu/%llu/%llu/%u prep=%llu/%llu/%llu/%llu/%u seg=%llu/%llu/%llu/%llu/%u map=%llu/%llu/%llu/%llu/%u\n",
+        static_cast<unsigned long long>(ps.lock_wait.total_us),static_cast<unsigned long long>(ps.lock_wait.count),
+        static_cast<unsigned long long>(ps.lock_wait.ms1_5),static_cast<unsigned long long>(ps.lock_wait.ms5_plus),ps.lock_wait.max_us,
+        static_cast<unsigned long long>(ps.prepare.total_us),static_cast<unsigned long long>(ps.prepare.count),
+        static_cast<unsigned long long>(ps.prepare.ms1_5),static_cast<unsigned long long>(ps.prepare.ms5_plus),ps.prepare.max_us,
+        static_cast<unsigned long long>(ps.segments.total_us),static_cast<unsigned long long>(ps.segments.count),
+        static_cast<unsigned long long>(ps.segments.ms1_5),static_cast<unsigned long long>(ps.segments.ms5_plus),ps.segments.max_us,
+        static_cast<unsigned long long>(ps.map.total_us),static_cast<unsigned long long>(ps.map.count),
+        static_cast<unsigned long long>(ps.map.ms1_5),static_cast<unsigned long long>(ps.map.ms5_plus),ps.map.max_us);
     times("submissions",submits_);
     line("  of that %u for its place in the line, %u for the surfaces' marks, %u for the ring\n",longest_[0],longest_[1],longest_[2]);
     longest_[0]=longest_[1]=longest_[2]=0;

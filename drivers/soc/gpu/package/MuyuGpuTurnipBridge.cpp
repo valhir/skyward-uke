@@ -1116,6 +1116,54 @@ extern "C" size_t muyu_gpu_turnip_describe_append_preempt(char *buf, size_t used
     return muyuGpuTurnipAppendDescribePreempt(buf, used, capacity, st);
 }
 
+extern "C" void muyu_gpu_turnip_pin_stats(MuyuGpuTurnipPinStats *out)
+{
+    if (!out)
+        return;
+    *out = {};
+    if (!__atomic_load_n(&gTurnip.started, __ATOMIC_ACQUIRE))
+        return;
+    out->turnip_active = 1u;
+    GpuPinStatsSnapshot snap{};
+    gTurnip.device.pinStats(&snap);
+    out->new_surface_id = snap.new_surface_id;
+    out->repin_same_id = snap.repin_same_id;
+    out->repin_same_ptr = snap.repin_same_ptr;
+    out->pin_failures = snap.pin_failures;
+    out->lock_wait_us = snap.lock_wait.total_us;
+    out->lock_wait_count = snap.lock_wait.count;
+    out->lock_wait_1_5ms = snap.lock_wait.ms1_5;
+    out->lock_wait_5ms = snap.lock_wait.ms5_plus;
+    out->lock_wait_max_us = snap.lock_wait.max_us;
+    out->prepare_us = snap.prepare.total_us;
+    out->prepare_count = snap.prepare.count;
+    out->prepare_1_5ms = snap.prepare.ms1_5;
+    out->prepare_5ms = snap.prepare.ms5_plus;
+    out->prepare_max_us = snap.prepare.max_us;
+    out->segments_us = snap.segments.total_us;
+    out->segments_count = snap.segments.count;
+    out->segments_1_5ms = snap.segments.ms1_5;
+    out->segments_5ms = snap.segments.ms5_plus;
+    out->segments_max_us = snap.segments.max_us;
+    out->map_us = snap.map.total_us;
+    out->map_count = snap.map.count;
+    out->map_1_5ms = snap.map.ms1_5;
+    out->map_5ms = snap.map.ms5_plus;
+    out->map_max_us = snap.map.max_us;
+    out->pages_4k = snap.pages_4k;
+    out->blocks_64k = snap.blocks_64k;
+    out->blocks_2m = snap.blocks_2m;
+}
+
+extern "C" int muyu_gpu_turnip_pin_stats_string(char *buf, size_t size)
+{
+    if (!buf || !size)
+        return -1;
+    MuyuGpuTurnipPinStats st{};
+    muyu_gpu_turnip_pin_stats(&st);
+    return static_cast<int>(muyuGpuTurnipFormatPinStats(st, buf, size));
+}
+
 extern "C" uint32_t muyu_gpu_turnip_last_submitted(void)
 {
     uint32_t seq = gTurnip.started ? gTurnip.device.lastSubmitted() : 0u;

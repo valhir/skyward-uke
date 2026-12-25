@@ -15,6 +15,16 @@ struct GpuRange {
 };
 struct GpuAccess {unsigned permissions;bool cached;};  /* ArmSmmu4KRead...; cached: write-back, snooping the CPU's caches */
 
+/* Optional per-map timing & granularity breakdown populated by GpuSpace::map() when non-null. */
+struct GpuMapStats {
+    uint64_t (*now)(void)=nullptr;
+    uint64_t lock_wait_abs=0;
+    uint64_t map_abs=0;
+    uint64_t pages_4k=0;
+    uint64_t blocks_64k=0;
+    uint64_t blocks_2m=0;
+};
+
 struct GpuSpaceConfig {
     unsigned input_bits,output_bits;
     uint64_t bytes;                                    /* the space is [0, bytes) */
@@ -59,7 +69,7 @@ public:
      * when less than kept would be left. */
     IOReturn reserve(GpuRange *,uint64_t bytes,uint64_t kept=0);
     IOReturn reserveAt(GpuRange *,uint64_t iova,uint64_t bytes);
-    IOReturn map(GpuRange *,const GpuMemory &,GpuAccess);
+    IOReturn map(GpuRange *,const GpuMemory &,GpuAccess,GpuMapStats *stats=nullptr);
     /* The one page of the object, all over the range. */
     IOReturn fill(GpuRange *,const GpuMemory &page,GpuAccess);
     /* When this returns the GPU no longer reaches the pages. It may wait for a recovery. */
@@ -99,7 +109,7 @@ private:
     IOReturn insert(GpuRange *,size_t at);
     IOReturn grow(size_t pages);
     IOReturn addChunk(size_t bytes);
-    IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess);
+    IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess,GpuMapStats *stats=nullptr);
     void invalidate(const GpuRange *,bool full_asid=false);
     void fail();
     static int tableAllocate(void *,uint64_t *,volatile uint64_t **);

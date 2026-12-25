@@ -217,12 +217,39 @@ void GpuSpace::fail()
     __atomic_store_n(&dead_,true,__ATOMIC_RELEASE);
     if(ops_.fault)ops_.fault(ops_.cookie,bank_);
 }
-IOReturn GpuSpace::map(GpuRange *range,const GpuMemory &memory,GpuAccess access)
+IOReturn GpuSpace::map(GpuRange *range,const GpuMemory &memory,GpuAccess access,GpuMapStats *stats)
 {
     if(!memory.wired() || memory.bytes()!=range->bytes)return kIOReturnBadArgument;
     if(memory.readOnly())access.permissions&=~unsigned(ArmSmmu4KWrite);
     RunCursor cursor={memory.spans()};
-    return mapRuns(range,{&cursor,nextRun},access);
+    const IOReturn status=mapRuns(range,{&cursor,nextRun},access,stats);
+    if(!status && stats) {
+        /* Exact O(spanCount) granularity accounting without extra page-table walks:
+         * GpuMemory::lookUp() coalesces all contiguous runs, so every 64 KiB Contiguous L3 group
+         * and every 2 MiB L2 block lies wholly inside a single span with matching alignment bits. */
+        constexpr uint64_t kContigBytes=UINT64_C(65536);
+        constexpr uint64_t kContigMask=kContigBytes-1u;
+        uint64_t total_64k=0;
+        const GpuSpan *spans=memory.spans();
+        const size_t n=memory.spanCount();
+        for(size_t i=0;i<n;++i) {
+            const uint64_t va=range->iova+spans[i].offset;
+            const uint64_t pa=spans[i].physical;
+            if(((va^pa)&kContigMask)==0u) {
+                const uint64_t lo=(va+kContigMask)&~kContigMask;
+                const uint64_t hi=(va+spans[i].bytes)&~kContigMask;
+                if(hi>lo)total_64k+=(hi-lo)>>16;
+            }
+        }
+        const uint64_t b2m=stats->blocks_2m;
+        const uint64_t b2m_as_64k=b2m<<5;
+        const uint64_t b64k=total_64k>b2m_as_64k?(total_64k-b2m_as_64k):0ull;
+        const uint64_t total_4k=range->bytes>>12;
+        const uint64_t covered_4k=(b2m<<9)+(b64k<<4);
+        stats->blocks_64k=b64k;
+        stats->pages_4k=total_4k>covered_4k?(total_4k-covered_4k):0ull;
+    }
+    return status;
 }
 IOReturn GpuSpace::fill(GpuRange *range,const GpuMemory &page,GpuAccess access)
 {
@@ -231,13 +258,17 @@ IOReturn GpuSpace::fill(GpuRange *range,const GpuMemory &page,GpuAccess access)
     return mapRuns(range,{&physical,samePage},access);
 }
 /* A refused try reads no run. */
-IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAccess access)
+IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAccess access,GpuMapStats *stats)
 {
     if(!range->bytes || range->mapped)return kIOReturnBadArgument;
+    const auto now=(stats && stats->now)?stats->now:nullptr;
     for(;;) {
         size_t need=0;
         {
+            const uint64_t lw0=now?now():0ull;
             GpuHeld held(lock_);
+            const uint64_t m0=now?now():0ull;
+            if(stats)stats->lock_wait_abs+=m0-lw0;
             if(!attached_ || dead())return kIOReturnNotReady;
             /* Fast path: when enough free table pages cover the O(1) worst-case table depth,
              * skip the redundant ArmSmmu4KPagedNeed page-table walk (ArmSmmu4KPagedMap already
@@ -246,6 +277,7 @@ IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAcc
             if(worst && worst<=free_pages_) {
                 need=worst;
             } else if(ArmSmmu4KPagedNeed(&space_,range->iova,range->bytes,&need)) {
+                if(stats)stats->map_abs+=(now?now():0ull)-m0;
                 fail();
                 return kIOReturnIOError;
             }
@@ -253,14 +285,20 @@ IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAcc
             if(need<=free_pages_ && !ArmSmmu4KPagedReserve(&space_,need,&tables)) {
                 range->attrs={access.permissions,access.cached?1u:0u,access.cached?3u:2u};   /* inner or outer shareable */
                 ArmSmmu4KPagedPlan plan;
+                const uint64_t blocks_before=space_.counters.blocks;
                 const ArmSmmu4KStatus status=ArmSmmu4KPagedMap(&space_,&tables,range->iova,range->bytes,&runs,&range->attrs,&plan);
                 ArmSmmu4KPagedCancel(&space_,&tables);
+                if(stats)stats->map_abs+=(now?now():0ull)-m0;
                 if(status) {fail();return kIOReturnIOError;}
+                if(stats)stats->blocks_2m=space_.counters.blocks-blocks_before;
                 range->mapped=true;
                 return kIOReturnSuccess;
             }
+            if(stats)stats->map_abs+=(now?now():0ull)-m0;
         }
+        const uint64_t g0=now?now():0ull;
         const IOReturn status=grow(need);
+        if(stats)stats->map_abs+=(now?now():0ull)-g0;
         if(status)return status;
     }
 }
