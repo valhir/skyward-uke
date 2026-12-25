@@ -503,7 +503,7 @@ static void testTurnipFencePageProtocol()
 }
 
 // -----------------------------------------------------------------------------
-// 6: SwapChainTimeline 60 Hz Copy Mode vs 120 Hz Flip Mode Budget
+// 6: SwapChainTimeline Per-Swap Completion, Timeout & Non-Blocking Semantics
 // -----------------------------------------------------------------------------
 static void testSwapChainTimelineBudgets()
 {
@@ -511,28 +511,28 @@ static void testSwapChainTimelineBudgets()
     SwapChainTimeline tl;
     tl.noteSubmit(10);
 
-    // Default (120 Hz flip mode): 25 ms cap preserved
-    auto d120 = tl.evaluate(10, kSwapWaitBufferReleased, 0, 0, true);
-    CHECK(d120.verdict == WaitVerdict::BlockForRetirement && d120.waitBudgetNs == 25000000ULL);
-    auto d120Small = tl.evaluate(10, kSwapWaitBufferReleased, 10, 0, true);
-    CHECK(d120Small.waitBudgetNs == 10000000ULL);
+    // Unbounded wait (timeoutMs=0): waitBudgetNs=0 so no artificial 25 ms cap prematurely frees an IOSurface.
+    auto dUnbounded = tl.evaluate(10, kSwapWaitBufferReleased, 0, 0, true);
+    CHECK(dUnbounded.verdict == WaitVerdict::BlockForRetirement && dUnbounded.waitBudgetNs == 0ULL);
 
-    // 60 Hz copy mode: maxWaitNs = 6 * periodNs(60) = 99,999,996 ns (~100 ms) -> never prematurely frees IOSurface at 25 ms!
-    const uint64_t period60 = goprefresh::periodNs(60);
-    const uint64_t copyCap60 = 6ULL * period60;
-    auto d60 = tl.evaluate(10, kSwapWaitBufferReleased, 0, 0, true, copyCap60);
-    CHECK(d60.verdict == WaitVerdict::BlockForRetirement && d60.waitBudgetNs == copyCap60 && d60.waitBudgetNs >= 99000000ULL);
-    // Explicit timeout of 50 ms is honored (< 100 ms cap), explicit 500 ms is capped at 100 ms
-    auto d60Mid = tl.evaluate(10, kSwapWaitBufferReleased, 50, 0, true, copyCap60);
-    CHECK(d60Mid.waitBudgetNs == 50000000ULL);
-    auto d60Big = tl.evaluate(10, kSwapWaitBufferReleased, 500, 0, true, copyCap60);
-    CHECK(d60Big.waitBudgetNs == copyCap60);
+    // Explicit timeouts are preserved verbatim in nanoseconds (10 ms, 50 ms, 500 ms).
+    auto d10 = tl.evaluate(10, kSwapWaitBufferReleased, 10, 0, true);
+    CHECK(d10.verdict == WaitVerdict::BlockForRetirement && d10.waitBudgetNs == 10000000ULL);
+    auto d50 = tl.evaluate(10, kSwapWaitBufferReleased, 50, 0, true);
+    CHECK(d50.verdict == WaitVerdict::BlockForRetirement && d50.waitBudgetNs == 50000000ULL);
+    auto d500 = tl.evaluate(10, kSwapWaitBufferReleased, 500, 0, true);
+    CHECK(d500.verdict == WaitVerdict::BlockForRetirement && d500.waitBudgetNs == 500000000ULL);
+    CHECK(goprefresh::periodNs(60) >= 16666666ULL);
 
-    // Non-blocking returns NonBlockingBusy; completion immediately returns CompleteNow
-    auto dNb = tl.evaluate(10, kSwapWaitNonBlocking, 0, 0, true, copyCap60);
+    // Deadline expiry transitions BlockForRetirement -> TimedOut while swap is still outstanding.
+    auto dTimeout = tl.evaluate(10, kSwapWaitBufferReleased, 50, 0, true, /*deadlinePassed=*/true);
+    CHECK(dTimeout.verdict == WaitVerdict::TimedOut);
+
+    // Non-blocking returns NonBlockingBusy; completion immediately returns CompleteNow even after deadline.
+    auto dNb = tl.evaluate(10, kSwapWaitNonBlocking, 0, 0, true);
     CHECK(dNb.verdict == WaitVerdict::NonBlockingBusy);
-    tl.noteComplete(10, 123456);
-    auto dDone = tl.evaluate(10, kSwapWaitBufferReleased, 0, 0, true, copyCap60);
+    tl.noteFinished(10, 123456);
+    auto dDone = tl.evaluate(10, kSwapWaitBufferReleased, 0, 0, true, /*deadlinePassed=*/true);
     CHECK(dDone.verdict == WaitVerdict::CompleteNow);
 }
 

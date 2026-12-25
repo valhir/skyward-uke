@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#pragma once
+#ifndef MUYU_GPU_FRAME_H
+#define MUYU_GPU_FRAME_H
 #include <stdint.h>
 
 // What the reader of a frame (the display, the video encoder) waits for: the GPU's writes of the frame's surfaces. MuyuGpu's service
@@ -20,3 +21,5 @@ struct GpuFrame {
 
 extern "C" int muyu_gpu_frame_wait(GpuFrame *);
 extern "C" int sm8750_gpu_frame_wait(GpuFrame *);
+
+#endif /* MUYU_GPU_FRAME_H */
