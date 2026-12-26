@@ -361,8 +361,8 @@ volatile uint32_t gDozeRearmEnabled = 0u;  // default 0 (opt-in for live A/B)
 volatile uint32_t gIdleDiv = 1u;           // default 1 (valid 1..8)
 volatile uint32_t gActiveDiv = 1u;         // default 1 (valid 1..4; coalesces steady-state MOVE only)
 volatile uint32_t gDeadband = 0u;          // default 0 (valid 0..512 HID units)
-volatile uint32_t gMinIntervalUs = MoveLatchCoalescer::kDefaultMinIntervalUs; // default 7000 us (< 8293 us 120.585 Hz; valid 0..20000)
-volatile uint32_t gUseHwTs = 1u;           // default 1 (handleReportWithTime; 0=handleReport)
+volatile uint32_t gMinIntervalUs = 0u;      // default 0 (direct reporting, erhai-aligned; valid 0..20000)
+volatile uint32_t gUseHwTs = 0u;            // default 0 (fresh mach_absolute_time(); 1=pre-SPI scanAbs)
 constexpr uint32_t kMaxDeadband = 512u;
 
 // Exact sub-millisecond wait on a TLMM GPIO IRQ generation counter using assert_wait_deadline().
@@ -2755,13 +2755,13 @@ void MuyuTouchHID::worker()
         __atomic_store_n(&gDeadband, db, __ATOMIC_RELEASE);
     }
     {
-        uint32_t minUs = bootArgU32("muyu-touch-min-interval-us", MoveLatchCoalescer::kDefaultMinIntervalUs);
+        uint32_t minUs = bootArgU32("muyu-touch-min-interval-us", 0u);
         if (minUs > MoveLatchCoalescer::kMaxMinIntervalUs) {
             minUs = MoveLatchCoalescer::kMaxMinIntervalUs;
         }
         __atomic_store_n(&gMinIntervalUs, minUs, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&gUseHwTs, bootArgU32("muyu-touch-use-hw-ts", 1) ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUseHwTs, bootArgU32("muyu-touch-use-hw-ts", 0) ? 1u : 0u, __ATOMIC_RELEASE);
 #endif
 
     char uuid[40] = {};

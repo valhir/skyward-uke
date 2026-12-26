@@ -366,14 +366,15 @@ static constexpr int32_t kSmoothB3Enter = 900; // 90.0 C
 static constexpr int32_t kSmoothB3Exit  = 860; // 86.0 C
 
 // Opt-in Performance-profile burst window (4.0 C hysteresis per band).
+// Aligned closer to stock SM8635 95/110/115 C trip points (avoids premature 84 C throttle during drags).
 // Hard ThermalGuardState limits (Warm 92/84 C -> 75%, Hot 99/92 C -> 40%, Emergency 105/98 C -> 1%)
 // remain untouched and always override SmoothThermalState caps.
-static constexpr int32_t kSmoothPerfB1Enter = 840; // 84.0 C
-static constexpr int32_t kSmoothPerfB1Exit  = 800; // 80.0 C
-static constexpr int32_t kSmoothPerfB2Enter = 890; // 89.0 C
-static constexpr int32_t kSmoothPerfB2Exit  = 850; // 85.0 C
-static constexpr int32_t kSmoothPerfB3Enter = 940; // 94.0 C
-static constexpr int32_t kSmoothPerfB3Exit  = 900; // 90.0 C
+static constexpr int32_t kSmoothPerfB1Enter = 910; // 91.0 C
+static constexpr int32_t kSmoothPerfB1Exit  = 870; // 87.0 C
+static constexpr int32_t kSmoothPerfB2Enter = 950; // 95.0 C
+static constexpr int32_t kSmoothPerfB2Exit  = 910; // 91.0 C
+static constexpr int32_t kSmoothPerfB3Enter = 990; // 99.0 C
+static constexpr int32_t kSmoothPerfB3Exit  = 950; // 95.0 C
 
 struct SmoothThermalState {
     uint32_t band = 0;

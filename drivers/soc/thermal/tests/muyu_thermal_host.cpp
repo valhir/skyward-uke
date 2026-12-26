@@ -758,18 +758,18 @@ int main() {
         CHECK(eq(SmoothThermalState::capsForBand(3u), 43u, 37u, 30u));
 
         // (b) Performance burst thresholds and caps enter/exit cleanly at every boundary.
-        CHECK(SmoothThermalState::stepSmoothBand(0u, 839, true) == 0u);
-        CHECK(SmoothThermalState::stepSmoothBand(0u, 840, true) == 1u);
-        CHECK(SmoothThermalState::stepSmoothBand(1u, 801, true) == 1u);
-        CHECK(SmoothThermalState::stepSmoothBand(1u, 800, true) == 0u);
-        CHECK(SmoothThermalState::stepSmoothBand(1u, 889, true) == 1u);
-        CHECK(SmoothThermalState::stepSmoothBand(1u, 890, true) == 2u);
-        CHECK(SmoothThermalState::stepSmoothBand(2u, 851, true) == 2u);
-        CHECK(SmoothThermalState::stepSmoothBand(2u, 850, true) == 1u);
-        CHECK(SmoothThermalState::stepSmoothBand(2u, 939, true) == 2u);
-        CHECK(SmoothThermalState::stepSmoothBand(2u, 940, true) == 3u);
-        CHECK(SmoothThermalState::stepSmoothBand(3u, 901, true) == 3u);
-        CHECK(SmoothThermalState::stepSmoothBand(3u, 900, true) == 2u);
+        CHECK(SmoothThermalState::stepSmoothBand(0u, 909, true) == 0u);
+        CHECK(SmoothThermalState::stepSmoothBand(0u, 910, true) == 1u);
+        CHECK(SmoothThermalState::stepSmoothBand(1u, 871, true) == 1u);
+        CHECK(SmoothThermalState::stepSmoothBand(1u, 870, true) == 0u);
+        CHECK(SmoothThermalState::stepSmoothBand(1u, 949, true) == 1u);
+        CHECK(SmoothThermalState::stepSmoothBand(1u, 950, true) == 2u);
+        CHECK(SmoothThermalState::stepSmoothBand(2u, 911, true) == 2u);
+        CHECK(SmoothThermalState::stepSmoothBand(2u, 910, true) == 1u);
+        CHECK(SmoothThermalState::stepSmoothBand(2u, 989, true) == 2u);
+        CHECK(SmoothThermalState::stepSmoothBand(2u, 990, true) == 3u);
+        CHECK(SmoothThermalState::stepSmoothBand(3u, 951, true) == 3u);
+        CHECK(SmoothThermalState::stepSmoothBand(3u, 950, true) == 2u);
         CHECK(eq(SmoothThermalState::capsForBand(0u, true), 100u, 100u, 100u));
         CHECK(eq(SmoothThermalState::capsForBand(1u, true), 75u, 80u, 85u));
         CHECK(eq(SmoothThermalState::capsForBand(2u, true), 60u, 60u, 65u));
@@ -778,21 +778,21 @@ int main() {
         // End-to-end Performance progression + single-step cooldown.
         ThermalGuardState hard{};
         SmoothThermalState smooth{};
-        auto hd = hard.update(mk(835, 650), 100u);
-        auto caps = smooth.update(mk(835, 650), hd, true);
+        auto hd = hard.update(mk(905, 650), 100u);
+        auto caps = smooth.update(mk(905, 650), hd, true);
         CHECK(smooth.band == 0u && hd.stage == 0u && eq(caps, 100u, 100u, 100u));
 
-        hd = hard.update(mk(840, 660), 100u);
-        caps = smooth.update(mk(840, 660), hd, true);
+        hd = hard.update(mk(910, 660), 100u);
+        caps = smooth.update(mk(910, 660), hd, true);
         CHECK(smooth.band == 1u && hd.stage == 0u && eq(caps, 75u, 80u, 85u));
 
-        hd = hard.update(mk(890, 700), 100u);
-        caps = smooth.update(mk(890, 700), hd, true);
-        CHECK(smooth.band == 2u && hd.stage == 0u && eq(caps, 60u, 60u, 65u));
+        hd = hard.update(mk(950, 700), 100u);
+        caps = smooth.update(mk(950, 700), hd, true);
+        CHECK(smooth.band == 2u && hd.stage == 1u && hd.cpuPct == kWarmCpuCapPct && eq(caps, 60u, 60u, 65u));
 
-        hd = hard.update(mk(940, 720), 100u);
-        caps = smooth.update(mk(940, 720), hd, true);
-        CHECK(smooth.band == 3u && hd.stage == 1u && hd.cpuPct == kWarmCpuCapPct && eq(caps, 43u, 37u, 30u));
+        hd = hard.update(mk(990, 720), 100u);
+        caps = smooth.update(mk(990, 720), hd, true);
+        CHECK(smooth.band == 3u && hd.stage == 2u && hd.cpuPct == kHotCpuCapPct && eq(caps, 40u, 37u, 30u));
 
         // Single-step cooldown under Performance mode (3 -> 2 -> 1 -> 0 at 75.0 C).
         hd = hard.update(mk(750, 600), 100u);
@@ -815,29 +815,29 @@ int main() {
         caps = smooth.update(mk(820, 650), hd, false);
         CHECK(smooth.band == 1u && eq(caps, 58u, 70u, 72u));
 
-        // 85.0 C: Perf band 1 (75/80/85) -> Balanced band 2 (58/48/53).
+        // 85.0 C: Perf band 0 (100/100/100) -> Balanced band 2 (58/48/53).
         hard = {};
         smooth = {};
         hd = hard.update(mk(850, 650), 100u);
         caps = smooth.update(mk(850, 650), hd, true);
-        CHECK(smooth.band == 1u && eq(caps, 75u, 80u, 85u));
+        CHECK(smooth.band == 0u && eq(caps, 100u, 100u, 100u));
         caps = smooth.update(mk(850, 650), hd, false);
         CHECK(smooth.band == 2u && eq(caps, 58u, 48u, 53u));
 
-        // 91.0 C: Perf band 2 (60/60/65) -> Balanced band 3 (43/37/30).
+        // 91.0 C: Perf band 1 (75/80/85) -> Balanced band 3 (43/37/30).
         hard = {};
         smooth = {};
         hd = hard.update(mk(910, 700), 100u);
         caps = smooth.update(mk(910, 700), hd, true);
-        CHECK(smooth.band == 2u && eq(caps, 60u, 60u, 65u));
+        CHECK(smooth.band == 1u && eq(caps, 75u, 80u, 85u));
         caps = smooth.update(mk(910, 700), hd, false);
         CHECK(smooth.band == 3u && eq(caps, 43u, 37u, 30u));
 
-        // 81.0 C while in Perf band 1 (75/80/85) -> Balanced stays band 1 with tighter caps (58/70/72).
+        // 81.0 C while in Perf band 1 (91.0 C -> 75/80/85) -> Balanced stays band 1 with tighter caps (58/70/72).
         hard = {};
         smooth = {};
-        hd = hard.update(mk(850, 650), 100u);
-        caps = smooth.update(mk(850, 650), hd, true);
+        hd = hard.update(mk(910, 650), 100u);
+        caps = smooth.update(mk(910, 650), hd, true);
         CHECK(smooth.band == 1u && eq(caps, 75u, 80u, 85u));
         hd = hard.update(mk(810, 650), 100u);
         caps = smooth.update(mk(810, 650), hd, false);
@@ -846,34 +846,34 @@ int main() {
         // Sensor-absent tick when switching from Performance to Balanced still drops caps immediately.
         hard = {};
         smooth = {};
-        hd = hard.update(mk(850, 650), 100u);
-        caps = smooth.update(mk(850, 650), hd, true);
+        hd = hard.update(mk(910, 650), 100u);
+        caps = smooth.update(mk(910, 650), hd, true);
         CHECK(smooth.band == 1u && eq(caps, 75u, 80u, 85u));
         ThermalSample empty{};
         caps = smooth.update(empty, hd, false);
         CHECK(smooth.band == 1u && eq(caps, 58u, 70u, 72u));
 
         // (d) Hard ThermalGuardState limits ALWAYS override Performance burst window.
-        // GPU triggers Warm (86.0 C) while SoC is in Perf band 1 (84.0 C -> {75,80,85}) -> clamped to 75/75/75.
+        // GPU triggers Warm (86.0 C) while SoC is in Perf band 1 (91.0 C -> {75,80,85}) -> clamped to 75/75/75.
         hard = {};
         smooth = {};
-        hd = hard.update(mk(840, 860), 100u);
-        caps = smooth.update(mk(840, 860), hd, true);
+        hd = hard.update(mk(910, 860), 100u);
+        caps = smooth.update(mk(910, 860), hd, true);
         CHECK(hd.stage == 1u && hd.cpuPct == kWarmCpuCapPct && hd.gpuCapLevel == kWarmGpuCapLevel &&
               eq(caps, 75u, 75u, 75u));
 
-        // SoC hits Warm (92.0 C) in Perf mode -> band 2 ({60,60,65}) stays strictly <= 75%.
+        // SoC hits Warm (92.0 C) in Perf mode -> band 1 ({75,80,85}) clamped to 75/75/75.
         hard = {};
         smooth = {};
         hd = hard.update(mk(920, 700), 100u);
         caps = smooth.update(mk(920, 700), hd, true);
-        CHECK(hd.stage == 1u && hd.cpuPct == kWarmCpuCapPct && eq(caps, 60u, 60u, 65u));
+        CHECK(hd.stage == 1u && hd.cpuPct == kWarmCpuCapPct && eq(caps, 75u, 75u, 75u));
 
-        // GPU hits Hot (92.0 C) while SoC is in Perf band 1 (84.0 C) -> clamped to 40/40/40.
+        // GPU hits Hot (92.0 C) while SoC is in Perf band 1 (91.0 C) -> clamped to 40/40/40.
         hard = {};
         smooth = {};
-        hd = hard.update(mk(840, 920), 100u);
-        caps = smooth.update(mk(840, 920), hd, true);
+        hd = hard.update(mk(910, 920), 100u);
+        caps = smooth.update(mk(910, 920), hd, true);
         CHECK(hd.stage == 2u && hd.cpuPct == kHotCpuCapPct && hd.gpuCapLevel == kHotGpuCapLevel &&
               eq(caps, 40u, 40u, 40u));
 
