@@ -1181,8 +1181,9 @@ static void testDpuCursorModuleAndFaultGrading() {
     CHECK(ft.record(cursor::FaultKind::missedLatch, true) == cursor::FaultAction::revertAndStop);
   }
 
-  // 4. Default piano-dpu-cursor=0 (Config default false): does NOT touch DMA cursor pipes,
-  //    returns kPianoDpuFlipCursorOff (not kPianoDpuFlipOff), and leaves State::ready + UBWC intact.
+  // 4. Default piano-dpu-cursor=1 (Config default true) AND explicit piano-dpu-cursor=0 override:
+  //    override does NOT touch DMA cursor pipes, returns kPianoDpuFlipCursorOff (not kPianoDpuFlipOff),
+  //    and leaves State::ready + UBWC intact.
   {
     Sm8635Model m;
     m.useVigSplash();
@@ -1197,7 +1198,9 @@ static void testDpuCursorModuleAndFaultGrading() {
     surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
     SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
     flip::Flipper<Sm8635Model> f(m);
-    CHECK(!f.cfg.cursorEnabled);
+    CHECK(f.cfg.cursorEnabled);       // Z53b default: piano-dpu-cursor=1
+    CHECK(f.cfg.cursorEnabledLive == 1u);
+    f.cfg.cursorEnabled = false;      // explicit piano-dpu-cursor=0 emergency override
     std::vector<uint64_t> pageBuf(smmu::kSlotPages);
     f.pages = pageBuf.data();
     f.cfg.level = 4;
@@ -2465,7 +2468,7 @@ static void testCursorWarmupAndReuseSafety() {
     SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
 
     flip::Flipper<Sm8635Model> f(m);
-    CHECK(!f.cfg.cursorEnabled);  // default piano-dpu-cursor=0 intact
+    CHECK(f.cfg.cursorEnabled);  // Z53b default piano-dpu-cursor=1 active
     CHECK(f.cfg.cursorWarmupUbwcFlips == cursor::kDefaultUbwcWarmupFlips);
     std::vector<uint64_t> pageBuf(smmu::kSlotPages);
     f.pages = pageBuf.data();
@@ -3743,7 +3746,7 @@ static void testZ49CursorSleepWakeBlendEdgeAndWatch() {
     SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
 
     flip::Flipper<Sm8635Model> f(m);
-    CHECK(!f.cfg.cursorEnabled);          // default stays 0 (opt-in until Z49 live A/B passes)
+    CHECK(f.cfg.cursorEnabled);           // Z53b default piano-dpu-cursor=1 promoted after Z53 live A/B pass
     CHECK(!f.cfg.cursorStraightAlpha);    // default premul 0x600
     CHECK(f.cfg.cursorWarmupUbwcFlips == 2u);
     std::vector<uint64_t> pageBuf(smmu::kSlotPages);

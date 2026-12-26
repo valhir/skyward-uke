@@ -2168,6 +2168,23 @@ struct GpuAuxReadGuard {
         if (active) __atomic_fetch_sub(&gGpuAuxReaders, 1u, __ATOMIC_RELEASE);
     }
 };
+// Boot-persistent last fault-irq snapshot exposed via machdep.muyu_gpu_last_cp_fault so rare
+// transient CP faults (e.g. cpi=0x2001 = BIT(0) A6XX_CP_OPCODE_ERROR | BIT(13) A7xx BV replica,
+// observed 1x across 5,055 preempts on Z53 with 101 ms clean recovery and 0 SMMU faults; verified
+// unrelated to Z53 KMD cache/TLBI changes) remain inspectable after gpuRestart() / dmesg rollover.
+static MuyuGpuLastFaultStore gLastFaultStore;
+
+extern "C" void muyu_gpu_last_cp_fault(MuyuGpuLastFaultSnapshot *out) {
+    gLastFaultStore.read(out);
+}
+
+extern "C" int muyu_gpu_last_cp_fault_string(char *buf, size_t size) {
+    if (!buf || !size) return -1;
+    MuyuGpuLastFaultSnapshot snap{};
+    gLastFaultStore.read(&snap);
+    return static_cast<int>(muyuGpuFormatLastFault(snap, buf, size));
+}
+
 static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
     const uint32_t cnt = native_gpu_fault_irq[0];
     const uint32_t st = native_gpu_fault_irq[1];
@@ -2196,9 +2213,22 @@ static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
         }
         gxGuard.exit();
     }
+    MuyuGpuLastFaultSnapshot snap{};
+    snap.irq_status = st;
+    snap.cpi = cpInt;
+    snap.cpf = cpFault;
+    snap.prot = cpProt;
+    snap.rbbm = rbbm;
+    snap.swc = swCntl;
     if (muyu_gpu_turnip_enabled()) {
         MuyuGpuTurnipFaultDiag td{};
         muyu_gpu_turnip_fault_diag(&td);
+        snap.ring = td.ring;
+        snap.in_flight = td.in_flight;
+        snap.preempt_sw = td.preempt_sw;
+        snap.preempt_ok = td.preempt_ok;
+        snap.preempt_to = td.preempt_to;
+        gLastFaultStore.record(snap);
         IOLog("MuyuGpu: fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x "
               "hw=%x/%x swc=%x ring=%u/%u preempt_sw=%u/%u/%u ctx=%u r1=%x/%x f1=%x ttbr0=%#llx\n",
               cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn, rbbm, cpInt, cpFault, cpProt,
@@ -2207,6 +2237,7 @@ static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
               td.ctx, td.r1_rptr, td.r1_wptr, td.r1_fence,
               static_cast<unsigned long long>(td.ttbr0));
     } else {
+        gLastFaultStore.record(snap);
         IOLog("MuyuGpu: fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x\n",
               cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn, rbbm, cpInt, cpFault, cpProt);
     }

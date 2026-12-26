@@ -1614,10 +1614,10 @@ bool NativeGopDisplay::start(IOService *provider)
         PE_parse_boot_argn("piano-dpu-ubwc-adv", &ubwcAdv, sizeof(ubwcAdv));
         PE_parse_boot_argn("native-gop-display-flip-ubwc-adv", &ubwcAdv, sizeof(ubwcAdv));
         fFlipUbwcAdv = fFlipUbwc && (ubwcAdv != 0);
-        unsigned hwCursor = 0;
+        unsigned hwCursor = gopcompose::kDefaultHwCursorEnabled;
         PE_parse_boot_argn("piano-dpu-cursor", &hwCursor, sizeof(hwCursor));
         PE_parse_boot_argn("native-gop-display-hw-cursor", &hwCursor, sizeof(hwCursor));
-        fHwCursorMode = fFlipMode && (hwCursor != 0) && (fCursorMode != 0);
+        fHwCursorMode = gopcompose::resolveHwCursorMode(fFlipMode, fCursorMode, hwCursor);
         unsigned layerArg = 0;
         PE_parse_boot_argn("native-gop-display-layers", &layerArg, sizeof(layerArg));
         fLayerArg = static_cast<uint8_t>(layerArg <= 2 ? layerArg : 0);
@@ -4650,7 +4650,7 @@ IOReturn NativeGopDisplay::waitGpuFrame(Job &job, uint32_t *fence, bool *handled
 
 // The copy thread, 1 ms before a refresh while the GPU draws job.base: commit the newest cursor
 // over fFlippedSurface via PianoDpu keepBase (cursorOnlyReuse) and complete its Layer-1 swaps
-// asynchronously (erhai PR #571, opt-in behind piano-dpu-cursor=1).
+// asynchronously (erhai PR #571, default on via piano-dpu-cursor=1; =0 disables).
 void NativeGopDisplay::showCursor(Job &job)
 {
     if (!fHwCursorMode || !fPanel.flipped || !fFlippedSurface)

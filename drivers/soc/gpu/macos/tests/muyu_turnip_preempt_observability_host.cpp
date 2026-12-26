@@ -541,14 +541,72 @@ static void testBufferBoundaries()
     CHECK(muyuGpuTurnipAppendDescribePreempt(tiny, 0u, 0u, st) == 0u);
 }
 
+static void testLastCpFaultSnapshot()
+{
+    MuyuGpuLastFaultStore store{};
+    MuyuGpuLastFaultSnapshot snap{};
+    store.read(&snap);
+    CHECK(snap.count == 0u);
+
+    char buf[256] = {};
+    size_t n = muyuGpuFormatLastFault(snap, buf, sizeof buf);
+    CHECK(n == 7u && strcmp(buf, "count=0") == 0);
+
+    /* Simulate Z53 cpi=0x2001 (BIT(0) CP_OPCODE_ERROR | BIT(13) A7xx BV replica) snapshot. */
+    MuyuGpuLastFaultSnapshot ev1{};
+    ev1.irq_status = 0x200u;
+    ev1.cpi = 0x2001u;
+    ev1.cpf = 0x0u;
+    ev1.prot = 0x0u;
+    ev1.rbbm = 0x80000001u;
+    ev1.swc = 0x0u;
+    ev1.ring = 1u;
+    ev1.in_flight = 0u;
+    ev1.preempt_sw = 5055u;
+    ev1.preempt_ok = 5055u;
+    ev1.preempt_to = 0u;
+    store.record(ev1);
+
+    store.read(&snap);
+    CHECK(snap.count == 1u);
+    CHECK(snap.irq_status == 0x200u && snap.cpi == 0x2001u && snap.cpf == 0u && snap.prot == 0u);
+    CHECK(snap.rbbm == 0x80000001u && snap.ring == 1u && snap.preempt_sw == 5055u && snap.preempt_ok == 5055u);
+
+    n = muyuGpuFormatLastFault(snap, buf, sizeof buf);
+    CHECK(n > 0u && n < sizeof buf && buf[n] == '\0');
+    CHECK(strcmp(buf, "count=1 st=0x200 cpi=0x2001 cpf=0x0 prot=0x0 rbbm=0x80000001 swc=0x0 ring=1 in_flight=0 preempt_sw=5055/5055/0") == 0);
+
+    /* Second event increments monotonic count while replacing last fault details. */
+    MuyuGpuLastFaultSnapshot ev2 = ev1;
+    ev2.cpi = 0x8u;
+    ev2.prot = 0x1234u;
+    ev2.ring = 0u;
+    ev2.preempt_sw = 5100u;
+    store.record(ev2);
+    store.read(&snap);
+    CHECK(snap.count == 2u && snap.cpi == 0x8u && snap.prot == 0x1234u && snap.ring == 0u && snap.preempt_sw == 5100u);
+
+    /* Buffer boundary safety. */
+    CHECK(muyuGpuFormatLastFault(snap, nullptr, 64u) == 0u);
+    char tiny[1] = {'Q'};
+    CHECK(muyuGpuFormatLastFault(snap, tiny, 0u) == 0u && tiny[0] == 'Q');
+    CHECK(muyuGpuFormatLastFault(snap, tiny, 1u) == 0u && tiny[0] == '\0');
+    for (size_t cap : {2u, 10u, 32u, 64u, 128u}) {
+        std::vector<char> b(cap, 'Z');
+        const size_t len = muyuGpuFormatLastFault(snap, b.data(), b.size());
+        CHECK(len < cap && b[len] == '\0' && strlen(b.data()) == len);
+    }
+}
+
 int main()
 {
     testPreemptZeroAndDescribe();
     testPreemptOneLifecycle();
     testConcurrentLockFreeConsistency();
     testBufferBoundaries();
+    testLastCpFaultSnapshot();
     for (A830Call *c : gCalls) delete c;
     gCalls.clear();
-    printf("PASS: muyu_turnip_preempt_observability_host (preempt=0, preempt=1 lifecycle, seqlock concurrent stress, boundaries)\n");
+    printf("PASS: muyu_turnip_preempt_observability_host (preempt=0, preempt=1 lifecycle, seqlock concurrent stress, boundaries, last_cp_fault)\n");
     return 0;
 }

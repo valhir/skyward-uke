@@ -371,7 +371,7 @@ struct Config {
   uint32_t detailFlips = 8;   // flips logged one by one
   uint32_t cadenceS = 0;      // piano-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
   uint32_t cleanThreads = 1;  // piano-dpu-clean-threads=N (1..8, default 1): the clean of a flip split over N threads (DpuFlip.cpp)
-  bool cursorEnabled = false; // piano-dpu-cursor (default 0 off; explicit piano-dpu-cursor=1 enables): HW cursor pipe on dual-LM DPU 10.x
+  bool cursorEnabled = true;  // piano-dpu-cursor (default 1 on; piano-dpu-cursor=0 disables): HW cursor pipe on dual-LM DPU 10.x
   bool ubwcEnabled = false;   // piano-dpu-ubwc (runtime default 2 on, =0 off): 2-plane UBWC4 'BGRA' zero-copy scanout
   bool cursorDiagnostics = false; // piano-dpu-cursor-diagnostics=1: bounded post-latch register snapshots
   bool cursorRewriteCtl = false; // piano-dpu-cursor-rewrite-ctl=1: rewrite both LM/CTL cursor state while visible
@@ -387,7 +387,7 @@ struct Config {
   uint32_t cursorRewriteCtlLive = 0;
   uint32_t cursorCopyQosLive = 0;
   uint32_t cursorFullCleanLive = 0;
-  uint32_t cursorEnabledLive = 0;
+  uint32_t cursorEnabledLive = 1;
   uint32_t cursorPipeLive = 0;       // 0: DMA0/1, 1: DMA2/3 (selection is gated)
   uint32_t cursorRearmPending = 0;   // write-only request, consumed by the flip thread
   uint32_t cursorPipePending = 0;
@@ -726,6 +726,10 @@ class Flipper {
   bool parkCursorForSleep()
   {
     if (state != State::ready) return true;
+    if (unlatched) {
+      const uint32_t mask = pendingFlushMask ? pendingFlushMask : path.flushMask;
+      if (hw.rd(path.flushPa()) & mask) (void)waitLatch(0, mask);
+    }
     settle();
     if (!path.cursorPlan.capable) return true;
     const bool anyCursor = currentCursor.active || programmedCursor.active || programmedCursorTarget.active;

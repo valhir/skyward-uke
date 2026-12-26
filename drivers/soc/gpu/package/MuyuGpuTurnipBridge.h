@@ -310,6 +310,25 @@ void muyu_gpu_turnip_preempt_irq(void);
 /* Lock-free Turnip fault diagnostic snapshot (safe from thread_call/recovery contexts). */
 void muyu_gpu_turnip_fault_diag(MuyuGpuTurnipFaultDiag *out);
 
+/* Boot-persistent lock-free snapshot of the last GPU fault-irq (survives gpuRestart() / dmesg rollover). */
+struct MuyuGpuLastFaultSnapshot {
+    uint32_t count;      /* monotonic total fault-irq count since boot */
+    uint32_t irq_status; /* RBBM_INT_0_STATUS */
+    uint32_t cpi;        /* CP_INTERRUPT_STATUS (0x0823); 0x2001 = BIT(0) CP_OPCODE_ERROR | BIT(13) BV replica */
+    uint32_t cpf;        /* CP_HW_FAULT (0x0821) */
+    uint32_t prot;       /* CP_PROTECT_STATUS (0x0824) */
+    uint32_t rbbm;       /* RBBM_STATUS (0x0210) */
+    uint32_t swc;        /* CP_CONTEXT_SWITCH_CNTL (0x08a0) */
+    uint32_t ring;       /* active Turnip ring (0=high, 1=low) */
+    uint32_t in_flight;  /* preemption switch in flight (0/1) */
+    uint32_t preempt_sw; /* total preemption switches */
+    uint32_t preempt_ok; /* completed preemption switches */
+    uint32_t preempt_to; /* preemption switch timeouts */
+};
+
+void muyu_gpu_last_cp_fault(MuyuGpuLastFaultSnapshot *out);
+int muyu_gpu_last_cp_fault_string(char *buf,size_t size);
+
 /* Lock-free Turnip preemption stats snapshot & formatting (safe from sysctl & describe()). */
 void muyu_gpu_turnip_preempt_stats(MuyuGpuTurnipPreemptStats *out);
 int muyu_gpu_turnip_preempt_stats_string(char *buf,size_t size);
@@ -396,7 +415,101 @@ inline void appendKv64(char *buf,size_t size,size_t &pos,const char *key,uint64_
     appendU64(buf,size,pos,v);
 }
 
+inline void appendHex32(char *buf,size_t size,size_t &pos,uint32_t v)
+{
+    if(!buf || !size)return;
+    static constexpr char kHex[]="0123456789abcdef";
+    char tmp[8];
+    unsigned n=0u;
+    if(!v) {
+        tmp[n++]='0';
+    } else {
+        while(v) {
+            tmp[n++]=kHex[v&0xfu];
+            v>>=4;
+        }
+    }
+    while(n && pos+1u<size)buf[pos++]=tmp[--n];
+}
+
+inline void appendHexKv(char *buf,size_t size,size_t &pos,const char *key,uint32_t v,bool leadingSpace)
+{
+    if(leadingSpace)appendStr(buf,size,pos," ");
+    appendStr(buf,size,pos,key);
+    appendStr(buf,size,pos,"=0x");
+    appendHex32(buf,size,pos,v);
+}
+
 } // namespace muyu_gpu_turnip_fmt
+
+/* Lock-free seqlock store for the last GPU fault-irq snapshot (trivially destructible for -mkernel). */
+struct MuyuGpuLastFaultStore {
+    volatile uint32_t seq_=0u;
+    uint32_t total_=0u;
+    MuyuGpuLastFaultSnapshot snap_{};
+
+    void record(const MuyuGpuLastFaultSnapshot &in)
+    {
+        const uint32_t s=__atomic_load_n(&seq_,__ATOMIC_RELAXED);
+        __atomic_store_n(&seq_,s+1u,__ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        ++total_;
+        snap_=in;
+        snap_.count=total_;
+        __atomic_store_n(&seq_,s+2u,__ATOMIC_RELEASE);
+    }
+
+    void read(MuyuGpuLastFaultSnapshot *out) const
+    {
+        if(!out)return;
+        *out={};
+        for(unsigned attempt=0u;attempt<64u;++attempt) {
+            const uint32_t s1=__atomic_load_n(&seq_,__ATOMIC_ACQUIRE);
+            if(s1&1u) {
+#if defined(__aarch64__) || defined(__arm64__)
+                __asm__ volatile("yield":::"memory");
+#endif
+                continue;
+            }
+            const MuyuGpuLastFaultSnapshot copy=snap_;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s2=__atomic_load_n(&seq_,__ATOMIC_ACQUIRE);
+            if(s1==s2) {
+                *out=copy;
+                return;
+            }
+        }
+        *out=snap_;
+    }
+};
+
+/* Formats machdep.muyu_gpu_last_cp_fault line (returns bytes written excluding NUL). */
+inline size_t muyuGpuFormatLastFault(const MuyuGpuLastFaultSnapshot &s,char *buf,size_t size)
+{
+    if(!buf || !size)return 0u;
+    size_t pos=0u;
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"count",s.count,false);
+    if(s.count==0u) {
+        buf[pos]='\0';
+        return pos;
+    }
+    muyu_gpu_turnip_fmt::appendHexKv(buf,size,pos,"st",s.irq_status,true);
+    muyu_gpu_turnip_fmt::appendHexKv(buf,size,pos,"cpi",s.cpi,true);
+    muyu_gpu_turnip_fmt::appendHexKv(buf,size,pos,"cpf",s.cpf,true);
+    muyu_gpu_turnip_fmt::appendHexKv(buf,size,pos,"prot",s.prot,true);
+    muyu_gpu_turnip_fmt::appendHexKv(buf,size,pos,"rbbm",s.rbbm,true);
+    muyu_gpu_turnip_fmt::appendHexKv(buf,size,pos,"swc",s.swc,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"ring",s.ring,true);
+    muyu_gpu_turnip_fmt::appendKv(buf,size,pos,"in_flight",s.in_flight,true);
+    muyu_gpu_turnip_fmt::appendStr(buf,size,pos," preempt_sw=");
+    muyu_gpu_turnip_fmt::appendU32(buf,size,pos,s.preempt_sw);
+    muyu_gpu_turnip_fmt::appendStr(buf,size,pos,"/");
+    muyu_gpu_turnip_fmt::appendU32(buf,size,pos,s.preempt_ok);
+    muyu_gpu_turnip_fmt::appendStr(buf,size,pos,"/");
+    muyu_gpu_turnip_fmt::appendU32(buf,size,pos,s.preempt_to);
+    buf[pos]='\0';
+    return pos;
+}
 
 /* Formats machdep.muyu_gpu_turnip_preempt_stats line (returns bytes written excluding NUL). */
 inline size_t muyuGpuTurnipFormatPreemptStats(const MuyuGpuTurnipPreemptStats &s,char *buf,size_t size)
