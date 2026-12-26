@@ -4636,14 +4636,30 @@ IOReturn NativeGopDisplay::waitGpuFrame(Job &job, uint32_t *fence, bool *handled
                       period, 0, 0};
     IOReturn status = kIOReturnUnsupported;
     if (fHwCursorMode && !job.refresh) {
+        // Wait for the full frame deadline first so a cursor update cannot steal VSync N+1 from an
+        // in-flight window frame. Only wake every refresh to push async cursor updates after the GPU
+        // has actually missed a frame.
+        bool firstWait = true;
         for (;;) {
             frame.surfaces[0] = job.base;
             frame.surfaces[1] = job.overlay;
-            frame.deadline = goprefresh::fenceDeadlineAbs(
-                mach_absolute_time() + flushAbs, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, flushAbs);
+            const uint64_t waitNow = mach_absolute_time();
+            frame.deadline = firstWait
+                ? goprefresh::fenceDeadlineAbs(waitNow, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs)
+                : goprefresh::fenceDeadlineAbs(waitNow + flushAbs, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, flushAbs);
             status = service->callPlatformFunction(sym, false, &frame, nullptr, nullptr, nullptr);
             if (status != kIOReturnTimeout || __atomic_load_n(&fCopyStop, __ATOMIC_ACQUIRE))
                 break;
+            if (firstWait) {
+                firstWait = false;
+                uint64_t waitedNs = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time() - waitNow, &waitedNs);
+                uint64_t periodNs = 0;
+                absolutetime_to_nanoseconds(period, &periodNs);
+                // If the initial deadline was already near VSync, wait one more margin before stealing it.
+                if (periodNs && waitedNs < periodNs / 2)
+                    continue;
+            }
             showCursor(job);
         }
     } else {
@@ -4719,12 +4735,6 @@ void NativeGopDisplay::showCursor(Job &job)
     cursorDoneSerial = fBusy.cursor;
     fCursorSerial = cursorDoneSerial;
     IOLockUnlock(fCopyLock);
-    if (!fExternal && request.latched) {
-        const uint64_t hwVsyncAbs = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
-        const uint64_t latchAbs = request.latchTimeAbs ? request.latchTimeAbs
-                                                       : (hwVsyncAbs ? hwVsyncAbs : mach_absolute_time());
-        recordPresented(job.newestContent(), cursorDoneSerial, true, latchAbs);
-    }
     if (fJobDone)
         fJobDone->interruptOccurred(nullptr, nullptr, 0);
 }
@@ -5041,6 +5051,26 @@ void NativeGopDisplay::copyLoop()
                 fJobDone->interruptOccurred(nullptr, nullptr, 0);
             IOLockLock(fCopyLock);
             continue;
+        }
+        if (fPanelPower.canPresent() && fSlot.busy && fSlot.job.kind == Job::kCursor &&
+            !fSlot.job.refresh && !fSlot.job.ordered && fHwCursorMode && fPanel.flipped) {
+            // Brief coalesce window before VSync so a standalone kCursor arriving early in a frame
+            // does not occupy waitLatch() and push a same-frame window drag (kFull) to VSync N+2.
+            const uint64_t period = effectivePeriodAbs();
+            const uint64_t vsync = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
+            if (period && vsync) {
+                uint64_t leadAbs = 0;
+                nanoseconds_to_absolutetime(2500000ULL, &leadAbs);
+                const uint64_t nowAbs = mach_absolute_time();
+                uint64_t nextVsync = vsync;
+                while (nextVsync <= nowAbs)
+                    nextVsync += period;
+                if (nextVsync > nowAbs + leadAbs) {
+                    const uint64_t wakeAt = nextVsync - leadAbs;
+                    IOLockSleepDeadline(fCopyLock, &fSlot, wakeAt, THREAD_UNINT);
+                    continue;
+                }
+            }
         }
         Job job;
         if (!fPanelPower.canPresent() || !gopcompose::takeJob(fSlot, fBusy, &job)) {

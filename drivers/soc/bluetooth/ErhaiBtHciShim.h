@@ -506,6 +506,7 @@ struct ErhaiBtHciShim {
         f.leMeta[f.pos - 3u] = b;
       }
     } else if (f.watchLeFeat && f.pos >= 7u && f.pos < 15u) {
+      if (f.pos == 11u) b = uint8_t(b & ~0x20u);  // clear LE Connection Subrating (bit 37)
       f.leMeta[f.pos - 7u] = b;
     }
 

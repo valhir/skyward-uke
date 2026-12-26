@@ -861,7 +861,10 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
     }
 
     const uint32_t now = monotonicMs();
-    if (attached && (now - lastKeepAliveMs) >= 1000u) {
+    static uint32_t lastInputMs = 0u;
+    const bool activeDrag = (now - lastInputMs) < 100u;
+    if (attached && ((!activeDrag && (now - lastKeepAliveMs) >= 1000u) ||
+                     (now - lastKeepAliveMs) >= 5000u)) {
       sendControlCmd(i2c, kCmdKeyboardPower, 1u);
       lastKeepAliveMs = now;
     }
@@ -871,12 +874,13 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
       for (unsigned drain = 0; drain < PollPlan::kMaxReadAgainDrain &&
                                !__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE) &&
                                !__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE); ++drain) {
+        if (drain > 0u && !busCtx.readIrqAsserted()) break;
         uint8_t frame[kFrameBytes] = {};
         if (i2c.readReg(kI2cAddr, kRegRuntime, frame, sizeof(frame)) != I2cStatus::ok) break;
         const FrameResult fr = parseFrame(frame, &fKeys.keyboard);
         if (!fr.validHeader || !fr.frameSumOk) break;
         __atomic_fetch_add(&gDiagFrames, 1u, __ATOMIC_RELAXED);
-        const uint32_t frameNow = drain == 0u ? now : monotonicMs();
+        const uint32_t frameNow = monotonicMs();
         if (fr.hasVendor && fr.vendor.hasAttach) {
           const bool nextAttached = fr.vendor.attached;
           if (attached && !nextAttached) {
@@ -885,6 +889,10 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
           attached = nextAttached;
           __atomic_store_n(&gDiagAttached, attached ? 1 : 0, __ATOMIC_RELEASE);
           setProperty("muyu-keyboard-attached", attached ? kOSBooleanTrue : kOSBooleanFalse);
+        } else if (!attached && (fr.hasKeyboard || fr.hasConsumer || fr.hasTouchpad)) {
+          attached = true;
+          __atomic_store_n(&gDiagAttached, 1, __ATOMIC_RELEASE);
+          setProperty("muyu-keyboard-attached", kOSBooleanTrue);
         }
         if (fr.hasKeyboard) {
           fKeys.onKeyboard(fr.keyboard);
@@ -892,6 +900,7 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
           packCoverKeyboardReport(fr.keyboard, kbWire);
           if (fHid) fHid->submitKeyboard(kbWire);
           hadInput = true;
+          lastInputMs = frameNow;
         }
         if (fr.hasConsumer) {
           fKeys.onConsumer(fr.consumer);
@@ -899,6 +908,7 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
           packCoverConsumerReport(fr.consumer, consWire);
           if (fHid) fHid->submitConsumer(consWire);
           hadInput = true;
+          lastInputMs = frameNow;
         }
         if (fr.hasTouchpad) {
           MtBatch batch{};
@@ -908,6 +918,7 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
             __atomic_store_n(&gDiagMtSent, fMt.sent, __ATOMIC_RELEASE);
           }
           hadInput = true;
+          lastInputMs = frameNow;
         }
         if (!fr.readAgain) break;
       }

@@ -1547,6 +1547,167 @@ class Flipper {
     slotOut = s;
     return kPianoDpuFlipShown;
   }
+  bool canReuseBaseForCursorOnly(const PianoDpuFlipRequest &r) const
+  {
+    if (unlatched || slots.pending >= 0 || slots.shown < 0 || !programmedValid) return false;
+    if ((r.flags & kPianoDpuFlipFlagCursorOnlyReuse) == 0 ||
+        (r.flags & kPianoDpuFlipFlagCursorPresent) == 0)
+      return false;
+    const unsigned s = unsigned(slots.shown);
+    if (slots.slot[s].key != r.surface || slots.slot[s].key2 != r.memory) return false;
+    const bool reqUbwc = (r.flags & kPianoDpuFlipFlagUbwc4) != 0;
+    if (reqUbwc != current.ubwc || reqUbwc != programmed.ubwc) return false;
+    const uint32_t sw = r.sourceWidth ? r.sourceWidth : kPanelWidth;
+    const uint32_t sh = r.sourceHeight ? r.sourceHeight : kPanelHeight;
+    const Target t{smmu::slotIova(s) + uint32_t(r.offset), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh,
+                   reqUbwc, reqUbwc ? smmu::slotIova(s) + uint32_t(r.metaOffset) : 0u,
+                   reqUbwc ? r.metaRowBytes : 0u};
+    return sameTarget(current, t) && sameTarget(programmed, t);
+  }
+  uint32_t flipCursorOnly(PianoDpuFlipRequest &r, bool producerComplete, uint64_t t0)
+  {
+    uint64_t cursorBytes = 0;
+    const uint32_t cursorErr = checkCursor(r, cfg.cursorEnabled, path.cursorPlan.capable, &cursorBytes);
+    if (cursorErr != kPianoDpuFlipShown) {
+      cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, currentCursor.active, false);
+      return refuse(r, cursorErr);
+    }
+    cursorWarmup.required = cfg.cursorWarmupUbwcFlips;
+    const PianoDpuFlipRequest cr = makeCursorReq(r);
+    // Clean only the cursor glyph rows when not full-cleaning so large cursor surfaces skip unused rows.
+    uint64_t cOff = r.cursorOffset;
+    uint64_t cBytes = cursorBytes;
+    if (!cfg.cursorFullClean && r.cursorSrcH > 0 && r.cursorRowBytes > 0) {
+      const uint64_t rowOff = uint64_t(r.cursorSrcY) * r.cursorRowBytes;
+      const uint64_t glyphBytes = uint64_t(r.cursorSrcH) * r.cursorRowBytes;
+      if (rowOff <= cursorBytes && glyphBytes > 0 && glyphBytes <= cursorBytes - rowOff) {
+        cOff = r.cursorOffset + rowOff;
+        cBytes = glyphBytes;
+      }
+    }
+    bool cursorMapped = false;
+    int cs = -1;
+    CleanEpoch::Action cursorAction = CleanEpoch::Action::refused;
+    const uint32_t cMapErr = mapAndCleanSlot(
+        true, cursorSlots, cursorCleanEpochs, cursorBackingBytes, cr, cr,
+        r.cursorOffset + cursorBytes, cOff, cBytes, 0, 0,
+        smmu::kCursorSlotPages - smmu::kGuardPages, producerComplete, cursorMapped, cs, cursorAction, t0);
+    if (cMapErr != kPianoDpuFlipShown) return refuse(r, cMapErr);
+    CursorTarget ct{};
+    ct.active = true;
+    ct.base = smmu::cursorSlotIova(unsigned(cs)) + uint32_t(r.cursorOffset);
+    ct.stride = r.cursorRowBytes;
+    ct.srcX = r.cursorSrcX;
+    ct.srcY = r.cursorSrcY;
+    ct.srcW = r.cursorSrcW;
+    ct.srcH = r.cursorSrcH;
+    ct.dstX = r.cursorDstX;
+    ct.dstY = r.cursorDstY;
+    const Target t = current;
+    const CursorTarget prevCursor = currentCursor;
+    const int prevCursorSlotShown = cursorSlots.shown;
+    const bool prevUbwcCursorOnlyReuse = ubwcCursorOnlyReuse;
+    const bool cursorDirtyPixels = true;
+    cursorSlots.pending = cs;
+    const uint64_t p0 = hw.nowUs();
+    uint32_t prePipeErr[4] = {};
+    const uint32_t preUe = t.ubwc ? ubwcErrors() : 0u;
+    if (preUe)
+      for (unsigned i = 0; i < 4; ++i) prePipeErr[i] = lastUbwcPipeErrors[i];
+    cursorFaults.policy = cfg.cursorFaultPolicy;
+    const Latch l = flushTo(t, ct, false, true, cursorDirtyPixels);
+    r.latchUs = l.us;
+    if (!l.ok) {
+      cursorWarmup.reset();
+      ubwcCursorOnlyReuse = false;
+      const auto act = cursorFaults.record(cursor::FaultKind::missedLatch, true);
+      if (act == cursor::FaultAction::rejectFrame) {
+        ++st.cursorTransientRefusals;
+        noteLatchTimeout(l, "a cursor flip");
+        return refuse(r, kPianoDpuFlipCursorTransient);
+      }
+      noteLatchTimeout(l, "a flip");
+      return refuse(r, kPianoDpuFlipLatch);
+    }
+    const uint32_t f = fsr(), u = underruns(), postUe = t.ubwc ? ubwcErrors() : 0u;
+    const uint32_t ue = preUe | postUe;
+    const bool ubwcFromPrevFrame = (preUe != 0u && postUe == 0u);
+    if (ubwcFromPrevFrame)
+      for (unsigned i = 0; i < 4; ++i) lastUbwcPipeErrors[i] = prePipeErr[i];
+    if ((f & smmu::kFsrFaults) || (cfg.underrun && u))
+      faultSnapshot((f & smmu::kFsrFaults) ? "smmu" : "underrun", f, u);
+    if (f & smmu::kFsrFaults) {
+      cursorWarmup.reset();
+      cursorFaults.record(cursor::FaultKind::smmuFault, true);
+      cursorState = cursor::State::failed;
+      revert("an SMMU fault at a cursor flip");
+      return refuse(r, kPianoDpuFlipFault);
+    }
+    if (ue) {
+      cursorWarmup.reset();
+      cursorFaults.policy = cfg.cursorFaultPolicy;
+      const auto act = cursorFaults.record(cursor::FaultKind::ubwcError, !ubwcFromPrevFrame);
+      faultSnapshot("ubwc", f, u, ue, true, ubwcFromPrevFrame);
+      if (act == cursor::FaultAction::rejectFrame) {
+        bool restored = true;
+        if (!(prevCursor == ct)) {
+          const Latch rl = flushTo(t, prevCursor, /*forceRestore=*/false);
+          restored = rl.ok;
+          if (restored) {
+            cursorSlots.shown = prevCursorSlotShown;
+            ubwcCursorOnlyReuse = prevUbwcCursorOnlyReuse;
+          }
+        }
+        if (restored) {
+          cursorSlots.pending = -1;
+          cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, currentCursor.active, false);
+          ++st.ubwcTransientRefusals;
+          return refuse(r, kPianoDpuFlipUbwcTransient);
+        }
+      }
+      cursorState = cursor::State::failed;
+      revert("a UBWC decode error at a cursor flip");
+      return refuse(r, kPianoDpuFlipUbwc);
+    }
+    bool transientUnderrun = false;
+    if (cfg.underrun && u) {
+      const auto act = cursorFaults.record(cursor::FaultKind::underrun, true);
+      if (act == cursor::FaultAction::rejectFrame) {
+        transientUnderrun = true;
+        ++st.transientUnderruns;
+      } else {
+        cursorWarmup.reset();
+        cursorState = cursor::State::failed;
+        revert("an underrun at a cursor flip");
+        return refuse(r, kPianoDpuFlipUnderrun);
+      }
+    }
+    if (!transientUnderrun)
+      cursorFaults.resetConsecutive();
+    cursorSlots.shown = cs;
+    cursorSlots.pending = -1;
+    ubwcCursorOnlyReuse = true;
+    cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, true, false);
+    r.outFlags |= kPianoDpuFlipOutCursorShown;
+    if (transientUnderrun) r.outFlags |= kPianoDpuFlipOutTransientUnderrun;
+    ++st.cursorFlips;
+    if (split(ct)) ++splitFrames;
+    r.latched = 1;
+    r.latchTimeAbs = l.latchTimeAbs;
+    r.latchSeq = l.latchSeq;
+    const uint64_t work = p0 - t0;
+    r.result = kPianoDpuFlipShown;
+    r.workUs = uint32_t(work);
+    ++st.flips;
+    if (cfg.cleanSkip) st.recordCleanShown(cursorAction);
+    ++st.windowFlips;
+    st.latchUs += l.us;
+    if (l.us > st.latchMaxUs) st.latchMaxUs = l.us;
+    st.workUs += work;
+    st.copyUs += r.copyUs ? r.copyUs : 39000;
+    summary(false);
+    return r.result;
+  }
   uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false)
   {
     const uint64_t t0 = hw.nowUs();
@@ -1554,6 +1715,9 @@ class Flipper {
     r.latchUs = r.workUs = 0;
     r.outFlags = 0;
     if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
+    cursorWarmup.required = cfg.cursorWarmupUbwcFlips;
+    if (canReuseBaseForCursorOnly(r) && cursorWarmup.allowForBase(cfg.ubwcEnabled, current.ubwc))
+      return flipCursorOnly(r, producerComplete, t0);
     const Need need = checkSurface(r, cfg.ubwcEnabled);
     if (need.result != kPianoDpuFlipShown) return refuse(r, need.result);
     uint64_t cursorBytes = 0;

@@ -2408,21 +2408,25 @@ void MuyuTouchHID::pump()
                     waitForLatchDeadline = (capUs < maxWaitUs);
                 }
                 const uint32_t seen = irqPin.gen();
-                irqPin.arm();
                 bool wokeByIrq = true;
                 bool waitedForLatch = false;
                 if (!irqPin.latched()) {
-                    if (waitForLatchDeadline) {
-                        waitedForLatch = true;
-                        uint64_t deltaAbs = 0;
-                        nanoseconds_to_absolutetime(static_cast<uint64_t>(capUs) * 1000ULL, &deltaAbs);
-                        wokeByIrq = waitIrqUntilDeadline(irqPin, seen, preAbs + deltaAbs);
-                    } else {
-                        wokeByIrq = irqPin.wait(seen, waitMs);
+                    irqPin.arm();
+                    if (!irqPin.latched()) {
+                        if (waitForLatchDeadline) {
+                            waitedForLatch = true;
+                            uint64_t deltaAbs = 0;
+                            nanoseconds_to_absolutetime(static_cast<uint64_t>(capUs) * 1000ULL, &deltaAbs);
+                            wokeByIrq = waitIrqUntilDeadline(irqPin, seen, preAbs + deltaAbs);
+                        } else {
+                            wokeByIrq = irqPin.wait(seen, waitMs);
+                        }
                     }
+                    scanAbs = mach_absolute_time();
+                    irqPin.mask();
+                } else {
+                    scanAbs = mach_absolute_time();
                 }
-                scanAbs = mach_absolute_time();
-                irqPin.mask();
                 if (wokeByIrq) {
                     irqPin.clear();
                 }

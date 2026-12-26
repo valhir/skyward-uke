@@ -667,7 +667,14 @@ class MtTracker {
       if (!f.tip) continue;
       bool confident = f.valid;
       if (!confident) {
-        if (keepLoneContact && touching == 1u) {
+        bool trackedActive = false;
+        for (unsigned s = 0; s < kMtSlots; ++s) {
+          if (slots_[s].active && slots_[s].touching && slots_[s].contactId == f.id) {
+            trackedActive = true;
+            break;
+          }
+        }
+        if ((keepLoneContact && touching == 1u) || trackedActive) {
           confident = true;
         } else {
           ++palmsLifted;

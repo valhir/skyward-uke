@@ -81,7 +81,7 @@
 			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
 			<dict>
 				<key>boot-args</key>
-				<string>piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 kernel_stack_pages=2 vm_compressor=4 vm_compressor_validation=0 acm_fastsim=1 panic_on_crash_disabled=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-cpuidle-period=0 piano-sleep=1 piano-sleep-state=5 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-mmcx-release=1 piano-sleep-wdt=1 piano-sleep-max=3600 muyu-gpu-suspend=1 sm8750-policy-lid=1 piano-dpu-panel=2 native-ufs-suspend=1</string>
+				<string>piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 kernel_stack_pages=2 vm_compressor=4 vm_compressor_validation=0 acm_fastsim=1 panic_on_crash_disabled=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-cpuidle-period=0 piano-sleep=1 piano-sleep-state=5 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-mmcx-release=1 piano-sleep-wdt=1 piano-sleep-max=3600 muyu-gpu-suspend=1 sm8750-policy-lid=1 piano-dpu-panel=2 native-ufs-suspend=1 muyu-amp-prime-bias=1</string>
 			</dict>
 		</dict>
 		<key>Delete</key>
@@ -89,6 +89,7 @@
 			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
 			<array>
 				<string>boot-args:-v</string>
+				<string>boot-args:ca-free-wakeup</string>
 				<string>boot-args:native-gop-display-status</string>
 				<string>boot-args:piano-nvram-log</string>
 				<string>boot-args:sheng-gpu-timeline</string>

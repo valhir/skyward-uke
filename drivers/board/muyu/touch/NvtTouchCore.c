@@ -218,13 +218,23 @@ static int64_t filter_alpha(int64_t cutoff_mhz, unsigned dt_us)
 // the least reliable, and the last frames before a lift otherwise give the lift-off a fake velocity.
 static void follow(struct nvt_slot *slot, int x, int y, int weak, unsigned dt_us)
 {
-    if (weak) {
-        return;
-    }
     const int64_t target_x = (int64_t)x * NVT_FP_SCALE;
     const int64_t target_y = (int64_t)y * NVT_FP_SCALE;
     const int64_t err_x = target_x - slot->fx;
     const int64_t err_y = target_y - slot->fy;
+    if (weak) {
+        // Track gently at the minimum cutoff instead of hard-freezing so TouchNative byte
+        // deduplication does not drop a 16.6 ms hole during light contact while avoiding
+        // lift-off velocity spikes.
+        const int64_t weak_alpha = filter_alpha(NVT_MIN_CUTOFF_MHZ, dt_us) / 2;
+        if (weak_alpha > 0) {
+            slot->fx += div_round_nearest(err_x * weak_alpha, 65536LL);
+            slot->fy += div_round_nearest(err_y * weak_alpha, 65536LL);
+            slot->rx = (int)div_round_nearest(slot->fx, NVT_FP_SCALE);
+            slot->ry = (int)div_round_nearest(slot->fy, NVT_FP_SCALE);
+        }
+        return;
+    }
     const int64_t sx = div_round_nearest(err_x * 1000000LL, NVT_FP_SCALE * (int64_t)dt_us);
     const int64_t sy = div_round_nearest(err_y * 1000000LL, NVT_FP_SCALE * (int64_t)dt_us);
     const int64_t speed_alpha = filter_alpha(NVT_SPEED_CUTOFF_MHZ, dt_us);

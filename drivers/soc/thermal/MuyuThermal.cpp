@@ -436,7 +436,7 @@ static int gCpuDeadlineDvfs = 0; // 0 = telemetry only (default OFF), 1 = frame-
 static int gEdgeFrameRole = 0;   // 0 = off (default), 1 = work-interval thread-role floor & uclamp hint
 static int gEdgeThreePset = 0;   // 0 = off (default), 1 = diagnostic-only selectCluster() telemetry (csw cannot migrate threads)
 static int gBgQosEcorePin = 0;   // 0 = off (default), 1 = diagnostic-only BG/Util E-core pin telemetry (csw cannot migrate threads)
-static int gBgOffPrime = 0;      // 0 = off (default), 1 = sched_perfcontrol_inherit_recommendation_from_tg(UTILITY/BACKGROUND, false)
+static int gBgOffPrime = 1;      // 1 = on (default), sched_perfcontrol_inherit_recommendation_from_tg(UTILITY/BACKGROUND, false); 0 = off
 static int gCpuidleGovEnable = 0;    // A4: 0 = legacy/disabled (default), 1 = predictive mode in gCpuidleGov (boot-arg piano-cpuidle-gov)
 static int gTimerRegistryEnable = 1; // A3: 1 = record periodic timer fires in gTimerRegistry by default (boot-arg muyu-timer-registry=0 disables)
 static int gTimerGovLoopSlot = -1;

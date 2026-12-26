@@ -26,8 +26,8 @@
 // finger until it was 20 px away reported every slow movement as rests and 20 px jumps (330 unlocks for
 // 171 strokes), and swipes that paused rarely opened the switcher.
 #define NVT_FRAME_HZ            120
-#define NVT_MIN_CUTOFF_MHZ      300
-#define NVT_CUTOFF_PER_SPEED    0    // linear mHz per (unit/s), halved (0 = rely on smooth quadratic ramp)
+#define NVT_MIN_CUTOFF_MHZ      900
+#define NVT_CUTOFF_PER_SPEED    6    // linear mHz per (unit/s), halved (3 mHz per unit/s kills reversal lag)
 #define NVT_SPEED_CUTOFF_MHZ    5000
 #define NVT_CUTOFF_SPEED_SQ_DIV 260  // quadratic mHz = speed^2 / 260 (C1-smooth, zero resting bleed)
 // Fixed-point sub-unit precision for the filtered position accumulator (4096 sub-units per 0.1 px

@@ -20,8 +20,8 @@ inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_
   const bool rgb = baseFormat(format) || format == kFormatBGRALossless;
   if (rgb && width == panelWidth && height == panelHeight)
     return SlotKind::base;
-  if ((format == kFormatBGRA || format == kFormatBGRALossless) && width > 0 && height > 0 && width <= 128 &&
-      height <= 128)
+  if ((format == kFormatBGRA || format == kFormatBGRALossless) && width > 0 && height > 0 && width <= 512 &&
+      height <= 512)
     return SlotKind::cursor;
   return SlotKind::other;
 }
