@@ -38,7 +38,8 @@
 #   7. Idempotent erhai runtime defaults: SkipBluetoothAutomaticFirmwareUpdate,
 #      SetupAssistant.managed.plist (chflags uchg), SecureToken tag cleanup for
 #      UID 501 (paired with no-effaceable-storage=1), BT GATT MTU 512, Screen
-#      Sharing preventHighPerformanceConnections, and AirDrop PINPairingAirDrop.
+#      Sharing preventHighPerformanceConnections, AirPlay 4:2:0 fallback
+#      (senderSupports4k60444=0), and AirDrop PINPairingAirDrop.
 #   8. Unconditional re-enable of legacy system services (cryptexd, PerfPowerServices,
 #      PerfPowerServicesExtended, powerlogHelperd) that older overlays may have left
 #      stuck disabled outside $STATE, followed by incremental launchd disabled-jobs
@@ -754,7 +755,7 @@ EOF
 }
 
 # Step F: Idempotent erhai runtime defaults (BlueTool skip flag, SetupAssistant uchg,
-# SecureToken tag cleanup for UID 501, Bluetooth GATT MTU, Screen Sharing, AirDrop).
+# SecureToken tag cleanup for UID 501, Bluetooth GATT MTU, Screen Sharing, AirPlay 4:2:0, AirDrop).
 apply_erhai_runtime_defaults() {
     # BlueTool treats a UART controller as having serial flash to update, fails, and restarts bluetoothd.
     if [ ! -e "$BT_SKIP_FW" ]; then
@@ -811,6 +812,14 @@ apply_erhai_runtime_defaults() {
             if ! "$DEFAULTS_BIN" read "$ss_pref" hostSettings 2>/dev/null | grep -q 'preventHighPerformanceConnections = 1;'; then
                 if "$DEFAULTS_BIN" write "$ss_pref" hostSettings -dict-add preventHighPerformanceConnections -bool true >/dev/null 2>&1; then
                     printf 'muyu-project-links: %s preventHighPerformanceConnections\n' "$ss_pref" >&2
+                fi
+            fi
+            # AirPlay requests HEVC 4:4:4 to receivers that accept it unless senderSupports4k60444=0;
+            # the hardware video encoder supports Main / Main 10 (4:2:0) only.
+            airplay_pref="${DATA_ROOT}/Library/Preferences/com.apple.airplay"
+            if [ "$("$DEFAULTS_BIN" read "$airplay_pref" senderSupports4k60444 2>/dev/null || true)" != "0" ]; then
+                if "$DEFAULTS_BIN" write "$airplay_pref" senderSupports4k60444 -int 0 >/dev/null 2>&1; then
+                    printf 'muyu-project-links: %s senderSupports4k60444\n' "$airplay_pref" >&2
                 fi
             fi
             airdrop_pref="${DATA_ROOT}/Library/Preferences/com.apple.Sharing"

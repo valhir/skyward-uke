@@ -9,8 +9,9 @@
     - SAFETY GATE: piano-sleep-max=45 until live verification proves short power-key wake
       (pon >= 1 & rtc_feeds >= 1), before flipping to 3600
     - Aligns with promoted default piano-dpu-cursor=1 (by omission; piano-dpu-cursor=0 rolls back)
-    - Preserves anti-regression defaults: piano-irq-spread=0 and muyu-gpu-gl=0 (by omission)
-    - merged(boot-args + Performance) <= 894 B (MUYU_CORE_HEAD_CAP-1)
+    - Preserves anti-regression defaults: piano-irq-spread=0 and muyu-gpu-gl=0 (by omission;
+      NVRAM.Delete leaves muyu-gpu-gl intact for Z54 live A/B opt-in via muyu-gpu-gl=1)
+    - merged(boot-args + Performance) <= 894 B (MUYU_CORE_HEAD_CAP-1), leaving headroom for muyu-gpu-gl=1
 -->
 <plist version="1.0">
 <dict>
