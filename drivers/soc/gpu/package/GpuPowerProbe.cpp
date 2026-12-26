@@ -346,7 +346,14 @@ extern "C" {
 uint32_t native_gpu_perf_vote[2];   // OPP and bandwidth index of the initial HFI vote
 uint32_t native_gpu_gx[8];   // vote status, fw error, oob ack polls, gx before, gx after, gx gdscr, RBBM_STATUS, GBIF_HALT
 }
-int hfiWait(void *) {IODelay(100); return 0;}
+static uint32_t gHfiWaitIter = 0u;
+int hfiWait(void *) {
+    const uint32_t step = gHfiWaitIter++;
+    if (step < 10u) IODelay(5);
+    else if (step < 30u) IODelay(20);
+    else IOSleep(1);
+    return 0;
+}
 // Strict leaf lock serializing ALL AdrenoHfiExchange calls on gColdDevice.hfi.
 // Lock order: gPmLock -> gIfpcOobLock / gDcvsLock / g.lock -> gHfiLock.
 IOLock *gHfiLock = nullptr;
@@ -354,8 +361,11 @@ AdrenoHfiStatus lockedHfiExchange(unsigned id, const uint32_t *input, size_t wor
                                   unsigned budget, uint32_t *output, size_t capacity,
                                   size_t *count, uint32_t *error) {
     if (gHfiLock) IOLockLock(gHfiLock);
+    gHfiWaitIter = 0u;
+    // Stepped wait: 10x5us + 20x20us + up to 100x1ms (~100 ms total cap, no 100 us floor).
+    const unsigned steppedBudget = budget > 130u ? 130u : budget;
     const AdrenoHfiStatus st = AdrenoHfiExchange(&gColdDevice.hfi, id, input, words,
-                                                 budget, hfiWait, output, capacity, count, error);
+                                                 steppedBudget, hfiWait, output, capacity, count, error);
     if (gHfiLock) IOLockUnlock(gHfiLock);
     return st;
 }
@@ -1970,6 +1980,47 @@ static void probeAndActivateSm8635Llcc() {
     runSm8635Llcc(false);
 }
 
+// Re-check SM8635 LLCC v50 slice activation after s2idle (llcc-off) cold restart.
+// Retention across llcc-off s2idle: 待对照 muyu 实时 FDT/厂商模块核实.
+// Zero MMIO writes when SCID 1/9/11 stayed intact; idempotently re-activates via verified v50 regs if cleared.
+static void reverifySm8635LlccAfterColdRestart() {
+    unsigned mode = 3u;
+    PE_parse_boot_argn("muyu-gpu-llcc", &mode, sizeof mode);
+    if (mode != 1u && mode != 3u) return;
+
+    const vm_offset_t bank0Va = ml_io_map_unmappable(muyu_gpu_llcc::kBank0CommonPhys, muyu_gpu_llcc::kBank0CommonSize, 0x7 /* VM_WIMG_IO */);
+    const vm_offset_t bcastVa = ml_io_map_unmappable(muyu_gpu_llcc::kBroadcastPhys, muyu_gpu_llcc::kBroadcastSize, 0x7 /* VM_WIMG_IO */);
+    if (!bank0Va || !bcastVa) {
+        if (bcastVa) ioUnmap(bcastVa, muyu_gpu_llcc::kBroadcastSize);
+        if (bank0Va) ioUnmap(bank0Va, muyu_gpu_llcc::kBank0CommonSize);
+        return;
+    }
+
+    Sm8635LlccIoCtx ctx{
+        reinterpret_cast<volatile uint32_t *>(bank0Va),
+        reinterpret_cast<volatile uint32_t *>(bcastVa),
+    };
+    const muyu_gpu_llcc::Ops ops{llccReadBank0, llccReadBcast, llccWriteBcast, nullptr, nullptr, llccBarrier, llccDelayUs};
+    muyu_gpu_llcc::Telemetry tel{};
+    bool reactivated = false;
+    const bool ok = muyu_gpu_llcc::reverifyAndReactivate(mode, &ops, &ctx, &tel, &reactivated);
+    gSm8635LlccTel = tel;
+    muyu_gpu_llcc::exportTelemetryWords(gSm8635LlccTel, native_gpu_llcc);
+    if (ok) {
+        __atomic_store_n(&gSm8635GpuHtwLlccActive, tel.scid11Ok ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSm8635GpuLlccActive, tel.scid9Ok ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+    if (reactivated || !ok) {
+        IOLog("MuyuGpu: pm cold-restart LLCC v50 %s (mode=%u ok=%u scid1=%#x->%#x scid9=%#x->%#x scid11=%#x->%#x)\n",
+              ok ? "reactivated" : "reverify-failed", mode, unsigned(ok),
+              tel.scidBefore[0], tel.scidAfter[0],
+              tel.scidBefore[1], tel.scidAfter[1],
+              tel.scidBefore[2], tel.scidAfter[2]);
+    }
+    ioUnmap(bcastVa, muyu_gpu_llcc::kBroadcastSize);
+    ioUnmap(bank0Va, muyu_gpu_llcc::kBank0CommonSize);
+}
+
 static void applySm8635GbifScacheIfReady() {
     if (!__atomic_load_n(&gSm8635GpuLlccActive, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&gSm8635ScacheApplied, __ATOMIC_ACQUIRE))
@@ -2050,9 +2101,13 @@ void gpuHwInit() {
     gpuWr(A740_SP_NC_MODE_CNTL, (2u << 4) | (3u << 1));
     for (uint32_t pipe = 1; pipe <= 2; ++pipe) {   // PIPE_BR, PIPE_BV
         gpuWr(A740_CP_APERTURE_CNTL_HOST, pipe << 12);
+        (void)gpuRd(A740_CP_APERTURE_CNTL_HOST);
+        __asm__ volatile("dsb sy" ::: "memory");
         gpuWr(A740_GRAS_NC_MODE_CNTL, 3u << 5);
     }
     gpuWr(A740_CP_APERTURE_CNTL_HOST, 0);           // PIPE_NONE
+    (void)gpuRd(A740_CP_APERTURE_CNTL_HOST);
+    __asm__ volatile("dsb sy" ::: "memory");
     gpuWr(A740_UCHE_MODE_CNTL, 3u << 21);
     gpuWr(A740_RBBM_NC_MODE_CNTL, 1);
     // A7XX_INT_MASK: bits 1,6,7,8,9,15,17,20,22,23,24,25,28,29.
@@ -2245,7 +2300,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);
     gpuWr(A740_CP_SQE_CNTL, 1);
     // The power-up list stays as a7xx_patch_pwrup_reglist wrote it at bring-up (pwrup_reglist_emitted).
-    const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, gmuFenceStatus};
+    const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, gIfpcWanted ? gmuFenceStatus : nullptr};
     const NativeAdrenoCpInitConfig config{gGpuBuffers[0].iova, gGpuBuffers[3].iova, 1};
     const NativeAdrenoRingClock clock{nullptr, ringNow, nullptr};
     NativeAdrenoCpInit init;
@@ -2358,17 +2413,17 @@ void gpuStart() {
     gpuHwInit();
     // 4. Ring 0 (MSM_GPU_RB_CNTL_DEFAULT: 32 KiB, block 32; hw_apriv uses the hardware rptr shadow at memptrs+0).
     c[0] = 4;
-    const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, gmuFenceStatus};
+    const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, gIfpcWanted ? gmuFenceStatus : nullptr};
     const NativeAdrenoRingCache cache{nullptr, ringPublish, ringAcquire};
     native_adreno_fence_phys = gGpuBuffers[2].physical;   // the page the CP writes its timestamps to, for the UFS log
     const IOReturn attached = gRing.attach(&rio, &cache, const_cast<uint8_t *>(gGpuCpu[1]), gGpuBuffers[1].bytes,
         gGpuBuffers[1].iova, const_cast<uint8_t *>(gGpuCpu[2]), gGpuBuffers[2].bytes, gGpuBuffers[2].iova);
     if (attached) {snprintf(row, sizeof row, "C4 ring attach %x", unsigned(attached)); setRow(7, row); return;}
     gRing.setRptrShadowOnly(gIfpcWanted);
-    // The CP counter stamps around each job's buffers and the jobs' timeline are diagnostics (sheng-diag=1; the board's ring is this one,
-    // not the service's); sheng-gpu-timeline=0 or 1 overrides the stamps.
+    // The CP counter stamps around each job's buffers default OFF for daily use (avoids 2 extra CP_REG_TO_MEM
+    // packets per submission on both rings); pass sheng-gpu-timeline=1 explicitly when profiling.
     {unsigned timeline = 0, diag = 0; PE_parse_boot_argn("sheng-diag", &diag, sizeof diag); native_adreno_diag = diag == 1;
-     if (!PE_parse_boot_argn("sheng-gpu-timeline", &timeline, sizeof timeline)) timeline = diag == 1;
+     PE_parse_boot_argn("sheng-gpu-timeline", &timeline, sizeof timeline);
      gRing.setTimeline(timeline != 0); gTimelineWanted = timeline != 0;}
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);   // rbmemptr(bv_rptr)
     // Foreground interactive apps and WindowServer share Ring 0 by default (mode 1) to avoid dual-ring preempt stall;
@@ -2390,14 +2445,18 @@ void gpuStart() {
         gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);
     }
     gpuWr(A740_CP_SQE_CNTL, 1);
-    // 5. a7xx_patch_pwrup_reglist (static IFPC + preemption + dynamic BR/BV when enabled) and a7xx_cp_init through the ring.
+    // 5. a7xx_patch_pwrup_reglist: whenever gPreemptWanted || gIfpcWanted, ALWAYS emit
+    // dynamic {PIPE_BR, 0x8602} and {PIPE_BV, 0x8602} triplets with aperture posting barriers.
     c[0] = 5;
     size_t written = 0;
     const IOReturn list = gIfpcWanted
         ? NativeAdrenoPwrupList::buildA7xxIfpc(ringRead, ringWrite, nullptr, const_cast<uint8_t *>(gGpuCpu[3]),
             gGpuBuffers[3].bytes, &written)
-        : NativeAdrenoPwrupList::buildA740(ringRead, nullptr, const_cast<uint8_t *>(gGpuCpu[3]),
-            gGpuBuffers[3].bytes, &written);
+        : (gPreemptWanted
+            ? NativeAdrenoPwrupList::buildA7xxPreempt(ringRead, ringWrite, nullptr, const_cast<uint8_t *>(gGpuCpu[3]),
+                gGpuBuffers[3].bytes, &written)
+            : NativeAdrenoPwrupList::buildA740(ringRead, nullptr, const_cast<uint8_t *>(gGpuCpu[3]),
+                gGpuBuffers[3].bytes, &written));
     if (list) {snprintf(row, sizeof row, "C5 pwrup list %x", unsigned(list)); setRow(7, row); return;}
     __asm__ volatile("dsb sy" ::: "memory");
     const NativeAdrenoCpInitConfig config{gGpuBuffers[0].iova, gGpuBuffers[3].iova, 1};   // base written above, before SQE_CNTL
@@ -4144,6 +4203,7 @@ int pmColdRestart(void *) {
         }
     }
     gpuSetActlr();
+    reverifySm8635LlccAfterColdRestart();
     // Keep gGpuIrqResetting & RBBM_INT_0_MASK masked and OOB_GPU_SET held across BOTH
     // gpuRestart() AND post-restart restore so ~GmuOobRestartGuard() cannot drop OOB_GPU_SET
     // or re-arm gIfpcActive=1 and gpuHwInit() cannot unmask RBBM_INT_0_MASK before

@@ -31,7 +31,7 @@ enum : uint32_t {
     RecordCounterOffset = 48,
     RecordBvRptrAddrOffset = 56
 };
-extern "C" {volatile uint32_t native_adreno_switch_log[NativeAdrenoSwitchLogRows][NativeAdrenoSwitchLogWords];volatile uint32_t native_adreno_switch_count;}
+extern "C" {volatile uint32_t native_adreno_switch_log[NativeAdrenoSwitchLogRows][NativeAdrenoSwitchLogWords];volatile uint32_t native_adreno_switch_count;extern volatile uint32_t native_adreno_diag;}
 enum : uint32_t {RegRbbmStatus=0x0210,RegRbbmInt0Status=0x0201,RegCpHwFault=0x0821,RegCpRbRptr=0x0806,RegCpRbWptr=0x0807};
 static void put32(uint8_t *at,uint32_t value)
 {
@@ -123,6 +123,7 @@ void NativeAdrenoPreempt::snapshot(volatile uint32_t *row,unsigned first) const
 }
 volatile uint32_t *NativeAdrenoPreempt::openEvent(uint32_t to)
 {
+    if(!__atomic_load_n(&native_adreno_diag,__ATOMIC_RELAXED))return nullptr;
     const uint32_t n=native_adreno_switch_count;
     volatile uint32_t *row=native_adreno_switch_log[n&(NativeAdrenoSwitchLogRows-1)];
     for(unsigned i=0;i<NativeAdrenoSwitchLogWords;++i)row[i]=0;
@@ -154,9 +155,10 @@ void NativeAdrenoPreempt::closeEvent(uint32_t outcome)
 }
 void NativeAdrenoPreempt::noteTimeout(const uint32_t progress[6])
 {
-    if(!armed_ || !event_)return;
-    if(progress)for(unsigned i=0;i<6;++i)event_[28+i]=progress[i];
+    if(!armed_)return;
     stats_.faulted++;
+    if(!event_)return;
+    if(progress)for(unsigned i=0;i<6;++i)event_[28+i]=progress[i];
     closeEvent(2);
 }
 bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
@@ -187,7 +189,7 @@ bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
     if(io_.barrier(io_.cookie)) {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
     const uint32_t cntl=CntlStop|CntlLevel1|CntlSkipSaveRestore|(uses_gmem?CntlUsesGmem:0);
     if(io_.write32(io_.cookie,PreemptCntl,cntl)) {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
-    event_[6]=readCntl();
+    if(event_)event_[6]=readCntl();
     next_=ring;armed_=true;
     trigger_us_=now_us_?now_us_(clock_cookie_):0;
     stats_.triggers=stats_.triggers+1;

@@ -159,6 +159,30 @@ int main() {
         CHECK(!tel.scid9Ok && hw.delayUs > 0u);
     }
 
+    // 7. Post-s2idle reverifyAndReactivate(): intact slices -> zero MMIO writes; cleared slices -> re-activated.
+    {
+        FakeLlccHw hw{};
+        Telemetry tel{};
+        CHECK(initAndActivate(3u, &ops, &hw, &tel) == true);
+        hw.bcastWrites = 0u;
+        bool reactivated = true;
+        Telemetry tel2{};
+        CHECK(reverifyAndReactivate(3u, &ops, &hw, &tel2, &reactivated) == true);
+        CHECK(!reactivated);
+        CHECK(hw.bcastWrites == 0u);
+        CHECK(tel2.scid1Ok && tel2.scid9Ok && tel2.scid11Ok && tel2.attrReadbackOk && tel2.wrReadbackOk);
+
+        // Simulate llcc-off s2idle wiping SCID 9 & 11 back to idle + zeroing attrs.
+        hw.bcast[(9u << 12) + kActStatusOff] = kStatusIdle;
+        hw.bcast[(11u << 12) + kActStatusOff] = kStatusIdle;
+        hw.bcast[kOffWrScidEn] = 0u;
+        Telemetry tel3{};
+        CHECK(reverifyAndReactivate(3u, &ops, &hw, &tel3, &reactivated) == true);
+        CHECK(reactivated);
+        CHECK(hw.bcastWrites > 0u);
+        CHECK(tel3.scid1Ok && tel3.scid9Ok && tel3.scid11Ok && tel3.attrReadbackOk && tel3.wrReadbackOk);
+    }
+
     if (gFails) {
         std::fprintf(stderr, "muyu_gpu_llcc_host: %d failure(s)\n", gFails);
         return 1;

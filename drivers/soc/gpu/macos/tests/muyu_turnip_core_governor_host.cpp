@@ -79,6 +79,8 @@ static size_t gHostCpuPage = 16384;
 static bool gHostSurfaceUncached = false;
 static uint32_t gHostPhysCleanInv = 0;
 static uint32_t gHostPhysInv = 0;
+static uint32_t gHostReassertWcCalls = 0;
+static uint32_t gHostRestoreDefCalls = 0;
 
 size_t GpuCpuPageBytes() { return gHostCpuPage; }
 bool GpuCpuPagesFit() { return gHostCpuPage == 4096 || gHostCpuPage == 16384; }
@@ -90,8 +92,17 @@ IOReturn GpuCacheMaintainPhysical(const GpuSpan *, size_t, GpuCacheOperation op)
     return kIOReturnSuccess;
 }
 IOReturn GpuCacheSetWriteCombined(const GpuSpan *, size_t, bool, bool) { return kIOReturnSuccess; }
-IOReturn GpuCacheReassertWriteCombined(const GpuSpan *, size_t, uint32_t *, bool) { return kIOReturnSuccess; }
-IOReturn GpuCacheRestoreDefault(const GpuSpan *, size_t, bool) { return kIOReturnSuccess; }
+IOReturn GpuCacheReassertWriteCombined(const GpuSpan *, size_t, uint32_t *reset, bool)
+{
+    ++gHostReassertWcCalls;
+    if (reset) *reset += 1;
+    return kIOReturnSuccess;
+}
+IOReturn GpuCacheRestoreDefault(const GpuSpan *, size_t, bool)
+{
+    ++gHostRestoreDefCalls;
+    return kIOReturnSuccess;
+}
 bool GpuPagesUncached(const GpuSpan *, size_t) { return gHostSurfaceUncached; }
 
 static uint64_t gNextPhys = 0x200000000ull;
@@ -610,12 +621,70 @@ static void testGovernorAndTurnipDcvs()
     assert(!gov.deaf());
 }
 
+/* ---- Test 5: Wave Z53 B3-KMD (GpuBoNoCpu coherent WB-IS, Volatile skip restore) + B5 surface hash ---- */
+
+static void testZ53PrivateBoCoherentAndSurfaceHash()
+{
+    gHostCpuPage = 16384;
+    TestEnv env;
+    env.init(256ull << 20, 64ull << 20, true);
+    auto *p1 = new GpuPage{};
+    GpuConnection *c1 = env.device.open(p1, p1, 501, "Z53App", false);
+    assert(c1 != nullptr);
+
+    /* Private BO (GpuBoNew | GpuBoNoCpu) under GpuInfoCached (hw_cached=1):
+     * routed through WB-IS + VM_WIMG_DEFAULT -> ZERO GpuCacheReassertWriteCombined, ZERO GpuCacheRestoreDefault! */
+    gHostReassertWcCalls = gHostRestoreDefCalls = 0;
+    GpuBoCreated priv{};
+    assert(env.device.createBo(c1, reinterpret_cast<void *>(1),
+                               {0, 64ull << 10, GpuBoNew, GpuBoNoCpu}, &priv) == kIOReturnSuccess);
+    assert(gHostReassertWcCalls == 0u);
+    assert(env.device.closeHandle(c1, priv.handle) == kIOReturnSuccess);
+    drainHostCalls();
+    assert(gHostRestoreDefCalls == 0u);
+
+    /* Real CPU-mapped WC BO (GpuBoNew, flags=0): ALWAYS restores default pmap attributes on unwire
+     * (including Volatile) so VM_WIMG_WCOMB is never leaked back to XNU VM! */
+    gHostReassertWcCalls = gHostRestoreDefCalls = 0;
+    GpuBoCreated wc{};
+    assert(env.device.createBo(c1, reinterpret_cast<void *>(1),
+                               {0, 64ull << 10, GpuBoNew, 0u}, &wc) == kIOReturnSuccess);
+    assert(gHostReassertWcCalls == 1u);
+    uint32_t before = 0;
+    assert(env.device.setBoState(c1, {wc.handle, GpuBoVolatile, 0u}, &before) == kIOReturnSuccess);
+    drainHostCalls();
+    assert(gHostRestoreDefCalls == 1u); /* Volatile restores VM_WIMG_USE_DEFAULT before handing pages to XNU VM */
+    assert(env.device.setBoState(c1, {wc.handle, GpuBoKeep, 0u}, &before) == kIOReturnSuccess);
+    assert(gHostReassertWcCalls == 2u);
+    assert(env.device.closeHandle(c1, wc.handle) == kIOReturnSuccess);
+    drainHostCalls();
+    assert(gHostRestoreDefCalls == 2u); /* Destroy restores default attributes cleanly! */
+
+    /* Surface hash table: verify distinct surface vs watch pointers in importSurface() & waitSurface(). */
+    FakeSurfaceObj s0{new HostMemDesc(65536, 16384), 700, 0, false};
+    env.surf_table[0] = &s0;
+    GpuBoCreated imp1{}, imp2{};
+    assert(env.device.createBo(c1, reinterpret_cast<void *>(1), {700, 0, GpuBoSurface, 0}, &imp1) == kIOReturnSuccess);
+    assert(env.device.createBo(c1, reinterpret_cast<void *>(1), {700, 0, GpuBoSurface, 0}, &imp2) == kIOReturnSuccess);
+    assert(imp1.iova == imp2.iova); /* fast-path hash hit */
+    GpuRun run{};
+    assert(env.device.waitSurface(&s0, UINT64_MAX, &run) == kIOReturnSuccess);
+    assert(env.device.closeHandle(c1, imp1.handle) == kIOReturnSuccess);
+    assert(env.device.closeHandle(c1, imp2.handle) == kIOReturnSuccess);
+    env.device.close(c1);
+    env.device.forget(c1);
+    drainHostCalls();
+    s0.md->release();
+    env.surf_table[0] = nullptr;
+}
+
 int main()
 {
     testA735GpuInfo();
     testResidencyBudgetAndReserve();
     testSchedulerRewindAndSurfaceSync();
     testGovernorAndTurnipDcvs();
+    testZ53PrivateBoCoherentAndSurfaceHash();
     for (A830Call *c : gCalls) delete c;
     printf("muyu_turnip_core_governor_host: ALL PASSED\n");
     return 0;

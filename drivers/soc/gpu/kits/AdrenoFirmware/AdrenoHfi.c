@@ -130,5 +130,9 @@ AdrenoHfiStatus AdrenoHfiExchange(AdrenoHfi *h,unsigned id,const uint32_t *input
         if(status!=AdrenoHfiEmpty)return status;
         if(i+1<budget && wait_once && wait_once(h->cookie))return poison(h,AdrenoHfiWaitError);
     }
-    return poison(h,AdrenoHfiTimeout);
+    /* Recoverable transient timeout: clear pending_header without permanently poisoning
+     * the HFI session so subsequent votes can advance sequence and let AdrenoHfiPoll()
+     * skip any late reply to the timed-out sequence cleanly. */
+    h->pending_header=0;
+    return AdrenoHfiTimeout;
 }

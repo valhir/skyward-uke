@@ -935,18 +935,21 @@ static void testGen7110HwInitAndWalkFsrMask()
     CHECK((0x40000402u & kFsrFaultMask) == 0x40000002u); // SS + TF -> must fail & clear
     CHECK((0x80000404u & kFsrFaultMask) == 0x80000004u); // MULTI + AFF -> must fail & clear
 
-    // gen7_pwrup_reglist parity: 19 registers including GRAS_NC_MODE_CNTL (0x8602),
-    // UCHE_CMDQ_CONFIG (0x0e3c), and RBBM_NC_MODE_CNTL (0x0534).
-    CHECK(NATIVE_ADRENO_A740_PWRUP_COUNT == 19u);
+    // gen7_pwrup_reglist parity (B4): 17 static registers including UCHE_CMDQ_CONFIG (0x0e3c)
+    // and RBBM_NC_MODE_CNTL (0x0534); pipe-specific GRAS_NC_MODE_CNTL (0x8602) is emitted via
+    // dynamic BR/BV triplets and uninitialized TPL1_DBG_ECO_CNTL1 (0xb602) is excluded.
+    CHECK(NATIVE_ADRENO_A740_PWRUP_COUNT == 17u);
     bool hasGrasNc = false;
+    bool hasTpl1Dbg = false;
     bool hasUcheCmdq = false;
     bool hasRbbmNc = false;
     for (size_t i = 0; i < NATIVE_ADRENO_A740_PWRUP_COUNT; ++i) {
         if (NativeAdrenoA740PwrupRegs[i] == A740_GRAS_NC_MODE_CNTL) hasGrasNc = true;
+        if (NativeAdrenoA740PwrupRegs[i] == 0xb602u) hasTpl1Dbg = true;
         if (NativeAdrenoA740PwrupRegs[i] == 0x0e3cu) hasUcheCmdq = true;
         if (NativeAdrenoA740PwrupRegs[i] == 0x0534u) hasRbbmNc = true;
     }
-    CHECK(hasGrasNc && hasUcheCmdq && hasRbbmNc);
+    CHECK(!hasGrasNc && !hasTpl1Dbg && hasUcheCmdq && hasRbbmNc);
 }
 
 // ============================================================================

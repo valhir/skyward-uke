@@ -1039,8 +1039,8 @@ static void testSmmuL2BlockMappingsAndGpuSpace()
 
     smmu.tlbival = smmu.tlbiasid = smmu.tlbsync = 0;
     space.unmap(&r_2m);
-    CHECK(smmu.tlbival == 0u);
-    CHECK(smmu.tlbiasid == 1u); /* single ASID invalidate for 2 MiB block! */
+    CHECK(smmu.tlbival == 1u); /* single 2 MiB-strided TLBIVAL for 2 MiB L2 block (zero ASID=2 nuke)! */
+    CHECK(smmu.tlbiasid == 0u);
     CHECK(smmu.tlbsync == 1u);
     CHECK(space.pagedSpace().counters.blocks == 0u);
 

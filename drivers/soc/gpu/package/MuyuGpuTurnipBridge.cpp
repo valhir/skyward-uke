@@ -5,6 +5,7 @@
 #include "../core/GpuSpace.h"
 #include "../core/GpuUserClient.h"
 #include "../drivers/Adreno740/NativeAdrenoGpuContext.h"
+#include "../drivers/Adreno740/NativeAdrenoProfile.h"
 #include "../drivers/Adreno740/NativeAdrenoRing.h"
 #include "../kits/AdrenoPM4/AdrenoPM4.h"
 #include "../kits/ArmSmmu4K/ArmSmmu4KMmio.h"
@@ -35,8 +36,11 @@ enum : unsigned {
     kTurnipKbufCount = 11u,
 };
 
-/* 2 MiB-aligned IOVA for record1 (above record0 [0x10000000, 0x10418000), below smmu_info 0x20000000)
- * so both 4192 KiB preemption records map their leading 4 MiB as 2 MiB L2 SMMU blocks. */
+/* A735 (SM8635 / gen7_11_0) preemption record is 0x225000 (2196 KiB), not A740's 0x418000 (4192 KiB),
+ * saving ~3.9 MiB of contiguous wired RAM across the 2 rings.
+ * 2 MiB-aligned IOVA for record1 (above record0 [0x10000000, 0x10225000), below smmu_info 0x20000000)
+ * so both records map their leading 2 MiB as a 2 MiB L2 SMMU block. */
+constexpr size_t kTurnipA735PreemptRecordBytes = 0x225000u;
 constexpr uint64_t kTurnipPreemptRecord1Iova = UINT64_C(0x10600000);
 
 constexpr uint64_t kTurnipKbufIovas[kTurnipKbufCount] = {
@@ -47,7 +51,7 @@ constexpr uint64_t kTurnipKbufIovas[kTurnipKbufCount] = {
 };
 constexpr size_t kTurnipKbufBytes[kTurnipKbufCount] = {
     GpuSqeBytes, GpuRingBytes, GpuPageSize, GpuPageSize, GpuPageSize,
-    GpuPreemptRecordBytes, GpuPreemptRecordBytes,
+    kTurnipA735PreemptRecordBytes, kTurnipA735PreemptRecordBytes,
     GpuPageSize, GpuPageSize,
     GpuRingBytes, GpuPageSize
 };
@@ -95,6 +99,7 @@ struct TurnipBridgeState {
     /* Concurrency & power/recovery synchronization */
     IOLock *svc_lock = nullptr;
     uint32_t svc_wake = 0;
+    volatile uint32_t svc_wake_pending = 0;
     A830Call *retire_call = nullptr;
     A830Call *preempt_poll_call = nullptr;
     MuyuGpuTurnipPowerGate power_gate;
@@ -172,6 +177,7 @@ void wakeServiceThread()
 {
     if (IOLock *lk = __atomic_load_n(&gTurnip.svc_lock, __ATOMIC_ACQUIRE)) {
         IOLockLock(lk);
+        __atomic_store_n(&gTurnip.svc_wake_pending, 1u, __ATOMIC_RELEASE);
         IOLockWakeup(lk, &gTurnip.svc_wake, true);
         IOLockUnlock(lk);
     }
@@ -615,7 +621,8 @@ void turnipServiceThread(void *, wait_result_t)
     cfg.touchHoldMs = parseArg("muyu-gpu-turnip-touch-ms", 300u);
 
     const unsigned init_lvl = gTurnip.hw.current_level ? gTurnip.hw.current_level(gTurnip.hw.cookie) : min_lvl;
-    gTurnip.dcvs.init(cfg, uint8_t(init_lvl ? init_lvl : min_lvl), start_ns);
+    const uint8_t fixed_level = uint8_t((init_lvl >= 1u && init_lvl <= 11u) ? init_lvl : min_lvl);
+    gTurnip.dcvs.init(cfg, fixed_level, start_ns);
 
     const bool dcvs_enabled = parseArg("sheng-gpu-dcvs", 1u) != 0u;
     const uint64_t hang_timeout_ns = uint64_t(parseArg("muyu-gpu-turnip-hang-ms", 2000u)) * 1000000ull;
@@ -639,11 +646,21 @@ void turnipServiceThread(void *, wait_result_t)
     for (;;) {
         if (IOLock *lk = gTurnip.svc_lock) {
             IOLockLock(lk);
-            const bool sleep_long = gTurnip.dcvs.isIdle() && !gTurnip.device.running() &&
-                                    (!gTurnip.preempt_active || !gTurnip.rings.inFlight()) &&
-                                    !__atomic_load_n(&gTurnip.ring_failed, __ATOMIC_ACQUIRE);
-            const uint64_t deadline = a830Now() + (sleep_long ? idle_sleep_abs : active_sleep_abs);
-            IOLockSleepDeadline(lk, &gTurnip.svc_wake, deadline, THREAD_UNINT);
+            if (!__atomic_exchange_n(&gTurnip.svc_wake_pending, 0u, __ATOMIC_ACQ_REL)) {
+                const bool sleep_long = gTurnip.dcvs.isIdle() && !gTurnip.device.running() &&
+                                        (!gTurnip.preempt_active || !gTurnip.rings.inFlight()) &&
+                                        !__atomic_load_n(&gTurnip.ring_failed, __ATOMIC_ACQUIRE);
+                uint64_t sleep_abs = idle_sleep_abs;
+                if (!sleep_long) {
+                    if (dcvs_enabled)
+                        sleep_abs = a830NsToAbs(gTurnip.dcvs.nextWindowSleepNs(nowNs()));
+                    else
+                        sleep_abs = active_sleep_abs;
+                }
+                const uint64_t deadline = a830Now() + sleep_abs;
+                IOLockSleepDeadline(lk, &gTurnip.svc_wake, deadline, THREAD_UNINT);
+                __atomic_store_n(&gTurnip.svc_wake_pending, 0u, __ATOMIC_RELEASE);
+            }
             IOLockUnlock(lk);
         } else {
             IOSleep(16);
@@ -691,9 +708,10 @@ void turnipServiceThread(void *, wait_result_t)
                 gTurnip.hw.arm_busy_counter(gTurnip.hw.cookie);
             last_ticks = gTurnip.hw.read_busy_ticks ? gTurnip.hw.read_busy_ticks(gTurnip.hw.cookie) : 0ull;
             last_ns = now;
+            gTurnip.dcvs.resetWindow(now);
         }
 
-        /* 3. Frame-aware MuyuGpuGovernor DCVS tick. */
+        /* 3. Frame-aware MuyuGpuGovernor DCVS tick (and thermal ceiling enforcement even when dcvs=0). */
         if (dcvs_enabled) {
             const uint64_t cur_ticks = gTurnip.hw.read_busy_ticks ? gTurnip.hw.read_busy_ticks(gTurnip.hw.cookie) : last_ticks;
             const uint64_t dt_ns = now > last_ns ? now - last_ns : 0ull;
@@ -716,6 +734,13 @@ void turnipServiceThread(void *, wait_result_t)
                 } else if (muyuGpuTurnipShouldAllowCollapse(dec, in_flight)) {
                     (void)gTurnip.power_gate.tryCollapse(true, gTurnip.hw.ifpc_allow_collapse, gTurnip.hw.cookie);
                 }
+            }
+        } else if (gTurnip.hw.vote_level) {
+            const uint8_t ceil_lvl = gTurnip.dcvs.effectiveCeiling();
+            const uint8_t want_lvl = fixed_level <= ceil_lvl ? fixed_level : ceil_lvl;
+            if (want_lvl != gTurnip.dcvs.level()) {
+                const bool voted = gTurnip.hw.vote_level(gTurnip.hw.cookie, want_lvl, kMuyuGpuBusyNoAb);
+                gTurnip.dcvs.commitVote(want_lvl, now, voted);
             }
         }
 
@@ -895,12 +920,17 @@ extern "C" IOReturn muyu_gpu_turnip_prepare_context(volatile uint8_t *smmu_base,
         out_cpu[i] = nullptr;
     }
     const bool priv_kbuf = parseArg("muyu-gpu-priv-kbuf", 0u) == 1u;
+    const NativeAdrenoProfile *a735_profile = NativeAdrenoProfileTable::a735();
+    const size_t preempt_rec_bytes = (a735_profile && a735_profile->preempt_record_bytes)
+        ? a735_profile->preempt_record_bytes
+        : kTurnipA735PreemptRecordBytes;
     for (unsigned i = 0; i < kbuf_count; ++i) {
-        st = gTurnip.kbuf_mem[i].allocate(kTurnipKbufBytes[i], output_bits, true);
+        const size_t kbuf_bytes = (i == 5u || i == 6u) ? preempt_rec_bytes : kTurnipKbufBytes[i];
+        st = gTurnip.kbuf_mem[i].allocate(kbuf_bytes, output_bits, true);
         if (!st)
             st = gTurnip.kbuf_mem[i].makeWriteCombined();
         if (!st)
-            st = gTurnip.space.reserveAt(&gTurnip.kbuf_range[i], kTurnipKbufIovas[i], kTurnipKbufBytes[i]);
+            st = gTurnip.space.reserveAt(&gTurnip.kbuf_range[i], kTurnipKbufIovas[i], kbuf_bytes);
         if (!st) {
             const unsigned perms = nativeAdrenoKbufPermissions(i, priv_kbuf);
             st = gTurnip.space.map(&gTurnip.kbuf_range[i], gTurnip.kbuf_mem[i], {perms, false});
@@ -909,7 +939,7 @@ extern "C" IOReturn muyu_gpu_turnip_prepare_context(volatile uint8_t *smmu_base,
             report->status = st;
             return st;
         }
-        out_buffers[i] = {gTurnip.kbuf_mem[i].spans()[0].physical, kTurnipKbufBytes[i], kTurnipKbufIovas[i]};
+        out_buffers[i] = {gTurnip.kbuf_mem[i].spans()[0].physical, kbuf_bytes, kTurnipKbufIovas[i]};
         out_cpu[i] = static_cast<volatile uint8_t *>(gTurnip.kbuf_mem[i].mapping());
     }
 

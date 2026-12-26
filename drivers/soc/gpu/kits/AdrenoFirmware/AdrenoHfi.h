@@ -50,7 +50,9 @@ AdrenoHfiStatus AdrenoHfiPoll(AdrenoHfi *,uint32_t *payload,size_t capacity,
     size_t *payload_words,uint32_t *firmware_error);
 /* Serialized command + bounded response polling. Poll budget limits software
  * iterations, not hardware elapsed microseconds. Optional wait callback must
- * return promptly; an error poisons the session. Timeout also poisons it.
+ * return promptly; an error poisons the session. A transient timeout clears
+ * pending_header without poisoning so subsequent exchanges advance sequence
+ * and AdrenoHfiPoll() skips any late reply cleanly.
  * This transport alone performs no power/firmware/performance-table startup. */
 AdrenoHfiStatus AdrenoHfiExchange(AdrenoHfi *,unsigned id,const uint32_t *,size_t,
     unsigned poll_budget,int (*wait_once)(void *),uint32_t *,size_t,

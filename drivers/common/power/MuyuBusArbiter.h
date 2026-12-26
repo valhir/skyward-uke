@@ -517,8 +517,8 @@ muyu_bus__append_mhz_x10(char *buf, size_t cap, size_t *pos, uint32_t mhz_x10)
 	return true;
 }
 
-/* 8 ms ramp-up / 64 ms ramp-down DRV-2 voting hysteresis defaults. */
-#define MUYU_BUS_HYST_UP_MS        8u
+/* 0 ms ramp-up (immediate) / 64 ms ramp-down DRV-2 voting hysteresis defaults. */
+#define MUYU_BUS_HYST_UP_MS        0u
 #define MUYU_BUS_HYST_DOWN_MS      64u
 
 struct muyu_bus_hysteresis {
@@ -565,7 +565,7 @@ muyu_bus_tier_for_ddr_mhz(uint32_t ddr_mhz)
 	return 2u;
 }
 
-/* Apply 8 ms up / 64 ms down hysteresis to an arbiter decision.
+/* Apply MUYU_BUS_HYST_UP_MS (0 ms = immediate) up / 64 ms down hysteresis to an arbiter decision.
  * Returns true when cur_ddr_idx or cur_llcc_idx changed (including initial arm).
  */
 static inline bool
@@ -593,7 +593,17 @@ muyu_bus_hyst_update(struct muyu_bus_hysteresis *h,
 	bool changed = false;
 	if (want_up) {
 		h->down_pending = false;
-		if (!h->up_pending) {
+		if (MUYU_BUS_HYST_UP_MS == 0u) {
+			if (tgt_ddr > h->cur_ddr_idx) {
+				h->cur_ddr_idx = tgt_ddr;
+				changed = true;
+			}
+			if (tgt_llcc > h->cur_llcc_idx) {
+				h->cur_llcc_idx = tgt_llcc;
+				changed = true;
+			}
+			h->up_pending = false;
+		} else if (!h->up_pending) {
 			h->up_pending = true;
 			h->up_since_ms = now_ms;
 		} else if (now_ms >= h->up_since_ms &&

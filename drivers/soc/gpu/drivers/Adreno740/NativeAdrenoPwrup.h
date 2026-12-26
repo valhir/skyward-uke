@@ -31,13 +31,21 @@ public:
      * and writes nothing. */
     static IOReturn buildA7xx(int (*read)(void *,uint32_t,uint32_t *),void *cookie,
         uint8_t *out,size_t capacity,size_t *written);
-    /* Historical name kept for the A740 call sites and tests. */
+    /* Historical name kept for the A740 call sites and tests (17 static regs, 0 dynamic). */
     static IOReturn buildA740(int (*read)(void *,uint32_t,uint32_t *),void *cookie,
         uint8_t *out,size_t capacity,size_t *written);
-    /* Pack the 55-register A735 IFPC list, 19-register preemption list
+    /* Pack the 17-register preemption list and BR/BV GRAS_NC_MODE_CNTL dynamic
+     * triplets (0 IFPC regs) for dual-ring preemption when IFPC is disabled.
+     * Issues a posting read + dsb sy after every CP_APERTURE_CNTL_HOST write and
+     * restores CP_APERTURE_CNTL_HOST to PIPE_NONE even on read/pack failure. */
+    static IOReturn buildA7xxPreempt(
+        int (*read)(void *,uint32_t,uint32_t *),
+        int (*write)(void *,uint32_t,uint32_t),
+        void *cookie,uint8_t *out,size_t capacity,size_t *written);
+    /* Pack the 55-register A735 IFPC list, 17-register preemption list
      * (including UCHE_CMDQ_CONFIG 0x0e3c and RBBM_NC_MODE_CNTL 0x0534), and
-     * BR/BV GRAS_NC_MODE_CNTL dynamic triplets. Restores CP_APERTURE_CNTL_HOST
-     * to PIPE_NONE even on read/pack failure. */
+     * BR/BV GRAS_NC_MODE_CNTL dynamic triplets. Issues a posting read + dsb sy
+     * after every CP_APERTURE_CNTL_HOST write and restores PIPE_NONE on failure. */
     static IOReturn buildA7xxIfpc(
         int (*read)(void *,uint32_t,uint32_t *),
         int (*write)(void *,uint32_t,uint32_t),

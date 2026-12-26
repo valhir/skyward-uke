@@ -344,6 +344,28 @@ int main() {
     CHECK(hfi.poisoned == 0u && hfi.skipped == 1u && hfi.skipped_code == 0x88u && err == 0u);
   }
 
+  // 10. Recoverable transient AdrenoHfiExchange() timeout (B15): clears pending_header WITHOUT
+  //     poisoning, and a subsequent exchange skips any late reply to the timed-out sequence cleanly.
+  {
+    MockHfiEnv env;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    uint32_t out[16] = {}, err = 0;
+    size_t count = 0;
+    const uint32_t vote1[3] = {1u, 8u, 6u};
+    CHECK(AdrenoHfiExchange(&hfi, 30, vote1, 3, 4, nullptr, out, 16, &count, &err) == AdrenoHfiTimeout);
+    CHECK(hfi.poisoned == 0u);
+    CHECK(hfi.pending_header == 0u);
+
+    // Late reply for the timed-out command arrives in MSGQ before the next exchange.
+    MockHfiEnv::writeAck(&env);
+    env.auto_ack = true;
+    const uint32_t vote2[3] = {1u, 11u, 6u};
+    CHECK(AdrenoHfiExchange(&hfi, 30, vote2, 3, 8, nullptr, out, 16, &count, &err) == AdrenoHfiSuccess);
+    CHECK(hfi.poisoned == 0u && hfi.pending_header == 0u && hfi.skipped == 1u && err == 0u);
+  }
+
   if (gFails)
     return 1;
   std::puts("muyu_hfi_startup_host: ALL PASSED");

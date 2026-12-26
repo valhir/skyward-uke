@@ -136,7 +136,9 @@ IOReturn GpuDevice::createBo(GpuConnection *c,void *task,const GpuBoCreate &requ
     if(!bytes || bytes>GpuMemoryMaxBytes)return kIOReturnBadArgument;
     const bool backed=!(request.flags&GpuBoUnbacked);
     const bool hw_cached=(config_.info.flags&GpuInfoCached)!=0;
-    const bool cached=hw_cached && (!made || (request.flags&GpuBoCached)!=0);
+    /* When IO-coherent (hw_cached), route GpuBoNoCpu private BOs through WB-IS + VM_WIMG_DEFAULT:
+     * GPU snoops CPU zero-fill lines directly (zero pageable_wc_, zero pmap TLBIs, zero dc civac). */
+    const bool cached=hw_cached && (!made || (request.flags&(GpuBoCached|GpuBoNoCpu))!=0);
     IOReturn status=backed?charge(bytes,c->render_server):kIOReturnSuccess;
     if(status)return status;
     GpuBuffer *b=newBuffer(c);
@@ -218,6 +220,57 @@ IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32
 
 /* ---- surfaces */
 
+size_t GpuDevice::surfaceBucket(const void *p)
+{
+    const uint64_t v=uint64_t(uintptr_t(p));
+    return size_t((((v>>4)^(v>>16)^(v>>28))*UINT64_C(0x9e3779b97f4a7c15))>>56)&(SurfaceBuckets-1u);
+}
+GpuSurface *GpuDevice::findSurfaceLocked(const void *surface) const
+{
+    if(!surface)return nullptr;
+    for(GpuSurface *s=surface_buckets_[surfaceBucket(surface)];s;s=s->hash_surface_next)
+        if(s->surface==surface)return s;
+    return nullptr;
+}
+GpuSurface *GpuDevice::findSurfaceOrWatchLocked(const void *key) const
+{
+    if(!key)return nullptr;
+    if(GpuSurface *s=findSurfaceLocked(key))return s;
+    for(GpuSurface *s=watch_buckets_[surfaceBucket(key)];s;s=s->hash_watch_next)
+        if(s->watch==key)return s;
+    return nullptr;
+}
+void GpuDevice::insertSurfaceLocked(GpuSurface *s)
+{
+    s->next=surfaces_;
+    surfaces_=s;
+    const size_t sb=surfaceBucket(s->surface);
+    s->hash_surface_next=surface_buckets_[sb];
+    surface_buckets_[sb]=s;
+    if(s->watch) {
+        const size_t wb=surfaceBucket(s->watch);
+        s->hash_watch_next=watch_buckets_[wb];
+        watch_buckets_[wb]=s;
+    } else {
+        s->hash_watch_next=nullptr;
+    }
+}
+void GpuDevice::unlinkSurfaceLocked(GpuSurface *s,GpuSurface **at)
+{
+    *at=s->next;
+    s->next=nullptr;
+    for(GpuSurface **p=&surface_buckets_[surfaceBucket(s->surface)];*p;p=&(*p)->hash_surface_next) {
+        if(*p==s) {*p=s->hash_surface_next;break;}
+    }
+    s->hash_surface_next=nullptr;
+    if(s->watch) {
+        for(GpuSurface **p=&watch_buckets_[surfaceBucket(s->watch)];*p;p=&(*p)->hash_watch_next) {
+            if(*p==s) {*p=s->hash_watch_next;break;}
+        }
+        s->hash_watch_next=nullptr;
+    }
+}
+
 IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoCreated *out)
 {
     const GpuServices &services=config_.services;
@@ -232,8 +285,7 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
         /* Fast path: reuse an already-tracked GpuSurface (cross-process import, duplicate handle,
          * or warm orphan-cache hit) without taking the IOSurface lock in surface_watch(). */
         GpuHeld held(lock_);
-        GpuSurface *s=surfaces_;
-        while(s && s->surface!=surface)s=s->next;
+        GpuSurface *s=findSurfaceLocked(surface);
         if(s) {
             hit=true;
             if(!s->surface_id && id)s->surface_id=id;
@@ -255,8 +307,7 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
     if(!watch) {services.surface_done(surface,nullptr);return kIOReturnNoMemory;}
     {
         GpuHeld held(lock_);
-        GpuSurface *s=surfaces_;
-        while(s && s->surface!=surface)s=s->next;
+        GpuSurface *s=findSurfaceLocked(surface);
         if(!s && !(s=new GpuSurface))status=kIOReturnNoMemory;
         if(!status && !s->surface) {
             status=s->memory.import(memory,offset-into,pageUp(into+bytes),config_.output_bits);
@@ -265,7 +316,7 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
             else {
                 s->surface=surface;s->watch=watch;s->surface_id=id;surface=nullptr;
                 s->idle_since=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
-                s->next=surfaces_;surfaces_=s;
+                insertSurfaceLocked(s);
             }
         }
         if(!status) {
@@ -509,8 +560,7 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
     GpuSurface *held_surface=nullptr;
     {
         GpuHeld held(lock_);
-        GpuSurface *s=surfaces_;
-        while(s && s->surface!=surface && s->watch!=surface)s=s->next;
+        GpuSurface *s=findSurfaceOrWatchLocked(surface);
         if(!s || !s->written.timeline)return kIOReturnSuccess;
         written=s->written;written.timeline->retain();
         if(!config_.surface_coherent) {
@@ -576,7 +626,7 @@ bool GpuDevice::giveBack(bool reclaim)
                 const uint32_t age=now_ticks-s->idle_since;
                 if(!s->handles) {
                     if(reclaim || !open_conns || s->pages!=GpuSurfacePages::Wired || pressure || age>=OrphanTicks) {
-                        gone=s;*at=s->next;break;
+                        gone=s;unlinkSurfaceLocked(s,at);break;
                     }
                     ++wired_orphans;
                     wired_orphan_bytes+=s->memory.bytes();
@@ -597,7 +647,7 @@ bool GpuDevice::giveBack(bool reclaim)
             }
             if(!gone && oldest_orphan_at && (wired_orphans>OrphanMaxCount || wired_orphan_bytes>orphan_cap)) {
                 gone=*oldest_orphan_at;
-                *oldest_orphan_at=gone->next;
+                unlinkSurfaceLocked(gone,oldest_orphan_at);
             }
             if(!gone && oldest_wired) {
                 const uint32_t idle_limit=(pressure || surface_bytes_>softSurfaceCap())?IdleTicksPressure:IdleTicksHot;
@@ -611,7 +661,12 @@ bool GpuDevice::giveBack(bool reclaim)
     }
     if(b) {
         if(b->closed)destroy(b);
-        else if(b->wanted!=GpuPurge::Keep && b->applied==GpuPurge::Keep) {unback(b);b->memory.purge(b->wanted);b->applied=b->wanted;}
+        else if(b->wanted!=GpuPurge::Keep && b->applied==GpuPurge::Keep) {
+            /* Always restore default pmap attributes before returning purgeable pages to XNU VM. */
+            unback(b);
+            b->memory.purge(b->wanted);
+            b->applied=b->wanted;
+        }
     } else if(gone)destroy(gone);
     else if(cold) {
         unpin(cold);

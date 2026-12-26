@@ -129,6 +129,8 @@ IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
     const bool contig = (options & kIOMemoryPhysicallyContiguous) != 0;
     if (contig && capacity >= 0x200000u)
         gNextPa = (gNextPa + 0x1fffffull) & ~0x1fffffull;
+    else if (contig && capacity >= 0x10000u)
+        gNextPa = (gNextPa + 0xffffull) & ~0xffffull;
     auto *d = new SimpleHostDesc(capacity, gNextPa, contig);
     gNextPa += (contig ? capacity : capacity * 2u) + 0x200000ull;
     return d;
@@ -322,10 +324,13 @@ static void testGpuSpaceMapAndBlockHint()
     space.release(&blk1);
     space.release(&small0);
 
-    /* 2D: TLBI threshold: <= 64 KiB uses per-page TLBIVAL; > 64 KiB uses single TLBIASID! */
-    const auto checkUnmapTlb = [&](size_t bytes, uint32_t expect_val, uint32_t expect_asid) {
+    /* 2D: Safe strided TLBI (B16): avoids nuking shared ASID=2 TLB across >64 KiB / 2 MiB ranges!
+     *  - L3 leaves (scattered OR contiguous) <= 2 MiB (512 pages): strict 4 KiB TLBIVAL (does NOT assume
+     *    unverified SM8635 bit-52 CONTIGUOUS TLB coalescing); > 2 MiB: TLBIASID fallback
+     *  - Pure 2 MiB L2 blocks: architecturally guaranteed 2 MiB-strided TLBIVAL (1 write per 2 MiB block) */
+    const auto checkUnmapTlb = [&](size_t bytes, bool contig, uint32_t expect_val, uint32_t expect_asid) {
         GpuMemory m;
-        CHECK(m.allocate(bytes, 40u, false) == kIOReturnSuccess);
+        CHECK(m.allocate(bytes, 40u, contig) == kIOReturnSuccess);
         GpuRange rng{};
         rng.owner = 42;
         CHECK(space.reserve(&rng, bytes) == kIOReturnSuccess);
@@ -338,10 +343,36 @@ static void testGpuSpaceMapAndBlockHint()
         space.release(&rng);
         m.release();
     };
-    checkUnmapTlb(16u << 10, 4u, 0u);   /* 16 KiB = 4 pages -> 4 TLBIVAL */
-    checkUnmapTlb(64u << 10, 16u, 0u);  /* 64 KiB = 16 pages (threshold) -> 16 TLBIVAL */
-    checkUnmapTlb(128u << 10, 0u, 1u);  /* 128 KiB = 32 pages -> 1 TLBIASID instead of 32 MMIO writes! */
-    checkUnmapTlb(1u << 20, 0u, 1u);    /* 1 MiB = 256 pages -> 1 TLBIASID instead of 256 MMIO writes! */
+    checkUnmapTlb(16u << 10, false, 4u, 0u);    /* 16 KiB scattered = 4 pages -> 4 TLBIVAL */
+    checkUnmapTlb(64u << 10, false, 16u, 0u);   /* 64 KiB scattered = 16 pages -> 16 TLBIVAL */
+    checkUnmapTlb(128u << 10, false, 32u, 0u);  /* 128 KiB scattered = 32 pages -> 32 TLBIVAL (no ASID nuke!) */
+    checkUnmapTlb(1u << 20, false, 256u, 0u);   /* 1 MiB scattered = 256 pages -> 256 TLBIVAL (no ASID nuke!) */
+    checkUnmapTlb(4u << 20, false, 0u, 1u);     /* 4 MiB scattered = 1024 pages (>512) -> 1 TLBIASID fallback */
+    checkUnmapTlb(64u << 10, true, 16u, 0u);    /* 64 KiB contiguous L3 -> safe 4K stride (16 TLBIVAL, no bit-52 assumption!) */
+    checkUnmapTlb(128u << 10, true, 32u, 0u);   /* 128 KiB contiguous L3 -> safe 4K stride (32 TLBIVAL) */
+    checkUnmapTlb(1u << 20, true, 256u, 0u);    /* 1 MiB contiguous L3 -> safe 4K stride (256 TLBIVAL) */
+    checkUnmapTlb(2u << 20, true, 512u, 0u);    /* 2 MiB contiguous into reused L3 table -> safe 4K stride (512 TLBIVAL) */
+    /* Fresh L2 slot (never split into L3): 2 MiB / 4 MiB contiguous maps as L2 blocks -> 1 / 2 TLBIVAL! */
+    {
+        GpuRange blk2{}, blk4{};
+        GpuMemory m2, m4;
+        CHECK(m2.allocate(2u << 20, 40u, true) == kIOReturnSuccess);
+        CHECK(m4.allocate(4u << 20, 40u, true) == kIOReturnSuccess);
+        CHECK(space.reserveAt(&blk2, 0x120000000ull, 2u << 20) == kIOReturnSuccess);
+        CHECK(space.map(&blk2, m2, {ArmSmmu4KRead | ArmSmmu4KWrite, true}) == kIOReturnSuccess);
+        smmu.tlbival = smmu.tlbiasid = smmu.tlbsync = 0;
+        space.unmap(&blk2);
+        CHECK(smmu.tlbival == 1u && smmu.tlbiasid == 0u && smmu.tlbsync == 1u);
+        CHECK(space.reserveAt(&blk4, 0x120200000ull, 4u << 20) == kIOReturnSuccess);
+        CHECK(space.map(&blk4, m4, {ArmSmmu4KRead | ArmSmmu4KWrite, true}) == kIOReturnSuccess);
+        smmu.tlbival = smmu.tlbiasid = smmu.tlbsync = 0;
+        space.unmap(&blk4);
+        CHECK(smmu.tlbival == 2u && smmu.tlbiasid == 0u && smmu.tlbsync == 1u);
+        space.release(&blk4);
+        space.release(&blk2);
+        m4.release();
+        m2.release();
+    }
     CHECK(!space.dead() && smmu.faults == 0u);
 }
 

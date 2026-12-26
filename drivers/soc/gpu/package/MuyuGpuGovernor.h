@@ -72,7 +72,7 @@ public:
     bool unhurried() const {return __atomic_load_n(&unhurried_,__ATOMIC_ACQUIRE);}
     uint32_t khz() const
     {
-        uint32_t most=0;
+        uint32_t most=__atomic_load_n(&frame_,__ATOMIC_ACQUIRE);
         for(const Ask &ask:asks_)most=ask.work>most?ask.work:most,most=ask.frame>most?ask.frame:most;
         return !resuming_?most:most*2>ResumeKhz?most*2:ResumeKhz;
     }
@@ -94,6 +94,7 @@ private:
 enum : uint32_t {
     kMuyuGpuDdrChannels = 4u,
     kMuyuGpuHfiBwNoAb = 0xFFFF0000u,
+    kMuyuGpuBusyNoAb = 0xFFFFFFFFu,
     kMuyuGpuHfiGetValue = 12u,
     kMuyuGpuHfiValueGmuAbVote = 122u,
 };
@@ -113,6 +114,7 @@ inline uint32_t muyuGpuHfiBwWord(unsigned bwIndex,bool abSupported,uint32_t busy
 {
     const uint32_t bus=uint32_t(bwIndex);
     if(!abSupported || !bwTable || bwCount<2u)return bus;
+    if(busyPermille==kMuyuGpuBusyNoAb)return kMuyuGpuHfiBwNoAb|bus;
     if(busyPermille>1000u)busyPermille=1000u;
     const uint32_t ddr=bwIndex<bwCount?bwTable[bwIndex]:0u;
     const uint32_t top=bwTable[bwCount-1u];
@@ -139,6 +141,7 @@ struct MuyuGpuTurnipDcvsDecision {
     bool idle=false;
     bool wantSlumber=false;
     bool inputWake=false;
+    bool windowClosed=false;
     uint32_t busyPermille=0;
     uint32_t governorKhz=0;
 };
@@ -176,6 +179,8 @@ public:
         khzNs_=0;
         windowSpanNs_=0;
         windowBusyNs_=0;
+        lastBusyPermille_=0;
+        haveWindowBusy_=false;
         __atomic_store_n(&submits_,0u,__ATOMIC_RELEASE);
         seenSubmits_=0;
         __atomic_store_n(&inputs_,0u,__ATOMIC_RELEASE);
@@ -242,6 +247,28 @@ public:
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
     uint8_t level() const {return curLevel_;}
     const MuyuGpuGovernor &governor() const {return governor_;}
+    uint64_t lastWindowNs() const {return lastWindowNs_;}
+    uint64_t windowNs() const {return uint64_t(config_.windowMs)*1000000ull;}
+
+    /* Remaining time until the active XO measurement window closes (lastWindowNs_ + winNs).
+     * Prevents mid-window wakes from re-sleeping a full +16 ms and delaying window closure. */
+    uint64_t nextWindowSleepNs(uint64_t nowNs) const
+    {
+        const uint64_t win=windowNs();
+        if(!lastWindowNs_)return win;
+        const uint64_t deadline=lastWindowNs_+win;
+        if(deadline<=nowNs)return 500000ull; /* overdue: brief 0.5 ms floor to avoid busy-spin */
+        const uint64_t rem=deadline-nowNs;
+        return rem>win?win:rem;
+    }
+
+    void resetWindow(uint64_t nowNs)
+    {
+        windowSpanNs_=0;
+        windowBusyNs_=0;
+        khzNs_=0;
+        lastWindowNs_=nowNs;
+    }
 
     void commitVote(uint8_t level,uint64_t nowNs,bool ok)
     {
@@ -272,6 +299,8 @@ public:
             windowSpanNs_=0;
             windowBusyNs_=0;
             khzNs_=0;
+            lastBusyPermille_=0;
+            haveWindowBusy_=false;
             lastWindowNs_=nowNs;
             __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
         }
@@ -287,6 +316,7 @@ public:
         if(windowSpanNs_>=winNs) {
             const uint32_t permille=uint32_t(windowBusyNs_*1000ull/windowSpanNs_);
             const uint32_t avgKhz=uint32_t(khzNs_/windowSpanNs_);
+            out.windowClosed=true;
             out.busyPermille=permille;
             windowSpanNs_=0;
             windowBusyNs_=0;
@@ -299,14 +329,23 @@ public:
                 if(!inFlight && !newSubmit && nowNs>submitted && nowNs-submitted>=idleThresholdNs) {
                     governor_.pause();
                     idleSinceNs_=nowNs;
+                    lastBusyPermille_=0;
+                    haveWindowBusy_=false;
                     __atomic_store_n(&idle_,true,__ATOMIC_SEQ_CST);
                 } else {
+                    lastBusyPermille_=permille;
+                    haveWindowBusy_=true;
                     governor_.window(nowNs,avgKhz?avgKhz:khzOf(curLevel_),permille);
                 }
             }
         }
 
         const bool nowIdle=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE);
+        if(!out.windowClosed) {
+            /* Never pass AB=0 on a non-window active boost/wake (noteInput/noteSubmit/noteFrame);
+             * preserve the last active window busy permille or mark kMuyuGpuBusyNoAb (IB-only). */
+            out.busyPermille=nowIdle?0u:((haveWindowBusy_ && lastBusyPermille_>0u)?lastBusyPermille_:uint32_t(kMuyuGpuBusyNoAb));
+        }
         out.idle=nowIdle;
         out.governorKhz=governor_.khz();
 
@@ -345,6 +384,8 @@ private:
     uint64_t khzNs_=0;
     uint64_t windowSpanNs_=0;
     uint64_t windowBusyNs_=0;
+    uint32_t lastBusyPermille_=0;
+    bool haveWindowBusy_=false;
     uint32_t submits_=0,seenSubmits_=0;
     uint32_t inputs_=0,seenInputs_=0;
     uint64_t frameHits_=0;
