@@ -237,6 +237,8 @@ constexpr uint32_t kVbifClkOn = 0x004u, kVbifAxiHalt0 = 0x208u, kVbifAxiHalt1 = 
 constexpr uint32_t kVbifHaltInitialUs = 20000u;   // 20 ms initial AXI drain before CTL soft-reset retry
 constexpr uint32_t kVbifHaltRetryUs = 50000u;     // 50 ms post-CTL-reset AXI drain (matches SDE MAX_XIN_HALT_TIMEOUT)
 constexpr uint32_t kCtlSwResetTimeoutUs = 2000u;  // 2 ms CTL soft-reset self-clear bound (matches DpuPanel.h)
+constexpr uint32_t kCtlResetSettleUs = 100u;      // 100 us post-CTL-reset AXI drop window before re-asserting halt
+constexpr uint32_t kColdFrameDrainUs = 40000u;    // 40 ms bounded VBlank/frame-edge drain (covers 30 Hz VRR)
 constexpr uint32_t vbifWord(unsigned i)
 {
   return i < 4u ? 0x0b0u + 4u * i : i < 8u ? 0x0c0u + 4u * (i - 4u) : i < 10u ? 0x160u + 4u * (i - 8u) : 0x550u + 4u * (i - 10u);
@@ -971,19 +973,78 @@ bool verifyPhyPllSnapshot(Io &io, const Snapshot &s, Report &r)
   return ok;
 }
 
+// Tracks consecutive cleanly-rolled-back transient cold-sleep failures (e.g. hot-display VBIF AXI
+// halt timeout that rolled back cleanly without touching GDSC/PLL/MMCX) so a single transient
+// falls back to Level 1 light sleep for that sleep cycle without permanently killing panel=2,
+// while repeated consecutive rollbacks or any fatal/unrecovered error degrade permanently.
+struct ColdFallbackTracker {
+  static constexpr uint32_t kDefaultTransientThreshold = 3u;
+  uint32_t threshold = kDefaultTransientThreshold;
+  uint32_t consecutiveTransients = 0u;
+  uint32_t totalFailures = 0u;
+  bool degradedToLight = false;
+
+  void recordSuccess() { consecutiveTransients = 0u; }
+
+  bool recordFailure(bool fatal, bool mmcxBusy)
+  {
+    ++totalFailures;
+    if (fatal) {
+      degradedToLight = true;
+      return true;
+    }
+    if (mmcxBusy) return degradedToLight;
+    ++consecutiveTransients;
+    const uint32_t limit = threshold ? threshold : 1u;
+    if (consecutiveTransients >= limit) degradedToLight = true;
+    return degradedToLight;
+  }
+};
+
 template <class Io>
-bool stopIntfsBeforeCold(Io &io, uint32_t savedIntfEn[2], const char **why)
+bool stopIntfsBeforeCold(Io &io, uint32_t savedIntfEn[2], const char **why, bool *frameDrainedOut = nullptr)
 {
-  // Best-effort wait (bounded 20 ms) for any pending CTL_FLUSH on active CTLs to retire before
-  // stopping INTF1/INTF2 so in-flight flips finish cleanly before VBIF AXI halt.
-  for (unsigned c = 0; c < kCtlCount; ++c) {
-    const uint64_t b = kMdp + kCtlBase + kCtlStride * c;
-    if (!io.rd(b + kCtlIntfActive)) continue;
-    for (uint32_t waited = 0u; waited < panel::kEngineStopUs / 2u && io.rd(b + kCtlFlush); waited += 100u) {
+  if (frameDrainedOut) *frameDrainedOut = false;
+  auto drainPendingFlushes = [&]() {
+    // Best-effort wait (bounded 20 ms) for any pending CTL_FLUSH on active CTLs to retire before
+    // stopping INTF1/INTF2 so in-flight flips finish cleanly before VBIF AXI halt.
+    for (unsigned c = 0; c < kCtlCount; ++c) {
+      const uint64_t b = kMdp + kCtlBase + kCtlStride * c;
+      if (!io.rd(b + kCtlIntfActive)) continue;
+      for (uint32_t waited = 0u; waited < panel::kEngineStopUs / 2u && io.rd(b + kCtlFlush); waited += 100u) {
+        io.delayUs(100u);
+      }
+    }
+  };
+  drainPendingFlushes();
+  bool intfRunning[2] = {};
+  uint32_t frameStart[2] = {};
+  for (unsigned i = 0; i < 2u; ++i) {
+    savedIntfEn[i] = io.rd(slices::intfReg(i + 1u, kIntfEn));
+    intfRunning[i] = (savedIntfEn[i] & 1u) != 0u && (io.rd(slices::intfReg(i + 1u, kIntfStatus)) & slices::kIntfStatusOn) != 0u;
+    if (intfRunning[i]) frameStart[i] = io.rd(slices::intfReg(i + 1u, kIntfFrameCount));
+  }
+  // Wait for a real VBlank / frame-done drain boundary while active INTF1/2 are still scanning so
+  // recently-latched UBWC/DMA0 cursor AXI bursts retire cleanly before disabling INTF1/2 and before
+  // linkOff()/mdssOff() asserts VBIF_AXI_HALT_CTRL0=1. Skips with 0 wait if INTFs are already stopped,
+  // and falls through non-blockingly at kColdFrameDrainUs if already idle/stalled.
+  if (intfRunning[0] || intfRunning[1]) {
+    bool edgeSeen = false;
+    for (uint32_t waited = 0u; waited < kColdFrameDrainUs; waited += 100u) {
+      bool allAdvanced = true;
+      for (unsigned i = 0; i < 2u; ++i) {
+        if (!intfRunning[i]) continue;
+        if (io.rd(slices::intfReg(i + 1u, kIntfFrameCount)) == frameStart[i]) allAdvanced = false;
+      }
+      if (allAdvanced) {
+        edgeSeen = true;
+        break;
+      }
       io.delayUs(100u);
     }
+    if (frameDrainedOut) *frameDrainedOut = edgeSeen;
+    drainPendingFlushes();
   }
-  for (unsigned i = 0; i < 2u; ++i) savedIntfEn[i] = io.rd(slices::intfReg(i + 1u, kIntfEn));
   // Stop INTF1 (master) first, then INTF2 (slave), waiting for each INTF_STATUS bit to clear.
   for (unsigned i = 0; i < 2u; ++i) {
     if (savedIntfEn[i] & 1u) {
@@ -1606,6 +1667,7 @@ struct Run {
       wr(kVbif + kVbifAxiHalt0, 0u);
       r.ctlResetAttempted = resetActiveCtls();
       r.vbifRetryUsed = true;
+      io.delayUs(kCtlResetSettleUs);
       wr(kVbif + kVbifAxiHalt0, 1u);
       halted = pollQuiet(kVbif + kVbifAxiHalt1, 1u, 1u, 100u, kVbifHaltRetryUs);
     }

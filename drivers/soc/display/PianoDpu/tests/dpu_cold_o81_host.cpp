@@ -68,7 +68,9 @@ struct MockIo {
   bool forceIntfNoStart = false;
   bool forceLaneNotLp11 = false;
   unsigned forceStallIntfMask = 0u;   // bit 0: INTF1 frame count stalled, bit 1: INTF2 stalled
+  uint32_t frameAdvanceAfterUs = 0u;  // when non-zero, INTF1/2 frame counters hold steady until us >= this timestamp
   uint32_t mockFrame[2] = {100u, 100u};
+  uint64_t intf1DisableUs = 0u;
   uint64_t lastCtlFlushWriteIdx = 0;
   uint64_t intfEnWriteIdx[2] = {};
   uint64_t pllStartWriteIdx = 0;
@@ -137,6 +139,7 @@ struct MockIo {
       }
       if (pa == slices::intfReg(i, kIntfFrameCount)) {
         if ((regs[slices::intfReg(i, kIntfEn)] & 1u) && !(forceStallIntfMask & (1u << (i - 1u)))) {
+          if (frameAdvanceAfterUs && us < frameAdvanceAfterUs) return mockFrame[i - 1u];
           return mockFrame[i - 1u]++;
         }
         return mockFrame[i - 1u];
@@ -199,7 +202,10 @@ struct MockIo {
     for (unsigned i = 0; i < 2u; ++i) {
       if (pa == slices::intfReg(i + 1u, kIntfEn)) {
         intfEnWriteIdx[i] = writeSeq;
-        if (v == 0u) intfStopOrder[i] = writeSeq;
+        if (v == 0u) {
+          intfStopOrder[i] = writeSeq;
+          if (i == 0u) intf1DisableUs = us;
+        }
       }
     }
     if (pa == kDsiPhy[0] + kPhyPllCntrl && v == 1u) pllStartWriteIdx = writeSeq;
@@ -1481,6 +1487,100 @@ void testZ47VbifHaltRecoveryAndCleanRollback()
   }
 }
 
+void testZ53bHotDisplayDrainAndTransientFallback()
+{
+  // 1. Hot-display drain: stopIntfsBeforeCold() MUST wait for a real VBlank / frame-edge boundary
+  //    after CTL_FLUSH clears BEFORE disabling INTF1/2 and BEFORE linkOff()/mdssOff() halts VBIF!
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    io.us = 1000u;
+    io.regs[slices::ctlReg(0u, kCtlFlush)] = 0x3u;
+    io.ctlFlushDrainPolls = 4u;       // drains in 300 us (at us=1300)
+    io.frameAdvanceAfterUs = 9600u;   // simulates ~8.3 ms active 120 Hz frame before VBlank edge
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    bool frameDrained = false;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why, &frameDrained));
+    CHECK(frameDrained);
+    CHECK(io.ctlFlushDrainPolls == 0u);
+    CHECK(io.intf1DisableUs >= 9600u);
+    CHECK(io.intfStopOrder[0] > 0u && io.intfStopOrder[1] > io.intfStopOrder[0]);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 0u && io.regs[slices::intfReg(2u, kIntfEn)] == 0u);
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(off.ok && off.reached == kMdssDepth && off.rscVoteDropped);
+  }
+
+  // 2. Already-idle / stopped INTFs skip the frame-edge drain with 0 wait.
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    io.regs[slices::intfReg(1u, kIntfEn)] = 0u;
+    io.regs[slices::intfReg(2u, kIntfEn)] = 0u;
+    io.us = 5000u;
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    bool frameDrained = true;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why, &frameDrained));
+    CHECK(!frameDrained);
+    // Only the final 100 us quiet check elapsed; zero frame-drain stall!
+    CHECK(io.us == 5100u);
+  }
+
+  // 3. Stalled frame counter during drain is strictly bounded at kColdFrameDrainUs (40 ms) and falls
+  //    through non-blockingly without breaking stopIntfsBeforeCold().
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    io.forceStallIntfMask = 0x3u;
+    io.us = 0u;
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    bool frameDrained = true;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why, &frameDrained));
+    CHECK(!frameDrained);
+    CHECK(io.intf1DisableUs >= kColdFrameDrainUs && io.intf1DisableUs <= kColdFrameDrainUs + 200u);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 0u && io.regs[slices::intfReg(2u, kIntfEn)] == 0u);
+  }
+
+  // 4. ColdFallbackTracker: single cleanly-rolled-back VBIF timeout does NOT permanently kill panel=2;
+  //    clean sleep resets consecutive streak; 3 consecutive clean rollbacks degrade safely;
+  //    MMCX contention never degrades permanently; fatal/unrecovered error degrades immediately.
+  {
+    ColdFallbackTracker tr{};
+    CHECK(tr.threshold == 3u && !tr.degradedToLight);
+    // Transient #1 (clean rollback): stays panel=2 (returns false -> immediate light fallback for this cycle only).
+    CHECK(!tr.recordFailure(/*fatal=*/false, /*mmcxBusy=*/false));
+    CHECK(tr.consecutiveTransients == 1u && tr.totalFailures == 1u && !tr.degradedToLight);
+    // Transient #2 (clean rollback): still stays panel=2.
+    CHECK(!tr.recordFailure(/*fatal=*/false, /*mmcxBusy=*/false));
+    CHECK(tr.consecutiveTransients == 2u && tr.totalFailures == 2u && !tr.degradedToLight);
+    // Shared MMCX busy does NOT advance consecutiveTransients or degrade panel=2.
+    CHECK(!tr.recordFailure(/*fatal=*/false, /*mmcxBusy=*/true));
+    CHECK(tr.consecutiveTransients == 2u && tr.totalFailures == 3u && !tr.degradedToLight);
+    // Successful cold sleep resets consecutiveTransients back to 0!
+    tr.recordSuccess();
+    CHECK(tr.consecutiveTransients == 0u && !tr.degradedToLight);
+    // 3 consecutive clean-rollback transients degrade panel=2 -> 1 safely on the 3rd.
+    CHECK(!tr.recordFailure(/*fatal=*/false, /*mmcxBusy=*/false));
+    CHECK(!tr.recordFailure(/*fatal=*/false, /*mmcxBusy=*/false));
+    CHECK(tr.recordFailure(/*fatal=*/false, /*mmcxBusy=*/false));
+    CHECK(tr.consecutiveTransients == 3u && tr.degradedToLight);
+
+    // Fatal / unrecovered error (e.g. rollback failed, wake stall) degrades permanently on the 1st failure!
+    ColdFallbackTracker fatalTr{};
+    CHECK(fatalTr.recordFailure(/*fatal=*/true, /*mmcxBusy=*/false));
+    CHECK(fatalTr.degradedToLight && fatalTr.totalFailures == 1u);
+  }
+}
+
 }  // namespace
 
 int main()
@@ -1498,6 +1598,7 @@ int main()
   testO81Lp11AndLongWrite39();
   testLivenessSelfCheckStallFails();
   testZ47VbifHaltRecoveryAndCleanRollback();
+  testZ53bHotDisplayDrainAndTransientFallback();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

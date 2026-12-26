@@ -49,6 +49,15 @@ static constexpr uint32_t kFormatR10K = fourcc('R', '1', '0', 'k');
 // plain BGRA rows (NativeGopDisplay::openSource reads it as such).
 static constexpr uint32_t kFormatBGRALossless = fourcc('&', 'B', 'G', 'A');
 
+// Single-pipe Source-Split DMA0 HW cursor default (Z53b): enabled by default; piano-dpu-cursor=0
+// or native-gop-display-hw-cursor=0 remains available as an emergency override.
+static constexpr unsigned kDefaultHwCursorEnabled = 1u;
+
+constexpr bool resolveHwCursorMode(bool flipMode, unsigned cursorMode, unsigned hwCursorArg)
+{
+    return flipMode && (hwCursorArg != 0u) && (cursorMode != 0u);
+}
+
 // The layout a zero-copy flip offers PianoDpu (native-gop-display-flip-lossless=1, docs/drivers/dpu.md §4.1): an '&BGA' surface with
 // one plane of 4-byte elements is offered as plain 'BGRA' at plane 0's offset and rows (the top-level row of such a surface is not its
 // pixel pitch: flip4 logged "row 3200" for a 3200-wide frame); every other surface keeps its top-level layout and format, which

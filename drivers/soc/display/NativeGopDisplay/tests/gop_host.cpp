@@ -3909,6 +3909,15 @@ int main()
     CHECK(pp.canPresent() && pp.wakeComplete);
     CHECK(!pp.requeueWake());
   }
+  // Z53b: HW cursor defaults ON (piano-dpu-cursor=1) with emergency override (=0) preserved.
+  {
+    CHECK(kDefaultHwCursorEnabled == 1u);
+    CHECK(resolveHwCursorMode(true, 1u, kDefaultHwCursorEnabled));
+    CHECK(resolveHwCursorMode(true, 2u, 1u));
+    CHECK(!resolveHwCursorMode(true, 1u, 0u));   // piano-dpu-cursor=0 / native-gop-display-hw-cursor=0 override
+    CHECK(!resolveHwCursorMode(false, 1u, 1u));  // requires flip mode
+    CHECK(!resolveHwCursorMode(true, 0u, 1u));   // respects native-gop-display-cursor=0
+  }
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
 }

@@ -51,6 +51,7 @@ static struct sysctl_oid gMuyuGpuFrameDcvsHitsOid;
 static struct sysctl_oid gMuyuGpuTurnipFrameDcvsHitsOid;
 static struct sysctl_oid gMuyuGpuTurnipDescribeOid;
 static struct sysctl_oid gMuyuGpuTurnipPreemptStatsOid;
+static struct sysctl_oid gMuyuGpuLastCpFaultOid;
 static struct sysctl_oid gMuyuGpuTurnipPinStatsOid;
 static struct sysctl_oid gMuyuGpuRingBudgetOid;
 static struct sysctl_oid gMuyuGpuRingBudgetSliceOid;
@@ -555,6 +556,24 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuTurnipPreemptStatsOid.oid_descr = "Lock-free Turnip A735 dual-ring preemption counters (preempt_sw, ok, hi, ulow, clow, nudge, to, fail)";
         gMuyuGpuTurnipPreemptStatsOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuTurnipPreemptStatsOid);
+
+        bzero(&gMuyuGpuLastCpFaultOid, sizeof gMuyuGpuLastCpFaultOid);
+        gMuyuGpuLastCpFaultOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuLastCpFaultOid.oid_number = OID_AUTO;
+        gMuyuGpuLastCpFaultOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuLastCpFaultOid.oid_name = "muyu_gpu_last_cp_fault";
+        gMuyuGpuLastCpFaultOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr)
+                return EPERM;
+            char buf[256] = {};
+            const int n = muyu_gpu_last_cp_fault_string(buf, sizeof buf);
+            const size_t len = (n > 0 && static_cast<size_t>(n) < sizeof buf) ? static_cast<size_t>(n) + 1u : 1u;
+            return SYSCTL_OUT(req, buf, len);
+        };
+        gMuyuGpuLastCpFaultOid.oid_fmt = "A";
+        gMuyuGpuLastCpFaultOid.oid_descr = "Boot-persistent lock-free snapshot of the last GPU CP fault-irq (cpi, cpf, prot, ring, preempt_sw)";
+        gMuyuGpuLastCpFaultOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuLastCpFaultOid);
 
         bzero(&gMuyuGpuTurnipPinStatsOid, sizeof gMuyuGpuTurnipPinStatsOid);
         gMuyuGpuTurnipPinStatsOid.oid_parent = &sysctl__machdep_children;

@@ -50,7 +50,8 @@ static constexpr uint32_t kKnown = IrqBitIdle | IrqBitAhb | IrqBitAtbAsync | Irq
 static constexpr uint32_t kEnable = IrqBitAhb | IrqBitAtbAsync | IrqBitGpc | IrqBitCpSw |
     IrqBitCpHw | IrqBitCpPm4 | IrqBitCpRbDone | IrqBitCpFence | IrqBitAtbBus |
     IrqBitHang | IrqBitUcheOob | IrqBitUcheTrap | IrqBitTsbWrite | IrqBitFuse;
-/* CP_INTERRUPT_STATUS error bits, including the A7XX LPAC/BV replicas. */
+/* CP_INTERRUPT_STATUS error bits, including the A7XX LPAC/BV replicas
+ * (e.g. 0x2001 = BIT(0) A6XX_CP_OPCODE_ERROR | BIT(13) A7XX BV opcode error replica). */
 static constexpr uint32_t kCpErrors = 0x3fff7u;
 IOReturn NativeAdrenoIrq::poison()
 {

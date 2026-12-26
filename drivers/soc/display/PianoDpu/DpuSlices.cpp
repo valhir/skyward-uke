@@ -334,6 +334,7 @@ cold::Snapshot *gColdSnap = nullptr;
 bool gColdRequested = false;
 bool gColdActiveSleep = false;
 uint32_t gColdSleeps = 0, gColdWakes = 0, gColdFailures = 0;
+cold::ColdFallbackTracker gColdFallback{};
 uint32_t gColdMisses = 0, gColdRefused = 0;
 char gColdFailReasonBuf[256] = {};
 char gColdMismatchBuf[512] = {};
@@ -829,7 +830,10 @@ bool coldFailFallback(const char *why, bool permanent)
 {
   setColdFailReason((why && why[0]) ? why : "cold path failed");
   ++gColdFailures;
-  if (permanent) gA.panel = cold::kPanelSleepLight;
+  if (permanent) {
+    gColdFallback.degradedToLight = true;
+    gA.panel = cold::kPanelSleepLight;
+  }
   return false;
 }
 
@@ -924,11 +928,13 @@ bool panelSleep()
     // never runs while timing engines are actively scanning pixels. Save pre-stop INTF_EN so wake restarts them.
     uint32_t savedIntfEn[2] = {};
     const char *stopWhy = nullptr;
-    if (!cold::stopIntfsBeforeCold(gColdIo, savedIntfEn, &stopWhy)) {
+    bool frameDrained = false;
+    if (!cold::stopIntfsBeforeCold(gColdIo, savedIntfEn, &stopWhy, &frameDrained)) {
       cold::restartIntfsAfterAbort(gColdIo, savedIntfEn);
       flipPanelEnd(false);
       gColdMismatchBuf[0] = '\0';
       note("panel: cold INTF stop failed (%s); falling back to level 1", stopWhy ? stopWhy : "?");
+      (void)gColdFallback.recordFailure(/*fatal=*/true, /*mmcxBusy=*/false);
       coldFailFallback(stopWhy ? stopWhy : "cold INTF stop failed", true);
       publish();
       return false;
@@ -939,6 +945,7 @@ bool panelSleep()
       flipPanelEnd(false);
       gColdMismatchBuf[0] = '\0';
       note("panel: cold capture failed (%s); falling back to level 1", capWhy ? capWhy : "?");
+      (void)gColdFallback.recordFailure(/*fatal=*/true, /*mmcxBusy=*/false);
       coldFailFallback(capWhy ? capWhy : "cold capture failed", true);
       publish();
       return false;
@@ -951,6 +958,7 @@ bool panelSleep()
     gColdRt.lastError = "";
     const cold::Report off = cold::powerOffWithRollback(gColdIo, gColdCfg, *gColdSnap);
     if (off.ok) {
+      gColdFallback.recordSuccess();
       gAsleep = true;
       gColdActiveSleep = true;
       gEnginesStopped = true;
@@ -960,9 +968,9 @@ bool panelSleep()
       piano_s2idle_set_display_quiesced(true);
       gColdFailReasonBuf[0] = '\0';
       gColdMismatchBuf[0] = '\0';
-      note("panel: cold sleep ok (depth=%u, rscDropped=%u, dcs=%u, nods=%u, vbifRetry=%u, ctlReset=%u, intfEn=%x/%x, stores=%u, refused=%u, %llu us)",
+      note("panel: cold sleep ok (depth=%u, rscDropped=%u, dcs=%u, nods=%u, drained=%u, vbifRetry=%u, ctlReset=%u, intfEn=%x/%x, stores=%u, refused=%u, %llu us)",
            off.reached, unsigned(off.rscVoteDropped), off.dcsSent, unsigned(gColdCfg.noDeepStandby),
-           unsigned(off.vbifRetryUsed), unsigned(off.ctlResetAttempted),
+           unsigned(frameDrained), unsigned(off.vbifRetryUsed), unsigned(off.ctlResetAttempted),
            savedIntfEn[0], savedIntfEn[1], off.stores, off.refused, (unsigned long long)off.us);
       publish();
       return true;
@@ -979,24 +987,39 @@ bool panelSleep()
                           ? gColdRt.lastError
                           : (off.failed && off.failed[0]) ? off.failed : gColdRt.lastError;
     gColdMismatchBuf[0] = '\0';
-    note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, vbifRetry=%u, ctlReset=%u, rollback=%u/%u, mmcxBusy=%u, stores=%u, refused=%u)",
-         off.step, why ? why : "?", off.reached, off.lastDcs, off.dcsWhy, unsigned(off.vbifRetryUsed),
-         unsigned(off.ctlResetAttempted), unsigned(off.rollbackAttempted),
-         unsigned(off.rollbackOk), unsigned(gColdRt.lastMmcxBusy), off.stores, off.refused);
     if ((off.rollbackAttempted && !off.rollbackOk) || !restartOk) {
+      note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, drained=%u, vbifRetry=%u, ctlReset=%u, rollback=%u/%u, mmcxBusy=%u, stores=%u, refused=%u)",
+           off.step, why ? why : "?", off.reached, off.lastDcs, off.dcsWhy, unsigned(frameDrained),
+           unsigned(off.vbifRetryUsed), unsigned(off.ctlResetAttempted), unsigned(off.rollbackAttempted),
+           unsigned(off.rollbackOk), unsigned(gColdRt.lastMmcxBusy), off.stores, off.refused);
       gPanelBroken = true;
       gScanoutActive = false;
       flipPanelEnd(true);
+      (void)gColdFallback.recordFailure(/*fatal=*/true, /*mmcxBusy=*/false);
       coldFailFallback(!restartOk ? "cold INTF restart failed" : (why ? why : "cold sleep rollback failed"), true);
-    } else {
-      // Display remained awake (or rolled back cleanly). Do not degrade permanently if MMCX was only held by VIDEO/CAMERA.
-      gColdLastBusy = gColdRt.lastMmcxBusy;
+      publish();
+      return false;
+    }
+    // Display remained awake (or rolled back cleanly without touching GDSC/PLL/MMCX).
+    // Do NOT permanently degrade panel=2 -> 1 on a single clean-rollback transient (e.g. hot-display
+    // VBIF AXI halt timeout); degrade permanently only after consecutive clean-rollback failures reach
+    // ColdFallbackTracker::kDefaultTransientThreshold, while immediately falling back to Level 1 light
+    // sleep for this sleep cycle so s2idle/sleep completes cleanly.
+    const bool permanent = gColdFallback.recordFailure(/*fatal=*/false, gColdRt.lastMmcxBusy);
+    note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, drained=%u, vbifRetry=%u, ctlReset=%u, rollback=%u/%u, mmcxBusy=%u, transient=%u/%u, permanent=%u, stores=%u, refused=%u); falling back to level 1 light sleep for this cycle",
+         off.step, why ? why : "?", off.reached, off.lastDcs, off.dcsWhy, unsigned(frameDrained),
+         unsigned(off.vbifRetryUsed), unsigned(off.ctlResetAttempted), unsigned(off.rollbackAttempted),
+         unsigned(off.rollbackOk), unsigned(gColdRt.lastMmcxBusy), gColdFallback.consecutiveTransients,
+         gColdFallback.threshold, unsigned(permanent), off.stores, off.refused);
+    gColdLastBusy = gColdRt.lastMmcxBusy;
+    coldFailFallback(why ? why : "cold sleep failed", permanent);
+    if (gColdRt.lastMmcxBusy) {
       gScanoutActive = true;
       flipPanelEnd(false);
-      coldFailFallback(why ? why : "cold sleep failed", !gColdRt.lastMmcxBusy);
+      publish();
+      return false;
     }
-    publish();
-    return false;
+    // Fall through to Level 1 light sleep below with gPanelPaused still held.
   }
   const panel::Result r = panel::panelOff(gIo, gPath, gPanelOptions);
   if (r.ok) {
@@ -1007,6 +1030,10 @@ bool panelSleep()
     gPanelFetch = r.fetch;
     gScanoutActive = !r.enginesStopped;
     ++gSleeps;
+  } else if (r.safeAwake) {
+    gScanoutActive = true;
+    flipPanelEnd(false);
+    note("panel: sleep skipped safely (%s); panel remains awake", r.why ? r.why : "?");
   } else {
     gPanelBroken = true;
     flipPanelEnd(true);
