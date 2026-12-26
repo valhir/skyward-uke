@@ -17,7 +17,7 @@
     _owner = commandBuffer;
     _samples = PassSamples(*commandBuffer->_recording, descriptor);
     NSString *problem = nil;
-    if (!_pass.make(descriptor, &problem))
+    if (!_pass.make(descriptor, &problem, &commandBuffer->_recording->upkeep))
         commandBuffer->_recording->fail([@"parallelRenderCommandEncoderWithDescriptor: " stringByAppendingString:problem]);
     return self;
 }

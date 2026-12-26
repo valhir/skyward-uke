@@ -31,32 +31,55 @@ public:
         if (index >= 31) return;
         _buffers[index] = buffer ? BoundBuffer{buffer->_address, buffer->_length, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
         _bufVersion[index] = ++_vbVersion;
+        _bufDirty |= uint32_t(1) << index;
         _version++;
     }
     void setAddress(uint64_t address, uint64_t bytes, NSUInteger index, NSUInteger stride = 0) {
         if (index >= 31) return;
         _buffers[index] = {address, bytes, 0, nil, uint32_t(stride)};
         _bufVersion[index] = ++_vbVersion;
+        _bufDirty |= uint32_t(1) << index;
         _version++;
     }
     void setBufferOffset(NSUInteger offset, NSUInteger index) {
         if (index >= 31) return;
         _buffers[index].offset = offset;
         _bufVersion[index] = ++_vbVersion;
+        _bufDirty |= uint32_t(1) << index;
         _version++;
     }
     void setStride(NSUInteger stride, NSUInteger index) {
         if (index >= 31) return;
         _buffers[index].stride = uint32_t(stride);
         _bufVersion[index] = ++_vbVersion;
+        _bufDirty |= uint32_t(1) << index;
     }
     void setTexture(AdrenoTexture *_Nullable texture, NSUInteger index) { setTexture(texture ? texture->_slot : 0, texture, index); }
     void setTextureSlot(uint32_t slot, NSUInteger index) { setTexture(slot, nil, index); }
     void setSampler(uint32_t slot, NSUInteger index) {
         if (index >= 16) return;
         _samplers[index] = slot;
+        _sampDirty |= uint16_t(1) << index;
         _texSampVersion++;
         _version++;
+    }
+    // Clears only slots written since construction/last reset (avoids zeroing ~3.4 KiB per pass).
+    void reset() {
+        forEachBit(_bufDirty, [&](unsigned i) {
+            _buffers[i] = {};
+            _bufVersion[i] = 0;
+        });
+        _bufDirty = 0;
+        for (int half = 0; half < 2; half++) {
+            forEachBit(_texDirty[half], [&](unsigned i) { _textures[64 * half + i] = {}; });
+            _texDirty[half] = 0;
+        }
+        forEachBit(_sampDirty, [&](unsigned i) { _samplers[i] = 0; });
+        _sampDirty = 0;
+        _coded = 0;
+        _version = 1;
+        _vbVersion = 1;
+        _texSampVersion = 1;
     }
 
     const BoundBuffer &buffer(unsigned index) const {
@@ -136,6 +159,7 @@ private:
     void setTexture(uint32_t slot, AdrenoTexture *_Nullable texture, NSUInteger index) {
         if (index >= 128) return;
         _textures[index] = {slot, texture};
+        _texDirty[index >> 6] |= uint64_t(1) << (index & 63);
         if (index < 64) {
             const uint64_t bit = uint64_t(1) << index;
             _coded = texture && texture->_codes ? _coded | bit : _coded & ~bit;
@@ -156,6 +180,9 @@ private:
     BoundTexture _textures[128] = {};
     uint32_t _samplers[16] = {};
     uint64_t _coded = 0, _version = 1, _vbVersion = 1, _texSampVersion = 1;
+    uint32_t _bufDirty = 0;
+    uint64_t _texDirty[2] = {};
+    uint16_t _sampDirty = 0;
 };
 
 // The table an encoder takes a stage's arguments from, and whether the last record it wrote still holds what is in it.

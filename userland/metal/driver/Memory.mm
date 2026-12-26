@@ -115,6 +115,8 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
     if (state == MTLPurgeableStateKeepCurrent) {
         if (_purgeable != MTLPurgeableStateVolatile) return _purgeable;     // only what is volatile changes by itself
         state = MTLPurgeableStateVolatile;
+    } else if (state == _purgeable && state == MTLPurgeableStateNonVolatile && !_givenUp) {
+        return _purgeable;
     }
     const auto before = adreno::setPurgeable(_device->_gpu, _allocation, adreno::Purgeable(state - MTLPurgeableStateNonVolatile));
     // What was empty may still be: only asking again tells.

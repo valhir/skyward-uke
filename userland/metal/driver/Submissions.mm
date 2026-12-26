@@ -4,6 +4,7 @@
 #include "Retirement.h"
 
 #include <algorithm>
+#include <atomic>
 #include <mach/mach_time.h>
 
 namespace {
@@ -45,6 +46,7 @@ struct Submissions::State {
     std::shared_ptr<QueueRetirement> retirement;
     uint64_t submitted;                                // the value of the last job
     NSMutableSet<AdrenoResidencySet *> *residencySets;
+    std::atomic<size_t> residencySetCount{0};
 };
 
 struct Submissions::Batch {
@@ -66,7 +68,13 @@ std::shared_ptr<Submissions> Submissions::make(AdrenoDevice *device) {
         retirement->run();
         adreno::freeQueue(timeline.gpu, timeline.queue);
     });
-    std::shared_ptr<Submissions> made(new Submissions(std::make_unique<State>(State{device, queue, retirement, 0, [NSMutableSet set]})));
+    auto state = std::make_unique<State>();
+    state->device = device;
+    state->queue = queue;
+    state->retirement = retirement;
+    state->submitted = 0;
+    state->residencySets = [NSMutableSet set];
+    std::shared_ptr<Submissions> made(new Submissions(std::move(state)));
     [device add:made];
     return made;
 }
@@ -74,7 +82,7 @@ std::shared_ptr<Submissions> Submissions::make(AdrenoDevice *device) {
 Submissions::~Submissions() { _state->retirement->stop(); }
 
 bool Submissions::hasResidencySets() const {
-    @synchronized(_state->residencySets) { return _state->residencySets.count > 0; }
+    return _state->residencySetCount.load(std::memory_order_relaxed) > 0;
 }
 
 // Each surface once.
@@ -193,6 +201,7 @@ void Submissions::add(const id<MTLResidencySet> __unsafe_unretained *sets, NSUIn
     @synchronized(_state->residencySets) {
         for (NSUInteger i = 0; i < count; i++)
             if (sets[i]) [_state->residencySets addObject:(AdrenoResidencySet *)sets[i]];
+        _state->residencySetCount.store(_state->residencySets.count, std::memory_order_relaxed);
     }
 }
 void Submissions::remove(const id<MTLResidencySet> __unsafe_unretained *sets, NSUInteger count) {
@@ -200,5 +209,6 @@ void Submissions::remove(const id<MTLResidencySet> __unsafe_unretained *sets, NS
     @synchronized(_state->residencySets) {
         for (NSUInteger i = 0; i < count; i++)
             if (sets[i]) [_state->residencySets removeObject:(AdrenoResidencySet *)sets[i]];
+        _state->residencySetCount.store(_state->residencySets.count, std::memory_order_relaxed);
     }
 }

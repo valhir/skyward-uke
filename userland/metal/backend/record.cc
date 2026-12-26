@@ -5,7 +5,7 @@
 
 namespace adreno {
 
-static void bindHeap(Device *d, VkCommandBuffer commands) {
+static void bindHeap(Device *d, VkCommandBuffer commands, bool secondary) {
     const VkDescriptorBufferBindingInfoEXT heap = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
         .address = heapAddress(d),
@@ -14,13 +14,15 @@ static void bindHeap(Device *d, VkCommandBuffer commands) {
     vkCmdBindDescriptorBuffersEXT(commands, 1, &heap);
     const uint32_t buffer = 0;
     const VkDeviceSize offset = 0;
-    for (VkPipelineBindPoint point : {VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_BIND_POINT_COMPUTE})
-        vkCmdSetDescriptorBufferOffsetsEXT(commands, point, d->layout, 0, 1, &buffer, &offset);
+    vkCmdSetDescriptorBufferOffsetsEXT(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, d->layout, 0, 1, &buffer, &offset);
+    if (!secondary)
+        vkCmdSetDescriptorBufferOffsetsEXT(commands, VK_PIPELINE_BIND_POINT_COMPUTE, d->layout, 0, 1, &buffer, &offset);
 }
 
 VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBufferInheritanceInfo *inheritance) {
     State &s = state(d);
-    const unsigned bucket = level == VK_COMMAND_BUFFER_LEVEL_SECONDARY ? 1u : 0u;
+    const bool secondary = level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    const unsigned bucket = secondary ? 1u : 0u;
     VkCommandBuffer commands = s.commandPool.acquire(bucket, [&]() -> VkCommandBuffer {
         const VkCommandBufferAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s.commands,
                                                   .level = level, .commandBufferCount = 1};
@@ -34,7 +36,7 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
         usage |= VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
     const VkCommandBufferBeginInfo beginInfo = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = usage, .pInheritanceInfo = inheritance};
     vkBeginCommandBuffer(commands, &beginInfo);        // Turnip keeps a failure until the end
-    bindHeap(d, commands);
+    bindHeap(d, commands, secondary);
     return commands;
 }
 
@@ -105,11 +107,15 @@ struct BufferAt : tu_buffer {
 };
 
 void bindVertexBuffers(VkCommandBuffer commands, uint32_t first, std::span<const Memory> memory, const VkDeviceSize *strides) {
-    BufferAt buffers[MAX_VBS];
-    VkBuffer handles[MAX_VBS] = {};
+    // Avoid default-initializing MAX_VBS tu_buffer structs (4.6 KiB stack zero loop).
+    alignas(BufferAt) std::byte raw[MAX_VBS * sizeof(BufferAt)];
+    auto *buffers = reinterpret_cast<BufferAt *>(raw);
+    VkBuffer handles[MAX_VBS];
     const VkDeviceSize offsets[MAX_VBS] = {};
-    for (size_t i = 0; i < memory.size(); i++)
+    for (size_t i = 0; i < memory.size(); i++) {
         if (memory[i].address) handles[i] = *new (&buffers[i]) BufferAt(memory[i].address, std::min<uint64_t>(memory[i].bytes, UINT32_MAX));
+        else handles[i] = VK_NULL_HANDLE;
+    }
     vkCmdBindVertexBuffers2(commands, first, uint32_t(memory.size()), handles, offsets, nullptr, strides);
 }
 void bindIndices(VkCommandBuffer commands, const Memory &indices, VkIndexType type) {

@@ -617,17 +617,43 @@ static void testGovernorAndTurnipDcvs()
     assert(dec.idle);
     assert(dec.wantSlumber);
 
-    /* Late-frame deaf guard: 8 consecutive missed frames (that top_khz should have caught) trigger 1 s deaf guard. */
+    /* Wave Z56 F6: below-ceiling or CPU-late frames NEVER trigger 1 s deaf guard. */
     MuyuGpuGovernor gov;
     uint64_t gt = 1000000000ull;
     for (int i = 0; i < int(MuyuGpuGovernor::LateFrames); ++i) {
         gov.frame(500000, 1100000, gt, gt + 12000000ull, gt + period, period);
         gt += period;
     }
+    gov.window(gt, 500000, 800);
+    assert(!gov.deaf());
+
+    /* CPU-late submission (done-since < period) at ceiling also never triggers deaf guard. */
+    for (int i = 0; i < int(MuyuGpuGovernor::LateFrames); ++i) {
+        gov.frame(1100000, 1100000, gt, gt + 5000000ull, gt + 4000000ull, period);
+        gt += period;
+    }
+    gov.window(gt, 1100000, 800);
+    assert(!gov.deaf());
+
+    /* Ceiling-bound GPU-slow frames (khz >= top_khz && done-since >= period) DO trigger 1 s deaf guard. */
+    for (int i = 0; i < int(MuyuGpuGovernor::LateFrames); ++i) {
+        gov.frame(1100000, 1100000, gt, gt + 12000000ull, gt + period, period);
+        gt += period;
+    }
     gov.window(gt, 1100000, 800);
     assert(gov.deaf());
     gov.window(gt + MuyuGpuGovernor::GiveUpNs, 1100000, 800);
     assert(!gov.deaf());
+
+    /* Touch-active window suppresses unhurried_ even when frames are far apart. */
+    for (int i = 0; i <= int(MuyuGpuGovernor::SlowFrames); ++i) {
+        gov.frame(900000, 1100000, gt, gt + 5000000ull, gt + period, period);
+        gt += period * 2;
+    }
+    gov.window(gt, 900000, 300, /*touch_active=*/true);
+    assert(!gov.unhurried());
+    gov.window(gt + period, 900000, 300, /*touch_active=*/false);
+    assert(gov.unhurried());
 }
 
 /* ---- Test 5: Wave Z53 B3-KMD (GpuBoNoCpu coherent WB-IS, Volatile skip restore) + B5 surface hash ---- */

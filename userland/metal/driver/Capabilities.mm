@@ -127,7 +127,10 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsUnalignedVertexFetch { return YES; }
 // Displays flip only the compositor's eight bit frames, so it must not choose these formats; it draws the layers of others that do, and
 // CAMetalLayer raises an exception for them where the answer is no.
-- (BOOL)supportsExtendedXR10Formats { return strcmp(getprogname(), "WindowServer") != 0; }
+- (BOOL)supportsExtendedXR10Formats {
+    static const BOOL isNotWS = strcmp(getprogname(), "WindowServer") != 0;
+    return isNotWS;
+}
 
 // Function pointers, libraries of them and tiles have no counterpart; the system has other code for GPUs without them.
 - (BOOL)supportsDynamicLibraries { return NO; }

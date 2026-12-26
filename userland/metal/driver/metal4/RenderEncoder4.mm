@@ -26,7 +26,7 @@
     _part = std::make_unique<PassPart>();
     NSString *problem = nil;
     // The two kinds of descriptor have the same properties, but for what this GPU has no use for.
-    if (!_pass->make((MTLRenderPassDescriptor *)descriptor, &problem))
+    if (!_pass->make((MTLRenderPassDescriptor *)descriptor, &problem, options ? &_part->upkeep : &_recording->upkeep))
         _recording->fail([@"renderCommandEncoderWithDescriptor: " stringByAppendingString:problem]);
     // A part of a longer pass may end up in another command buffer's recording.
     _part->upkeep.begin(_recording->device);

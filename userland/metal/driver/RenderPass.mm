@@ -33,8 +33,10 @@ VkClearValue clearColor(MTLClearColor color, MTLPixelFormat pixelFormat) {
     return clear;
 }
 
-Attachment attachment(MTLRenderPassAttachmentDescriptor *descriptor) {
-    auto *texture = (AdrenoTexture *)descriptor.texture, *resolve = (AdrenoTexture *)descriptor.resolveTexture;
+Attachment attachment(MTLRenderPassAttachmentDescriptor *__unsafe_unretained descriptor) {
+    AdrenoTexture *__unsafe_unretained texture = (AdrenoTexture *)descriptor.texture;
+    const MTLStoreAction store = descriptor.storeAction;
+    AdrenoTexture *__unsafe_unretained resolve = resolves(store) ? (AdrenoTexture *)descriptor.resolveTexture : nil;
     const bool volume = texture && texture->_shape.type == MTLTextureType3D;
     const bool resolveVolume = resolve && resolve->_shape.type == MTLTextureType3D;
     return {
@@ -42,10 +44,10 @@ Attachment attachment(MTLRenderPassAttachmentDescriptor *descriptor) {
         .resolveTexture = resolve,
         .level = descriptor.level,
         .slice = volume ? descriptor.depthPlane : descriptor.slice,
-        .resolveLevel = descriptor.resolveLevel,
-        .resolveSlice = resolveVolume ? descriptor.resolveDepthPlane : descriptor.resolveSlice,
+        .resolveLevel = resolve ? descriptor.resolveLevel : 0,
+        .resolveSlice = resolve ? (resolveVolume ? descriptor.resolveDepthPlane : descriptor.resolveSlice) : 0,
         .load = descriptor.loadAction,
-        .store = descriptor.storeAction,
+        .store = store,
     };
 }
 
@@ -112,39 +114,54 @@ VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
     return {{left, top}, {uint32_t(right - left), uint32_t(bottom - top)}};
 }
 
-bool RenderPass::make(MTLRenderPassDescriptor *descriptor, NSString **problem) {
-    if ((*problem = describe(descriptor))) {
+bool RenderPass::make(MTLRenderPassDescriptor *descriptor, NSString **problem, Upkeep *upkeep) {
+    if ((*problem = describe(descriptor, upkeep))) {
         *this = {};                                    // something small that an encoder can still record for
         _width = _height = 1;
     }
     return !*problem;
 }
 
-NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
+NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor, Upkeep *upkeep) {
     if (!descriptor) return @"a nil render pass descriptor";
+    MTLRenderPassColorAttachmentDescriptorArray *__unsafe_unretained colors = descriptor.colorAttachments;
     for (uint32_t i = 0; i < 8; i++) {
-        MTLRenderPassColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
-        if (!color.texture) continue;
-        const AdrenoTexture *texture = (AdrenoTexture *)color.texture;
+        MTLRenderPassColorAttachmentDescriptor *__unsafe_unretained color = colors[i];
+        AdrenoTexture *__unsafe_unretained texture = color ? (AdrenoTexture *)color.texture : nil;
+        if (!texture) continue;
         const MTLPixelFormat pixelFormat = texture->_shape.pixelFormat;
         if (!(texture->_features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) || texture->_aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
             texture->_format != format::info(pixelFormat).format)
             return [NSString stringWithFormat:@"pixel format %lu as a colour attachment", pixelFormat];
         _color[i] = attachment(color);
-        _color[i].clear = clearColor(color.clearColor, pixelFormat);
+        if (upkeep) {
+            upkeep->retain(_color[i].texture);
+            if (_color[i].resolveTexture) upkeep->retain(_color[i].resolveTexture);
+        }
+        _color[i].clear = (_color[i].load == MTLLoadActionClear) ? clearColor(color.clearColor, pixelFormat) : VkClearValue{};
         const bool averages = format::info(pixelFormat).values == format::Values::Float;
         _color[i].resolveMode = averages ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
         _colors = i + 1;
     }
-    if (MTLRenderPassDepthAttachmentDescriptor *depth = descriptor.depthAttachment; depth.texture) {
+    MTLRenderPassDepthAttachmentDescriptor *__unsafe_unretained depth = descriptor.depthAttachment;
+    if (depth && depth.texture) {
         _depth = attachment(depth);
-        _depth.clear.depthStencil.depth = float(depth.clearDepth);
-        const bool firstSample = depth.depthResolveFilter == MTLMultisampleDepthResolveFilterSample0;
+        if (upkeep) {
+            upkeep->retain(_depth.texture);
+            if (_depth.resolveTexture) upkeep->retain(_depth.resolveTexture);
+        }
+        _depth.clear.depthStencil.depth = (_depth.load == MTLLoadActionClear) ? float(depth.clearDepth) : 0.0f;
+        const bool firstSample = resolves(_depth.store) && depth.depthResolveFilter == MTLMultisampleDepthResolveFilterSample0;
         _depth.resolveMode = firstSample ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
     }
-    if (MTLRenderPassStencilAttachmentDescriptor *stencil = descriptor.stencilAttachment; stencil.texture) {
+    MTLRenderPassStencilAttachmentDescriptor *__unsafe_unretained stencil = descriptor.stencilAttachment;
+    if (stencil && stencil.texture) {
         _stencil = attachment(stencil);
-        _stencil.clear.depthStencil.stencil = stencil.clearStencil;
+        if (upkeep) {
+            upkeep->retain(_stencil.texture);
+            if (_stencil.resolveTexture) upkeep->retain(_stencil.resolveTexture);
+        }
+        _stencil.clear.depthStencil.stencil = (_stencil.load == MTLLoadActionClear) ? stencil.clearStencil : 0u;
         _stencil.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
     }
 
@@ -161,11 +178,14 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
 
     const bool attached = width != NSUIntegerMax;
     if (!attached && (!descriptor.renderTargetWidth || !descriptor.renderTargetHeight)) return @"neither attachments nor a size";
-    _width = uint32_t(descriptor.renderTargetWidth ? std::min(width, descriptor.renderTargetWidth) : width);
-    _height = uint32_t(descriptor.renderTargetHeight ? std::min(height, descriptor.renderTargetHeight) : height);
+    const NSUInteger rtWidth = descriptor.renderTargetWidth;
+    const NSUInteger rtHeight = descriptor.renderTargetHeight;
+    _width = uint32_t(rtWidth ? std::min(width, rtWidth) : width);
+    _height = uint32_t(rtHeight ? std::min(height, rtHeight) : height);
     _layers = uint32_t(std::max<NSUInteger>(descriptor.renderTargetArrayLength, 1));
     _samples = VkSampleCountFlagBits(std::max<NSUInteger>(attached ? samples : descriptor.defaultRasterSampleCount, 1));
     _visibility = (AdrenoBuffer *)descriptor.visibilityResultBuffer;
+    if (upkeep && _visibility) upkeep->retain(_visibility);
     return nil;
 }
 
@@ -251,7 +271,17 @@ bool RenderPass::canMergeWith(const RenderPass &next, std::span<const std::uniqu
             drawn = join(drawn, part->drawn);
         }
         info.drawn = {drawn.offset.x, drawn.offset.y, drawn.extent.width, drawn.extent.height};
-        for (uint32_t i = 0; i < rp._colors && i < 8; i++) info.color[i] = mergeAttachmentOf(rp._color[i]);
+        uint8_t usedColors = 0;
+        for (const auto &part : parts) usedColors |= part->usedColors;
+        for (uint32_t i = 0; i < rp._colors && i < 8; i++) {
+            const Attachment &att = rp._color[i];
+            if (att.texture && att.texture.storageMode == MTLStorageModeMemoryless &&
+                !(usedColors >> i & 1) && !resolves(att.store) && !(att.load == MTLLoadActionClear && stores(att.store))) {
+                info.color[i] = {};
+            } else {
+                info.color[i] = mergeAttachmentOf(att);
+            }
+        }
         info.depth = mergeAttachmentOf(rp._depth);
         info.stencil = mergeAttachmentOf(rp._stencil);
         return info;

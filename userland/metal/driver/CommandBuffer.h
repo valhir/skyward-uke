@@ -9,6 +9,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+class Draws;
 class RenderPass;
 struct PassPart;
 struct PendingPass;
@@ -17,6 +18,7 @@ struct PendingPass;
 @public
     std::unique_ptr<Recording> _recording;
     std::unique_ptr<PendingPass> _pendingPass;         // MUYU intra-CB render pass merging
+    std::unique_ptr<Draws> _pooledDraws;               // Z56: reused across passes in a CB (skips 7.7 KiB alloc/zero)
     pthread_t _Nullable _waiter;                       // who commits this and does not go on before it is scheduled
 }
 - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained;

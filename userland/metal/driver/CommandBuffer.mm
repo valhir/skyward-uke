@@ -2,6 +2,7 @@
 #import "CommandBuffer.h"
 #import "BlitEncoder.h"
 #import "ComputeEncoder.h"
+#import "Draws.h"
 #import "Events.h"
 #import "ParallelRenderEncoder.h"
 #import "RenderEncoder.h"
@@ -34,7 +35,7 @@
         _pendingPass.reset();
         return;
     }
-    const bool hasIndirect = _recording->hasIndirectWrites || [(AdrenoQueue *)self.commandQueue hasResidencySets];
+    const bool hasIndirect = [(AdrenoQueue *)self.commandQueue hasResidencySets];
     if (_pendingPass && _pendingPass->pass->canMergeWith(*pass, _pendingPass->parts, parts, hasIndirect)) {
         _pendingPass->pass->mergeWith(*pass);
         for (auto &part : parts) _pendingPass->parts.push_back(std::move(part));
@@ -48,10 +49,16 @@
     if (!_pendingPass) return;
     auto pending = std::move(_pendingPass);
     if (_recording->failure()) return;
-    std::vector<PassPart *> rawParts;
-    rawParts.reserve(pending->parts.size());
-    for (const auto &part : pending->parts) rawParts.push_back(part.get());
-    pending->pass->record(*_recording, rawParts);
+    const size_t n = pending->parts.size();
+    PassPart *stackParts[8];
+    std::vector<PassPart *> heapParts;
+    PassPart **rawParts = stackParts;
+    if (n > std::size(stackParts)) {
+        heapParts.resize(n);
+        rawParts = heapParts.data();
+    }
+    for (size_t i = 0; i < n; i++) rawParts[i] = pending->parts[i].get();
+    pending->pass->record(*_recording, {rawParts, n});
 }
 
 // ---- handlers of the client's that run once it is scheduled

@@ -26,7 +26,7 @@ public:
     static constexpr uint64_t GiveUpNs=1000000000;
 
     /* A window closed. */
-    void window(uint64_t now,uint32_t khz,uint32_t busy_permille)
+    void window(uint64_t now,uint32_t khz,uint32_t busy_permille,bool touch_active=false)
     {
         resuming_=false;
         const uint32_t frame=__atomic_exchange_n(&frame_,0u,__ATOMIC_ACQ_REL);
@@ -36,7 +36,7 @@ public:
             for(Ask &ask:asks_)ask.frame=0;
         }
         __atomic_store_n(&deaf_,now<deaf_until_,__ATOMIC_RELEASE);
-        const bool slow=busy_permille<500 && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
+        const bool slow=!touch_active && busy_permille<500 && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
         __atomic_store_n(&unhurried_,slow,__ATOMIC_RELEASE);
         const uint32_t target=slow?BusySlow:BusyTarget;
         asks_[next_++%Windows]={busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
@@ -54,7 +54,10 @@ public:
         uint64_t by=__atomic_load_n(&deaf_,__ATOMIC_ACQUIRE)?due+period:due;
         if(by<soonest)by+=(soonest-by+period-1)/period*period;
         const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
-        __atomic_store_n(&late_,done<=due?0:late || by==due?late+1:0,__ATOMIC_RELEASE);
+        /* Only count late frames when the GPU ran at top_khz and actually spent >= period (never CPU-late submits). */
+        const bool cpuLate=(done-since)<period;
+        const bool atCeiling=khz>=top_khz;
+        __atomic_store_n(&late_,(done<=due || cpuLate || !atCeiling)?0:late+1,__ATOMIC_RELEASE);
         if(by<=since)return false;
         uint64_t ask=cycles/(by-since)*FrameMargin/1000;
         if(ask>top_khz)ask=top_khz;
@@ -355,7 +358,7 @@ public:
                 } else {
                     lastBusyPermille_=permille;
                     haveWindowBusy_=true;
-                    governor_.window(nowNs,avgKhz?avgKhz:khzOf(curLevel_),permille);
+                    governor_.window(nowNs,avgKhz?avgKhz:khzOf(curLevel_),permille,nowNs<touchUntilNs_);
                 }
             }
         }

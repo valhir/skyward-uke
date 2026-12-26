@@ -25,8 +25,36 @@ static_assert(MTLPrimitiveTypePoint == 0 && MTLPrimitiveTypeTriangleStrip == 4);
 const Draws::Topology Draws::patches = {VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, false};
 
 Draws::Draws(Recording &recording, RenderPass &pass, PassPart &part, Upkeep &upkeep)
-    : upkeep(upkeep), _recording(recording), _pass(pass), _part(part) {
-    _commands = _part.commands = pass.beginPart(recording.device->_gpu);
+    : upkeep(upkeep), _recording(recording), _pass(&pass), _part(&part) {
+    rebind(pass, part);
+}
+
+void Draws::rebind(RenderPass &pass, PassPart &part) {
+    _pass = &pass;
+    _part = &part;
+    _pipeline = nil;
+    _pipelineChanged = false;
+    _bound = VK_NULL_HANDLE;
+    _topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    vertex.reset();
+    fragment.reset();
+    _vertex.set(vertex);
+    _fragment.set(fragment);
+    _viewports = 0;
+    _scissorsSet = 0;
+    _scissor = {};
+    _factors = {.scale = 1};
+    _factorMemory = nil;
+    _directBound = false;
+    _directTexSampDirty = true;
+    _directTexSampVersion = 0;
+    _boundDirectTexMask = 0;
+    _boundDirectSampMask = 0;
+    memset(_boundDirectSlots, 0, sizeof(_boundDirectSlots));
+    _queries = VK_NULL_HANDLE;
+    _queriesUsed = 0;
+    _counting = false;
+    _commands = _part->commands = pass.beginPart(_recording.device->_gpu);
     upkeep.retain(_commands);
     const MTLViewport whole = {0, 0, double(pass.width()), double(pass.height()), 0, 1};
     setViewports(&whole, 1);
@@ -82,9 +110,9 @@ void Draws::setScissors(const MTLScissorRect *rects, NSUInteger count) {
     if (!rects || !count) return;
     count = std::min<NSUInteger>(count, 16);
     for (NSUInteger i = 0; i < count; i++) {
-        const uint32_t x = uint32_t(std::min<NSUInteger>(rects[i].x, _pass.width())), y = uint32_t(std::min<NSUInteger>(rects[i].y, _pass.height()));
-        const uint32_t width = uint32_t(std::min<NSUInteger>(rects[i].width, _pass.width() - x));
-        const uint32_t height = uint32_t(std::min<NSUInteger>(rects[i].height, _pass.height() - y));
+        const uint32_t x = uint32_t(std::min<NSUInteger>(rects[i].x, _pass->width())), y = uint32_t(std::min<NSUInteger>(rects[i].y, _pass->height()));
+        const uint32_t width = uint32_t(std::min<NSUInteger>(rects[i].width, _pass->width() - x));
+        const uint32_t height = uint32_t(std::min<NSUInteger>(rects[i].height, _pass->height() - y));
         _scissors[i] = {{int32_t(x), int32_t(y)}, {width, height}};
     }
     _scissorsSet = uint32_t(count);
@@ -95,7 +123,7 @@ void Draws::setScissors(const MTLScissorRect *rects, NSUInteger count) {
 void Draws::applyScissors() {
     _scissor = {};
     for (uint32_t i = 0; i < _viewports; i++) {
-        if (i >= _scissorsSet) _scissors[i] = {{0, 0}, {_pass.width(), _pass.height()}};
+        if (i >= _scissorsSet) _scissors[i] = {{0, 0}, {_pass->width(), _pass->height()}};
         _scissor = join(_scissor, _scissors[i]);
     }
     vkCmdSetScissorWithCount(_commands, _viewports, _scissors);
@@ -156,7 +184,7 @@ void Draws::setTable(const StageArguments &table, MTLRenderStages stages) {
     }
     if (&table != &vertex && &table != &fragment) {
         // Metal 4 argument tables pass raw GPU addresses without AdrenoMemory*, so ensure end-of-CB cache flush.
-        _part.hasIndirectWrites = true;
+        _part->hasIndirectWrites = true;
         _recording.hasIndirectWrites = true;
         _recording.hazards.markIndirectWrites(unitsOf(stages));
     }
@@ -172,7 +200,7 @@ void Draws::endQuery() {
 void Draws::setVisibilityResult(MTLVisibilityResultMode mode, NSUInteger offset) {
     endQuery();
     if (mode == MTLVisibilityResultModeDisabled) return;
-    if (!_pass.hasVisibilityBuffer()) return _recording.fail(@"setVisibilityResultMode: without a visibility result buffer");
+    if (!_pass->hasVisibilityBuffer()) return _recording.fail(@"setVisibilityResultMode: without a visibility result buffer");
     if (!_queries || _queriesUsed == queriesPerPool) {
         const VkQueryPoolCreateInfo info = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -184,7 +212,7 @@ void Draws::setVisibilityResult(MTLVisibilityResultMode mode, NSUInteger offset)
         upkeep.retain(_queries);
         _queriesUsed = 0;
     }
-    _part.queries.push_back({_queries, _queriesUsed, offset});
+    _part->queries.push_back({_queries, _queriesUsed, offset});
     vkCmdBeginQuery(_commands, _queries, _queriesUsed++, mode == MTLVisibilityResultModeCounting ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     _counting = true;
 }
@@ -193,7 +221,7 @@ void Draws::setVisibilityResult(MTLVisibilityResultMode mode, NSUInteger offset)
 
 void Draws::use(AdrenoMemory *__unsafe_unretained memory, Units units, bool written) {
     if (!memory) return;
-    Access &access = _part.accesses[memory];
+    Access &access = _part->accesses[memory];
     access.reads |= units;
     if (written) access.writes |= units;
 }
@@ -202,7 +230,7 @@ void Draws::writeArguments(BoundArguments &bound, const StageInterface &function
     const shader::Arguments &arguments = function.arguments;
     const Units unit = bit(stage == shader::Stage::Vertex ? UnitVertex : UnitFragment);
     bound->forEachMemory(arguments, [&](AdrenoMemory *__unsafe_unretained memory, bool written) { use(memory, unit, written); });
-    bound->forEachCopy(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { _part.copies.add(texture, written); });
+    bound->forEachCopy(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { _part->copies.add(texture, written); });
     const uint64_t record = bound->write(upkeep, function, nullptr, factors);
     vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(stage), sizeof record, &record);
     bound.written();
@@ -268,8 +296,11 @@ bool Draws::prepare(const Topology &topology) {
         return false;
     }
     if (_pipelineChanged || _fragment.changed()) {
-        // The fragment function is compiled for the textures that hold codes.
-        AdrenoRenderPipeline *fitting = [_pipeline pipelineForCodedTextures:_fragment->coded(_pipeline->_fragment.arguments) in:_recording];
+        // The fragment function is compiled for the textures that hold codes (99.9% have none).
+        const uint64_t coded = _fragment->coded(_pipeline->_fragment.arguments);
+        AdrenoRenderPipeline *__unsafe_unretained fitting = coded == 0
+            ? _pipeline
+            : [_pipeline pipelineForCodedTextures:coded in:_recording];
         if (!fitting) return false;
         if (fitting->_pipeline != _bound) {
             vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fitting->_pipeline);
@@ -302,15 +333,15 @@ bool Draws::prepare(const Topology &topology) {
         }
         writeArguments(_vertex, _pipeline->_vertex, shader::Stage::Vertex, tessellated ? &factors : nullptr);
     }
-    _part.usedColors |= _pipeline->_usedColors;
+    _part->usedColors |= _pipeline->_usedColors;
     _pipelineChanged = false;
     if (topology.vulkan != _topology) {
         _topology = topology.vulkan;
         vkCmdSetPrimitiveTopology(_commands, topology.vulkan);
         vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
     }
-    _part.drawn = join(_part.drawn, _scissor);
-    _part.draws = true;
+    _part->drawn = join(_part->drawn, _scissor);
+    _part->draws = true;
     return true;
 }
 
@@ -386,7 +417,7 @@ void Draws::barrier(MTLRenderStages after, MTLRenderStages before, bool attachme
     // memory, where only an attachment's own pixel could be read.
     if (attachments) {
         barrier.add(bit(UnitAttachment), unitsOf(before) | bit(UnitVertex));
-        _part.hasRenderTargetBarrier = true;
+        _part->hasRenderTargetBarrier = true;
     }
     record(_commands, barrier, VK_DEPENDENCY_BY_REGION_BIT);
 }

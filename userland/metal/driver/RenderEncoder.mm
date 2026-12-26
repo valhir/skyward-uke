@@ -39,10 +39,15 @@ adreno::Memory memoryOf(AdrenoBuffer *buffer, NSUInteger offset) {
     _ownPass = std::make_unique<RenderPass>();
     _ownPart = std::make_unique<PassPart>();
     NSString *problem = nil;
-    if (!_ownPass->make(descriptor, &problem)) _recording->fail([@"renderCommandEncoderWithDescriptor: " stringByAppendingString:problem]);
+    if (!_ownPass->make(descriptor, &problem, &_recording->upkeep)) _recording->fail([@"renderCommandEncoderWithDescriptor: " stringByAppendingString:problem]);
     _pass = _ownPass.get();
     _part = _ownPart.get();
-    _draws = std::make_unique<Draws>(*_recording, *_pass, *_part, _recording->upkeep);
+    if (commandBuffer->_pooledDraws) {
+        _draws = std::move(commandBuffer->_pooledDraws);
+        _draws->rebind(*_pass, *_part);
+    } else {
+        _draws = std::make_unique<Draws>(*_recording, *_pass, *_part, _recording->upkeep);
+    }
     return self;
 }
 - (instancetype)initWithCommandBuffer:(AdrenoCommandBuffer *)commandBuffer pass:(RenderPass *)pass part:(PassPart *)part {
@@ -58,8 +63,8 @@ adreno::Memory memoryOf(AdrenoBuffer *buffer, NSUInteger offset) {
 
 - (void)endEncoding {
     _draws->end();
-    _draws.reset();
     if (_ownPass) {
+        _owner->_pooledDraws = std::move(_draws);
         if (_samples.empty()) {
             std::vector<std::unique_ptr<PassPart>> parts;
             parts.push_back(std::move(_ownPart));
@@ -73,6 +78,8 @@ adreno::Memory memoryOf(AdrenoBuffer *buffer, NSUInteger offset) {
             _ownPart.reset();
             _ownPass.reset();                          // which holds the attachments
         }
+    } else {
+        _draws.reset();
     }
     [super endEncoding];
 }
@@ -191,10 +198,23 @@ STAGE(Fragment, fragment, UnitFragment)
 
 // ---- drawing
 
-- (void)readBuffer:(AdrenoBuffer *)buffer by:(Unit)unit __attribute__((objc_direct)) {
+- (void)readBuffer:(AdrenoBuffer *__unsafe_unretained)buffer by:(Unit)unit __attribute__((objc_direct)) {
     if (!buffer) return;
     _draws->upkeep.retain(buffer);
     _draws->use(buffer->_memory, bit(unit), false);
+}
+
+- (void)drawIndexedDirect:(MTLPrimitiveType)type
+               indexCount:(NSUInteger)count
+                indexType:(MTLIndexType)indexType
+              indexBuffer:(AdrenoBuffer *__unsafe_unretained)buffer
+        indexBufferOffset:(NSUInteger)offset
+            instanceCount:(NSUInteger)instances
+               baseVertex:(NSInteger)baseVertex
+             baseInstance:(NSUInteger)baseInstance __attribute__((objc_direct)) {
+    if (!buffer) return _recording->fail(@"drawIndexedPrimitives: with nil index buffer");
+    [self readBuffer:buffer by:UnitVertex];
+    _draws->drawIndexed(type, memoryOf(buffer, offset), indexType, count, instances, baseVertex, baseInstance);
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
@@ -205,9 +225,8 @@ STAGE(Fragment, fragment, UnitFragment)
                 instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
-    if (!buffer) return _recording->fail(@"drawIndexedPrimitives: with nil index buffer");
-    [self readBuffer:(AdrenoBuffer *)buffer by:UnitVertex];
-    _draws->drawIndexed(type, memoryOf((AdrenoBuffer *)buffer, offset), indexType, count, instances, baseVertex, baseInstance);
+    [self drawIndexedDirect:type indexCount:count indexType:indexType indexBuffer:(AdrenoBuffer *)buffer
+          indexBufferOffset:offset instanceCount:instances baseVertex:baseVertex baseInstance:baseInstance];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
                    indexCount:(NSUInteger)count
@@ -215,16 +234,16 @@ STAGE(Fragment, fragment, UnitFragment)
                   indexBuffer:(id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances {
-    [self drawIndexedPrimitives:type indexCount:count indexType:indexType indexBuffer:buffer indexBufferOffset:offset
-                  instanceCount:instances baseVertex:0 baseInstance:0];
+    [self drawIndexedDirect:type indexCount:count indexType:indexType indexBuffer:(AdrenoBuffer *)buffer
+          indexBufferOffset:offset instanceCount:instances baseVertex:0 baseInstance:0];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
                    indexCount:(NSUInteger)count
                     indexType:(MTLIndexType)indexType
                   indexBuffer:(id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset {
-    [self drawIndexedPrimitives:type indexCount:count indexType:indexType indexBuffer:buffer indexBufferOffset:offset
-                  instanceCount:1 baseVertex:0 baseInstance:0];
+    [self drawIndexedDirect:type indexCount:count indexType:indexType indexBuffer:(AdrenoBuffer *)buffer
+          indexBufferOffset:offset instanceCount:1 baseVertex:0 baseInstance:0];
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)offset {

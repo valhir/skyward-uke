@@ -11,7 +11,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 struct Attachment {
-    AdrenoTexture *_Nullable texture, *_Nullable resolveTexture;        // null: nothing is attached
+    AdrenoTexture *__unsafe_unretained _Nullable texture, *__unsafe_unretained _Nullable resolveTexture;        // null: nothing is attached
     NSUInteger level, slice, resolveLevel, resolveSlice;
     MTLLoadAction load;
     MTLStoreAction store;
@@ -50,7 +50,7 @@ VkRect2D join(const VkRect2D &, const VkRect2D &);
 class RenderPass {
 public:
     // False, with the reason, for a descriptor that cannot be a pass; drawing in what it makes then is harmless.
-    bool make(MTLRenderPassDescriptor *descriptor, NSString *_Nullable *_Nonnull problem);
+    bool make(MTLRenderPassDescriptor *descriptor, NSString *_Nullable *_Nonnull problem, Upkeep *_Nullable upkeep = nullptr);
 
     // The command buffer an encoder records its draws in.
     VkCommandBuffer beginPart(adreno::Device *) const;
@@ -79,7 +79,7 @@ private:
         visit(_depth);
         visit(_stencil);
     }
-    NSString *_Nullable describe(MTLRenderPassDescriptor *descriptor);  // or why it cannot be a pass
+    NSString *_Nullable describe(MTLRenderPassDescriptor *descriptor, Upkeep *_Nullable upkeep);  // or why it cannot be a pass
     NSString *_Nullable problemWithResolves() const;
     bool promotesDepth16() const;                      // Adreno ignores separate stencil with DEPTH6_16
     void leaveOutUnused(uint8_t usedColors);
@@ -89,7 +89,7 @@ private:
     Attachment _color[8] = {}, _depth = {}, _stencil = {};
     uint32_t _colors = 0, _width = 0, _height = 0, _layers = 1;
     VkSampleCountFlagBits _samples = VK_SAMPLE_COUNT_1_BIT;
-    AdrenoBuffer *_Nullable _visibility = nil;
+    AdrenoBuffer *__unsafe_unretained _Nullable _visibility = nil;
 };
 
 struct PendingPass {

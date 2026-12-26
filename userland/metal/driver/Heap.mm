@@ -59,12 +59,28 @@ struct Range {
 
 // The gaps between live resources, in order.
 - (void)forEachGap:(void (^)(NSUInteger from, NSUInteger to, BOOL *stop))visit {
-    std::vector<Range> ranges;
-    for (const auto &[resource, range] : _live) ranges.push_back(range);
-    std::ranges::sort(ranges, {}, &Range::offset);
+    const size_t n = _live.size();
+    if (n == 0) {
+        BOOL stop = NO;
+        if (_size > 0) visit(0, _size, &stop);
+        return;
+    }
+    Range stackRanges[16];
+    std::vector<Range> heapRanges;
+    Range *ranges = stackRanges;
+    if (n > std::size(stackRanges)) {
+        heapRanges.reserve(n);
+        for (const auto &[resource, range] : _live) heapRanges.push_back(range);
+        ranges = heapRanges.data();
+    } else {
+        size_t idx = 0;
+        for (const auto &[resource, range] : _live) ranges[idx++] = range;
+    }
+    if (n > 1) std::sort(ranges, ranges + n, [](const Range &a, const Range &b) { return a.offset < b.offset; });
     NSUInteger from = 0;
     BOOL stop = NO;
-    for (const Range &range : ranges) {
+    for (size_t i = 0; i < n; i++) {
+        const Range &range = ranges[i];
         if (range.offset > from) visit(from, range.offset, &stop);
         if (stop) return;
         from = std::max(from, range.offset + range.bytes);

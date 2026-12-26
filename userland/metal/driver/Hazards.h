@@ -123,7 +123,7 @@ public:
     void beginEncoder() { _encoder = ++_scope; }
 
     // Adds an access of the current scope, before its commands are recorded.
-    void access(Memory *memory, Units reads, Units writes) {
+    void access(Memory *__unsafe_unretained memory, Units reads, Units writes) {
         State &state = _table[memory];
         if (!memory->_tracked && state.scope < _encoder) state.forget();
         state.everWritten |= writes != 0;

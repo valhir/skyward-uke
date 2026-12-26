@@ -13,6 +13,7 @@ public:
     // UPKEEP is the recording's own, or the part's.
     Draws(Recording &recording, RenderPass &pass, PassPart &part, Upkeep &upkeep);
     Draws(const Draws &) = delete;
+    void rebind(RenderPass &pass, PassPart &part);
     void end();
 
     // ---- state
@@ -69,8 +70,8 @@ private:
     bool prepare(const Topology &topology);
 
     Recording &_recording;
-    RenderPass &_pass;
-    PassPart &_part;
+    RenderPass *_pass;
+    PassPart *_part;
     VkCommandBuffer _commands;
 
     AdrenoRenderPipeline *__unsafe_unretained _Nullable _pipeline = nil;

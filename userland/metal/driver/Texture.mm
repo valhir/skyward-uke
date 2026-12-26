@@ -649,7 +649,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     if (_conversionSlot) adreno::releaseSlot(_device->_gpu, _conversionSlot);
     for (const AttachmentView &one : _attachments) vkDestroyImageView(device, one.view, nullptr);
     if (_ownsImage) vkDestroyImage(device, _image, nullptr);
-    if (!_parent && self.isMemoryless && _memory != _device.noMemory) [_device giveMemoryless:_memory];
+    if (!_parent && !_heap && _memory && _memory->_memoryless && _memory != _device.noMemory) [_device giveMemoryless:_memory];
     if (!_parent) [(AdrenoHeap *)_heap vacate:self];
 }
 
