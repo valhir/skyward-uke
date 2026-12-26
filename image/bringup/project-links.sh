@@ -24,13 +24,24 @@
 #      under /Library/Application Support/Muyu, link /usr/local/bin/boot-switch
 #      and (unless /System/Library/LaunchDaemons/org.muyu.boot-healthy.plist is
 #      already mounted) install/bootstrap /Library/LaunchDaemons/org.muyu.boot-healthy.plist.
-#   5. Incremental launchd disabled-jobs sync from image/disabled-jobs staged into
+#   5. Spotlight-off LaunchDaemon wiring (idempotent): when staged under
+#      /Library/Application Support/Muyu/LaunchDaemons/org.unixnu.spotlight-off.plist
+#      (and not opted back in via .unixnu-spotlight-enable), install and bootstrap
+#      /Library/LaunchDaemons/org.unixnu.spotlight-off.plist.
+#   6. Idempotent erhai runtime defaults: SkipBluetoothAutomaticFirmwareUpdate,
+#      SetupAssistant.managed.plist (chflags uchg), SecureToken tag cleanup for
+#      UID 501 (paired with no-effaceable-storage=1), BT GATT MTU 512, Screen
+#      Sharing preventHighPerformanceConnections, and AirDrop PINPairingAirDrop.
+#   7. Incremental launchd disabled-jobs sync from image/disabled-jobs staged into
 #      the overlay (default: /Library/Application Support/Muyu/share/disabled-jobs),
 #      compared by SHA-256 against /private/var/db/muyu-disabled-jobs.sha256.
+#      For gui/<uid> jobs, updates disabled.<uid>.plist directly via PlistBuddy
+#      so early boot succeeds before the user session exists, and also notifies
+#      launchd when the session is already up.
 #
-# SAFETY: NEVER run `launchctl bootout` here — stopping a live com.apple.watchdogd
-# triggers a kernel panic. `launchctl disable` only updates launchd's persistent
-# override database so changes take effect cleanly on the next launch/boot.
+# SAFETY: NEVER bootout com.apple.watchdogd or any currently running job
+# ("state = running") — stopping a live watchdogd triggers a kernel panic.
+# Loaded non-running disabled jobs are safely booted out via launchctl bootout.
 
 set -eu
 
@@ -80,6 +91,18 @@ BOOT_SWITCH_TARGET="${MUYU_BOOT_SWITCH_TARGET:-/Library/Application Support/Muyu
 BOOT_HEALTHY_SYS_PLIST="${MUYU_BOOT_HEALTHY_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.muyu.boot-healthy.plist}"
 BOOT_HEALTHY_OVERLAY_PLIST="${MUYU_BOOT_HEALTHY_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.muyu.boot-healthy.plist}"
 BOOT_HEALTHY_DATA_PLIST="${MUYU_BOOT_HEALTHY_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.muyu.boot-healthy.plist}"
+SPOTLIGHT_OFF_SYS_PLIST="${MUYU_SPOTLIGHT_OFF_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.unixnu.spotlight-off.plist}"
+SPOTLIGHT_OFF_OVERLAY_PLIST="${MUYU_SPOTLIGHT_OFF_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.unixnu.spotlight-off.plist}"
+SPOTLIGHT_OFF_DATA_PLIST="${MUYU_SPOTLIGHT_OFF_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.unixnu.spotlight-off.plist}"
+SPOTLIGHT_ENABLE_MARKER="${MUYU_SPOTLIGHT_ENABLE_MARKER:-${STATE_DIR}/.unixnu-spotlight-enable}"
+LAUNCHD_DB_DIR="${MUYU_LAUNCHD_DB_DIR:-${DATA_ROOT}/private/var/db/com.apple.xpc.launchd}"
+PLISTBUDDY="${MUYU_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
+CHFLAGS="${MUYU_CHFLAGS:-/usr/bin/chflags}"
+DSCL="${MUYU_DSCL:-/usr/bin/dscl}"
+DEFAULTS_BIN="${MUYU_DEFAULTS:-/usr/bin/defaults}"
+BT_SKIP_FW="${MUYU_BT_SKIP_FW:-${DATA_ROOT}/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate}"
+SETUP_DONE="${MUYU_SETUP_DONE:-${DATA_ROOT}/private/var/db/.AppleSetupDone}"
+SETUP_MANAGED="${MUYU_SETUP_MANAGED:-${DATA_ROOT}/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist}"
 
 # Step A: Auto-retire stale seed /Library/GPUBundles/NativeAdrenoMetalV2.{bundle,publish}
 # that would shadow /System/Library/Extensions/NativeAdrenoMetalV2.bundle.
@@ -489,15 +512,176 @@ wire_boot_healthy() {
     fi
 }
 
+# Step E: Idempotent org.unixnu.spotlight-off LaunchDaemon wiring.
+# No-op unless staged in the overlay and not opted back in via .unixnu-spotlight-enable.
+wire_spotlight_off() {
+    if [ -f "$SPOTLIGHT_ENABLE_MARKER" ]; then
+        return 0
+    fi
+    if [ -f "$SPOTLIGHT_OFF_SYS_PLIST" ] || [ ! -f "$SPOTLIGHT_OFF_OVERLAY_PLIST" ]; then
+        return 0
+    fi
+
+    sp_dir="$(dirname "$SPOTLIGHT_OFF_DATA_PLIST")"
+    if ! mkdir -p "$sp_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$sp_dir" >&2
+        return 0
+    fi
+
+    sp_need_copy=1
+    if [ -f "$SPOTLIGHT_OFF_DATA_PLIST" ] && [ ! -L "$SPOTLIGHT_OFF_DATA_PLIST" ] && \
+        cmp -s "$SPOTLIGHT_OFF_OVERLAY_PLIST" "$SPOTLIGHT_OFF_DATA_PLIST"; then
+        sp_need_copy=0
+    fi
+    if [ "$sp_need_copy" -eq 1 ]; then
+        sp_tmp="${SPOTLIGHT_OFF_DATA_PLIST}.tmp.$$"
+        if cp "$SPOTLIGHT_OFF_OVERLAY_PLIST" "$sp_tmp" 2>/dev/null && \
+            chmod 0644 "$sp_tmp" 2>/dev/null; then
+            if [ "$(id -u)" -eq 0 ]; then
+                chown 0:0 "$sp_tmp" 2>/dev/null || true
+            fi
+            if mv -f "$sp_tmp" "$SPOTLIGHT_OFF_DATA_PLIST" 2>/dev/null; then
+                printf 'muyu-project-links: installed %s\n' "$SPOTLIGHT_OFF_DATA_PLIST" >&2
+            else
+                rm -f "$sp_tmp" 2>/dev/null || true
+                printf 'muyu-project-links: failed to install %s\n' "$SPOTLIGHT_OFF_DATA_PLIST" >&2
+                return 0
+            fi
+        else
+            rm -f "$sp_tmp" 2>/dev/null || true
+            printf 'muyu-project-links: failed to stage %s\n' "$SPOTLIGHT_OFF_DATA_PLIST" >&2
+            return 0
+        fi
+    fi
+
+    if [ -x "$LAUNCHCTL" ]; then
+        "$LAUNCHCTL" enable system/org.unixnu.spotlight-off >/dev/null 2>&1 || true
+        if ! "$LAUNCHCTL" print system/org.unixnu.spotlight-off >/dev/null 2>&1; then
+            if "$LAUNCHCTL" bootstrap system "$SPOTLIGHT_OFF_DATA_PLIST" >/dev/null 2>&1; then
+                printf 'muyu-project-links: bootstrapped system/org.unixnu.spotlight-off\n' >&2
+            else
+                printf 'muyu-project-links: launchctl bootstrap system %s failed\n' "$SPOTLIGHT_OFF_DATA_PLIST" >&2
+            fi
+        fi
+    fi
+}
+
+# Step F: Idempotent erhai runtime defaults (BlueTool skip flag, SetupAssistant uchg,
+# SecureToken tag cleanup for UID 501, Bluetooth GATT MTU, Screen Sharing, AirDrop).
+apply_erhai_runtime_defaults() {
+    # BlueTool treats a UART controller as having serial flash to update, fails, and restarts bluetoothd.
+    if [ ! -e "$BT_SKIP_FW" ]; then
+        bt_skip_dir="$(dirname "$BT_SKIP_FW")"
+        if mkdir -p "$bt_skip_dir" 2>/dev/null && : > "$BT_SKIP_FW" 2>/dev/null; then
+            printf 'muyu-project-links: created %s\n' "$BT_SKIP_FW" >&2
+        fi
+    fi
+
+    # Skip Setup Assistant pages on subsequent macOS updates; chflags uchg prevents macOS from wiping it.
+    if [ -e "$SETUP_DONE" ] && [ ! -e "$SETUP_MANAGED" ]; then
+        setup_dir="$(dirname "$SETUP_MANAGED")"
+        if mkdir -p "$setup_dir" 2>/dev/null; then
+            setup_tmp="${SETUP_MANAGED}.tmp.$$"
+            if printf '%s\n' \
+                '<?xml version="1.0" encoding="UTF-8"?>' \
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+                '<plist version="1.0"><dict><key>SkipSetupItems</key><array><string>All</string></array></dict></plist>' \
+                > "$setup_tmp" 2>/dev/null && chmod 0644 "$setup_tmp" 2>/dev/null && mv -f "$setup_tmp" "$SETUP_MANAGED" 2>/dev/null; then
+                if [ -x "$CHFLAGS" ]; then
+                    "$CHFLAGS" uchg "$SETUP_MANAGED" >/dev/null 2>&1 || true
+                fi
+                printf 'muyu-project-links: installed %s\n' "$SETUP_MANAGED" >&2
+            else
+                rm -f "$setup_tmp" 2>/dev/null || true
+            fi
+        fi
+    fi
+
+    # Clear legacy ;DisabledTags;SecureToken on UID 501 now that no-effaceable-storage=1 is enabled.
+    if [ -z "$DATA_ROOT" ] || [ -n "${MUYU_DSCL:-}" ]; then
+        if [ -x "$DSCL" ]; then
+            st_mark=';DisabledTags;SecureToken'
+            st_users_path="/${USERS_DIR_NAME}"
+            st_user="$("$DSCL" . -search "$st_users_path" UniqueID 501 2>/dev/null | sed -n '1s/[[:space:]].*//p' || true)"
+            if [ -n "$st_user" ] && "$DSCL" . -read "${st_users_path}/${st_user}" AuthenticationAuthority 2>/dev/null | grep -qF "$st_mark"; then
+                if "$DSCL" . -delete "${st_users_path}/${st_user}" AuthenticationAuthority "$st_mark" >/dev/null 2>&1; then
+                    printf 'muyu-project-links: cleared %s for UID 501\n' "$st_mark" >&2
+                fi
+            fi
+        fi
+    fi
+
+    # Runtime preference defaults (only run against live root or explicit sandbox MUYU_DEFAULTS stub).
+    if [ -z "$DATA_ROOT" ] || [ -n "${MUYU_DEFAULTS:-}" ]; then
+        if [ -x "$DEFAULTS_BIN" ]; then
+            bt_pref="${DATA_ROOT}/Library/Preferences/com.apple.MobileBluetooth.debug"
+            if ! "$DEFAULTS_BIN" read "$bt_pref" GATT 2>/dev/null | grep -q 'MTU = 512;'; then
+                if "$DEFAULTS_BIN" write "$bt_pref" GATT -dict-add MTU -int 512 >/dev/null 2>&1; then
+                    printf 'muyu-project-links: %s GATT MTU 512\n' "$bt_pref" >&2
+                fi
+            fi
+            ss_pref="${DATA_ROOT}/Library/Preferences/com.apple.ScreenSharingServer"
+            if ! "$DEFAULTS_BIN" read "$ss_pref" hostSettings 2>/dev/null | grep -q 'preventHighPerformanceConnections = 1;'; then
+                if "$DEFAULTS_BIN" write "$ss_pref" hostSettings -dict-add preventHighPerformanceConnections -bool true >/dev/null 2>&1; then
+                    printf 'muyu-project-links: %s preventHighPerformanceConnections\n' "$ss_pref" >&2
+                fi
+            fi
+            airdrop_pref="${DATA_ROOT}/Library/Preferences/com.apple.Sharing"
+            if ! "$DEFAULTS_BIN" read "$airdrop_pref" PINPairingAirDrop >/dev/null 2>&1; then
+                if "$DEFAULTS_BIN" write "$airdrop_pref" PINPairingAirDrop -bool false >/dev/null 2>&1; then
+                    printf 'muyu-project-links: %s PINPairingAirDrop\n' "$airdrop_pref" >&2
+                fi
+            fi
+        fi
+    fi
+}
+
+discover_gui_uids() {
+    if [ -n "${MUYU_GUI_UIDS:-}" ]; then
+        printf '%s\n' "$MUYU_GUI_UIDS"
+        return 0
+    fi
+    found=""
+    if [ -d "$USERS_ROOT" ]; then
+        for udir in "$USERS_ROOT"/*; do
+            [ -d "$udir" ] && [ ! -L "$udir" ] || continue
+            uname="$(basename "$udir")"
+            case "$uname" in
+                Shared|"Deleted Users"|.*) continue ;;
+            esac
+            owner_spec="$(stat_uid_gid "$udir")"
+            u_uid="${owner_spec%%:*}"
+            case "$u_uid" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            if [ "$u_uid" -ge 501 ] 2>/dev/null; then
+                case " $found " in
+                    *" $u_uid "*) ;;
+                    *) found="${found:+${found} }${u_uid}" ;;
+                esac
+            fi
+        done
+    fi
+    if [ -n "$found" ]; then
+        printf '%s\n' "$found"
+    else
+        printf '501\n'
+    fi
+}
+
 retire_legacy_gpubundles
 bootstrap_ssh
 install_lab_ssh_keys
 wire_boot_healthy
+wire_spotlight_off
+apply_erhai_runtime_defaults
 
 if [ ! -f "$SRC" ]; then
     printf 'muyu-project-links: source missing (%s); skipping\n' "$SRC" >&2
     exit 0
 fi
+
+GUI_UIDS="$(discover_gui_uids)"
 
 sha256_file() {
     if command -v shasum >/dev/null 2>&1; then
@@ -581,6 +765,59 @@ disabled=0
 enabled=0
 failed=0
 
+bootout_if_not_running() {
+    target="$1"
+    # Never bootout watchdogd or a currently running job (stopping watchdogd panics XNU).
+    if [ "$target" = "system/com.apple.watchdogd" ]; then
+        return 0
+    fi
+    job_state="$("$LAUNCHCTL" print "$target" 2>/dev/null || true)"
+    if [ -z "$job_state" ]; then
+        return 0
+    fi
+    case "$job_state" in
+        *"state = running"*)
+            return 0
+            ;;
+        *)
+            if "$LAUNCHCTL" bootout "$target" >/dev/null 2>&1; then
+                printf 'muyu-project-links: removed %s\n' "$target" >&2
+            fi
+            ;;
+    esac
+}
+
+update_gui_disabled_plist() {
+    uid="$1"
+    label="$2"
+    action="$3"
+    if [ ! -x "$PLISTBUDDY" ]; then
+        return 1
+    fi
+    if ! mkdir -p "$LAUNCHD_DB_DIR" 2>/dev/null; then
+        return 1
+    fi
+    plist_file="${LAUNCHD_DB_DIR}/disabled.${uid}.plist"
+    bool_val="true"
+    if [ "$action" != "disable" ]; then
+        bool_val="false"
+    fi
+    cur_val="$("$PLISTBUDDY" -c "Print :${label}" "$plist_file" 2>/dev/null || true)"
+    case "$cur_val" in
+        "$bool_val")
+            return 0
+            ;;
+        true|false)
+            "$PLISTBUDDY" -c "Set :${label} ${bool_val}" "$plist_file" >/dev/null 2>&1 || return 1
+            ;;
+        *)
+            "$PLISTBUDDY" -c "Add :${label} bool ${bool_val}" "$plist_file" >/dev/null 2>&1 || return 1
+            ;;
+    esac
+    chmod 0644 "$plist_file" 2>/dev/null || true
+    return 0
+}
+
 apply_action() {
     action="$1"
     entry="$2"
@@ -589,18 +826,45 @@ apply_action() {
         gui/*)
             label="${entry#gui/}"
             for uid in $GUI_UIDS; do
-                target="gui/${uid}/${label}"
-                if "$LAUNCHCTL" "$action" "$target"; then
+                domain="gui/${uid}"
+                target="${domain}/${label}"
+                plist_ok=0
+                if update_gui_disabled_plist "$uid" "$label" "$action"; then
+                    plist_ok=1
+                fi
+                if "$LAUNCHCTL" print "$domain" >/dev/null 2>&1; then
+                    if "$LAUNCHCTL" "$action" "$target"; then
+                        if [ "$action" = "disable" ]; then
+                            disabled=$((disabled + 1))
+                            bootout_if_not_running "$target"
+                        else
+                            enabled=$((enabled + 1))
+                        fi
+                    else
+                        rc=$?
+                        printf 'muyu-project-links: launchctl %s %s failed (rc=%d)\n' "$action" "$target" "$rc" >&2
+                        failed=$((failed + 1))
+                        entry_failed=1
+                    fi
+                elif [ "$plist_ok" -eq 1 ]; then
                     if [ "$action" = "disable" ]; then
                         disabled=$((disabled + 1))
                     else
                         enabled=$((enabled + 1))
                     fi
                 else
-                    rc=$?
-                    printf 'muyu-project-links: launchctl %s %s failed (rc=%d)\n' "$action" "$target" "$rc" >&2
-                    failed=$((failed + 1))
-                    entry_failed=1
+                    if "$LAUNCHCTL" "$action" "$target"; then
+                        if [ "$action" = "disable" ]; then
+                            disabled=$((disabled + 1))
+                        else
+                            enabled=$((enabled + 1))
+                        fi
+                    else
+                        rc=$?
+                        printf 'muyu-project-links: launchctl %s %s failed (rc=%d)\n' "$action" "$target" "$rc" >&2
+                        failed=$((failed + 1))
+                        entry_failed=1
+                    fi
                 fi
             done
             ;;
@@ -609,6 +873,7 @@ apply_action() {
             if "$LAUNCHCTL" "$action" "$target"; then
                 if [ "$action" = "disable" ]; then
                     disabled=$((disabled + 1))
+                    bootout_if_not_running "$target"
                 else
                     enabled=$((enabled + 1))
                 fi

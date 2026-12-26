@@ -1408,8 +1408,10 @@ class ProjectLinksFreshSeedTests(unittest.TestCase):
             if not line.lstrip().startswith("#")
         ]
         code_body = "\n".join(code_lines)
-        for forbidden in ("python3", "python ", "bootout", "kickstart"):
+        for forbidden in ("python3", "python ", "kickstart"):
             self.assertNotIn(forbidden, code_body, f"forbidden token in project-links.sh: {forbidden!r}")
+        self.assertIn("system/com.apple.watchdogd", code_body)
+        self.assertIn('*"state = running"*', code_body)
 
         for required in (
             "/System/Library/Extensions/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2",
@@ -1687,12 +1689,18 @@ class ProjectLinksFreshSeedTests(unittest.TestCase):
             jobs = root / "disabled-jobs"
             jobs.write_text("com.apple.watchdogd\ngui/com.apple.ModelCatalogAgent\n")
 
+            # Early boot when gui/501 does not exist yet: PlistBuddy writes disabled.501.plist
+            # directly so disabled-jobs succeeds cleanly while Step A and Step B both complete!
             res = self._run_sandbox(
                 root, disabled_jobs=jobs, launchctl=lctl, killall=killall, ssh_keygen=keygen
             )
-            # gui/501 fails on early boot -> non-zero exit so disabled-jobs retries later,
-            # while Step A (GPU retirement + WS restart) and Step B (SSH bootstrap) both completed!
-            self.assertNotEqual(res.returncode, 0)
+            if Path("/usr/libexec/PlistBuddy").is_file():
+                self.assertEqual(res.returncode, 0, res.stderr)
+                d501 = data_root / "private/var/db/com.apple.xpc.launchd/disabled.501.plist"
+                self.assertTrue(d501.is_file())
+                self.assertIs(plistlib.loads(d501.read_bytes())["com.apple.ModelCatalogAgent"], True)
+            else:
+                self.assertNotEqual(res.returncode, 0)
             self.assertFalse((gpu_dir / "NativeAdrenoMetalV2.bundle").exists())
             self.assertTrue((gpu_dir / ".legacy-seed-retired/NativeAdrenoMetalV2.bundle").is_dir())
             self.assertEqual(cache_file.read_bytes(), b"PACK")

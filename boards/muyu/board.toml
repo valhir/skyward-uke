@@ -55,6 +55,9 @@ installed-os = 0
 [adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 0
+# No effaceable storage or SEP: apfs.kext wraps container keybags with its built-in dummy key on an
+# unencrypted volume instead of failing APFSVolumeSetUnlockRecord (ENXIO) on the hardware path.
+no-effaceable-storage = 1
 # Cap vnode/namecache wired footprint on 12 GB RAM (raised 32768 -> 98304 for mixed16k ~150 MiB wired savings; 3x APFS/VFS hit rate).
 "kern.maxvnodes" = 98304
 

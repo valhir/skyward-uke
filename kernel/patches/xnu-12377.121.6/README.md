@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 223 项；另有 3 个独立平台补丁，共 226 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 148 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 226 项；另有 3 个独立平台补丁，共 229 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 151 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 148 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 151 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -139,3 +139,11 @@
 - `local/uke-idle-timer-rearm.patch`（`TongHuaQWQ/macOS-ForUke@3cbf985`，`BSD-2-Clause-Patent`）：保留 `idle_wfe_poll` 门控并给 `cpu_idle()` 近端定时器 WFE 加上 `rtcPop + 50 us` 期限与 `ClearIdlePop(FALSE)` 重装。
 - `local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch`（改编自 `yzddmr6/onepluspad-2pro-macos@c5dee36`，`APSL-2.0`）：仅在 PSCI `INVALID_PARAMETERS (-2)` 时通过 `piano_pm_level_off()` 禁用 `cpuidle` 等级（保留 `PSCI_E_INVALID` 供 `piano_s2idle_pd_suspend()` 使用），并同步 `PIANO_INTID_SPI_IPI` `1008/+8 -> 1004/+16` 对齐 `ArmCpu@3c8744f`。
 - `local/iokit-rootdomain-lowpowermode-setting.patch`（洁净室 `APSL-2.0`）：在 `IOPMrootDomain::start()` 注册 `"LowPowerMode"` PM 设置键（`settingsArr`）并发布 `"LowPowerMode"` 特性。
+
+## Wave Z53 XNU 性能与 4K 正确性修复注记（`series` #208/#214 加固 + #224–#226）
+
+- `local/pmap-batch-wimg-flush.patch`（`series` #214 加固，`APSL-2.0`）：保留非一致 DPU/GPU WCOMB 所需的 PoC 刷写，修复 Pass 1 `VM_WIMG_WTHRU` `||` 重言式与 `COPYBACK -> INNERWBACK` 过度刷写，并在 Pass 3 合并连续物理页且以单次前导 `dmb sy` + 尾随 `dsb sy` 批量执行 `dc civac`（SM8635 实机吞吐待对照 muyu 实时 FDT/厂商模块核实）。
+- `local/muyu-sm8635-sched-amp-prime-bias.patch`（`series` #208 修正，`APSL-2.0`）：将 `muyu_amp_prime_bias` 默认值由误置的 `1` 恢复为 `0`，使全部分支预测提示与默认关闭策略一致（SM8635 X4/A720 OPP 对比待对照 muyu 实时 FDT/厂商模块核实）。
+- `local/vfs-cache-virt-union-top.patch`（`series` #224，洁净室 `APSL-2.0`）：在 `virt_union_top()` 新增 16 槽无锁 seqlock 缓存（随挂载/卸载世代计数失效），并在 `attr_pack_common()` 与 `vn_stat_noauth()` 复用局部变量，消除热路径 `stat()`/`getattrlist()` 的 1–4 次 `VFS_ROOT()` + `vnode_put()`。
+- `local/vm-preserve-transient-shared-cache-page-faults.patch`（`series` #225，`APSL-2.0`，移植自 `GuangYiDing/UniXNU@67d81121`）：在 4 KiB 内核的 16 KiB 共享缓存滑移读回路径中重建邻页缺页边界，并保留 `VM_FAULT_BUSY`/`VM_FAULT_INTERRUPTED` 瞬态返回。
+- `local/iokit-disable-alloc-match-debug.patch`（`series` #226，洁净室 `APSL-2.0`）：将 `iokit/conf/Makefile.template` 的 `-DIOMATCHDEBUG=1 -DIOALLOCDEBUG=1` 设为 `0`，消除 IOKit 及全部 29 个 C++ kext 的 8 核全局 `debug_iomalloc_size` 原子缓存行争用。

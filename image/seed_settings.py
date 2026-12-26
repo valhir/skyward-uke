@@ -34,8 +34,8 @@ SKIP_PANES = (
     'TouchIDPrompt UnlockWithWatch Wallpaper Welcome'
 ).split()
 
-# The static cryptex union does not use this service.
-OFFLINE_SERVICES = ('com.apple.security.cryptexd',)
+# Keep cryptexd enabled (aligned with erhai / Z53 B7) to avoid secinitd lookup churn.
+OFFLINE_SERVICES = ()
 
 # Jobs that do harm when they run on this tablet (aligned with erhai 0.14.0 7e91e2a/e41017e):
 # system-domain labels, and labels after gui/ for each account's session.
@@ -121,8 +121,9 @@ def launchd_overrides(settings, previous, jobs=DESKTOP_DISABLED):
     disabled = original.copy()
     disabled.update(dict.fromkeys(jobs, True))
     # Older desktop seeds disabled the service that supplies Safari's default media route,
-    # and disabled apsd before networking and /product/sub-product-type were in place.
-    for job in ('com.apple.audiomxd', 'com.apple.apsd'):
+    # disabled apsd before networking and /product/sub-product-type were in place,
+    # and disabled cryptexd (which compounded secinitd lookup churn).
+    for job in ('com.apple.audiomxd', 'com.apple.apsd', 'com.apple.security.cryptexd'):
         if disabled.get(job) is True:
             del disabled[job]
     if settings.get('disable_fskitd', False):
@@ -169,6 +170,13 @@ def files(settings, originals):
         'ProgramArguments': ['/bin/sh', '/' + script, *OFFLINE_SERVICES],
         'StandardErrorPath': '/dev/console',
     })
+    yield (
+        'Library/LaunchDaemons/org.unixnu.spotlight-off.plist',
+        (Path(__file__).parent / 'bringup/org.unixnu.spotlight-off.plist').read_bytes(),
+        0o644,
+        0,
+        0,
+    )
     if skips_setup(settings):
         yield 'private/var/db/.AppleSetupDone', b'', 0o644, 0, 0
         languages, locale, templates = localization(settings)
@@ -207,13 +215,11 @@ def files(settings, originals):
     verifier = hashlib.pbkdf2_hmac('sha512', password, salt, rounds, 128)
     shadow = plistlib.dumps({'SALTED-SHA512-PBKDF2': dict(entropy=verifier, iterations=rounds, salt=salt)},
                             fmt=plistlib.FMT_BINARY)
-    # No Secure Enclave here: when opendirectoryd finds a SecureToken-eligible user it tries to create the
-    # first SEP credential while changing the password, cannot reach AppleKeyStore and fails the change
-    # (eDSOperationFailed). The DisabledTags entry makes the account ineligible; the shadow hash stays the
-    # only verifier, as on a Mac without FileVault users.
+    # Omit ;DisabledTags;SecureToken now that boards/muyu/board.toml sets no-effaceable-storage = 1,
+    # letting apfs.kext use its dummy keybag so software SecureToken / LocalAuthentication work cleanly.
     record = dict(name=[name], realname=[name], uid=[str(uid)], gid=['20'], home=['/' + home],
                   shell=['/bin/zsh'], generateduid=[str(uuid.uuid4()).upper()], passwd=['********'],
-                  authentication_authority=[';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>', ';DisabledTags;SecureToken'],
+                  authentication_authority=[';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>'],
                   ShadowHashData=[shadow])
     yield updated(f'{USERS}/{name}.plist', record, 0o600)
     # The account's own overrides, as `launchctl disable gui/501/...` records them.
