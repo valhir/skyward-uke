@@ -454,17 +454,29 @@ void testTwoLevelPanelSleepArgsAndGates()
   CHECK(resolvePanelSleepLevel(3u) == kPanelSleepLight);
   CHECK(resolvePanelSleepLevel(99u) == kPanelSleepLight);
 
-  // Verify sunk SM8635 daily defaults in SliceArgs (all still overridable to 0 via boot-arg).
+  // Verify SM8635 daily defaults in SliceArgs: vrrMinHz defaults to 0 when piano-dpu-idle-refresh=0
+  // (matching erhai fixedAttributes(120)) and 30 when piano-dpu-idle-refresh is enabled.
   auto readNoneNum = [](const char *, void *, uint32_t) { return false; };
   auto readNoneStr = [](const char *, char *, uint32_t) { return false; };
   const slices::SliceArgs def = slices::readStartupArgs(readNoneNum, readNoneStr);
   CHECK(def.level == 2u);
-  CHECK(def.vrrMinHz == 30u);
+  CHECK(def.vrrMinHz == 0u);
   CHECK(def.pcc == 2u);
   CHECK(def.pccNegative == 1u);
   CHECK(def.panel == 1u);
   CHECK(def.panelTrace);
   CHECK(def.idleRefresh == 0u);
+
+  auto readIdleOn = [](const char *name, void *buf, uint32_t bytes) {
+    if (strcmp(name, "piano-dpu-idle-refresh") == 0 && bytes == sizeof(uint32_t)) {
+      uint32_t one = 1u;
+      memcpy(buf, &one, sizeof(one));
+      return true;
+    }
+    return false;
+  };
+  const slices::SliceArgs idleDef = slices::readStartupArgs(readIdleOn, readNoneStr);
+  CHECK(idleDef.idleRefresh == 1u && idleDef.vrrMinHz == 30u);
 
   auto makeReader = [](uint32_t panelVal) {
     return [panelVal](const char *name, void *buf, uint32_t bytes) {

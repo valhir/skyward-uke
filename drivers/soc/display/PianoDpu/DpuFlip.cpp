@@ -111,6 +111,10 @@ IOLock *gCleanLock = nullptr;
 struct CleanWorker {
   const uint8_t *p = nullptr;
   size_t n = 0;
+  const uint64_t *ptes = nullptr;
+  uint64_t physOffset = 0;
+  uint64_t physBytes = 0;
+  bool physOk = true;
   uint64_t jobSeq = 0;
   uint64_t doneSeq = 0;
   bool running = false;
@@ -125,9 +129,43 @@ struct CleanPool {
 };
 CleanPool gCleanPool;
 
+bool cleanPhysicalBand(const uint64_t *ptes, uint64_t offset, uint64_t bytes)
+{
+  const uint64_t ps = uint64_t(page_size);
+  uint32_t lastValidPn = 0;
+  bool haveValidPn = false;
+  auto checkPage = [&](uint64_t pa) {
+    return flip::aperturePageCachedForSize(pa, ps, lastValidPn, haveValidPn,
+                                           [](uint64_t p) { return arm_aperture_contains_pa(p) != 0; },
+                                           [](uint32_t pn) { return pmap_valid_page(ppnum_t(pn)) != 0; });
+  };
+  while (bytes) {
+    const uint64_t index = offset >> 12, inPage = offset & 4095;
+    const uint64_t page = ptes[index] & smmu::kOutMask;
+    if (!checkPage(page)) return false;
+    vm_size_t run = bytes < 4096 - inPage ? bytes : 4096 - inPage;
+    for (unsigned i = 1; i < 64 && run < bytes; ++i) {
+      const uint64_t next = ptes[index + i] & smmu::kOutMask;
+      if (next != page + uint64_t(i) * 4096 || !checkPage(next)) break;
+      run += bytes - run < 4096 ? bytes - run : 4096;
+    }
+    const vm_offset_t va = phystokv_range(page + inPage, &run);
+    if (!va || !run || run > bytes || run > UINTPTR_MAX - va) return false;
+    disable_preemption();
+    cleanRange(reinterpret_cast<const void *>(va), run);
+    enable_preemption();
+    offset += run;
+    bytes -= run;
+  }
+  return true;
+}
+
 void cleanWorkerMain(void *arg, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-dpu-clean");
+  thread_precedence_policy_data_t prio = {11};   // elevate above BASEPRI_KERNEL (81 -> 92, BASEPRI_PREEMPT)
+  (void)thread_policy_set(current_thread(), THREAD_PRECEDENCE_POLICY,
+                          reinterpret_cast<thread_policy_t>(&prio), THREAD_PRECEDENCE_POLICY_COUNT);
   CleanWorker *w = static_cast<CleanWorker *>(arg);
   IOLockLock(gCleanLock);
   for (;;) {
@@ -136,12 +174,18 @@ void cleanWorkerMain(void *arg, wait_result_t)
     if (w->stop && w->jobSeq == w->doneSeq) break;
     const uint8_t *p = w->p;
     const size_t n = w->n;
+    const uint64_t *ptes = w->ptes;
+    const uint64_t physOff = w->physOffset;
+    const uint64_t physLen = w->physBytes;
     const uint64_t seq = w->jobSeq;
     IOLockUnlock(gCleanLock);
 
-    cleanRange(p, n);
+    bool ok = true;
+    if (ptes) ok = cleanPhysicalBand(ptes, physOff, physLen);
+    else cleanRange(p, n);
 
     IOLockLock(gCleanLock);
+    w->physOk = ok;
     w->doneSeq = seq;
     w->busy = false;
     if (gCleanPool.pending && --gCleanPool.pending == 0)
@@ -478,6 +522,10 @@ void cleanSplit(const uint8_t *p, size_t n, unsigned threads)
     if (!gCleanPool.shuttingDown && w.running && !w.busy) {
       w.p = reinterpret_cast<const uint8_t *>(start + bands[i].begin);
       w.n = bandBytes;
+      w.ptes = nullptr;
+      w.physOffset = 0;
+      w.physBytes = 0;
+      w.physOk = true;
       ++w.jobSeq;
       w.busy = true;
       ++gCleanPool.pending;
@@ -846,37 +894,58 @@ class KernelHw {
   bool surfaceCleanPhysical(const uint64_t *ptes, uint64_t offset, uint64_t bytes)
   {
     if (offset > smmu::kSlotBytes || bytes > smmu::kSlotBytes - offset) return false;
-    // Use the same wired pages the DPU sees. The DRAM aperture is used solely for maintenance.
-    // Bound each contiguous run and finish its DSB on the issuing CPU.
-    // Under 16 KiB CPU pages, deduplicate pmap_valid_page() per ppnum_t while checking
-    // arm_aperture_contains_pa() on every 4 KiB SMMU subpage.
-    const uint64_t ps = uint64_t(page_size);
-    uint32_t lastValidPn = 0;
-    bool haveValidPn = false;
-    auto checkPage = [&](uint64_t pa) {
-      return flip::aperturePageCachedForSize(pa, ps, lastValidPn, haveValidPn,
-                                             [](uint64_t p) { return arm_aperture_contains_pa(p) != 0; },
-                                             [](uint32_t pn) { return pmap_valid_page(ppnum_t(pn)) != 0; });
-    };
-    while (bytes) {
-      const uint64_t index = offset >> 12, inPage = offset & 4095;
-      const uint64_t page = ptes[index] & smmu::kOutMask;
-      if (!checkPage(page)) return false;
-      vm_size_t run = bytes < 4096 - inPage ? bytes : 4096 - inPage;
-      for (unsigned i = 1; i < 64 && run < bytes; ++i) {
-        const uint64_t next = ptes[index + i] & smmu::kOutMask;
-        if (next != page + uint64_t(i) * 4096 || !checkPage(next)) break;
-        run += bytes - run < 4096 ? bytes - run : 4096;
-      }
-      const vm_offset_t va = phystokv_range(page + inPage, &run);
-      if (!va || !run || run > bytes || run > UINTPTR_MAX - va) return false;
-      disable_preemption();
-      cleanRange(reinterpret_cast<const void *>(va), run);
-      enable_preemption();
-      offset += run;
-      bytes -= run;
+    if (!bytes) return true;
+    unsigned threads = __atomic_load_n(&cleanThreads, __ATOMIC_ACQUIRE);
+    if (threads > kMaxCleanThreads) threads = kMaxCleanThreads;
+    if (threads < 2 || !gCleanLock || bytes < (uint64_t(1) << 20)) {
+      return cleanPhysicalBand(ptes, offset, bytes);
     }
-    return true;
+    ensureCleanWorkers(threads - 1);
+    Band bands[kMaxCleanThreads]{};
+    uint32_t dispatchedMask = 0;
+    uint32_t inlineMask = 0;
+    IOLockLock(gCleanLock);
+    while (gCleanPool.pending)
+      IOLockSleep(gCleanLock, &gCleanPool.pending, THREAD_UNINT);
+    for (unsigned i = 1; i < threads; ++i) {
+      bands[i] = cleanBand(bytes, i, threads, 4096);
+      const uint64_t bandBytes = bands[i].end - bands[i].begin;
+      if (!bandBytes) continue;
+      CleanWorker &w = gCleanPool.workers[i - 1];
+      if (!gCleanPool.shuttingDown && w.running && !w.busy) {
+        w.p = nullptr;
+        w.n = 0;
+        w.ptes = ptes;
+        w.physOffset = offset + bands[i].begin;
+        w.physBytes = bandBytes;
+        w.physOk = true;
+        ++w.jobSeq;
+        w.busy = true;
+        ++gCleanPool.pending;
+        dispatchedMask |= 1u << i;
+        IOLockWakeup(gCleanLock, &w, false);
+      } else {
+        inlineMask |= 1u << i;
+      }
+    }
+    IOLockUnlock(gCleanLock);
+
+    const Band b0 = cleanBand(bytes, 0, threads, 4096);
+    bool ok = cleanPhysicalBand(ptes, offset + b0.begin, b0.end - b0.begin);
+    for (unsigned i = 1; i < threads; ++i) {
+      if (!(inlineMask & (1u << i))) continue;
+      ++gCleanInline;
+      if (!cleanPhysicalBand(ptes, offset + bands[i].begin, bands[i].end - bands[i].begin)) ok = false;
+    }
+    IOLockLock(gCleanLock);
+    while (gCleanPool.pending) IOLockSleep(gCleanLock, &gCleanPool.pending, THREAD_UNINT);
+    for (unsigned i = 1; i < threads; ++i) {
+      if ((dispatchedMask & (1u << i)) && !gCleanPool.workers[i - 1].physOk) ok = false;
+    }
+    IOLockUnlock(gCleanLock);
+    dsb();
+    ++gCleanSplits;
+    return ok;
   }
   void surfaceRelease(void *cookie)
   {
@@ -1401,7 +1470,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   cfg.ubwcEnabled = bootArg("piano-dpu-ubwc", 2) != 0;
   cfg.cursorDiagnostics = bootArg("piano-dpu-cursor-diagnostics", 0) != 0;
   cfg.cursorRewriteCtl = bootArg("piano-dpu-cursor-rewrite-ctl", 0) != 0;
-  cfg.cursorCopyQos = bootArg("piano-dpu-cursor-copy-qos", cfg.cursorEnabled ? 1 : 0) != 0;
+  cfg.cursorCopyQos = bootArg("piano-dpu-cursor-copy-qos", 0) != 0;
   cfg.cursorFullClean = bootArg("piano-dpu-cursor-full-clean", 0) != 0;
   cfg.cursorStraightAlpha = bootArg("piano-dpu-cursor-straight-alpha", 0) != 0;
   cfg.cursorWarmupUbwcFlips = bootArg("piano-dpu-cursor-warmup", cursor::kDefaultUbwcWarmupFlips);

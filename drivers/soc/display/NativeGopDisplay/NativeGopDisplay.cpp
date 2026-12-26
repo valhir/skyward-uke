@@ -42,6 +42,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <mach/thread_policy.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -390,6 +391,10 @@ OSObject *ioavColorWithCapabilities(uint32_t standardType, uint32_t depth, uint3
     __asm("__ZN21IOAVVideoColorElement16withCapabilitiesE16IOAVStandardTypej22IOAVVideoPixelEncoding26IOAVVideoColorDynamicRange"
           "18IOAVVideoColorEOTF20IOAVVideoColorimetrybPK12OSDictionaryS7_S7_PK5OSSet");
 
+extern "C" void thread_set_thread_name(thread_t thread, const char *name);
+extern "C" kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info,
+                                           mach_msg_type_number_t count);
+
 class NativeGopDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeGopDisplay)
 public:
@@ -408,6 +413,9 @@ public:
     IOReturn surface_layer_unmap(IOMFB::AP::DisplayedData *, unsigned int) override;
     IOReturn set_display_device(unsigned int) override;
     IOReturn set_digital_out_mode(unsigned int, unsigned int) override;
+    IOReturn get_block_size(task *, unsigned int, unsigned int *) override;
+    IOReturn get_block(task *, unsigned int, unsigned int, unsigned long long const *, unsigned int, unsigned char *,
+                       unsigned long) const override;
     IOReturn get_dot_pitch(unsigned int *) override;
     IOReturn get_gamma_table(IOMFBGammaTable *) override;
     IOReturn set_gamma_table(IOMFBGammaTable *) override;
@@ -622,8 +630,10 @@ private:
     gopcompose::Slot fSlot;           // fCopyLock: the waiting job (its base and overlay retained)
     gopcompose::Busy fBusy;           // fCopyLock: the job the thread draws
     uint64_t fDoneSerial;             // fCopyLock: the last job done
+    uint64_t fCursorSerial = 0;       // fCopyLock: the newest swap whose cursor latched asynchronously (erhai PR #571)
     uint64_t fWaitSerial;             // fCopyLock: the job the waiting swap needs done (0: none waits)
     gopcompose::BootBackRetry fBootBackRetry; // fCopyLock: bounded retry when dpuFlip(nullptr) fails on a live flipped surface
+    volatile uint8_t fBootBackRetryActive = 0; // lock-free mirror of fBootBackRetry.active for swap_begin_gated()
     bool fBootBackRetryDue = false;   // fCopyLock: VBL tick or wake authorized one retry attempt
     bool fCopyStop, fCopyThreadDone;
     uint64_t fCopiesSkipped;
@@ -863,7 +873,9 @@ private:
     IOService *ensureGpu(bool force = false);
     bool gpuFrameActive() const { return __atomic_load_n(&fGpuFrameMode, __ATOMIC_ACQUIRE) == 1u; }
     void probeGpuFrame(IOService *gpu);
-    IOReturn waitGpuFrame(const Job &job, uint32_t *fence, bool *handled);
+    IOReturn waitGpuFrame(Job &job, uint32_t *fence, bool *handled);
+    void showCursor(Job &job);
+    void recordPresented(uint64_t content, uint64_t serial, bool latched, uint64_t latchAbs);
     bool gpuFence(uint32_t *fence, uint32_t *retiredOut = nullptr);
     bool querySurfaceFences(IOSurface *layer0, IOSurface *layer1, uint32_t *issued, uint32_t *retired, uint32_t *status);
     bool gpuHoldSnapshot(DisplayHoldSnapshot *out);
@@ -913,6 +925,7 @@ private:
     volatile uint64_t fVsyncPrevAbs = 0;
     volatile uint64_t fVsyncSeq = 0;
     volatile uint64_t fLastLatchAbs = 0;
+    volatile uint64_t fLastLatchSerial = 0;
     uint64_t fCalibratedPeriodAbs = 0;
     uint64_t fLastVsyncNotifyAbs = 0;
     uint64_t fPendingRelbufAbs = 0;
@@ -1328,7 +1341,7 @@ bool NativeGopDisplay::start(IOService *provider)
     nanoseconds_to_absolutetime(1000000000ull, &fFramePropIntervalAbs);
     setProperty("frames-shown", uint64_t(0), 64);
     setProperty("frames-shown-definition", "distinct content: DPU target latched or completed framebuffer copy; not full panel scan");
-    fStatusLog = 1;
+    fStatusLog = goprefresh::kDefaultStatusLog;
     PE_parse_boot_argn("native-gop-display-status", &fStatusLog, sizeof(fStatusLog));
     fFrameInfoEnabled = MuyuConfig::get("native-gop-frameinfo", uint32_t(1)) != 0u;
     IORegistryEntry *node = adtNode(provider);
@@ -1343,7 +1356,10 @@ bool NativeGopDisplay::start(IOService *provider)
     PE_parse_boot_argn("native-gop-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     if (fRefreshHz < 30 || fRefreshHz > 240)
         fRefreshHz = 60;
-    fVrrMinHz = fExternal ? 0 : 30;  // CSOT O81 panel minimum (matches DpuIdleRefresh.h)
+    uint32_t idleRefresh = 0;
+    if (!fExternal)
+        PE_parse_boot_argn("piano-dpu-idle-refresh", &idleRefresh, sizeof(idleRefresh));
+    fVrrMinHz = goprefresh::defaultVrrMinHz(fExternal, idleRefresh);
     if (!fExternal)
         PE_parse_boot_argn("native-gop-display-vrr-min-hz", &fVrrMinHz, sizeof(fVrrMinHz));
     uint32_t explicitFalse = 0;
@@ -2616,7 +2632,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     const bool waitingSwap = fInFlight && !fInFlight->empty();
     const bool unfinishedJob = __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE) != 0;
     bool bootBackRetry = false;
-    if (fCopyLock) {
+    if (fCopyLock && __atomic_load_n(&fBootBackRetryActive, __ATOMIC_ACQUIRE)) {
         IOLockLock(fCopyLock);
         if (fBootBackRetry.active) {
             bootBackRetry = true;
@@ -3626,7 +3642,8 @@ void NativeGopDisplay::program_hardware_gated()
         if (released)
             reinterpret_cast<const OSObject *>(released)->release();
     if (wait && fInFlight) {
-        if (fInFlight->push({swap, swapID, waitSerial, mach_absolute_time()})) {
+        if (fInFlight->push({swap, swapID, waitSerial, mach_absolute_time(),
+                             job.kind == Job::kCursor && !job.ordered})) {
             __atomic_store_n(&fInFlightCount, fInFlight->count, __ATOMIC_RELEASE);
             fPipe.pending = true;
             fPipe.waitSerial = waitSerial;
@@ -4095,9 +4112,10 @@ bool NativeGopDisplay::completeInFlight()
     for (;;) {
         IOLockLock(fCopyLock);
         const uint64_t done = fDoneSerial;
+        const uint64_t cursorShown = fCursorSerial;
         IOLockUnlock(fCopyLock);
         InFlightQueue::Entry e;
-        if (!fInFlight->popDone(done, &e))
+        if (!fInFlight->popDone(done, cursorShown, &e))
             break;
         completed = true;
         uint64_t waited = 0;
@@ -4106,7 +4124,11 @@ bool NativeGopDisplay::completeInFlight()
         fDeferNs += waited;
         if (waited > fDeferMaxNs)
             fDeferMaxNs = waited;
-        fPendingRelbufAbs = fExternal ? 0ull : __atomic_load_n(&fLastLatchAbs, __ATOMIC_ACQUIRE);
+        const uint64_t latchSerial = __atomic_load_n(&fLastLatchSerial, __ATOMIC_ACQUIRE);
+        const uint64_t latchAbs = (!fExternal && latchSerial && e.serial <= latchSerial)
+                                      ? __atomic_load_n(&fLastLatchAbs, __ATOMIC_ACQUIRE)
+                                      : 0ull;
+        fPendingRelbufAbs = latchAbs;
         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
         swap_complete_gated();
         fPendingRelbufAbs = 0;
@@ -4469,9 +4491,13 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     gopcompose::commitJob(fPanel, plan, *flipped, onPanel);
     // One count per content generation, including a previously unfinished frame's successful retry.
     // Refresh copies, a reshow without a latch, dropped jobs and failed/partial copies do not count.
+    if (!fExternal && *flipped && !latched) {
+        // Same-surface reshow: never let an older frame's latch timestamp cling to this swap.
+        __atomic_store_n(&fLastLatchAbs, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&fLastLatchSerial, 0ull, __ATOMIC_RELEASE);
+    }
     if (!fExternal && (latched || copied) && job.content && job.content != fPresentedContent) {
-        fPresentedContent = job.content;
-        const uint64_t shown = fPresented + 1;
+        fPresentedContent = job.newestContent();
         uint64_t latchAbs = 0;
         if ((*flipped && latched && request.latchTimeAbs) || (copied && plan.bootBack && request.latchTimeAbs)) {
             latchAbs = request.latchTimeAbs;
@@ -4479,17 +4505,24 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             const uint64_t hwVsyncAbs = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
             latchAbs = hwVsyncAbs ? hwVsyncAbs : mach_absolute_time();
         }
-        __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
-        if (erhaiTraceOn(fTrace)) {
-            const uint64_t meta = (uint64_t(uint32_t(job.content)) << 2) | (latched ? 2ull : 0ull) | 1ull;
-            __atomic_store_n(&fPendingShownMeta, meta, __ATOMIC_RELEASE);
-        }
-        // Publish flips/copies before advancing fPresented so the work-loop thread reads consistent
-        // monotonic totals (single-threaded setProperty prevents out-of-order IORegistry updates).
-        if (latched) __atomic_store_n(&fPresentedFlips, fPresentedFlips + 1, __ATOMIC_RELEASE);
-        else __atomic_store_n(&fPresentedCopies, fPresentedCopies + 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&fPresented, shown, __ATOMIC_RELEASE);
+        recordPresented(job.content, job.serial, latched, latchAbs);
     }
+}
+
+void NativeGopDisplay::recordPresented(uint64_t content, uint64_t serial, bool latched, uint64_t latchAbs)
+{
+    const uint64_t shown = fPresented + 1;
+    __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
+    __atomic_store_n(&fLastLatchSerial, serial, __ATOMIC_RELEASE);
+    if (erhaiTraceOn(fTrace)) {
+        const uint64_t meta = (uint64_t(uint32_t(content)) << 2) | (latched ? 2ull : 0ull) | 1ull;
+        __atomic_store_n(&fPendingShownMeta, meta, __ATOMIC_RELEASE);
+    }
+    // Publish flips/copies before advancing fPresented so the work-loop thread reads consistent
+    // monotonic totals (single-threaded setProperty prevents out-of-order IORegistry updates).
+    if (latched) __atomic_store_n(&fPresentedFlips, fPresentedFlips + 1, __ATOMIC_RELEASE);
+    else __atomic_store_n(&fPresentedCopies, fPresentedCopies + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&fPresented, shown, __ATOMIC_RELEASE);
 }
 
 IOService *NativeGopDisplay::ensureGpu(bool force)
@@ -4559,8 +4592,10 @@ void NativeGopDisplay::probeGpuFrame(IOService *gpu)
 }
 
 // The copy thread: wait directly in MuyuGpu (GpuFrame.h) for the GPU's writes of {job.base, job.overlay}
-// and feed the display's VSync deadline into GPU DCVS. Returns *handled=false when legacy mode is active.
-IOReturn NativeGopDisplay::waitGpuFrame(const Job &job, uint32_t *fence, bool *handled)
+// and feed the display's VSync deadline into GPU DCVS. When HW cursor is active (piano-dpu-cursor=1),
+// wakes 1 ms before each refresh so cursor updates keep latching asynchronously while a slow GPU frame
+// renders (erhai PR #571). Returns *handled=false when legacy mode is active.
+IOReturn NativeGopDisplay::waitGpuFrame(Job &job, uint32_t *fence, bool *handled)
 {
     *handled = false;
     if (!fGpuFences)
@@ -4572,13 +4607,28 @@ IOReturn NativeGopDisplay::waitGpuFrame(const Job &job, uint32_t *fence, bool *h
     if (!sym)
         return kIOReturnUnsupported;
     const uint64_t start = mach_absolute_time();
-    uint64_t marginAbs = 0;
+    uint64_t marginAbs = 0, flushAbs = 0;
     nanoseconds_to_absolutetime(500000ULL, &marginAbs);
+    nanoseconds_to_absolutetime(1000000ULL, &flushAbs);
     const uint64_t period = effectivePeriodAbs();
     GpuFrame frame = {{job.base, job.overlay}, job.refresh ? start : UINT64_MAX,
                       goprefresh::fenceDeadlineAbs(start, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs),
                       period, 0, 0};
-    const IOReturn status = service->callPlatformFunction(sym, false, &frame, nullptr, nullptr, nullptr);
+    IOReturn status = kIOReturnUnsupported;
+    if (fHwCursorMode && !job.refresh) {
+        for (;;) {
+            frame.surfaces[0] = job.base;
+            frame.surfaces[1] = job.overlay;
+            frame.deadline = goprefresh::fenceDeadlineAbs(
+                mach_absolute_time() + flushAbs, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, flushAbs);
+            status = service->callPlatformFunction(sym, false, &frame, nullptr, nullptr, nullptr);
+            if (status != kIOReturnTimeout || __atomic_load_n(&fCopyStop, __ATOMIC_ACQUIRE))
+                break;
+            showCursor(job);
+        }
+    } else {
+        status = service->callPlatformFunction(sym, false, &frame, nullptr, nullptr, nullptr);
+    }
     if (status == kIOReturnUnsupported) {
         __atomic_store_n(&fGpuFrameMode, 2u, __ATOMIC_RELEASE);
         return status;
@@ -4596,6 +4646,65 @@ IOReturn NativeGopDisplay::waitGpuFrame(const Job &job, uint32_t *fence, bool *h
     if (status == kIOReturnTimeout)
         fGpuFrameUnfinished++;
     return status;
+}
+
+// The copy thread, 1 ms before a refresh while the GPU draws job.base: commit the newest cursor
+// over fFlippedSurface via PianoDpu keepBase (cursorOnlyReuse) and complete its Layer-1 swaps
+// asynchronously (erhai PR #571, opt-in behind piano-dpu-cursor=1).
+void NativeGopDisplay::showCursor(Job &job)
+{
+    if (!fHwCursorMode || !fPanel.flipped || !fFlippedSurface)
+        return;
+    IOService *service = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    const OSSymbol *sym = __atomic_load_n(&fGpuFrameUseAlias, __ATOMIC_ACQUIRE) ? fGpuFrameAliasSymbol : fGpuFrameSymbol;
+    if (!service || !sym)
+        return;
+    gopcompose::CursorTaken taken;
+    IOLockLock(fCopyLock);
+    if (fPanelPower.canPresent())
+        taken = gopcompose::takeCursor(fSlot, fBusy, job);
+    if (taken.shared && job.overlay)
+        reinterpret_cast<const OSObject *>(job.overlay)->retain();
+    IOLockUnlock(fCopyLock);
+    releaseJob(taken.dropped);
+    if (!taken.show)
+        return;
+    GpuFrame drawn = {{job.overlay, nullptr}, mach_absolute_time(), 0, 0, 0, 0};
+    if (service->callPlatformFunction(sym, false, &drawn, nullptr, nullptr, nullptr) == kIOReturnTimeout)
+        return;
+    IOSurface *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
+    gopcompose::Overlay o;
+    overlayOf(cursor, job.x1, job.y1, &o);
+    const uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
+    const Rect onPanel = gopcompose::overlayOnPanel(o, width, height);
+    const bool flipScaled = !gopscale::identity(
+        fFlippedGeometry, uint32_t(ioSurfaceWidth(fFlippedSurface)),
+        uint32_t(ioSurfaceHeight(fFlippedSurface)), width, height);
+    const CursorFlipInfo cursorInfo{cursor, o, onPanel};
+    PianoDpuFlipRequest request{};
+    if (!dpuFlip(fFlippedSurface, &request, true, flipScaled ? &fFlippedGeometry : nullptr, &cursorInfo, true))
+        return;
+    fFlips++;
+    fCursorJobs++;
+    fPanel.cursor = onPanel;
+    if (!onPanel.empty()) {
+        fCursorX = o.x;
+        fCursorY = o.y;
+    }
+    job.overlayChanged = false;
+    uint64_t cursorDoneSerial = 0;
+    IOLockLock(fCopyLock);
+    cursorDoneSerial = fBusy.cursor;
+    fCursorSerial = cursorDoneSerial;
+    IOLockUnlock(fCopyLock);
+    if (!fExternal && request.latched) {
+        const uint64_t hwVsyncAbs = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
+        const uint64_t latchAbs = request.latchTimeAbs ? request.latchTimeAbs
+                                                       : (hwVsyncAbs ? hwVsyncAbs : mach_absolute_time());
+        recordPresented(job.newestContent(), cursorDoneSerial, true, latchAbs);
+    }
+    if (fJobDone)
+        fJobDone->interruptOccurred(nullptr, nullptr, 0);
 }
 
 // The newest fence the GPU handed out (the swap path only: it also looks PianoA830's service up, once a second until found).
@@ -4811,6 +4920,10 @@ bool NativeGopDisplay::gpuRetired(uint32_t fence)
 
 void NativeGopDisplay::copyThreadMain(void *owner, wait_result_t)
 {
+    thread_set_thread_name(current_thread(), "native-gop-copy");
+    thread_precedence_policy_data_t prio = {11};   // elevate above BASEPRI_KERNEL (81 -> 92, BASEPRI_PREEMPT)
+    (void)thread_policy_set(current_thread(), THREAD_PRECEDENCE_POLICY,
+                            reinterpret_cast<thread_policy_t>(&prio), THREAD_PRECEDENCE_POLICY_COUNT);
     static_cast<NativeGopDisplay *>(owner)->copyLoop();
     thread_terminate(current_thread());
 }
@@ -4885,6 +4998,7 @@ void NativeGopDisplay::copyLoop()
             uint64_t releaseSerial = 0;
             bool exhausted = false;
             const bool release = fBootBackRetry.onAttempt(bootOk, &releaseSerial, &exhausted);
+            __atomic_store_n(&fBootBackRetryActive, fBootBackRetry.active ? 1u : 0u, __ATOMIC_RELEASE);
             bool signalRetry = false;
             if (release) {
                 if (releaseSerial > fDoneSerial)
@@ -5077,10 +5191,12 @@ void NativeGopDisplay::copyLoop()
         if (holdSlot) {
             const uint64_t retryId = job.serial;
             fBootBackRetry.arm(retryId ? retryId : fWaitSerial);
+            __atomic_store_n(&fBootBackRetryActive, 1u, __ATOMIC_RELEASE);
             fBootBackRetryDue = false;
         } else {
             fDoneSerial = done;
             fBootBackRetry.clear();
+            __atomic_store_n(&fBootBackRetryActive, 0u, __ATOMIC_RELEASE);
             fBootBackRetryDue = false;
         }
         IOLockUnlock(fCopyLock);
@@ -6251,7 +6367,11 @@ bool NativeGopDisplay::createDisplayAttributes()
             if (!colors->setObject(colorHdr) || !timingColors->setObject(colorHdr))
                 break;
         }
-        const auto *mode = fDpuModeHz ? pianodpu::modes::modeByHz(fRefreshHz) : nullptr;
+        // Always publish real CSOT O81 panel blanking (vtotal=2310, 628 us VBlank at 120 Hz)
+        // for the internal panel even when piano-dpu-modes=0 (B18).
+        const auto *mode = (!fExternal && width == pianodpu::kPanelWidth && height == pianodpu::kPanelHeight)
+                               ? pianodpu::modes::modeByHz(fRefreshHz)
+                               : nullptr;
         if (!appendTiming(timings, timingColors, kTimingID, width, height, fRefreshHz, mode))
             break;
         // The serial number is the size: WindowServer keeps the chosen mode per display identity. LegacyManufacturerID is the EDID
@@ -6294,17 +6414,26 @@ bool NativeGopDisplay::createDisplayAttributes()
               appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", maxSrcTotal) &&
               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", maxCompressedBytes)))
             break;
+        // On 27.3 built-in flip mode with cursor plane enabled, publish MaxNumLayers=2 + IOMFBRGBSupportsCursorOnSCLregionKey
+        // so WindowServer detaches the cursor onto its own swap layer instead of compositing into the primary plane.
+        // YUV detach stays explicitly disabled so 420v/packed video remains in CA's composed base.
+        const bool wantTwoLayers = (NATIVE_GOP_IOMFB_ABI == 2 && !fExternal && fFlipMode && fCursorMode &&
+                                    ((fLayerArg == 0 && fHwCursorMode) || fLayerArg == 2));
+        fMaxLayers = wantTwoLayers ? 2 : 1;
         if (!fExternal) {
-            // One flattened desktop canvas is handed to IOMFB and split across the four VIG pipes by PianoDpu.
+            // Pipe 0 carries the flattened desktop canvas; Pipe 1 carries the 512x512 cursor plane when dual-layer is enabled.
             OSArray *pipeWidths = OSArray::withCapacity(4), *pipeHeights = OSArray::withCapacity(4);
             if (!pipeWidths || !pipeHeights) {
                 OSSafeReleaseNULL(pipeWidths);
                 OSSafeReleaseNULL(pipeHeights);
                 break;
             }
+            constexpr uint32_t kCursorMaxDim = 512u;
             for (unsigned i = 0; i < 4; ++i) {
-                OSNumber *w = OSNumber::withNumber(i ? 0 : pianodpu::kRenderMaxWidth, 32);
-                OSNumber *h = OSNumber::withNumber(pianodpu::kRenderMaxHeight, 32);
+                const uint32_t pw = i == 0 ? pianodpu::kRenderMaxWidth : (i == 1 && fMaxLayers == 2) ? kCursorMaxDim : 0u;
+                const uint32_t ph = i == 0 ? pianodpu::kRenderMaxHeight : (i == 1 && fMaxLayers == 2) ? kCursorMaxDim : 0u;
+                OSNumber *w = OSNumber::withNumber(pw, 32);
+                OSNumber *h = OSNumber::withNumber(ph, 32);
                 if (w) pipeWidths->setObject(w);
                 if (h) pipeHeights->setObject(h);
                 OSSafeReleaseNULL(w);
@@ -6320,22 +6449,16 @@ bool NativeGopDisplay::createDisplayAttributes()
         }
         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
             break;
-        // On 27.3 built-in flip mode with cursor plane enabled, publish MaxNumLayers=2 + IOMFBRGBSupportsCursorOnSCLregionKey
-        // so WindowServer detaches the cursor onto its own swap layer instead of compositing into the primary plane.
-        // YUV detach stays explicitly disabled so 420v/packed video remains in CA's composed base.
-        const bool wantTwoLayers = (NATIVE_GOP_IOMFB_ABI == 2 && !fExternal && fFlipMode && fCursorMode &&
-                                    ((fLayerArg == 0 && fHwCursorMode) || fLayerArg == 2));
-        fMaxLayers = wantTwoLayers ? 2 : 1;
         if (!appendNumber(numLayers, "MaxNumLayers", fMaxLayers, 32) || !setProperty("IOMFBNumLayers", numLayers))
             break;
-        if (!setProperty("IOMFBYUVSupportKey", false) || !setProperty("IOMFBYUV420UnSupported", true) ||
-            !setProperty("IOMFBYUVPackedUnSupported", true))
-            break;
-        if (fMaxLayers == 2 && !setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", true))
-            break;
-        if (fExplicitFalse && fMaxLayers == 1 &&
-            (!setProperty("IOMFBRGBMultiPlaneSupportKey", false) ||
-             !setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", false)))
+        // Unconditionally publish ICC=false and RGBMultiPlane=false (matching erhai:3975-3983) so QuartzCore
+        // never assumes unsupported per-layer ICC LUT/matrix offload or general RGB multi-plane composition (B6).
+        if (!setProperty("IOMFBSupportsICC", kOSBooleanFalse) ||
+            !setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse) ||
+            !setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", fMaxLayers == 2 ? kOSBooleanTrue : kOSBooleanFalse) ||
+            !setProperty("IOMFBYUVSupportKey", kOSBooleanFalse) ||
+            !setProperty("IOMFBYUV420UnSupported", kOSBooleanTrue) ||
+            !setProperty("IOMFBYUVPackedUnSupported", kOSBooleanTrue))
             break;
         setProperty("IOMFBUUID", fExternal ? pianodp::kFakeUuid : "4E474F50-4449-5350-0000-000000008750");
         // External, display index 0: the attributes macOS 27's WindowServer accepted on the VM-era display (UPSTREAM). D6's display:
@@ -6425,6 +6548,28 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
         return kIOReturnNoResources;
     if (fDpuNightShift)
         nightShiftCall("PianoDpuNightShiftModeSet");
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeGopDisplay::get_block_size(task *, unsigned int block, unsigned int *bytes)
+{
+    if (block != goprefresh::kModeBlock)
+        return kIOReturnUnsupported;
+    if (!bytes)
+        return kIOReturnBadArgument;
+    *bytes = sizeof(goprefresh::ModeBlock);
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeGopDisplay::get_block(task *, unsigned int block, unsigned int offset, unsigned long long const *, unsigned int,
+                                     unsigned char *out, unsigned long bytes) const
+{
+    if (block != goprefresh::kModeBlock)
+        return kIOReturnUnsupported;
+    if (offset || !out || bytes != sizeof(goprefresh::ModeBlock))
+        return kIOReturnBadArgument;
+    const goprefresh::ModeBlock mode = {0, fHdrColorActive ? kColorHdrID : kColorID, kTimingID, {}};
+    memcpy(out, &mode, sizeof mode);
     return kIOReturnSuccess;
 }
 

@@ -122,27 +122,34 @@ struct PixExtValues {
 struct SavedPipe {
   bool captured = false;
   uint32_t srcSize = 0, srcXy = 0, outSize = 0, outXy = 0;
-  uint32_t src0Addr = 0, ystride0 = 0, srcFormat = 0, unpack = 0;
-  uint32_t opMode = 0, ubwcStatic = 0, multirect = 0;
+  uint32_t src0Addr = 0, src1Addr = 0, src2Addr = 0, src3Addr = 0;
+  uint32_t ystride0 = 0, ystride1 = 0, srcFormat = 0, unpack = 0;
+  uint32_t opMode = 0, constColor = 0, ubwcStatic = 0, multirect = 0;
   uint32_t fetchConfig = 0, qosCtrl = 0;
   QosValues qos{};
   PixExtValues pixExt{};
 };
 
-struct PipeSlot {
-  bool available = false;
-  unsigned pipe = 0;        // kPipes index (spare non-VIG DMA pipe)
-  unsigned lm = 0;          // LM index (left/right)
-  unsigned ctlStage = 2;    // CTL_LAYER stage (2..11 -> LM blend stage = ctlStage - 2)
-  int32_t panelX0 = 0;
-  int32_t panelX1 = 0;
+struct MixerSlot {
+  unsigned lm = 0;          // LM index (left/right of SM8635 Source-Split pair)
   uint32_t savedOp = 0, savedAlpha = 0;
-  SavedPipe savedPipe{};
 };
 
+// Single-pipe Source-Split cursor plan for SM8635 DPU 10.x:
+// ONE spare non-VIG DMA pipe (DMA0 on VIG0+VIG1 splash) attached to BOTH CTL0_LAYER0 and CTL0_LAYER1
+// at the same ctlStage (stage 6 on live SM8635 CTL0_LAYER0==CTL0_LAYER1==0x0100002d) with pair-global
+// outX = dstX in [0..kPanelWidth) and ZERO x=1600 split (fixes live #456 underrun 0x14000000).
+// Hardware note: live SM8635 LM1_OP_MODE bit 31 / straight-alpha 0x602 vs premul 0x600 behavior
+// 待对照 muyu 实时 FDT/厂商模块核实.
 struct Plan {
   bool capable = false;
-  PipeSlot pipe[2]{};
+  unsigned pipe = 0;          // single kPipes index (spare non-VIG DMA pipe)
+  unsigned ctlStage = 6;      // shared CTL_LAYER stage on BOTH LM0 and LM1 (LM blend stage = ctlStage - 2)
+  int32_t seamX = 0;          // LM0/LM1 boundary (1600) for telemetry only (never splits the pipe)
+  int32_t panelWidth = int32_t(kPanelWidth);
+  int32_t panelHeight = int32_t(kPanelHeight);
+  MixerSlot mixer[2]{};       // mixer[0]=LM0 (left), mixer[1]=LM1 (right)
+  SavedPipe savedPipe{};
   uint32_t savedLayer[2] = {}, savedLayerExt[2] = {}, savedLayerExt2[2] = {}, savedLayerExt4[2] = {};
   uint32_t savedFetchActive = 0;
   uint32_t refFetchConfig = kDmaFetchConfig;  // live SM8635 DMA fetch config 0x87 (updated from primary pipe in flipPath)
@@ -162,27 +169,24 @@ struct RequestTarget {
   }
 };
 
-struct SliceTarget {
+struct Target {
   bool active = false;
+  bool dirtyPixels = false;   // force pipe-only flush even when geometry/addr match (in-place glyph redraw)
   uint32_t addr = 0, stride = 0;
+  uint32_t blendOp = kBlendOpPlaceholder;
   uint16_t srcX = 0, srcY = 0, outX = 0, outY = 0, w = 0, h = 0;
-  bool operator==(const SliceTarget &o) const
+  bool visible() const { return active; }
+  bool sameGeometry(const Target &o) const
   {
     if (!active && !o.active) return true;
     return active == o.active && addr == o.addr && stride == o.stride &&
            srcX == o.srcX && srcY == o.srcY && outX == o.outX && outY == o.outY && w == o.w && h == o.h;
   }
+  bool operator==(const Target &o) const { return sameGeometry(o); }
   uint32_t srcSize() const { return (uint32_t(h) << 16) | w; }
   uint32_t srcXy() const { return (uint32_t(srcY) << 16) | srcX; }
   uint32_t outSize() const { return (uint32_t(h) << 16) | w; }
   uint32_t outXy() const { return (uint32_t(outY) << 16) | outX; }
-};
-
-struct Target {
-  SliceTarget slice[2]{};
-  bool visible() const { return slice[0].active || slice[1].active; }
-  bool isSplit() const { return slice[0].active && slice[1].active; }
-  bool operator==(const Target &o) const { return slice[0] == o.slice[0] && slice[1] == o.slice[1]; }
 };
 
 // ---------------------------------------------------------------------------------------------------- register helpers
@@ -212,10 +216,15 @@ inline void capturePipe(Hw &hw, uint64_t pipeBase, SavedPipe &sp)
   sp.outSize = hw.rd(pipeBase + kOutSize);
   sp.outXy = hw.rd(pipeBase + kOutXy);
   sp.src0Addr = hw.rd(pipeBase + kSrc0Addr);
+  sp.src1Addr = hw.rd(pipeBase + kSrc1Addr);
+  sp.src2Addr = hw.rd(pipeBase + kSrc2Addr);
+  sp.src3Addr = hw.rd(pipeBase + kSrc3Addr);
   sp.ystride0 = hw.rd(pipeBase + kYStride0);
+  sp.ystride1 = hw.rd(pipeBase + kYStride1);
   sp.srcFormat = hw.rd(pipeBase + kSrcFormat);
   sp.unpack = hw.rd(pipeBase + kUnpack);
   sp.opMode = hw.rd(pipeBase + kOpMode);
+  sp.constColor = hw.rd(pipeBase + kConstColor);
   sp.ubwcStatic = hw.rd(pipeBase + kUbwcStatic);
   sp.multirect = hw.rd(pipeBase + kMultirect);
   sp.fetchConfig = hw.rd(pipeBase + kFetchConfig);
@@ -234,10 +243,15 @@ inline void restorePipeRegs(Hw &hw, uint64_t pipeBase, const SavedPipe &sp, bool
   hw.wr(pipeBase + kOutSize, sp.outSize);
   hw.wr(pipeBase + kOutXy, sp.outXy);
   hw.wr(pipeBase + kSrc0Addr, sp.src0Addr);
+  hw.wr(pipeBase + kSrc1Addr, sp.src1Addr);
+  hw.wr(pipeBase + kSrc2Addr, sp.src2Addr);
+  hw.wr(pipeBase + kSrc3Addr, sp.src3Addr);
   hw.wr(pipeBase + kYStride0, sp.ystride0);
+  hw.wr(pipeBase + kYStride1, sp.ystride1);
   hw.wr(pipeBase + kSrcFormat, sp.srcFormat);
   hw.wr(pipeBase + kUnpack, sp.unpack);
   hw.wr(pipeBase + kOpMode, sp.opMode);
+  hw.wr(pipeBase + kConstColor, sp.constColor);
   hw.wr(pipeBase + kUbwcStatic, sp.ubwcStatic);
   hw.wr(pipeBase + kMultirect, sp.multirect);
   hw.wr(pipeBase + kFetchConfig, sp.fetchConfig);
@@ -270,10 +284,15 @@ inline unsigned verifyPipeRegs(Hw &hw, uint64_t pipeBase, const char *name, cons
   chk("out_size", kOutSize, sp.outSize);
   chk("out_xy", kOutXy, sp.outXy);
   chk("src0_addr", kSrc0Addr, sp.src0Addr);
+  chk("src1_addr", kSrc1Addr, sp.src1Addr);
+  chk("src2_addr", kSrc2Addr, sp.src2Addr);
+  chk("src3_addr", kSrc3Addr, sp.src3Addr);
   chk("ystride0", kYStride0, sp.ystride0);
+  chk("ystride1", kYStride1, sp.ystride1);
   chk("src_format", kSrcFormat, sp.srcFormat);
   chk("unpack", kUnpack, sp.unpack);
   chk("op_mode", kOpMode, sp.opMode);
+  chk("const_color", kConstColor, sp.constColor);
   chk("ubwc_static", kUbwcStatic, sp.ubwcStatic);
   chk("multirect", kMultirect, sp.multirect);
   chk("fetch_config", kFetchConfig, sp.fetchConfig);
@@ -303,25 +322,25 @@ inline unsigned verifyStageRegs(Hw &hw, uint64_t ctlBase, const Plan &p, Report 
       report(block, field, off, expected, actual);
     }
   };
+  const char *name = kPipes[p.pipe].name;
   chk("CTL", "fetch_active", ctlBase + kCtlFetchActive, kCtlFetchActive, p.savedFetchActive);
   for (unsigned i = 0; i < 2; ++i) {
-    const PipeSlot &cp = p.pipe[i];
-    const unsigned lm = cp.lm;
-    const char *name = kPipes[cp.pipe].name;
+    const MixerSlot &ms = p.mixer[i];
+    const unsigned lm = ms.lm;
     chk(name, "ctl_layer", ctlBase + kCtlLayerBase + 4u * lm, kCtlLayerBase + 4u * lm, p.savedLayer[i]);
     chk(name, "ctl_layer_ext", ctlBase + kCtlLayerExtBase + 4u * lm, kCtlLayerExtBase + 4u * lm, p.savedLayerExt[i]);
     chk(name, "ctl_layer_ext2", ctlBase + kCtlLayerExt2Base + 4u * lm, kCtlLayerExt2Base + 4u * lm, p.savedLayerExt2[i]);
     chk(name, "ctl_layer_ext4", ctlBase + kCtlLayerExt4Base + 4u * lm, kCtlLayerExt4Base + 4u * lm, p.savedLayerExt4[i]);
     const uint64_t lmBase = kMdp + kLmBase + kLmStride * lm;
-    const uint32_t stOff = lmStage(cp.ctlStage - 2u);
-    chk(name, "lm_blend_op", lmBase + stOff + kLmBlendOp, stOff + kLmBlendOp, cp.savedOp);
-    chk(name, "lm_const_alpha", lmBase + stOff + kLmConstAlpha, stOff + kLmConstAlpha, cp.savedAlpha);
+    const uint32_t stOff = lmStage(p.ctlStage - 2u);
+    chk(name, "lm_blend_op", lmBase + stOff + kLmBlendOp, stOff + kLmBlendOp, ms.savedOp);
+    chk(name, "lm_const_alpha", lmBase + stOff + kLmConstAlpha, stOff + kLmConstAlpha, ms.savedAlpha);
   }
   return mismatches;
 }
 
 // ---------------------------------------------------------------------------------------------------- capability & plan
-// Allocate 2 spare non-VIG DMA pipes on dual-LM DPU 10.x paths for split HW cursor.
+// Allocate ONE spare non-VIG DMA pipe staged identically across BOTH LM0 and LM1 on SM8635 DPU 10.x Source-Split pairs.
 inline bool capable(const Survey &s, int ctlIdx, unsigned lmMask, uint32_t splashPipes, Plan &out)
 {
   out = Plan{};
@@ -342,51 +361,56 @@ inline bool capable(const Survey &s, int ctlIdx, unsigned lmMask, uint32_t splas
       lv.out.h != kPanelHeight || rv.out.h != kPanelHeight)
     return false;
 
-  unsigned spare[2] = {}, spareCount = 0;
-  for (unsigned i = 0; i < kPipeCount && spareCount < 2; ++i) {
+  unsigned sparePipe = kPipeCount;
+  for (unsigned i = 0; i < kPipeCount; ++i) {
     if (kPipes[i].vig || ((splashPipes >> i) & 1u) || viewPipe(s.pipes[i]).configured) continue;
     bool staged = false;
     for (unsigned l = 0; l < kLmCount; ++l)
       if (ctlPipeStage(ctl, l, i, 0) || ctlPipeStage(ctl, l, i, 1)) staged = true;
-    if (!staged) spare[spareCount++] = i;
+    if (!staged) {
+      sparePipe = i;
+      break;
+    }
   }
-  if (spareCount != 2) return false;
+  if (sparePipe >= kPipeCount) return false;
 
   const unsigned pairLm[2] = {lmLeft, lmRight};
+  unsigned maxSt = 0;
   for (unsigned idx = 0; idx < 2; ++idx) {
     const unsigned lm = pairLm[idx];
-    unsigned maxSt = 0;
     for (unsigned pi = 0; pi < kPipeCount; ++pi)
       for (unsigned rec = 0; rec < 2; ++rec) {
         const unsigned st = ctlPipeStage(ctl, lm, pi, rec);
         if (st > maxSt) maxSt = st;
       }
-    const unsigned cStage = maxSt >= 2u ? maxSt + 1u : 2u;
-    if (cStage < 2u || cStage - 2u >= kLmStages || cStage > 15u) {
-      out = Plan{};
-      return false;
-    }
+  }
+  // On live SM8635 (CTL0_LAYER0 == CTL0_LAYER1 == 0x0100002d, VIG0/VIG1 at stage 5), cStage == 6 (LM blend stage 4).
+  const unsigned cStage = maxSt >= 2u ? maxSt + 1u : 2u;
+  if (cStage < 2u || cStage - 2u >= kLmStages || cStage > 15u) return false;
+
+  out.pipe = sparePipe;
+  out.ctlStage = cStage;
+  out.seamX = int32_t(lv.out.w);
+  out.panelWidth = int32_t(kPanelWidth);
+  out.panelHeight = int32_t(kPanelHeight);
+  for (unsigned idx = 0; idx < 2; ++idx) {
+    const unsigned lm = pairLm[idx];
     out.savedLayer[idx] = ctl.layer[lm];
     out.savedLayerExt[idx] = ctl.layerExt[lm];
     out.savedLayerExt2[idx] = ctl.layerExt2[lm];
     out.savedLayerExt4[idx] = ctl.layerExt4[lm];
-    PipeSlot &cp = out.pipe[idx];
-    cp.available = true;
-    cp.pipe = spare[idx];
-    cp.lm = lm;
-    cp.ctlStage = cStage;
-    cp.panelX0 = idx == 0 ? 0 : int32_t(lv.out.w);
-    cp.panelX1 = idx == 0 ? int32_t(lv.out.w) : int32_t(kPanelWidth);
-    cp.savedOp = s.lms[lm].op[cStage - 2u];
-    cp.savedAlpha = s.lms[lm].alpha[cStage - 2u];
+    out.mixer[idx].lm = lm;
+    out.mixer[idx].savedOp = s.lms[lm].op[cStage - 2u];
+    out.mixer[idx].savedAlpha = s.lms[lm].alpha[cStage - 2u];
   }
   out.savedFetchActive = ctl.fetchActive;
   out.capable = true;
   return true;
 }
 
-// Pure split geometry planner across the left/right LM boundary.
-inline Target plan(const Plan &p, const RequestTarget &ct)
+// Single-pipe pair-global cursor geometry planner: outX = dstX in [0..kPanelWidth) with ZERO x=1600 split.
+inline Target plan(const Plan &p, const RequestTarget &ct, bool dirtyPixels = true,
+                   uint32_t blendOp = kBlendOpPlaceholder)
 {
   Target out{};
   if (!p.capable || !ct.active || !ct.base || !ct.stride || ct.srcW <= 0 || ct.srcH <= 0 ||
@@ -394,182 +418,203 @@ inline Target plan(const Plan &p, const RequestTarget &ct)
       ct.srcX < 0 || ct.srcY < 0 || ct.dstX < 0 || ct.dstY < 0 ||
       uint64_t(ct.srcX) + uint64_t(ct.srcW) > UINT16_MAX ||
       uint64_t(ct.srcY) + uint64_t(ct.srcH) > UINT16_MAX ||
-      uint64_t(ct.dstX) + uint64_t(ct.srcW) > kPanelWidth ||
-      uint64_t(ct.dstY) + uint64_t(ct.srcH) > kPanelHeight)
+      uint64_t(ct.dstX) + uint64_t(ct.srcW) > uint64_t(p.panelWidth) ||
+      uint64_t(ct.dstY) + uint64_t(ct.srcH) > uint64_t(p.panelHeight))
     return out;
-  for (unsigned idx = 0; idx < 2; ++idx) {
-    const PipeSlot &cp = p.pipe[idx];
-    if (ct.dstX >= cp.panelX1 || (ct.dstX + ct.srcW) <= cp.panelX0) continue;
-    const int32_t sx0 = ct.dstX > cp.panelX0 ? ct.dstX : cp.panelX0;
-    const int32_t sx1 = (ct.dstX + ct.srcW) < cp.panelX1 ? (ct.dstX + ct.srcW) : cp.panelX1;
-    out.slice[idx] = SliceTarget{
-        true,
-        ct.base,
-        ct.stride,
-        uint16_t(ct.srcX + (sx0 - ct.dstX)),
-        uint16_t(ct.srcY),
-        uint16_t(sx0 - cp.panelX0),
-        uint16_t(ct.dstY),
-        uint16_t(sx1 - sx0),
-        uint16_t(ct.srcH),
-    };
-  }
+  out.active = true;
+  out.dirtyPixels = dirtyPixels;
+  out.addr = ct.base;
+  out.stride = ct.stride;
+  out.blendOp = blendOp;
+  out.srcX = uint16_t(ct.srcX);
+  out.srcY = uint16_t(ct.srcY);
+  out.outX = uint16_t(ct.dstX);
+  out.outY = uint16_t(ct.dstY);
+  out.w = uint16_t(ct.srcW);
+  out.h = uint16_t(ct.srcH);
   return out;
 }
 
-inline uint32_t flushMask(const Plan &p, const bool (&wasActive)[2], const Target &next,
-                          bool rewriteCtl, bool copyQos, bool forceRestore)
+inline uint32_t stageFlushMask(const Plan &p)
 {
   if (!p.capable) return 0u;
-  uint32_t mask = 0u;
-  bool fetchDirty = false;
-  for (unsigned idx = 0; idx < 2; ++idx) {
-    const PipeSlot &cp = p.pipe[idx];
-    const Pipe &pipe = kPipes[cp.pipe];
-    const bool prevOn = wasActive[idx];
-    const bool nowOn = next.slice[idx].active;
-    bool lmDirty = false;
-    bool ctlDirty = false;
-    if (forceRestore) {
-      mask |= 1u << pipe.flushBit;
-      lmDirty = true;
-      ctlDirty = true;
-      fetchDirty = true;
-    } else if (nowOn) {
-      mask |= 1u << pipe.flushBit;
-      lmDirty = true;
-      if (!prevOn || rewriteCtl) {
-        ctlDirty = true;
-        fetchDirty = true;
-      }
-      if (copyQos && !pipe.vig && pipe.id < 2 && (!prevOn || rewriteCtl)) mask |= 1u << pipe.flushBit;
-    } else if (prevOn || rewriteCtl) {
-      mask |= 1u << pipe.flushBit;
-      lmDirty = true;
-      ctlDirty = true;
-      fetchDirty = true;
-    }
-    if (lmDirty) mask |= 1u << kLmFlushBit[cp.lm];
-    if (ctlDirty) mask |= kCtlFlushSelfBit;
+  return (1u << kPipes[p.pipe].flushBit) |
+         (1u << kLmFlushBit[p.mixer[0].lm]) |
+         (1u << kLmFlushBit[p.mixer[1].lm]) |
+         kCtlFlushSelfBit;
+}
+
+// Compute the exact CTL_FLUSH bits required to transition from `prev` to `next`.
+// Pure cursor moves (prev.active && next.active && unchanged blendOp) flush ONLY the DMA pipe bit,
+// skipping LM0/LM1 and CTL_SELF flush bits (mirrors erhai DpuCursor.h:122-137).
+inline uint32_t flushMask(const Plan &p, const Target &prev, bool prevValid, const Target &next,
+                          bool rewriteCtl = false, bool forceRestore = false)
+{
+  if (!p.capable) return 0u;
+  const uint32_t pipeBit = 1u << kPipes[p.pipe].flushBit;
+  const uint32_t stageFlush = stageFlushMask(p);
+  if (forceRestore) return stageFlush;
+  const bool wasActive = prevValid && prev.active;
+  if (!prevValid || rewriteCtl) {
+    return (next.active || wasActive || rewriteCtl) ? stageFlush : 0u;
   }
-  if (fetchDirty || rewriteCtl || forceRestore) mask |= kCtlFlushSelfBit;
+  if (wasActive != next.active) return stageFlush;
+  if (!next.active) return 0u;
+  uint32_t mask = 0u;
+  if (!prev.sameGeometry(next) || next.dirtyPixels) mask |= pipeBit;
+  if (prev.blendOp != next.blendOp) {
+    mask |= (1u << kLmFlushBit[p.mixer[0].lm]) | (1u << kLmFlushBit[p.mixer[1].lm]);
+  }
   return mask;
 }
 
-// Program or restore dual-LM cursor slices, LM blend/alpha, CTL_LAYER*, and CTL_FETCH_ACTIVE.
-// Adds every required pipe/LM/CTL bit into `flushMaskOut`.
+// One-time initialization of a previously idle DMA cursor pipe: zero unused plane/multirect/const-color
+// words, clear sticky UBWC error, apply verified SM8635 DMA QoS LUTs (default cursorCopyQos=0), format,
+// unpack, PE_OVERRIDE, and zero SW_PIX_EXT LR/TB before dynamic address/position/size words are written.
+template <class Hw>
+inline void startPipe(Hw &hw, uint64_t pb, const Plan &p, bool copyQos)
+{
+  const Pipe &pipe = kPipes[p.pipe];
+  hw.wr(pb + kSrc1Addr, 0u);
+  hw.wr(pb + kSrc2Addr, 0u);
+  hw.wr(pb + kSrc3Addr, 0u);
+  hw.wr(pb + kYStride1, 0u);
+  hw.wr(pb + kUbwcStatic, 0u);
+  hw.wr(pb + kMultirect, 0u);
+  hw.wr(pb + kConstColor, 0u);
+  hw.wr(pb + kUbwcError, 1u << 31);
+  if (!pipe.vig && pipe.id < 2) {
+    if (copyQos) {
+      // Optional A/B override: copy VIG0 DANGER/SAFE/CREQ/CDP LUTs with verified DMA fallback.
+      const QosValues q = readQos(hw, kMdp + kPipes[0].base);
+      for (unsigned j = 0; j < 5; ++j)
+        hw.wr(pb + kQosOffsets[j], (q.v[j] || j == 4u) ? q.v[j] : kDmaQosLut[j]);
+    } else {
+      static_assert(kQosLutVerified, "DMA QoS LUT must be verified against SM8635 DPU 10.0.1");
+      for (unsigned j = 0; j < 5; ++j) hw.wr(pb + kQosOffsets[j], kDmaQosLut[j]);
+    }
+  }
+  hw.wr(pb + kFetchConfig, p.refFetchConfig);
+  hw.wr(pb + kQosCtrl, p.refQosCtrl);
+  hw.wr(pb + kSrcFormat, kFormatBgra);
+  hw.wr(pb + kUnpack, kUnpackBgra);
+  // PE_OVERRIDE=bit 31 verified live on SM8635 DPU 10.0.1.
+  // Under PE_OVERRIDE=1 for unscaled 1:1 BGRA8888, SW_PIX_EXT_*_LR (+0x0) and _TB (+0x4) are 0,
+  // and _REQ_PIXELS (+0x8) MUST be srcSize() (height << 16 | width) to avoid underrun 0x14000000.
+  static_assert(kOpModePeOverrideVerified && kOpModePeOverrideBit == (1u << 31),
+                "PE_OVERRIDE must match verified SM8635 DPU 10.0.1 bit 31");
+  hw.wr(pb + kOpMode, kOpModePeOverrideBit);
+  for (unsigned c = 0; c < 3; ++c) {
+    hw.wr(pb + kPixExtOffsets[c], kSwPixExtUnscaledZero[c]);
+    hw.wr(pb + kPixExtOffsets[c] + 4u, kSwPixExtUnscaledZero[c]);
+  }
+}
+
+// Program or restore the single Source-Split cursor DMA pipe across BOTH LM0 and LM1.
+// Pure cursor moves update only changed dynamic SSPP words and add ONLY `1u << pipe.flushBit`
+// to `flushMaskOut` (skipping LM0/LM1 and CTL_SELF flush bits).
 template <class Hw>
 inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
                     uint32_t (&ctlLayer)[2], uint32_t (&ctlLayerExt)[2],
                     uint32_t (&ctlLayerExt2)[2], uint32_t (&ctlLayerExt4)[2],
-                    uint32_t &ctlFetchActive, bool (&sliceActive)[2],
+                    uint32_t &ctlFetchActive, Target &prev, bool prevValid,
                     const Target &next, bool rewriteCtl, bool copyQos, bool forceRestore,
                     uint32_t &flushMaskOut, uint32_t blendOp = kBlendOpPlaceholder)
 {
   if (!p.capable) return;
-  bool fetchDirty = false;
-  for (unsigned idx = 0; idx < 2; ++idx) {
-    const PipeSlot &cp = p.pipe[idx];
-    const Pipe &pipe = kPipes[cp.pipe];
-    const bool wasActive = sliceActive[idx];
-    const SliceTarget &sl = next.slice[idx];
-    const bool nowActive = !forceRestore && sl.active;
-    const uint64_t lmBase = kMdp + kLmBase + kLmStride * cp.lm;
-    const uint32_t stOff = lmStage(cp.ctlStage - 2u);
-    const uint64_t pb = kMdp + pipe.base;
-    bool lmDirty = false;
-    bool ctlDirty = false;
+  const Pipe &pipe = kPipes[p.pipe];
+  const uint64_t pb = kMdp + pipe.base;
+  const uint32_t stOff = lmStage(p.ctlStage - 2u);
+  const bool wasActive = prevValid && prev.active;
 
-    if (forceRestore) {
-      restorePipeRegs(hw, pb, cp.savedPipe, /*restoreQos=*/true, /*restorePixExt=*/true);
-      hw.wr(lmBase + stOff + kLmConstAlpha, cp.savedAlpha);
-      hw.wr(lmBase + stOff + kLmBlendOp, cp.savedOp);
+  if (forceRestore) {
+    restorePipeRegs(hw, pb, p.savedPipe, /*restoreQos=*/true, /*restorePixExt=*/true);
+    for (unsigned idx = 0; idx < 2; ++idx) {
+      const MixerSlot &ms = p.mixer[idx];
+      const uint64_t lmBase = kMdp + kLmBase + kLmStride * ms.lm;
+      hw.wr(lmBase + stOff + kLmConstAlpha, ms.savedAlpha);
+      hw.wr(lmBase + stOff + kLmBlendOp, ms.savedOp);
       ctlLayer[idx] = p.savedLayer[idx];
       ctlLayerExt[idx] = p.savedLayerExt[idx];
       ctlLayerExt2[idx] = p.savedLayerExt2[idx];
       ctlLayerExt4[idx] = p.savedLayerExt4[idx];
-      flushMaskOut |= 1u << pipe.flushBit;
-      lmDirty = true;
-      ctlDirty = true;
-      fetchDirty = true;
-    } else if (nowActive) {
-      if (!pipe.vig && pipe.id < 2 && (!wasActive || rewriteCtl)) {
-        if (copyQos) {
-          // Propagate live VIG0 DANGER/SAFE/CREQ/CDP QoS LUTs to DMA0/DMA1 cursor pipes.
-          // Never clobber DANGER/SAFE/CREQ (indices 0..3) with 0; fall back to verified DMA LUTs.
-          const QosValues q = readQos(hw, kMdp + kPipes[0].base);
-          for (unsigned j = 0; j < 5; ++j)
-            hw.wr(pb + kQosOffsets[j], (q.v[j] || j == 4u) ? q.v[j] : kDmaQosLut[j]);
-        } else {
-          static_assert(kQosLutVerified, "DMA QoS LUT must be verified against SM8635 DPU 10.0.1");
-          for (unsigned j = 0; j < 5; ++j) hw.wr(pb + kQosOffsets[j], kDmaQosLut[j]);
-        }
-        flushMaskOut |= 1u << pipe.flushBit;
-      }
-      hw.wr(pb + kSrcSize, sl.srcSize());
-      hw.wr(pb + kSrcXy, sl.srcXy());
-      hw.wr(pb + kOutSize, sl.outSize());
-      hw.wr(pb + kOutXy, sl.outXy());
-      hw.wr(pb + kSrc0Addr, sl.addr);
-      hw.wr(pb + kYStride0, sl.stride & 0xffffu);
-      hw.wr(pb + kSrcFormat, kFormatBgra);
-      hw.wr(pb + kUnpack, kUnpackBgra);
-      // PE_OVERRIDE=bit 31 verified live on SM8635 DPU 10.0.1.
-      // Matching DpuScale.h and ShengDpu9Backend.cpp: under PE_OVERRIDE=1 for unscaled 1:1 BGRA8888,
-      // SW_PIX_EXT_*_LR (+0x0) and _TB (+0x4) are 0, and _REQ_PIXELS (+0x8) MUST be sl.srcSize()
-      // (height << 16 | width) — writing REQ_PIXELS=0 requests 0x0 pixels and causes underrun 0x14000000.
-      static_assert(kOpModePeOverrideVerified && kOpModePeOverrideBit == (1u << 31),
-                    "PE_OVERRIDE must match verified SM8635 DPU 10.0.1 bit 31");
-      hw.wr(pb + kOpMode, kOpModePeOverrideBit);
-      const uint32_t reqSize = sl.srcSize();
-      for (unsigned c = 0; c < 3; ++c) {
-        hw.wr(pb + kPixExtOffsets[c], kSwPixExtUnscaledZero[c]);
-        hw.wr(pb + kPixExtOffsets[c] + 4u, kSwPixExtUnscaledZero[c]);
-        hw.wr(pb + kPixExtOffsets[c] + 8u, reqSize);
-      }
-      hw.wr(pb + kUbwcStatic, 0u);
-      hw.wr(pb + kMultirect, 0u);
-      hw.wr(pb + kFetchConfig, p.refFetchConfig);
-      hw.wr(pb + kQosCtrl, p.refQosCtrl);
-      flushMaskOut |= 1u << pipe.flushBit;
-      lmDirty = true;
-      if (!wasActive || rewriteCtl) {
+      hw.wr(ctlBase + kCtlLayerBase + 4u * ms.lm, ctlLayer[idx]);
+      hw.wr(ctlBase + kCtlLayerExtBase + 4u * ms.lm, ctlLayerExt[idx]);
+      hw.wr(ctlBase + kCtlLayerExt2Base + 4u * ms.lm, ctlLayerExt2[idx]);
+      hw.wr(ctlBase + kCtlLayerExt4Base + 4u * ms.lm, ctlLayerExt4[idx]);
+    }
+    ctlFetchActive = p.savedFetchActive;
+    hw.wr(ctlBase + kCtlFetchActive, ctlFetchActive);
+    flushMaskOut |= stageFlushMask(p);
+    prev = Target{};
+    return;
+  }
+
+  if (next.active) {
+    const bool start = !wasActive || rewriteCtl;
+    if (start) startPipe(hw, pb, p, copyQos);
+    if (start || prev.addr != next.addr) hw.wr(pb + kSrc0Addr, next.addr);
+    if (start || prev.stride != next.stride) hw.wr(pb + kYStride0, next.stride & 0xffffu);
+    if (start || prev.srcSize() != next.srcSize()) {
+      const uint32_t reqSize = next.srcSize();
+      hw.wr(pb + kSrcSize, reqSize);
+      for (unsigned c = 0; c < 3; ++c) hw.wr(pb + kPixExtOffsets[c] + 8u, reqSize);
+    }
+    if (start || prev.srcXy() != next.srcXy()) hw.wr(pb + kSrcXy, next.srcXy());
+    if (start || prev.outSize() != next.outSize()) hw.wr(pb + kOutSize, next.outSize());
+    if (start || prev.outXy() != next.outXy()) hw.wr(pb + kOutXy, next.outXy());
+
+    if (start) {
+      for (unsigned idx = 0; idx < 2; ++idx) {
+        const MixerSlot &ms = p.mixer[idx];
+        const uint64_t lmBase = kMdp + kLmBase + kLmStride * ms.lm;
         hw.wr(lmBase + stOff + kLmConstAlpha, kConstAlphaPlaceholder);
         hw.wr(lmBase + stOff + kLmBlendOp, blendOp);
-        setCtlDmaStage(ctlLayer[idx], ctlLayerExt[idx], ctlLayerExt2[idx], ctlLayerExt4[idx], pipe.id, cp.ctlStage);
-        ctlDirty = true;
-        ctlFetchActive |= 1u << pipe.activeBit;
-        fetchDirty = true;
+        setCtlDmaStage(ctlLayer[idx], ctlLayerExt[idx], ctlLayerExt2[idx], ctlLayerExt4[idx], pipe.id, p.ctlStage);
+        hw.wr(ctlBase + kCtlLayerBase + 4u * ms.lm, ctlLayer[idx]);
+        hw.wr(ctlBase + kCtlLayerExtBase + 4u * ms.lm, ctlLayerExt[idx]);
+        hw.wr(ctlBase + kCtlLayerExt2Base + 4u * ms.lm, ctlLayerExt2[idx]);
+        hw.wr(ctlBase + kCtlLayerExt4Base + 4u * ms.lm, ctlLayerExt4[idx]);
       }
-    } else if (wasActive || rewriteCtl) {
-      if (wasActive) {
-        restorePipeRegs(hw, pb, cp.savedPipe, /*restoreQos=*/!pipe.vig && pipe.id < 2,
-                        /*restorePixExt=*/true);
-        flushMaskOut |= 1u << pipe.flushBit;
+      ctlFetchActive |= 1u << pipe.activeBit;
+      hw.wr(ctlBase + kCtlFetchActive, ctlFetchActive);
+      flushMaskOut |= stageFlushMask(p);
+    } else {
+      if (!prev.sameGeometry(next) || next.dirtyPixels) flushMaskOut |= 1u << pipe.flushBit;
+      if (prev.blendOp != blendOp) {
+        for (unsigned idx = 0; idx < 2; ++idx) {
+          const MixerSlot &ms = p.mixer[idx];
+          const uint64_t lmBase = kMdp + kLmBase + kLmStride * ms.lm;
+          hw.wr(lmBase + stOff + kLmBlendOp, blendOp);
+          flushMaskOut |= 1u << kLmFlushBit[ms.lm];
+        }
       }
-      hw.wr(lmBase + stOff + kLmConstAlpha, cp.savedAlpha);
-      hw.wr(lmBase + stOff + kLmBlendOp, cp.savedOp);
-      lmDirty = true;
-      setCtlDmaStage(ctlLayer[idx], ctlLayerExt[idx], ctlLayerExt2[idx], ctlLayerExt4[idx], pipe.id, 0u);
-      ctlDirty = true;
-      ctlFetchActive &= ~(1u << pipe.activeBit);
-      fetchDirty = true;
     }
-
-    if (lmDirty) flushMaskOut |= 1u << kLmFlushBit[cp.lm];
-    if (ctlDirty) {
-      hw.wr(ctlBase + kCtlLayerBase + 4u * cp.lm, ctlLayer[idx]);
-      hw.wr(ctlBase + kCtlLayerExtBase + 4u * cp.lm, ctlLayerExt[idx]);
-      hw.wr(ctlBase + kCtlLayerExt2Base + 4u * cp.lm, ctlLayerExt2[idx]);
-      hw.wr(ctlBase + kCtlLayerExt4Base + 4u * cp.lm, ctlLayerExt4[idx]);
-      flushMaskOut |= kCtlFlushSelfBit;
-    }
-    sliceActive[idx] = nowActive;
+    prev = next;
+    prev.blendOp = blendOp;
+    prev.dirtyPixels = false;
+    return;
   }
-  if (forceRestore) ctlFetchActive = p.savedFetchActive;
-  if (fetchDirty || rewriteCtl || forceRestore) {
+
+  if (wasActive || rewriteCtl) {
+    if (wasActive) {
+      restorePipeRegs(hw, pb, p.savedPipe, /*restoreQos=*/!pipe.vig && pipe.id < 2, /*restorePixExt=*/true);
+    }
+    for (unsigned idx = 0; idx < 2; ++idx) {
+      const MixerSlot &ms = p.mixer[idx];
+      const uint64_t lmBase = kMdp + kLmBase + kLmStride * ms.lm;
+      hw.wr(lmBase + stOff + kLmConstAlpha, ms.savedAlpha);
+      hw.wr(lmBase + stOff + kLmBlendOp, ms.savedOp);
+      setCtlDmaStage(ctlLayer[idx], ctlLayerExt[idx], ctlLayerExt2[idx], ctlLayerExt4[idx], pipe.id, 0u);
+      hw.wr(ctlBase + kCtlLayerBase + 4u * ms.lm, ctlLayer[idx]);
+      hw.wr(ctlBase + kCtlLayerExtBase + 4u * ms.lm, ctlLayerExt[idx]);
+      hw.wr(ctlBase + kCtlLayerExt2Base + 4u * ms.lm, ctlLayerExt2[idx]);
+      hw.wr(ctlBase + kCtlLayerExt4Base + 4u * ms.lm, ctlLayerExt4[idx]);
+    }
+    ctlFetchActive &= ~(1u << pipe.activeBit);
     hw.wr(ctlBase + kCtlFetchActive, ctlFetchActive);
-    flushMaskOut |= kCtlFlushSelfBit;
+    flushMaskOut |= stageFlushMask(p);
+    prev = Target{};
   }
 }
 

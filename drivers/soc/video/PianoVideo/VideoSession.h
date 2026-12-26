@@ -966,7 +966,7 @@ public:
     const uint32_t cause = Settings;
     if (tx(Resume, 3, 1, 1, &cause, 1) || subscribe(2, false))
       return r.error;
-    for (unsigned i = 1; i <= (codec == Codec::Av1 ? 10u : 9u); ++i) {
+    for (unsigned i = 1; i <= ((codec == Codec::Av1 || codec == Codec::Hevc) ? 10u : 9u); ++i) {
       if (i == 4 || i == 6) { if (codec != Codec::Avc) continue; }
       if (i == 9 && codec == Codec::Vp9) continue;
       if (i == 10 && codec != Codec::Hevc && codec != Codec::Av1) continue;

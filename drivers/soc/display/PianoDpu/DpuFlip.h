@@ -137,7 +137,7 @@ struct PipeState {
   uint32_t opMode = 0, fetchConfig = 0, unpack = 0;
   uint32_t originX = 0, originY = 0;
 };
-using CursorPipe = cursor::PipeSlot;
+using CursorMixer = cursor::MixerSlot;
 struct FlipPath {
   bool ok = false;
   const char *why = nullptr;
@@ -208,7 +208,7 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     }
   }
   f.flushMask = flushOverride ? flushOverride : flipFlushMask(p.splashPipes);
-  // Allocate 2 spare non-VIG DMA pipes on dual-LM DPU 10.x paths for split HW cursor.
+  // Allocate ONE spare non-VIG DMA pipe staged on BOTH LM0 and LM1 (SM8635 Source-Split HW cursor).
   const uint32_t refFetch = f.cursorPlan.refFetchConfig;
   const uint32_t refQos = f.cursorPlan.refQosCtrl;
   cursor::capable(s, f.ctl, p.view.lms, p.splashPipes, f.cursorPlan);
@@ -548,7 +548,7 @@ class Flipper {
   CursorTarget currentCursor;
   CursorTarget programmedCursor;
   bool programmedCursorValid = false;
-  bool programmedCursorSlice[2] = {false, false};
+  cursor::Target programmedCursorTarget{};
   bool cursorForceRewrite = false;  // force full cursor QoS/LM/CTL rewrite after power/timing discontinuity
   uint32_t ctlLayer[2] = {}, ctlLayerExt[2] = {}, ctlLayerExt2[2] = {}, ctlLayerExt4[2] = {};
   uint32_t ctlFetchActive = 0;
@@ -594,8 +594,8 @@ class Flipper {
   QosValues bootQos[4] = {};
   QosValues readQos(uint64_t pb) { return cursor::readQos(hw, pb); }
   bool split(const CursorTarget &ct) const {
-    return path.cursorPlan.capable && ct.active && ct.dstX < path.cursorPlan.pipe[0].panelX1 &&
-           ct.dstX + ct.srcW > path.cursorPlan.pipe[0].panelX1;
+    return path.cursorPlan.capable && ct.active && ct.dstX < path.cursorPlan.seamX &&
+           ct.dstX + ct.srcW > path.cursorPlan.seamX;
   }
   void consumeRuntimeCursorControls()
   {
@@ -610,7 +610,7 @@ class Flipper {
       if (requestedPipe != lastDeferredPipe) {
         lastDeferredPipe = requestedPipe;
         if (!cfg.cursorLab || state != State::failed || !revertComplete ||
-            currentCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1]) {
+            currentCursor.active || programmedCursorTarget.active) {
           hw.note("cursor pipe change deferred while active (requested=%u current=%u)", requestedPipe, cfg.cursorPipe);
         } else {
           // Path allocation is fixed during ladder().  Do not mutate it at run time.
@@ -628,7 +628,7 @@ class Flipper {
         rearmDeferredLogged = false;
         hw.note("cursor rearm ignored (piano-dpu-cursor-lab=0)");
       } else if (state != State::failed || !revertComplete ||
-                 currentCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1]) {
+                 currentCursor.active || programmedCursorTarget.active) {
         if (!rearmDeferredLogged) {
           rearmDeferredLogged = true;
           hw.note("cursor rearm deferred while active");
@@ -664,10 +664,10 @@ class Flipper {
             ct.dstX, ct.dstY, ct.srcX, ct.srcY, ct.srcW, ct.srcH, unsigned(split(ct)),
             (unsigned long long)splitFrames, cfg.cursorRewriteCtl, cfg.cursorFullClean, cfg.cursorCopyQos, ue, cursorOnlyReuse);
     for (unsigned i = 0; i < 2 && path.cursorPlan.capable; ++i) {
-      const auto &cp = path.cursorPlan.pipe[i];
-      const uint64_t b = cb + 4u * cp.lm;
+      const auto &ms = path.cursorPlan.mixer[i];
+      const uint64_t b = cb + 4u * ms.lm;
       hw.note("cursor fault %s lm=%u stage=%u layer=%#x ext=%#x ext2=%#x ext4=%#x",
-              kPipes[cp.pipe].name, cp.lm, cp.ctlStage, hw.rd(b + kCtlLayerBase), hw.rd(b + kCtlLayerExtBase),
+              kPipes[path.cursorPlan.pipe].name, ms.lm, path.cursorPlan.ctlStage, hw.rd(b + kCtlLayerBase), hw.rd(b + kCtlLayerExtBase),
               hw.rd(b + kCtlLayerExt2Base), hw.rd(b + kCtlLayerExt4Base));
     }
     for (unsigned i = 0; i < 4; ++i) {
@@ -714,22 +714,21 @@ class Flipper {
     resetCleanEpochs();
     programmedValid = false;  // timing/power discontinuities also invalidate register assumptions
     programmedCursorValid = false;
-    if (currentCursor.active || programmedCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1])
+    if (currentCursor.active || programmedCursor.active || programmedCursorTarget.active)
       cursorForceRewrite = true;
     unlatched = false;
     pendingFlushMask = 0;
     if (resetCursorWarmup) cursorWarmup.reset();
   }
 
-  // Cleanly unstage DMA0/DMA1 cursor pipes before light/cold panel sleep so VBIF AXI halt,
+  // Cleanly unstage the single cursor DMA pipe before light/cold panel sleep so VBIF AXI halt,
   // cold::capture(), and cold::powerOn() never observe live cursor IOVAs or stale DMA fetches.
   bool parkCursorForSleep()
   {
     if (state != State::ready) return true;
     settle();
     if (!path.cursorPlan.capable) return true;
-    const bool anyCursor = currentCursor.active || programmedCursor.active ||
-                           programmedCursorSlice[0] || programmedCursorSlice[1];
+    const bool anyCursor = currentCursor.active || programmedCursor.active || programmedCursorTarget.active;
     if (!anyCursor) {
       cursorSlots.shown = cursorSlots.pending = -1;
       cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
@@ -826,14 +825,18 @@ class Flipper {
   // 378.67 MHz adjusted. Boot leaves DISP_CC_MDSS_MDP_CLK fixed at SM8750's top OPP of 575 MHz (disp_cc_pll0 = 1725 MHz
   // div 3, MMCX NOM_L1), leaving 34.1% headroom with no runtime clock vote change required.
   uint32_t program(const Target &t, const CursorTarget &ct = CursorTarget{}, bool forceRestore = false,
-                   bool cursorOnlyReuse = false)
+                   bool cursorOnlyReuse = false, bool cursorDirtyPixels = false)
   {
     const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
     const bool restoreLinear = !t.ubwc && (forceRestore || !programmedValid || programmed.ubwc);
-    const bool rewriteCursorCtl = (cfg.cursorRewriteCtl || cursorForceRewrite) &&
-        (ct.active || currentCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1]);
-    const bool cursorNeedsProgram = path.cursorPlan.capable && (forceRestore || rewriteCursorCtl ||
-        (!programmedCursorValid ? (ct.active || currentCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1]) : !(programmedCursor == ct)));
+    const uint32_t blendOp = cfg.cursorStraightAlpha ? cursor::kBlendOpStraightAlpha : cursor::kBlendOpPremulAlpha;
+    const bool cursorActive = currentCursor.active || programmedCursor.active || programmedCursorTarget.active;
+    const bool rewriteCursorCtl = (cfg.cursorRewriteCtl || cursorForceRewrite) && (ct.active || cursorActive);
+    const bool blendChanged = ct.active && programmedCursorValid && programmedCursorTarget.active &&
+                              programmedCursorTarget.blendOp != blendOp;
+    const bool cursorNeedsProgram = path.cursorPlan.capable && (forceRestore || rewriteCursorCtl || blendChanged ||
+        (cursorDirtyPixels && ct.active) ||
+        (!programmedCursorValid ? (ct.active || cursorActive) : !(programmedCursor == ct)));
     // On a cursor-only reuse of an already-latched, unchanged primary target, leave primary SSPP
     // registers (and kUbwcError) untouched and emit only the cursor DMA/LM/CTL flush bits.
     const bool baseUnchanged = !forceRestore && !scaleChanged &&
@@ -888,11 +891,10 @@ class Flipper {
     uint32_t flushMask = skipPrimary ? 0u : path.flushMask;
     if (cursorNeedsProgram) {
       const uint64_t ctlBase = kMdp + kCtlBase + kCtlStride * unsigned(path.ctl);
-      const cursor::Target planned = forceRestore ? cursor::Target{} : cursor::plan(path.cursorPlan, ct);
-      const uint32_t blendOp = cfg.cursorStraightAlpha ? cursor::kBlendOpStraightAlpha : cursor::kBlendOpPremulAlpha;
+      const cursor::Target planned = forceRestore ? cursor::Target{} : cursor::plan(path.cursorPlan, ct, cursorDirtyPixels, blendOp);
       cursor::program(hw, ctlBase, path.cursorPlan, ctlLayer, ctlLayerExt, ctlLayerExt2, ctlLayerExt4,
-                      ctlFetchActive, programmedCursorSlice, planned, rewriteCursorCtl, cfg.cursorCopyQos,
-                      forceRestore, flushMask, blendOp);
+                      ctlFetchActive, programmedCursorTarget, programmedCursorValid, planned, rewriteCursorCtl,
+                      cfg.cursorCopyQos, forceRestore, flushMask, blendOp);
       programmedCursor = forceRestore ? CursorTarget{} : ct;
       programmedCursorValid = true;
     }
@@ -977,11 +979,11 @@ class Flipper {
   }
   // One flush to t + ct with the vsync interrupt on for it. current follows only a latch.
   Latch flushTo(const Target &t, const CursorTarget &ct = CursorTarget{}, bool forceRestore = false,
-                bool cursorOnlyReuse = false)
+                bool cursorOnlyReuse = false, bool cursorDirtyPixels = false)
   {
     const uint64_t beforeSeq = hw.lastVsyncSeq();
     vsyncOn();
-    const uint32_t mask = program(t, ct, forceRestore, cursorOnlyReuse);
+    const uint32_t mask = program(t, ct, forceRestore, cursorOnlyReuse, cursorDirtyPixels);
     const Latch l = waitLatch(beforeSeq, mask);
     vsyncOff();
     if (!l.ok && cfg.cursorDiagnostics && !faultLogged) faultSnapshot("timeout", fsr(), underruns());
@@ -1044,7 +1046,7 @@ class Flipper {
     pendingFlushMask = 0;
     currentCursor = CursorTarget{};
     programmedCursor = CursorTarget{};
-    programmedCursorSlice[0] = programmedCursorSlice[1] = false;
+    programmedCursorTarget = cursor::Target{};
     splitFrames = 0;
     faultLogged = false;
     path = flipPath(s, cfg.flush);
@@ -1060,10 +1062,7 @@ class Flipper {
     }
     ctlFetchActive = path.cursorPlan.savedFetchActive;
     if (path.cursorPlan.capable) {
-      for (unsigned idx = 0; idx < 2; ++idx) {
-        cursor::PipeSlot &cp = path.cursorPlan.pipe[idx];
-        cursor::capturePipe(hw, kMdp + kPipes[cp.pipe].base, cp.savedPipe);
-      }
+      cursor::capturePipe(hw, kMdp + kPipes[path.cursorPlan.pipe].base, path.cursorPlan.savedPipe);
     }
     cursorFaults.policy = cfg.cursorFaultPolicy;
     cursorFaults.resetAll();
@@ -1094,16 +1093,16 @@ class Flipper {
     }
     if (cfg.cursorDiagnostics || cfg.cursorCopyQos || path.cursorPlan.capable)
       for (unsigned i = 0; i < 4; ++i) bootQos[i] = readQos(kMdp + kPipes[i].base);
-    hw.note("QSEED full-panel scaling (%ux pipes): %s%s (qseed-ver=%#x); hw-cursor %s (%s+%s, ctl stage %u/%u); ubwc4 %s",
+    hw.note("QSEED full-panel scaling (%ux pipes): %s%s (qseed-ver=%#x); hw-cursor %s (%s on LM%u+LM%u, ctl stage %u); ubwc4 %s",
             path.count,
             scaleReady ? "ready" : "unsupported boot geometry",
             (!scaleReady && qseedFailVer) ? " [version mismatch]" : "",
             qseedFailVer,
-            (cfg.cursorEnabled && path.cursorPlan.capable) ? "ready" : !cfg.cursorEnabled ? "off" : "no spare pipes",
-            path.cursorPlan.capable ? kPipes[path.cursorPlan.pipe[0].pipe].name : "-",
-            path.cursorPlan.capable ? kPipes[path.cursorPlan.pipe[1].pipe].name : "-",
-            path.cursorPlan.capable ? path.cursorPlan.pipe[0].ctlStage : 0u,
-            path.cursorPlan.capable ? path.cursorPlan.pipe[1].ctlStage : 0u,
+            (cfg.cursorEnabled && path.cursorPlan.capable) ? "ready" : !cfg.cursorEnabled ? "off" : "no spare pipe",
+            path.cursorPlan.capable ? kPipes[path.cursorPlan.pipe].name : "-",
+            path.cursorPlan.capable ? path.cursorPlan.mixer[0].lm : 0u,
+            path.cursorPlan.capable ? path.cursorPlan.mixer[1].lm : 0u,
+            path.cursorPlan.capable ? path.cursorPlan.ctlStage : 0u,
             cfg.ubwcEnabled ? "ready" : "off");
     if (cfg.ubwcEnabled) {
       const uint32_t prevStatic = hw.rd(kMdss + kMdssUbwcStatic);
@@ -1569,8 +1568,12 @@ class Flipper {
     const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh,
                    need.ubwc, need.ubwc ? smmu::slotIova(unsigned(s)) + uint32_t(r.metaOffset) : 0u,
                    need.ubwc ? r.metaRowBytes : 0u};
+    const bool cursorOnlyReuse = (r.flags & kPianoDpuFlipFlagCursorOnlyReuse) != 0;
+    const bool cursorDirtyPixels = cursorOnlyReuse && ct.active;
+    const uint32_t wantedBlendOp = cfg.cursorStraightAlpha ? cursor::kBlendOpStraightAlpha : cursor::kBlendOpPremulAlpha;
+    const bool cursorBlendSame = !ct.active || !programmedCursorTarget.active || programmedCursorTarget.blendOp == wantedBlendOp;
     const bool cursorSame = (currentCursor == ct) && programmedCursorValid && (programmedCursor == ct) &&
-                            (!ct.active || cs == cursorSlots.shown);
+                            (!ct.active || cs == cursorSlots.shown) && !cursorDirtyPixels && cursorBlendSame;
     if (!unlatched && slots.pending < 0 && cursorSlots.pending < 0 &&
         !((cfg.cursorRewriteCtl || cursorForceRewrite) && ct.active) && s == slots.shown && sameTarget(current, t) &&
         programmedValid && sameTarget(programmed, t) && cursorSame) {
@@ -1596,7 +1599,6 @@ class Flipper {
     const uint64_t p0 = hw.nowUs();
     const bool wasCursorActive = currentCursor.active;
     const bool cursorInvolved = cursorStageWanted || wasCursorActive;
-    const bool cursorOnlyReuse = (r.flags & kPianoDpuFlipFlagCursorOnlyReuse) != 0;
     // When cursorOnlyReuse will skip reprogramming primary SSPP (and thus skip clearing kUbwcError),
     // sample & clear any sticky UBWC_ERR before flushTo() so a previous frame's error is not
     // misattributed to this cursor-only flip.
@@ -1609,7 +1611,7 @@ class Flipper {
       for (unsigned i = 0; i < 4; ++i) prePipeErr[i] = lastUbwcPipeErrors[i];
     }
     cursorFaults.policy = cfg.cursorFaultPolicy;
-    const Latch l = flushTo(t, ct, false, cursorOnlyReuse);
+    const Latch l = flushTo(t, ct, false, cursorOnlyReuse, cursorDirtyPixels);
     r.latchUs = l.us;
     if (!l.ok) {
       cursorWarmup.reset();
@@ -1646,33 +1648,30 @@ class Flipper {
               cfg.cursorRewriteCtl, cfg.cursorFullClean);
       hw.note("cursor diag %u ref-fetchcfg %#x ref-qos %#x", cursorDiagnosticLines,
               path.cursorPlan.refFetchConfig, path.cursorPlan.refQosCtrl);
+      const uint64_t pb = kMdp + kPipes[path.cursorPlan.pipe].base;
       for (unsigned idx = 0; idx < 2; ++idx) {
-        const CursorPipe &cp = path.cursorPlan.pipe[idx];
-        const uint64_t pb = kMdp + kPipes[cp.pipe].base;
-        hw.note("cursor diag %u slice %u pipe %u lm %u stage %u ctl %#x ext %#x ext2 %#x ext4 %#x fetch %#x flush %#x",
-                cursorDiagnosticLines, idx, kPipes[cp.pipe].id, cp.lm, cp.ctlStage,
-                hw.rd(cb + kCtlLayerBase + 4u * cp.lm), hw.rd(cb + kCtlLayerExtBase + 4u * cp.lm),
-                hw.rd(cb + kCtlLayerExt2Base + 4u * cp.lm), hw.rd(cb + kCtlLayerExt4Base + 4u * cp.lm),
+        const CursorMixer &ms = path.cursorPlan.mixer[idx];
+        hw.note("cursor diag %u mixer %u pipe %u lm %u stage %u ctl %#x ext %#x ext2 %#x ext4 %#x fetch %#x flush %#x",
+                cursorDiagnosticLines, idx, kPipes[path.cursorPlan.pipe].id, ms.lm, path.cursorPlan.ctlStage,
+                hw.rd(cb + kCtlLayerBase + 4u * ms.lm), hw.rd(cb + kCtlLayerExtBase + 4u * ms.lm),
+                hw.rd(cb + kCtlLayerExt2Base + 4u * ms.lm), hw.rd(cb + kCtlLayerExt4Base + 4u * ms.lm),
                 hw.rd(cb + kCtlFetchActive), lastFlushMask);
-        hw.note("cursor diag %u slice %u src-size %#x src-xy %#x out-size %#x out-xy %#x addr %#x stride %#x format %#x unpack %#x opmode %#x fetchcfg %#x qos %#x",
-                cursorDiagnosticLines, idx, hw.rd(pb + kSrcSize), hw.rd(pb + kSrcXy),
-                hw.rd(pb + kOutSize), hw.rd(pb + kOutXy), hw.rd(pb + kSrc0Addr), hw.rd(pb + kYStride0),
-                hw.rd(pb + kSrcFormat), hw.rd(pb + kUnpack), hw.rd(pb + kOpMode), hw.rd(pb + kFetchConfig), hw.rd(pb + kQosCtrl));
       }
+      hw.note("cursor diag %u pipe %s src-size %#x src-xy %#x out-size %#x out-xy %#x addr %#x stride %#x format %#x unpack %#x opmode %#x fetchcfg %#x qos %#x",
+              cursorDiagnosticLines, kPipes[path.cursorPlan.pipe].name, hw.rd(pb + kSrcSize), hw.rd(pb + kSrcXy),
+              hw.rd(pb + kOutSize), hw.rd(pb + kOutXy), hw.rd(pb + kSrc0Addr), hw.rd(pb + kYStride0),
+              hw.rd(pb + kSrcFormat), hw.rd(pb + kUnpack), hw.rd(pb + kOpMode), hw.rd(pb + kFetchConfig), hw.rd(pb + kQosCtrl));
       for (unsigned i = 0; i < path.count; ++i) {
         const PipeState &ps = path.pipe[i];
-        const uint64_t pb = kMdp + kPipes[ps.pipe].base;
+        const uint64_t primaryPb = kMdp + kPipes[ps.pipe].base;
         hw.note("cursor diag %u primary pipe %u format %#x unpack %#x opmode %#x fetchcfg %#x qos %#x",
-                cursorDiagnosticLines, kPipes[ps.pipe].id, hw.rd(pb + kSrcFormat), hw.rd(pb + kUnpack),
-                hw.rd(pb + kOpMode), hw.rd(pb + kFetchConfig), hw.rd(pb + kQosCtrl));
+                cursorDiagnosticLines, kPipes[ps.pipe].id, hw.rd(primaryPb + kSrcFormat), hw.rd(primaryPb + kUnpack),
+                hw.rd(primaryPb + kOpMode), hw.rd(primaryPb + kFetchConfig), hw.rd(primaryPb + kQosCtrl));
       }
-      for (unsigned idx = 0; idx < 2; ++idx) {
-        const uint64_t pb = kMdp + kPipes[path.cursorPlan.pipe[idx].pipe].base;
-        hw.note("cursor diag %u slice %u pixext c0 %#x/%#x/%#x c1c2 %#x/%#x/%#x c3 %#x/%#x/%#x",
-                cursorDiagnosticLines, idx, hw.rd(pb + 0x100), hw.rd(pb + 0x104), hw.rd(pb + 0x108),
-                hw.rd(pb + 0x110), hw.rd(pb + 0x114), hw.rd(pb + 0x118),
-                hw.rd(pb + 0x120), hw.rd(pb + 0x124), hw.rd(pb + 0x128));
-      }
+      hw.note("cursor diag %u pipe %s pixext c0 %#x/%#x/%#x c1c2 %#x/%#x/%#x c3 %#x/%#x/%#x",
+              cursorDiagnosticLines, kPipes[path.cursorPlan.pipe].name, hw.rd(pb + 0x100), hw.rd(pb + 0x104), hw.rd(pb + 0x108),
+              hw.rd(pb + 0x110), hw.rd(pb + 0x114), hw.rd(pb + 0x118),
+              hw.rd(pb + 0x120), hw.rd(pb + 0x124), hw.rd(pb + 0x128));
       ++cursorDiagnosticLines;
     }
     if (f & smmu::kFsrFaults) {
@@ -2075,12 +2074,9 @@ class Flipper {
     const uint64_t cb = kMdp + kCtlBase + kCtlStride * unsigned(path.ctl);
     if (path.cursorPlan.capable) {
       cursor::verifyStageRegs(hw, cb, path.cursorPlan, reportMismatch);
-      for (unsigned i = 0; i < 2; ++i) {
-        const CursorPipe &cp = path.cursorPlan.pipe[i];
-        const Pipe &pipe = kPipes[cp.pipe];
-        cursor::verifyPipeRegs(hw, kMdp + pipe.base, pipe.name, cp.savedPipe,
-                               /*checkQos=*/true, /*checkPixExt=*/true, reportMismatch);
-      }
+      const Pipe &pipe = kPipes[path.cursorPlan.pipe];
+      cursor::verifyPipeRegs(hw, kMdp + pipe.base, pipe.name, path.cursorPlan.savedPipe,
+                             /*checkQos=*/true, /*checkPixExt=*/true, reportMismatch);
     }
     for (unsigned i = 0; i < path.count; ++i) {
       const PipeState &ps = path.pipe[i];

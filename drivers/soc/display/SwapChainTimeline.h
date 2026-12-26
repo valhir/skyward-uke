@@ -274,21 +274,26 @@ struct PresentFeedbackTracker {
                                              uint64_t familyTimeAbs, uint64_t nowAbs,
                                              uint64_t periodAbs, bool hwVsyncLive)
     {
-        const uint64_t latchMaxAge = periodAbs ? 4ull * periodAbs : 0ull;
+        const uint64_t latchMaxAge = periodAbs ? 2ull * periodAbs : 0ull;
         const uint64_t vsyncMaxAge = periodAbs ? 2ull * periodAbs : 0ull;
         uint64_t chosen = 0;
         PresentSource src = PresentSource::NowFallback;
 
-        if (hwVsyncLive && latchAbs != 0 && latchAbs <= nowAbs &&
-            (!latchMaxAge || (nowAbs - latchAbs) <= latchMaxAge)) {
+        const bool vsyncFresh = hwVsyncLive && vsyncAbs != 0 && vsyncAbs <= nowAbs &&
+                                (!vsyncMaxAge || (nowAbs - vsyncAbs) <= vsyncMaxAge);
+        const bool latchFresh = hwVsyncLive && latchAbs != 0 && latchAbs <= nowAbs &&
+                                (!latchMaxAge || (nowAbs - latchAbs) <= latchMaxAge) &&
+                                !(vsyncFresh && vsyncAbs > latchAbs && periodAbs &&
+                                  (vsyncAbs - latchAbs) > periodAbs);
+
+        if (latchFresh) {
             chosen = latchAbs;
             src = PresentSource::HardwareLatch;
-        } else if (hwVsyncLive && vsyncAbs != 0 && vsyncAbs <= nowAbs &&
-                   (!vsyncMaxAge || (nowAbs - vsyncAbs) <= vsyncMaxAge)) {
+        } else if (vsyncFresh) {
             chosen = vsyncAbs;
             src = PresentSource::HardwareVsync;
         } else if (familyTimeAbs != 0 && familyTimeAbs <= nowAbs &&
-                   (!latchMaxAge || (nowAbs - familyTimeAbs) <= latchMaxAge)) {
+                   (!vsyncMaxAge || (nowAbs - familyTimeAbs) <= vsyncMaxAge)) {
             chosen = familyTimeAbs;
             src = PresentSource::FamilyTime;
         } else {

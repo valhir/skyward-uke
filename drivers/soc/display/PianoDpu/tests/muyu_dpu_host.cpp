@@ -251,7 +251,7 @@ struct Sm8635Model {
     for (unsigned i = 0; i < kPipeCount; ++i) {
       if (pa == kMdp + kPipes[i].base + kUbwcError) {
         if (v & flip::kUbwcErrorClear) {
-          ++ubwcErrClears;
+          if (kPipes[i].vig) ++ubwcErrClears;
           mmio[pa] = 0u;
         }
         return;
@@ -752,7 +752,8 @@ static void testHwCursorAndUbwc4() {
   CHECK(f.cfg.cursorRearmPending == 0); // lab rearm is accepted only after revert
   CHECK(f.ladder(s, sm, false));
   CHECK(f.path.cursorPlan.capable);
-  CHECK(f.path.cursorPlan.pipe[0].pipe == 2 && f.path.cursorPlan.pipe[1].pipe == 3);  // DMA0 + DMA1
+  CHECK(f.path.cursorPlan.pipe == 2);  // single DMA0 pipe for LM0+LM1 Source-Split pair
+  CHECK(f.path.cursorPlan.mixer[0].lm == 0 && f.path.cursorPlan.mixer[1].lm == 1);
   CHECK(m.mmio[kMdss + kMdssUbwcStatic] == kMdssUbwcStaticVal);
   CHECK(m.mmio[kMdss + kMdssUbwcCtrl2] == kMdssUbwcCtrl2Val);
   CHECK(m.mmio[kMdss + kMdssUbwcPredMode] == kMdssUbwcPredModeVal);
@@ -791,7 +792,8 @@ static void testHwCursorAndUbwc4() {
   CHECK(m.lastAliasCleanOffset == 0 && m.lastAliasCleanBytes == 64u * 256u);
   CHECK(f.st.cursorFullCleans == 1);
 
-  // Move across the LM boundary at x=1600: DMA0 gets 20 px, DMA1 gets 44 px.
+  // Move across the LM boundary at x=1600: single DMA0 pipe keeps global outX=1580, w=64 (ZERO x=1600 split!).
+  // Pure cursor move flushes ONLY DMA0 (no LM0/LM1 or CTL_SELF flush bits) and never touches DMA1.
   req.cursorDstX = 1580;
   CHECK(f.request(req, true) == kPianoDpuFlipShown);
   CHECK((req.outFlags & kPianoDpuFlipOutCursorShown) != 0);
@@ -800,32 +802,35 @@ static void testHwCursorAndUbwc4() {
 
   const uint64_t dma0 = kMdp + kPipes[2].base;
   const uint64_t dma1 = kMdp + kPipes[3].base;
-  CHECK(f.splitFrames == 1);
-  for (auto off : f.qosOffsets) CHECK(m.mmio[dma0 + off] == off && m.mmio[dma1 + off] == off);
-  CHECK(m.mmio[dma0 + kSrcSize] == ((64u << 16) | 20u));
+  CHECK(f.splitFrames == 1);  // telemetry still records seam-crossing frames
+  for (auto off : f.qosOffsets) CHECK(m.mmio[dma0 + off] == off && m.mmio[dma1 + off] == 0u);
+  CHECK(m.mmio[dma0 + kSrcSize] == ((64u << 16) | 64u));
   CHECK(m.mmio[dma0 + kSrcXy] == 0u);
   CHECK(m.mmio[dma0 + kOutXy] == ((100u << 16) | 1580u));
   CHECK(m.mmio[dma0 + kSrc0Addr] == smmu::cursorSlotIova(0));
   CHECK(m.mmio[dma0 + kSrcFormat] == flip::kCursorFormatBgra);
   CHECK(m.mmio[dma0 + kOpMode] == cursor::kOpModePeOverrideBit);
-  CHECK(m.mmio[dma1 + kSrcSize] == ((64u << 16) | 44u));
-  CHECK(m.mmio[dma1 + kSrcXy] == 20u);
-  CHECK(m.mmio[dma1 + kOutXy] == ((100u << 16) | 0u));
-  CHECK(m.mmio[dma1 + kSrc0Addr] == smmu::cursorSlotIova(0));
-  CHECK(m.mmio[dma1 + kOpMode] == cursor::kOpModePeOverrideBit);
+  CHECK(m.mmio[dma1 + kSrcSize] == 0u && m.mmio[dma1 + kSrc0Addr] == 0u && m.mmio[dma1 + kOpMode] == 0u);
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmBlendOp] == flip::kLmBlendOpPremul);
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmConstAlpha] == flip::kLmConstAlphaFull);
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
-  CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x3u);
+  CHECK(m.mmio[kMdp + kLmBase + kLmStride + lmStage(0) + kLmBlendOp] == flip::kLmBlendOpPremul);
+  CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x1u);
+  // Note: this test runs with f.cfg.cursorRewriteCtl == true (line 725), so CTL/LM rewrite is explicitly forced.
+  CHECK((f.lastFlushMask & (1u << kPipes[2].flushBit)) != 0u);
+  CHECK((f.lastFlushMask & (1u << kLmFlushBit[0])) != 0u);
+  CHECK((f.lastFlushMask & (1u << kLmFlushBit[1])) != 0u);
+  CHECK((f.lastFlushMask & cursor::kCtlFlushSelfBit) != 0u);
 
-  // Move cursor entirely onto left half (cur1) + ping-pong slot 1; DMA1 must unstage cleanly,
-  // and LM0 flush bit must stay set even when cursor was already active on LM0.
+  // Move cursor entirely onto left half (cur1) + ping-pong slot 1; DMA0 stays staged on BOTH LM0+LM1,
+  // DMA1 remains untouched.
   req.cursorSurface = &cur1;
   req.cursorMemory = &curMem1;
   req.cursorDstX = 200;
   CHECK(f.request(req, true) == kPianoDpuFlipShown && f.cursorSlots.shown == 1);
   CHECK(f.slots.used() == 1);  // base slot NOT evicted by cursor!
-  CHECK((f.lastFlushMask & (1u << kLmFlushBit[f.path.cursorPlan.pipe[0].lm])) != 0u);
+  CHECK((f.lastFlushMask & (1u << kPipes[2].flushBit)) != 0u);
+  CHECK((f.lastFlushMask & (1u << kLmFlushBit[0])) != 0u);
   CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x1u);
 
   for (auto off : f.qosOffsets) CHECK(m.mmio[dma1 + off] == 0);
@@ -835,12 +840,13 @@ static void testHwCursorAndUbwc4() {
   CHECK(f.request(req, true) == kPianoDpuFlipShown && f.cursorSlots.shown == 2);
   CHECK(f.cursorSlots.used() == 3);
 
-  // Move fully onto the right LM, then hide and re-show at the 1 px panel corners.
+  // Move fully onto the right LM (x=2000): still single DMA0 pipe with pair-global outX=2000!
   req.cursorDstX = 2000;
   CHECK(f.request(req, true) == kPianoDpuFlipShown);
-  CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x2u);
+  CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x1u);
+  CHECK(m.mmio[dma0 + kOutXy] == ((100u << 16) | 2000u));
 
-  // Hide cursor while keeping base surface -> both cursor pipes unstaged.
+  // Hide cursor while keeping base surface -> DMA0 unstaged from BOTH LM0+LM1.
   req.flags = 0;
   req.cursorSurface = nullptr;
   req.cursorMemory = nullptr;
@@ -877,9 +883,10 @@ static void testHwCursorAndUbwc4() {
   req.cursorDstX = int32_t(kPanelWidth) - 1;
   req.cursorDstY = int32_t(kPanelHeight) - 1;
   CHECK(f.request(req, true) == kPianoDpuFlipShown);
-  CHECK(m.mmio[dma1 + kSrcSize] == ((1u << 16) | 1u));
-  CHECK(m.mmio[dma1 + kSrcXy] == (63u << 16));
-  CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x2u);
+  CHECK(m.mmio[dma0 + kSrcSize] == ((1u << 16) | 1u));
+  CHECK(m.mmio[dma0 + kSrcXy] == (63u << 16));
+  CHECK(m.mmio[dma0 + kOutXy] == (((kPanelHeight - 1u) << 16) | (kPanelWidth - 1u)));
+  CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x1u);
 
   req.flags = 0;
   req.cursorSurface = nullptr;
@@ -1004,11 +1011,11 @@ static void testHwCursorAndUbwc4() {
   CHECK((f.lastFlushMask & flip::kCtlFlushSelfBit) != 0);
   CHECK(m.mmio[kMdp + kCtlBase + kCtlFetchActive] == f.path.cursorPlan.savedFetchActive);
   for (unsigned i = 0; i < 2; ++i) {
-    const auto &cp = f.path.cursorPlan.pipe[i];
-    CHECK(m.mmio[kMdp + kCtlBase + kCtlLayerBase + 4u * cp.lm] == f.path.cursorPlan.savedLayer[i]);
-    CHECK(m.mmio[kMdp + kCtlBase + kCtlLayerExtBase + 4u * cp.lm] == f.path.cursorPlan.savedLayerExt[i]);
-    CHECK(m.mmio[kMdp + kCtlBase + kCtlLayerExt2Base + 4u * cp.lm] == f.path.cursorPlan.savedLayerExt2[i]);
-    CHECK(m.mmio[kMdp + kCtlBase + kCtlLayerExt4Base + 4u * cp.lm] == f.path.cursorPlan.savedLayerExt4[i]);
+    const auto &ms = f.path.cursorPlan.mixer[i];
+    CHECK(m.mmio[kMdp + kCtlBase + kCtlLayerBase + 4u * ms.lm] == f.path.cursorPlan.savedLayer[i]);
+    CHECK(m.mmio[kMdp + kCtlBase + kCtlLayerExtBase + 4u * ms.lm] == f.path.cursorPlan.savedLayerExt[i]);
+    CHECK(m.mmio[kMdp + kCtlBase + kCtlLayerExt2Base + 4u * ms.lm] == f.path.cursorPlan.savedLayerExt2[i]);
+    CHECK(m.mmio[kMdp + kCtlBase + kCtlLayerExt4Base + 4u * ms.lm] == f.path.cursorPlan.savedLayerExt4[i]);
   }
   bool sawVig0 = false, sawVig1 = false, sawReuse = false;
   for (const auto &line : m.ubwcFaultLines) {
@@ -1050,14 +1057,14 @@ static void testHwCursorAndUbwc4() {
 }
 
 static void testDmaSplashSpareCursor() {
-  // Verify original DMA0+DMA1 mock picks DMA2+DMA3 as spare cursor pipes.
+  // Verify original DMA0+DMA1 mock picks DMA2 as single spare cursor pipe for LM0+LM1 pair.
   Sm8635Model m;
   Survey s;
   s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
   surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
   const flip::FlipPath fp = flip::flipPath(s, 0);
   CHECK(fp.ok && fp.cursorPlan.capable);
-  CHECK(fp.cursorPlan.pipe[0].pipe == 4 && fp.cursorPlan.pipe[1].pipe == 5);  // DMA2 + DMA3
+  CHECK(fp.cursorPlan.pipe == 4);  // single DMA2 pipe
 }
 
 static void testDpuCursorModuleAndFaultGrading() {
@@ -1100,39 +1107,39 @@ static void testDpuCursorModuleAndFaultGrading() {
 
   cursor::Plan cp{};
   cp.capable = true;
-  cp.pipe[0].pipe = 2; cp.pipe[0].lm = 0; cp.pipe[0].panelX0 = 0; cp.pipe[0].panelX1 = 1600;
-  cp.pipe[1].pipe = 3; cp.pipe[1].lm = 1; cp.pipe[1].panelX0 = 1600; cp.pipe[1].panelX1 = 3200;
+  cp.pipe = 2;
+  cp.ctlStage = 6;
+  cp.seamX = 1600;
+  cp.mixer[0].lm = 0;
+  cp.mixer[1].lm = 1;
 
-  cursor::RequestTarget rt{true, 0x20000000u, 256u, 0, 0, 64, 64, 1580, 100};
-  const cursor::Target splitT = cursor::plan(cp, rt);
-  CHECK(splitT.visible() && splitT.isSplit());
-  CHECK(splitT.slice[0].w == 20 && splitT.slice[0].outX == 1580 && splitT.slice[0].srcX == 0);
-  CHECK(splitT.slice[1].w == 44 && splitT.slice[1].outX == 0 && splitT.slice[1].srcX == 20);
+  cursor::RequestTarget rt{true, 0x20000000u, 256u, 0, 0, 64, 64, 1590, 100};
+  const cursor::Target seamT = cursor::plan(cp, rt, /*dirtyPixels=*/false);
+  CHECK(seamT.visible() && seamT.w == 64 && seamT.h == 64 && seamT.outX == 1590 && seamT.srcX == 0 && !seamT.dirtyPixels);
 
-  rt.dstX = 200;
-  const cursor::Target leftT = cursor::plan(cp, rt);
-  CHECK(leftT.slice[0].active && !leftT.slice[1].active && !leftT.isSplit());
-  rt.dstX = 2000;
-  const cursor::Target rightT = cursor::plan(cp, rt);
-  CHECK(!rightT.slice[0].active && rightT.slice[1].active && !rightT.isSplit());
+  rt.dstX = 790;
+  const cursor::Target leftT = cursor::plan(cp, rt, /*dirtyPixels=*/false);
+  CHECK(leftT.visible() && leftT.outX == 790 && leftT.w == 64);
+  rt.dstX = 3072;
+  const cursor::Target rightT = cursor::plan(cp, rt, /*dirtyPixels=*/false);
+  CHECK(rightT.visible() && rightT.outX == 3072 && rightT.w == 64);
   rt.dstX = int32_t(kPanelWidth) - 10;  // out of panel bounds
   CHECK(!cursor::plan(cp, rt).visible());
 
-  bool wasOff[2] = {false, false};
-  bool wasLeft[2] = {true, false};
-  const uint32_t fmEnable = cursor::flushMask(cp, wasOff, splitT, false, false, false);
-  CHECK((fmEnable & (1u << kPipes[2].flushBit)) != 0);
-  CHECK((fmEnable & (1u << kPipes[3].flushBit)) != 0);
-  CHECK((fmEnable & cursor::kCtlFlushSelfBit) != 0);
-  const uint32_t fmSame = cursor::flushMask(cp, wasLeft, leftT, false, false, false);
-  CHECK((fmSame & (1u << kPipes[2].flushBit)) != 0);
-  CHECK((fmSame & (1u << kPipes[3].flushBit)) == 0);
-  const uint32_t fmRestore = cursor::flushMask(cp, wasOff, cursor::Target{}, false, false, true);
-  CHECK((fmRestore & (1u << kPipes[2].flushBit)) != 0);
-  CHECK((fmRestore & (1u << kPipes[3].flushBit)) != 0);
-  CHECK((fmRestore & (1u << kLmFlushBit[0])) != 0);
-  CHECK((fmRestore & (1u << kLmFlushBit[1])) != 0);
-  CHECK((fmRestore & cursor::kCtlFlushSelfBit) != 0);
+  const uint32_t dma0Bit = 1u << kPipes[2].flushBit;
+  const uint32_t lmBothBits = (1u << kLmFlushBit[0]) | (1u << kLmFlushBit[1]);
+  const cursor::Target hidden{};
+  const uint32_t fmEnable = cursor::flushMask(cp, hidden, true, seamT, false, false);
+  CHECK(fmEnable == (dma0Bit | lmBothBits | cursor::kCtlFlushSelfBit));
+  // Pure move skips LM0/LM1 and CTL_SELF flush bits!
+  const uint32_t fmMove = cursor::flushMask(cp, leftT, true, seamT, false, false);
+  CHECK(fmMove == dma0Bit);
+  // Same geometry without dirtyPixels needs 0 flush bits; with dirtyPixels=true emits pipe-only flush!
+  CHECK(cursor::flushMask(cp, leftT, true, leftT, false, false) == 0u);
+  const cursor::Target dirtyLeft = cursor::plan(cp, {true, 0x20000000u, 256u, 0, 0, 64, 64, 790, 100}, true);
+  CHECK(cursor::flushMask(cp, leftT, true, dirtyLeft, false, false) == dma0Bit);
+  const uint32_t fmRestore = cursor::flushMask(cp, hidden, true, hidden, false, true);
+  CHECK(fmRestore == (dma0Bit | lmBothBits | cursor::kCtlFlushSelfBit));
 
   // 3. FaultTracker unit grading: transient single-frame errors vs fatal/consecutive escalation.
   {
@@ -1283,20 +1290,19 @@ static void testDpuCursorModuleAndFaultGrading() {
           (r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
     CHECK(f.state == flip::State::ready && f.cursorSlots.shown == 0 && f.cursorSlots.pending == -1);
     CHECK(f.cursorFaults.stats.nonFatalUnderruns == 1 && f.cursorFaults.stats.consecutiveUnderruns == 1);
-    const uint32_t expectedReq[2] = {(64u << 16) | 20u, (64u << 16) | 44u};
-    for (unsigned idx = 0; idx < 2; ++idx) {
-      const uint64_t pb = idx == 0 ? dma0 : dma1;
-      CHECK(m.mmio[pb + kOpMode] == cursor::kOpModePeOverrideBit);
-      CHECK(m.mmio[pb + kFetchConfig] == cursor::kDmaFetchConfig);
-      CHECK(m.mmio[pb + kQosCtrl] == cursor::kDmaQosCtrl);
-      for (unsigned j = 0; j < 5; ++j)
-        CHECK(m.mmio[pb + cursor::kQosOffsets[j]] == cursor::kDmaQosLut[j]);
-      for (uint32_t ext : cursor::kPixExtOffsets) {
-        CHECK(m.mmio[pb + ext] == 0u);
-        CHECK(m.mmio[pb + ext + 4u] == 0u);
-        CHECK(m.mmio[pb + ext + 8u] == expectedReq[idx]);
-      }
+    const uint32_t expectedReq = (64u << 16) | 64u;
+    CHECK(m.mmio[dma0 + kOpMode] == cursor::kOpModePeOverrideBit);
+    CHECK(m.mmio[dma0 + kFetchConfig] == cursor::kDmaFetchConfig);
+    CHECK(m.mmio[dma0 + kQosCtrl] == cursor::kDmaQosCtrl);
+    for (unsigned j = 0; j < 5; ++j)
+      CHECK(m.mmio[dma0 + cursor::kQosOffsets[j]] == cursor::kDmaQosLut[j]);
+    for (uint32_t ext : cursor::kPixExtOffsets) {
+      CHECK(m.mmio[dma0 + ext] == 0u);
+      CHECK(m.mmio[dma0 + ext + 4u] == 0u);
+      CHECK(m.mmio[dma0 + ext + 8u] == expectedReq);
     }
+    // Single-pipe Source-Split leaves DMA1 completely untouched.
+    CHECK(m.mmio[dma1 + kOpMode] == 0u && m.mmio[dma1 + kQosCtrl] == 0x5u);
 
     // Healthy flip resets consecutive error count.
     r = makeReq(120);
@@ -1327,14 +1333,14 @@ static void testDpuCursorModuleAndFaultGrading() {
     CHECK(f.st.revertReadbackMismatches == 0 && !f.smmuOn && f.cursorSlots.used() == 0);
     CHECK(m.mmio[ctl0 + kCtlFetchActive] == f.path.cursorPlan.savedFetchActive);
     for (unsigned i = 0; i < 2; ++i) {
-      const auto &cp = f.path.cursorPlan.pipe[i];
-      CHECK(m.mmio[ctl0 + kCtlLayerBase + 4u * cp.lm] == f.path.cursorPlan.savedLayer[i]);
-      CHECK(m.mmio[ctl0 + kCtlLayerExtBase + 4u * cp.lm] == f.path.cursorPlan.savedLayerExt[i]);
-      CHECK(m.mmio[ctl0 + kCtlLayerExt2Base + 4u * cp.lm] == f.path.cursorPlan.savedLayerExt2[i]);
-      CHECK(m.mmio[ctl0 + kCtlLayerExt4Base + 4u * cp.lm] == f.path.cursorPlan.savedLayerExt4[i]);
-      const uint64_t lmBase = kMdp + kLmBase + kLmStride * cp.lm;
-      CHECK(m.mmio[lmBase + lmStage(cp.ctlStage - 2u) + kLmBlendOp] == cursor::kBlendOpOpaque);
-      CHECK(m.mmio[lmBase + lmStage(cp.ctlStage - 2u) + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
+      const auto &ms = f.path.cursorPlan.mixer[i];
+      CHECK(m.mmio[ctl0 + kCtlLayerBase + 4u * ms.lm] == f.path.cursorPlan.savedLayer[i]);
+      CHECK(m.mmio[ctl0 + kCtlLayerExtBase + 4u * ms.lm] == f.path.cursorPlan.savedLayerExt[i]);
+      CHECK(m.mmio[ctl0 + kCtlLayerExt2Base + 4u * ms.lm] == f.path.cursorPlan.savedLayerExt2[i]);
+      CHECK(m.mmio[ctl0 + kCtlLayerExt4Base + 4u * ms.lm] == f.path.cursorPlan.savedLayerExt4[i]);
+      const uint64_t lmBase = kMdp + kLmBase + kLmStride * ms.lm;
+      CHECK(m.mmio[lmBase + lmStage(f.path.cursorPlan.ctlStage - 2u) + kLmBlendOp] == cursor::kBlendOpOpaque);
+      CHECK(m.mmio[lmBase + lmStage(f.path.cursorPlan.ctlStage - 2u) + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
     }
     for (uint64_t pb : {dma0, dma1}) {
       CHECK(m.mmio[pb + kQosCtrl] == 0x5u);
@@ -1401,11 +1407,11 @@ static void testDpuCursorModuleAndFaultGrading() {
     CHECK(f.revertComplete && f.st.revertReadbackMismatches == 0 && !f.smmuOn && f.cursorSlots.used() == 0);
     CHECK(m.mmio[ctl0 + kCtlFetchActive] == f.path.cursorPlan.savedFetchActive);
     for (unsigned i = 0; i < 2; ++i) {
-      const auto &cp = f.path.cursorPlan.pipe[i];
-      CHECK(m.mmio[ctl0 + kCtlLayerBase + 4u * cp.lm] == f.path.cursorPlan.savedLayer[i]);
-      const uint64_t lmBase = kMdp + kLmBase + kLmStride * cp.lm;
-      CHECK(m.mmio[lmBase + lmStage(cp.ctlStage - 2u) + kLmBlendOp] == cursor::kBlendOpOpaque);
-      CHECK(m.mmio[lmBase + lmStage(cp.ctlStage - 2u) + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
+      const auto &ms = f.path.cursorPlan.mixer[i];
+      CHECK(m.mmio[ctl0 + kCtlLayerBase + 4u * ms.lm] == f.path.cursorPlan.savedLayer[i]);
+      const uint64_t lmBase = kMdp + kLmBase + kLmStride * ms.lm;
+      CHECK(m.mmio[lmBase + lmStage(f.path.cursorPlan.ctlStage - 2u) + kLmBlendOp] == cursor::kBlendOpOpaque);
+      CHECK(m.mmio[lmBase + lmStage(f.path.cursorPlan.ctlStage - 2u) + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
     }
     for (uint64_t pb : {dma0, dma1}) {
       CHECK(m.mmio[pb + kQosCtrl] == 0x7u);
@@ -1532,17 +1538,17 @@ static void testRevertFullRestoreAndReadbackMismatch() {
     req.rowBytes = kSplashStride; req.width = kPanelWidth; req.height = kPanelHeight;
     req.format = flip::kFourccBgra; req.planes = 1;
     CHECK(f.request(req, true) == kPianoDpuFlipShown);
-    m.mmio[dma1 + kOpMode] = 0xdeadbeefu;
+    m.mmio[dma0 + kOpMode] = 0xdeadbeefu;
     m.mmio[vig0 + kUbwcStatic] = flip::kUbwcStaticRgb4;
     f.revert("force restore after hide");
     CHECK(f.revertComplete && f.st.revertReadbackMismatches == 0);
-    CHECK(m.mmio[dma1 + kOpMode] == 0u && m.mmio[vig0 + kUbwcStatic] == 0xc0000101u);
+    CHECK(m.mmio[dma0 + kOpMode] == 0u && m.mmio[vig0 + kUbwcStatic] == 0xc0000101u);
   }
 
-  // 3. Readback mismatch injection across DMA, pixext, LM, CTL, VIG, and MDSS keeps SMMU & slots retained.
+  // 3. Readback mismatch injection across DMA0, pixext, LM, CTL, VIG, and MDSS keeps SMMU & slots retained.
   const std::vector<uint64_t> faultRegs = {
       dma0 + kSrc0Addr,
-      dma1 + kOpMode,
+      dma0 + kOpMode,
       dma0 + cursor::kPixExtOffsets[0] + 8,
       kMdp + kLmBase + lmStage(0) + kLmBlendOp,
       ctl0 + kCtlLayerBase,
@@ -2524,24 +2530,25 @@ static void testCursorWarmupAndReuseSafety() {
       CHECK((f.lastFlushMask & dma1FlushBit) == 0u);
     }
 
-    // Steady cursor-only move staying on left LM0: only DMA0 | LM0 flushed, no VIG, no CTL_SELF.
+    // Steady cursor-only move staying on left LM0: pipe-only DMA0 flush (no LM, no VIG, no CTL_SELF).
     m.vigWrites = 0;
     m.ubwcErrClears = 0;
     {
       auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur1, &curMem1, 240, 120, true);
       CHECK(f.request(r, true) == kPianoDpuFlipShown);
       CHECK(m.vigWrites == 0u && m.ubwcErrClears == 0u);
-      CHECK(f.lastFlushMask == (dma0FlushBit | lm0FlushBit));
+      CHECK(f.lastFlushMask == dma0FlushBit);
     }
 
-    // Cursor-only move straddling LM0/LM1: DMA0 | DMA1 | LM0 | LM1 | CTL_SELF, still NO VIG0/VIG1.
+    // Cursor-only move straddling x=1600 seam: single DMA0 pipe is already staged on BOTH LM0+LM1 ->
+    // pipe-only DMA0 flush (ZERO split, NO DMA1, NO LM0/LM1, NO CTL_SELF, NO VIG0/VIG1!).
     m.vigWrites = 0;
     m.ubwcErrClears = 0;
     {
       auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur1, &curMem1, 1580, 120, true);
       CHECK(f.request(r, true) == kPianoDpuFlipShown);
       CHECK(m.vigWrites == 0u && m.ubwcErrClears == 0u);
-      CHECK(f.lastFlushMask == (dma0FlushBit | dma1FlushBit | lm0FlushBit | lm1FlushBit | cursor::kCtlFlushSelfBit));
+      CHECK(f.lastFlushMask == dma0FlushBit);
     }
 
     // If primary target does NOT match current (e.g. stale after prior miss), cursorOnlyReuse
@@ -3220,23 +3227,21 @@ static void testZ40CursorQosLayerActiveAnd7Modes() {
     req.cursorSrcW = req.cursorSrcH = 64; req.cursorDstX = 1580; req.cursorDstY = 100;
     CHECK(f.request(req, true) == kPianoDpuFlipShown);
 
-    const uint32_t expectedReq[2] = {(64u << 16) | 20u, (64u << 16) | 44u};
-    for (unsigned idx = 0; idx < 2; ++idx) {
-      const uint64_t pb = idx == 0 ? dma0 : dma1;
-      CHECK(m.mmio[pb + cursor::kQosOffsets[0]] == 0x0000ffffu);
-      CHECK(m.mmio[pb + cursor::kQosOffsets[1]] == cursor::kDmaSafeLut);
-      CHECK(m.mmio[pb + cursor::kQosOffsets[2]] == 0x44556666u);
-      CHECK(m.mmio[pb + cursor::kQosOffsets[3]] == 0x00112233u);
-      CHECK(m.mmio[pb + cursor::kQosOffsets[4]] == 0u);
-      CHECK(m.mmio[pb + kFetchConfig] == 0x87u);
-      CHECK(m.mmio[pb + kQosCtrl] == 0x1u);
-      CHECK(m.mmio[pb + kOpMode] == cursor::kOpModePeOverrideBit);
-      for (uint32_t ext : cursor::kPixExtOffsets) {
-        CHECK(m.mmio[pb + ext] == 0u);
-        CHECK(m.mmio[pb + ext + 4u] == 0u);
-        CHECK(m.mmio[pb + ext + 8u] == expectedReq[idx]);
-      }
+    const uint32_t expectedReq = (64u << 16) | 64u;
+    CHECK(m.mmio[dma0 + cursor::kQosOffsets[0]] == 0x0000ffffu);
+    CHECK(m.mmio[dma0 + cursor::kQosOffsets[1]] == cursor::kDmaSafeLut);
+    CHECK(m.mmio[dma0 + cursor::kQosOffsets[2]] == 0x44556666u);
+    CHECK(m.mmio[dma0 + cursor::kQosOffsets[3]] == 0x00112233u);
+    CHECK(m.mmio[dma0 + cursor::kQosOffsets[4]] == 0u);
+    CHECK(m.mmio[dma0 + kFetchConfig] == 0x87u);
+    CHECK(m.mmio[dma0 + kQosCtrl] == 0x1u);
+    CHECK(m.mmio[dma0 + kOpMode] == cursor::kOpModePeOverrideBit);
+    for (uint32_t ext : cursor::kPixExtOffsets) {
+      CHECK(m.mmio[dma0 + ext] == 0u);
+      CHECK(m.mmio[dma0 + ext + 4u] == 0u);
+      CHECK(m.mmio[dma0 + ext + 8u] == expectedReq);
     }
+    CHECK(m.mmio[dma1 + kOpMode] == 0u);  // single-pipe Source-Split leaves DMA1 untouched
   }
 
   // 2. SM8635 DPU 10.x kCtlLayerActive (0x130) reads 0: activeMixers() / readPath() / PCC
@@ -3767,44 +3772,46 @@ static void testZ49CursorSleepWakeBlendEdgeAndWatch() {
       CHECK(m.mmio[dma0 + kOutXy] == 0u);
       CHECK(m.mmio[dma0 + kOutSize] == ((56u << 16) | 52u));
       CHECK(m.mmio[dma0 + cursor::kPixExtOffsets[0] + 8u] == ((56u << 16) | 52u));
-      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.pipe[0].ctlStage - 2u);
+      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.ctlStage - 2u);
       CHECK(m.mmio[lm0St + kLmBlendOp] == cursor::kBlendOpPremulAlpha);
       CHECK(m.mmio[lm0St + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
     }
 
-    // 1 px LM0/LM1 seam straddle (dstX=1599, srcW=64 -> left 1px on DMA0, right 63px on DMA1).
+    // 1 px LM0/LM1 seam straddle (dstX=1599, srcW=64): single DMA0 pipe with pair-global outX=1599,
+    // ZERO x=1600 split, DMA1 untouched, pure move flushes ONLY DMA0 (no LM/CTL flush bits).
     {
       auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 0, 0, 64, 64, 1599, 200, true);
       CHECK(f.request(r, true) == kPianoDpuFlipShown);
       CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
-      CHECK(m.mmio[dma0 + kSrcSize] == ((64u << 16) | 1u));
+      CHECK(m.mmio[dma0 + kSrcSize] == ((64u << 16) | 64u));
       CHECK(m.mmio[dma0 + kOutXy] == ((200u << 16) | 1599u));
-      CHECK(m.mmio[dma0 + cursor::kPixExtOffsets[0] + 8u] == ((64u << 16) | 1u));
-      CHECK(m.mmio[dma1 + kSrcXy] == 1u);
-      CHECK(m.mmio[dma1 + kSrcSize] == ((64u << 16) | 63u));
-      CHECK(m.mmio[dma1 + kOutXy] == ((200u << 16) | 0u));
-      CHECK(m.mmio[dma1 + cursor::kPixExtOffsets[0] + 8u] == ((64u << 16) | 63u));
-      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x3u);
+      CHECK(m.mmio[dma0 + cursor::kPixExtOffsets[0] + 8u] == ((64u << 16) | 64u));
+      CHECK(m.mmio[dma1 + kSrcSize] == 0u && m.mmio[dma1 + kSrc0Addr] == 0u);
+      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x1u);
+      CHECK(f.lastFlushMask == (1u << kPipes[2].flushBit));
     }
 
-    // Bottom-right 1x1 sliver at (3199, 2135).
+    // Bottom-right 1x1 sliver at (3199, 2135): single DMA0 pipe with pair-global outX=3199!
     {
       auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 63, 63, 1, 1,
                                  int(kPanelWidth - 1u), int(kPanelHeight - 1u), true);
       CHECK(f.request(r, true) == kPianoDpuFlipShown);
       CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
-      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x2u);
-      CHECK(m.mmio[dma1 + kSrcSize] == ((1u << 16) | 1u));
-      CHECK(m.mmio[dma1 + kOutXy] == ((2135u << 16) | 1599u));
+      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x1u);
+      CHECK(m.mmio[dma0 + kSrcSize] == ((1u << 16) | 1u));
+      CHECK(m.mmio[dma0 + kOutXy] == ((2135u << 16) | 3199u));
+      CHECK(f.lastFlushMask == (1u << kPipes[2].flushBit));
     }
 
-    // Opt-in straight-alpha A/B override (0x602) takes effect on new cursor activation.
+    // Opt-in straight-alpha A/B override (0x602) updates BOTH LM0+LM1 blend op dynamically.
     f.cfg.cursorStraightAlpha = true;
     {
       auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 0, 0, 64, 64, 100, 100, true);
       CHECK(f.request(r, true) == kPianoDpuFlipShown);
-      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.pipe[0].ctlStage - 2u);
+      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.ctlStage - 2u);
+      const uint64_t lm1St = kMdp + kLmBase + kLmStride + lmStage(f.path.cursorPlan.ctlStage - 2u);
       CHECK(m.mmio[lm0St + kLmBlendOp] == cursor::kBlendOpStraightAlpha);
+      CHECK(m.mmio[lm1St + kLmBlendOp] == cursor::kBlendOpStraightAlpha);
     }
 
     // Defensive cursor::plan() bounds: > kMaxDim and uint16 overflow rejected.
@@ -3818,20 +3825,20 @@ static void testZ49CursorSleepWakeBlendEdgeAndWatch() {
     // 2. s2idle / panelSleep() cursor park + cold wake restore without invisible cursor or stale DMA fetch.
     f.cfg.cursorStraightAlpha = false;
     {
-      // Stage split cursor on DMA0+DMA1.
+      // Stage cursor across seam on single DMA0 pipe.
       auto r = makeUbwcCursorReq(&base1, &baseMem1, true, &cur0, &curMem0, 0, 0, 64, 64, 1580, 120, true);
       CHECK(f.request(r, true) == kPianoDpuFlipShown);
-      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x3u);
+      CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x1u);
       CHECK(f.cursorSlots.shown == 0 && f.currentCursor.active);
 
-      // parkCursorForSleep() unstages DMA0+DMA1 cleanly without touching VIG0/VIG1!
+      // parkCursorForSleep() unstages DMA0 cleanly from BOTH LM0+LM1 without touching VIG0/VIG1!
       m.vigWrites = 0;
       CHECK(f.parkCursorForSleep());
       CHECK(m.vigWrites == 0u);
       CHECK((f.lastFlushMask & vigFlushMask) == 0u);
       CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0u);
       CHECK(!f.currentCursor.active && !f.programmedCursor.active);
-      CHECK(!f.programmedCursorSlice[0] && !f.programmedCursorSlice[1]);
+      CHECK(!f.programmedCursorTarget.active);
       CHECK(f.cursorSlots.shown == -1 && f.cursorSlots.pending == -1);
       CHECK(f.cursorState == cursor::State::idle);
       CHECK(m.mmio[ctl0 + kCtlLayerBase] == f.path.cursorPlan.savedLayer[0]);
@@ -3847,15 +3854,15 @@ static void testZ49CursorSleepWakeBlendEdgeAndWatch() {
       CHECK(f.request(w, true) == kPianoDpuFlipShown);
       CHECK((w.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
       CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x1u);
-      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.pipe[0].ctlStage - 2u);
+      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.ctlStage - 2u);
       CHECK(m.mmio[lm0St + kLmBlendOp] == cursor::kBlendOpPremulAlpha);
       CHECK(m.mmio[lm0St + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
     }
 
     // 3. Forced cursor rewrite after invalidateCleanEpochs() when cursor remained active (e.g. refresh switch
-    //    or CTL_SW_RESET light sleep fallback): must rewrite QoS/LM/CTL even on same-slice same-rect reshow!
+    //    or CTL_SW_RESET light sleep fallback): must rewrite QoS/LM/CTL even on same-rect reshow!
     {
-      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.pipe[0].ctlStage - 2u);
+      const uint64_t lm0St = kMdp + kLmBase + lmStage(f.path.cursorPlan.ctlStage - 2u);
       m.mmio[lm0St + kLmBlendOp] = 0xdeadbeefu;
       m.mmio[dma0 + cursor::kQosOffsets[0]] = 0x1234u;
       m.mmio[ctl0 + kCtlFetchActive] &= ~0x1u;
@@ -3905,6 +3912,172 @@ static void testZ49CursorSleepWakeBlendEdgeAndWatch() {
   }
 }
 
+static void testZ53SinglePipeSourceSplitCursorAndParallelClean() {
+  // 1. Live SM8635 Source-Split snapshot: CTL0_LAYER0 == CTL0_LAYER1 == 0x0100002d (VIG0+VIG1 at stage 5,
+  //    LM1_OP_MODE bit 31 = 1), single DMA0 pipe staged at stage 6 (0x0118002d) on BOTH CTL0_LAYER0 & CTL0_LAYER1.
+  //    Test x=790, x=1590 (seam crossing with ZERO split!), x=3072 (right edge), dirtyPixels pure move, and 2x s2idle!
+  const uint64_t dma0 = kMdp + kPipes[2].base;
+  const uint64_t dma1 = kMdp + kPipes[3].base;
+  const uint64_t ctl0 = kMdp + kCtlBase;
+  const uint32_t dma0Flush = 1u << kPipes[2].flushBit;
+  const uint32_t lmBothFlush = (1u << kLmFlushBit[0]) | (1u << kLmFlushBit[1]);
+
+  Sm8635Model m;
+  m.useVigSplash();
+  // Exact live SM8635 CTL0_LAYER0 == CTL0_LAYER1 == 0x0100002d (VIG0 stage 5, VIG1 stage 5, BORDER_OUT).
+  m.mmio[ctl0 + kCtlLayerBase + 0] = 0x0100002du;
+  m.mmio[ctl0 + kCtlLayerBase + 4] = 0x0100002du;
+  m.mmio[kMdp + kLmBase + kLmOpMode] = 0u;
+  m.mmio[kMdp + kLmBase + kLmStride + kLmOpMode] = 1u << 31;  // LM1 right mixer of Source-Split pair
+  // Seed non-zero junk on unused DMA0 registers to verify startPipe() zeroes them and revert() restores them.
+  m.mmio[dma0 + kSrc1Addr] = 0x11111111u;
+  m.mmio[dma0 + kSrc2Addr] = 0x22222222u;
+  m.mmio[dma0 + kSrc3Addr] = 0x33333333u;
+  m.mmio[dma0 + kYStride1] = 0x44444444u;
+  m.mmio[dma0 + kConstColor] = 0x55555555u;
+  m.mmio[dma0 + kMultirect] = 0x66666666u;
+  m.mmio[dma0 + kUbwcStatic] = 0x77777777u;
+  for (unsigned j = 0; j < 5; ++j) m.mmio[dma0 + cursor::kQosOffsets[j]] = cursor::kDmaQosLut[j];
+  m.mmio[dma1 + kOpMode] = 0x99999999u;  // sentinel: DMA1 must NEVER be touched!
+
+  Survey s;
+  s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+  surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+  SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+
+  flip::Flipper<Sm8635Model> f(m);
+  std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+  f.pages = pageBuf.data();
+  f.cfg.level = 4;
+  f.cfg.cursorEnabled = true;
+  f.cfg.ubwcEnabled = true;
+  CHECK(!f.cfg.cursorCopyQos);  // default cursorCopyQos = 0 (C8)
+  CHECK(f.ladder(s, sm, false));
+  CHECK(f.path.cursorPlan.capable);
+  CHECK(f.path.cursorPlan.pipe == 2u);      // DMA0
+  CHECK(f.path.cursorPlan.ctlStage == 6u);  // stage 6 on BOTH LM0 and LM1!
+  CHECK(f.path.cursorPlan.mixer[0].lm == 0u && f.path.cursorPlan.mixer[1].lm == 1u);
+
+  int base0 = 1, baseMem0 = 11, base1 = 2, baseMem1 = 12, cur0 = 100, curMem0 = 110;
+  auto makeReq = [&](void *bs, void *bm, bool cur, int dstX, int dstY, bool reuse) {
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    req.surface = bs; req.memory = bm;
+    req.format = flip::kFourccBgra; req.planes = 2;
+    req.width = kPanelWidth; req.height = kPanelHeight;
+    req.offset = 0x24000u; req.rowBytes = 12800u;
+    req.metaOffset = 0u; req.metaRowBytes = 256u;
+    req.flags = kPianoDpuFlipFlagUbwc4 | (reuse ? kPianoDpuFlipFlagCursorOnlyReuse : 0u);
+    if (cur) {
+      req.flags |= kPianoDpuFlipFlagCursorPresent;
+      req.cursorSurface = &cur0; req.cursorMemory = &curMem0;
+      req.cursorOffset = 0; req.cursorRowBytes = 256;
+      req.cursorWidth = 64; req.cursorHeight = 64;
+      req.cursorSrcX = 0; req.cursorSrcY = 0;
+      req.cursorSrcW = 64; req.cursorSrcH = 64;
+      req.cursorDstX = dstX; req.cursorDstY = dstY;
+    }
+    return req;
+  };
+
+  // Warmup 2 UBWC4 primary flips.
+  for (int i = 0; i < 2; ++i) {
+    auto r = makeReq(i ? &base1 : &base0, i ? &baseMem1 : &baseMem0, false, 0, 0, false);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+  }
+  CHECK(f.cursorWarmup.ready());
+
+  // Position 1: x=790 (initial activation -> startPipe() zero-init + stage 6 on BOTH CTL0_LAYER0 & CTL0_LAYER1).
+  {
+    auto r = makeReq(&base1, &baseMem1, true, 790, 400, true);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && r.latched == 1);
+    CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+    CHECK(m.mmio[ctl0 + kCtlLayerBase + 0] == 0x0118002du);
+    CHECK(m.mmio[ctl0 + kCtlLayerBase + 4] == 0x0118002du);
+    CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0x1u);
+    CHECK(m.mmio[dma0 + kSrc1Addr] == 0u && m.mmio[dma0 + kSrc2Addr] == 0u && m.mmio[dma0 + kSrc3Addr] == 0u);
+    CHECK(m.mmio[dma0 + kYStride1] == 0u && m.mmio[dma0 + kConstColor] == 0u && m.mmio[dma0 + kMultirect] == 0u);
+    CHECK(m.mmio[dma0 + kUbwcStatic] == 0u);
+    CHECK(m.mmio[dma0 + kOutXy] == ((400u << 16) | 790u));
+    CHECK(m.mmio[dma0 + kOutSize] == ((64u << 16) | 64u));
+    CHECK(m.mmio[kMdp + kLmBase + lmStage(4) + kLmBlendOp] == cursor::kBlendOpPremulAlpha);
+    CHECK(m.mmio[kMdp + kLmBase + kLmStride + lmStage(4) + kLmBlendOp] == cursor::kBlendOpPremulAlpha);
+    CHECK(f.lastFlushMask == (dma0Flush | lmBothFlush | cursor::kCtlFlushSelfBit));
+    CHECK(m.mmio[dma1 + kOpMode] == 0x99999999u);  // DMA1 untouched
+  }
+
+  // Position 2: x=1590 (straddling x=1600 seam! Pure move: ZERO split, global outX=1590, pipe-only flush!).
+  {
+    auto r = makeReq(&base1, &baseMem1, true, 1590, 400, true);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && r.latched == 1);
+    CHECK(m.mmio[dma0 + kOutXy] == ((400u << 16) | 1590u));
+    CHECK(m.mmio[dma0 + kSrcSize] == ((64u << 16) | 64u));
+    CHECK(m.mmio[dma0 + kSrcXy] == 0u);
+    CHECK(f.lastFlushMask == dma0Flush);  // skips LM0/LM1 and CTL_SELF flush!
+    CHECK(m.mmio[dma1 + kOpMode] == 0x99999999u);
+  }
+
+  // Position 3: x=3072 (right LM edge, pure move: global outX=3072, pipe-only flush!).
+  {
+    auto r = makeReq(&base1, &baseMem1, true, 3072, 900, true);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && r.latched == 1);
+    CHECK(m.mmio[dma0 + kOutXy] == ((900u << 16) | 3072u));
+    CHECK(f.lastFlushMask == dma0Flush);
+    CHECK(m.mmio[dma1 + kOpMode] == 0x99999999u);
+  }
+
+  // Position 4: in-place glyph redraw at identical (3072, 900) with cursorOnlyReuse -> dirtyPixels forces pipe-only flush!
+  {
+    const uint64_t flipsBefore = f.st.flips;
+    auto r = makeReq(&base1, &baseMem1, true, 3072, 900, true);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && r.latched == 1);
+    CHECK(f.st.flips == flipsBefore + 1u);  // did NOT hit reshow no-op!
+    CHECK(f.lastFlushMask == dma0Flush);
+  }
+
+  // 2x s2idle sleep/wake cycles across x=1590 and x=3072!
+  const int wakeXs[2] = {1590, 3072};
+  for (int cyc = 0; cyc < 2; ++cyc) {
+    CHECK(f.parkCursorForSleep());
+    CHECK((m.mmio[ctl0 + kCtlFetchActive] & 0x3u) == 0u);
+    CHECK(m.mmio[ctl0 + kCtlLayerBase + 0] == 0x0100002du);
+    CHECK(m.mmio[ctl0 + kCtlLayerBase + 4] == 0x0100002du);
+    f.invalidateCleanEpochs();
+    f.notePanelWake();
+    CHECK(f.cursorWarmup.ready());
+    auto w = makeReq(&base0, &baseMem0, true, wakeXs[cyc], 500, false);
+    CHECK(f.request(w, true) == kPianoDpuFlipShown && w.latched == 1);
+    CHECK((w.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+    CHECK(m.mmio[ctl0 + kCtlLayerBase + 0] == 0x0118002du);
+    CHECK(m.mmio[ctl0 + kCtlLayerBase + 4] == 0x0118002du);
+    CHECK(m.mmio[dma0 + kOutXy] == ((500u << 16) | uint32_t(wakeXs[cyc])));
+    CHECK(m.mmio[dma1 + kOpMode] == 0x99999999u);
+  }
+
+  // Full revert restores DMA0 (including zero-init regs) and both CTL0_LAYER0/1 with 0 mismatches.
+  f.revert("z53 single-pipe restore check");
+  CHECK(f.revertComplete && f.st.revertReadbackMismatches == 0u);
+  CHECK(m.mmio[ctl0 + kCtlLayerBase + 0] == 0x0100002du);
+  CHECK(m.mmio[ctl0 + kCtlLayerBase + 4] == 0x0100002du);
+  CHECK(m.mmio[dma0 + kSrc1Addr] == 0x11111111u && m.mmio[dma0 + kConstColor] == 0x55555555u);
+  CHECK(m.mmio[dma1 + kOpMode] == 0x99999999u);
+
+  // 2. Parallel cold-slot physical clean band partitioning (cleanBand with 4 KiB alignment on 27.3 MiB).
+  const uint64_t frameBytes = uint64_t(kPanelHeight) * kSplashStride;  // 27,340,800 B
+  for (unsigned threads : {1u, 2u, 4u, 8u}) {
+    uint64_t cursor = 0;
+    for (unsigned i = 0; i < threads; ++i) {
+      const Band b = cleanBand(frameBytes, i, threads, 4096);
+      CHECK(b.begin == cursor);
+      CHECK(b.end >= b.begin && b.end <= frameBytes);
+      if (i + 1u < threads) CHECK((b.end & 4095u) == 0u);
+      cursor = b.end;
+    }
+    CHECK(cursor == frameBytes);
+  }
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -3930,6 +4103,7 @@ int main() {
   testZ45VsyncSliceAndTopIntrStatusRace();
   testZ47WatchUnderrunToleranceAndUbwcBounds();
   testZ49CursorSleepWakeBlendEdgeAndWatch();
+  testZ53SinglePipeSourceSplitCursorAndParallelClean();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;
