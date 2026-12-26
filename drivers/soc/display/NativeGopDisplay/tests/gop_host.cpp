@@ -1954,13 +1954,13 @@ static void testRefreshContract()
     // QuartzCore's heartbeat from displayMinRefreshInterval: value * 2^-32 seconds
     CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / 120) < 1e-9);
     CHECK(fixedAttributes(60, toAbs, w) && w[kMinFixed] == 0x04444444ull);
-    for (const unsigned hz : {90u, 144u}) {
+    for (const unsigned hz : {24u, 25u, 90u, 144u}) {
         CHECK(fixedAttributes(hz, toAbs, w));
         CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / hz) < 1e-9);
         CHECK(w[kMaxFixed] == w[kMinFixed] && w[kMaxAbs] == w[kMinAbs] && !w[kStepFixed] && !w[kStepAbs]);
         CHECK(nextDeadline(0, 1000, w[kMinAbs]) == 1000 + toAbs(periodNs(hz)));
     }
-    CHECK(!fixedAttributes(29, toAbs, w) && !fixedAttributes(241, toAbs, w) && !fixedAttributes(0, toAbs, w));
+    CHECK(!fixedAttributes(0, toAbs, w));
     // opt-in VRR range: min = period(maxHz), max = period(minHz), step = period(maxHz)
     CHECK(vrrAttributes(60, 120, toAbs, w));
     CHECK(w[kMinFixed] == 0x02222222ull && w[kMinAbs] == toAbs(periodNs(120)) &&
@@ -2198,6 +2198,11 @@ static void testVsyncPacing()
     CHECK(fenceDeadlineAbs(500000, 0, P, M) == 500000 + P - M);
     CHECK(fenceDeadlineAbs(1000000 + 125 * P, 1000000, P, M) == 1000000 + 126 * P - M);
     CHECK(fenceDeadlineAbs(100, 0, P, P + 5000) == 0);  // no underflow
+
+    // One display sets the GPU's clock: the fastest lit one, and never two or none while one is lit.
+    const struct {uint32_t hz[2]; int one;} lit[] = {{{120, 0}, 0}, {{0, 60}, 1}, {{120, 60}, 0}, {{90, 120}, 1}, {{120, 120}, 0}, {{0, 0}, -1}};
+    for (const auto &l : lit)
+        CHECK(setsGpuClock(l.hz, 0) == (l.one == 0) && setsGpuClock(l.hz, 1) == (l.one == 1));
 
     // swap_wait packing preserves 16-bit IOReturns, 24-bit swapID, options bits [6:0] and bit 31.
     const uint32_t b = packSwapWaitB(static_cast<int32_t>(0xe00002d1u), 0);

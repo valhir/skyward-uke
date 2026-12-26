@@ -23,10 +23,10 @@ constexpr uint64_t periodFixed(uint32_t hz) { return hz ? (uint64_t(1) << 32) / 
 constexpr uint64_t periodNs(uint32_t hz) { return hz ? 1000000000ull / hz : 0; }
 
 // A fixed rate: minimum = maximum = one period, no step (no adaptive sync, no ProMotion range: the panel's mode is fixed).
-// nsToAbs converts nanoseconds to mach absolute time. False for a rate outside 30..240 (the driver's accepted range).
+// nsToAbs converts nanoseconds to mach absolute time. False without a rate.
 template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint64_t words[kWords])
 {
-    if (hz < 30 || hz > 240)
+    if (!hz)
         return false;
     const uint64_t fixed = periodFixed(hz), abs = nsToAbs(periodNs(hz));
     words[kMinFixed] = fixed;
@@ -245,6 +245,16 @@ constexpr uint64_t fenceDeadlineAbs(uint64_t nowAbs, uint64_t lastVsyncAbs, uint
         targetVsync = nowAbs + periodAbs;
     }
     return targetVsync > marginAbs ? targetVsync - marginAbs : 0;
+}
+
+// Whether the GPU's clock follows this display's frames: of the lit ones (hz: their refresh rates, 0 for a dark one) the fastest, as
+// WindowServer keeps time with that one; the first of two equals.
+template <unsigned N> constexpr bool setsGpuClock(const uint32_t (&hz)[N], unsigned display)
+{
+    for (unsigned i = 0; i < N; ++i)
+        if (hz[i] > hz[display] || (hz[i] == hz[display] && i < display))
+            return false;
+    return hz[display] != 0;
 }
 
 // Track true panel VBlank period across a 64-frame span so intermediate interrupt latencies cancel out,

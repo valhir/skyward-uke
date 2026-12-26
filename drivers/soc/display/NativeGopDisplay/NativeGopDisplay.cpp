@@ -166,6 +166,8 @@ static void unregisterNativeGopCopyThreadsSysctl()
     gCopyThreadsRegistered = false;
 }
 
+static bool gFrameTimed = false;   // a frame is under way whose deadline the GPU's clock follows: one at a time, also as the other display takes over
+
 // The panel's frame timeline (FrameTrace.h): swap submitted, programmed with its GPU fence, fence seen by the copy thread, flip call
 // and its latch, content counted as shown. The second display (piano-dp-fake) traces into a ring that is never turned on.
 static ErhaiTraceRing gDisplayTrace = {0, 16384, 0, nullptr}, gDisplayTraceIdle = {0, 1, 0, nullptr};
@@ -964,6 +966,15 @@ private:
     // schedule connects it (connected from the start with piano-dp-fake-boot=1). Its VBL timer stops while it is disconnected.
     bool fExternal;                   // this instance is D6's second display
     bool fPlugged;                    // its hot-plug state as last notified
+    static inline NativeGopDisplay *sDisplays[2] = {};   // 0: internal panel, 1: external display
+    unsigned displaySlot() const { return fExternal ? 1u : 0u; }
+    uint32_t litHz() const
+    {
+        return __atomic_load_n(&fDisplayOn, __ATOMIC_ACQUIRE) &&
+                       (!fExternal || __atomic_load_n(&fPlugged, __ATOMIC_ACQUIRE))
+                   ? __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE)
+                   : 0u;
+    }
     pianodp::FakeConfig fFake;
     uint32_t fPlugStep;               // the next step of the schedule
     IOBufferMemoryDescriptor *fRamSurface;
@@ -1778,10 +1789,12 @@ bool NativeGopDisplay::start(IOService *provider)
     }
     thread_deallocate(copier);
     GOPLOG("copy thread started\n");
+    __atomic_store_n(&sDisplays[displaySlot()], this, __ATOMIC_RELEASE);
     // IOMobileFramebufferLegacy::start waits for IOSurfaceRoot, calls start_hardware, creates the default surface and registers.
     fPointerInput.prepare();
     if (!IOMobileFramebufferLegacy::start(provider)) {
         GOPLOG("IOMobileFramebufferLegacy::start failed\n");
+        __atomic_store_n(&sDisplays[displaySlot()], nullptr, __ATOMIC_RELEASE);
         stopCopies();
         if (fInFlight) {
             InFlightQueue::Entry e;
@@ -1864,6 +1877,7 @@ bool NativeGopDisplay::start(IOService *provider)
 void NativeGopDisplay::stop(IOService *provider)
 {
     GOPLOG("stop\n");
+    __atomic_store_n(&sDisplays[displaySlot()], nullptr, __ATOMIC_RELEASE);
     if (fVblSysctlsRegistered) {
         sysctl_unregister_oid(&gVblStatsOid);
         sysctl_unregister_oid(&gVblZeroClientOid);
@@ -4611,8 +4625,14 @@ IOReturn NativeGopDisplay::waitGpuFrame(Job &job, uint32_t *fence, bool *handled
     nanoseconds_to_absolutetime(500000ULL, &marginAbs);
     nanoseconds_to_absolutetime(1000000ULL, &flushAbs);
     const uint64_t period = effectivePeriodAbs();
+    uint32_t lit[2] = {};
+    for (unsigned i = 0; i < 2; ++i)
+        if (const NativeGopDisplay *display = __atomic_load_n(&sDisplays[i], __ATOMIC_ACQUIRE))
+            lit[i] = display->litHz();
+    const bool timed = goprefresh::setsGpuClock(lit, displaySlot()) &&
+                       !__atomic_exchange_n(&gFrameTimed, true, __ATOMIC_ACQUIRE);
     GpuFrame frame = {{job.base, job.overlay}, job.refresh ? start : UINT64_MAX,
-                      goprefresh::fenceDeadlineAbs(start, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs),
+                      timed ? goprefresh::fenceDeadlineAbs(start, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs) : 0,
                       period, 0, 0};
     IOReturn status = kIOReturnUnsupported;
     if (fHwCursorMode && !job.refresh) {
@@ -4629,6 +4649,8 @@ IOReturn NativeGopDisplay::waitGpuFrame(Job &job, uint32_t *fence, bool *handled
     } else {
         status = service->callPlatformFunction(sym, false, &frame, nullptr, nullptr, nullptr);
     }
+    if (timed)
+        __atomic_store_n(&gFrameTimed, false, __ATOMIC_RELEASE);
     if (status == kIOReturnUnsupported) {
         __atomic_store_n(&fGpuFrameMode, 2u, __ATOMIC_RELEASE);
         return status;

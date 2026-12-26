@@ -2,6 +2,7 @@
 // Adversarial host tests for SM8635 (muyu) PianoDpu: clock gate, DPU 10.x CTL_LAYER staging,
 // SMMU stream 0x1c00 identity/window tables, 60 Hz & 120 Hz hardware VSync, cleanSkip, and safety reverts.
 #include <assert.h>
+#include <functional>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -98,6 +99,7 @@ struct Sm8635Model {
   unsigned ubwcErrClears = 0;
   std::unordered_map<uint64_t, uint32_t> readOverrides;
   std::vector<std::string> ubwcFaultLines;
+  std::function<bool()> onVsyncIrq;
 
   static constexpr uint32_t kCbOff = 128 * 4096 + 3 * 4096;  // pages=128, bank=3
 
@@ -213,6 +215,7 @@ struct Sm8635Model {
             ++vsyncSeq;
             vsyncAbs = nowUsVal * 24;
             vsyncPendingWake = true;
+            if (onVsyncIrq && onVsyncIrq()) topIntrEn &= ~flip::kVsyncIntf1;
           }
         }
       }
@@ -4081,6 +4084,104 @@ static void testZ53SinglePipeSourceSplitCursorAndParallelClean() {
   }
 }
 
+static void testZ54StillVfpExitsOnlyOnVsyncIrq() {
+  // erhai efaf434b: 30 Hz VFP stretch (INTF_AVR_CONTROL) never cuts a long front porch short mid-frame;
+  // it marks leaving=true and exits only on the next VSync IRQ (frameStarted()), with hold() waiting for it.
+  Sm8635Model m;
+  m.framePeriodUs = 8333;
+  m.nextFrameUs = 8333;
+  m.attachIrq();
+  Survey sv;
+  sv.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &sv.loads, true);
+  surveyDpu(sv, [&](uint64_t pa) { return m.rd(pa); });
+  SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+  flip::Flipper<Sm8635Model> f(m);
+  std::vector<uint64_t> pages(smmu::kSlotPages);
+  f.pages = pages.data();
+  f.cfg.level = 4;
+  f.cfg.holdMs = 0;
+  f.cfg.minuteMs = 0;
+  f.cfg.reflushes = 1;
+  CHECK(f.ladder(sv, sm, false));
+  CHECK(f.state == flip::State::ready);
+
+  const uint64_t avr1 = kMdp + kIntfBase + kIntfStride * 1 + kIntfAvrControl;
+  const uint64_t avr2 = kMdp + kIntfBase + kIntfStride * 2 + kIntfAvrControl;
+
+  // Default stretches=false (SM8635 AVR disabled by default): still() is a no-op and writes nothing.
+  CHECK(!f.stretches && !f.stretched && !f.leaving);
+  f.still(true);
+  CHECK(!f.stretched && m.mmio[avr1] == 0u && m.mmio[avr2] == 0u);
+
+  // Enable stretches and wire VSync IRQ to frameStarted().
+  f.stretches = true;
+  f.vblankKeepFrames = 3;
+  m.onVsyncIrq = [&] {
+    if (f.frameStarted()) {
+      f.intrEn &= ~flip::kVsyncIntf1;
+      return true;
+    }
+    return false;
+  };
+
+  // Start VSync activity, let 3 VSync IRQs expire -> frameStarted() turns off VSync and enters still(true).
+  f.vblank.activity(3);
+  f.intrEn |= flip::kVsyncIntf1;
+  m.wr(kMdp + kTopIntrEn, f.intrEn);
+  m.advanceTo(m.nowUsVal + 4 * 8333);
+  CHECK(!f.vblank.enabled && f.stretched && !f.leaving);
+  CHECK(m.mmio[avr1] == 1u && m.mmio[avr2] == 1u);
+
+  // still(false) must NOT clear INTF_AVR_CONTROL mid-frame; it sets leaving=true only.
+  f.still(false);
+  CHECK(f.stretched && f.leaving && m.mmio[avr1] == 1u && m.mmio[avr2] == 1u);
+
+  // Returning to still(true) before the next VSync cancels leaving and keeps stretched=true.
+  f.still(true);
+  CHECK(f.stretched && !f.leaving && m.mmio[avr1] == 1u && m.mmio[avr2] == 1u);
+
+  // hold() enables VSync, marks leaving=true, and waits until VSync IRQ runs frameStarted() to clear stretch.
+  f.hold();
+  CHECK(!f.stretched && !f.leaving && f.vblank.enabled);
+  CHECK(m.mmio[avr1] == 0u && m.mmio[avr2] == 0u);
+
+  // steady=true suppresses still(true) when idle delay expires.
+  f.steady = true;
+  f.vsyncOff();
+  m.advanceTo(m.nowUsVal + 5 * 8333);
+  CHECK(!f.vblank.enabled && !f.stretched && m.mmio[avr1] == 0u && m.mmio[avr2] == 0u);
+  f.steady = false;
+
+  // Enter stretched again, then perform a real flip: flushTo() sets leaving=true and exits on VSync latch.
+  f.still(true);
+  CHECK(f.stretched && m.mmio[avr1] == 1u && m.mmio[avr2] == 1u);
+  int surf = 0, mem = 0;
+  PianoDpuFlipRequest req{};
+  req.size = sizeof(req);
+  req.version = kPianoDpuFlipVersion;
+  req.surface = &surf;
+  req.memory = &mem;
+  req.format = 0x42475241u;
+  req.width = kPanelWidth;
+  req.height = kPanelHeight;
+  req.rowBytes = kSplashStride;
+  CHECK(f.request(req, true) == kPianoDpuFlipShown && req.latched == 1);
+  CHECK(!f.stretched && !f.leaving && m.mmio[avr1] == 0u && m.mmio[avr2] == 0u);
+
+  // Dead IRQ fallback: if stretched while IRQ dies during a flip, waitLatch clears stretches & stretched.
+  f.still(true);
+  CHECK(f.stretched && m.mmio[avr1] == 1u && m.mmio[avr2] == 1u);
+  m.deadIrq = true;
+  m.irqDead = false;
+  m.missRun = 2;  // next irqMiss() trips irqDead
+  m.stuckFlush = true;
+  const uint32_t oldLatchMs = f.cfg.latchMs;
+  f.cfg.latchMs = 40;
+  (void)f.flushTo(flip::Target{});
+  f.cfg.latchMs = oldLatchMs;
+  CHECK(!f.stretches && !f.stretched && m.mmio[avr1] == 0u && m.mmio[avr2] == 0u);
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -4107,6 +4208,7 @@ int main() {
   testZ47WatchUnderrunToleranceAndUbwcBounds();
   testZ49CursorSleepWakeBlendEdgeAndWatch();
   testZ53SinglePipeSourceSplitCursorAndParallelClean();
+  testZ54StillVfpExitsOnlyOnVsyncIrq();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

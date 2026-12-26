@@ -51,10 +51,12 @@ struct LruCache {
   struct Slot {
     uint32_t id = 0;
     uint64_t handleKey = 0, memKey = 0, memLen = 0, lastUsed = 0;
-    bool occupied = false, prepared = false, mapped = false, zcMapped = false, zcInFlight = false;
+    bool occupied = false, prepared = false, mapped = false, zcMapped = false, zcInFlight = false, zcSpare = false;
   };
 
   Slot slots[Capacity] = {};
+  uint8_t spareSlots[Capacity] = {};
+  unsigned spareCount = 0;
   Accounting acct;
   uint64_t clock = 0;
   bool rootOpen = false;
@@ -92,6 +94,7 @@ struct LruCache {
       if (!nativeAlreadyClosed && !unmapFn(idx)) return false;
       s.zcMapped = false;
       s.zcInFlight = false;
+      s.zcSpare = false;
       ++acct.zcUnmaps;
     }
     if (s.mapped) { s.mapped = false; ++acct.mapsReleased; }
@@ -106,7 +109,7 @@ struct LruCache {
     for (unsigned i = 0; i < Capacity; ++i) {
       if (int(i) == activeIdx) continue;
       Slot &s = slots[i];
-      if (s.occupied && s.id == id && !s.zcInFlight) {
+      if (s.occupied && s.id == id && !s.zcInFlight && !s.zcSpare) {
         if (evictSlot(i, false, unmapFn)) ++acct.staleEvicts;
       }
     }
@@ -116,7 +119,7 @@ struct LruCache {
     int victim = -1;
     for (unsigned i = 0; i < Capacity; ++i) {
       const Slot &s = slots[i];
-      if (s.zcInFlight || int(i) == activeIdx || (s.zcMapped && isBusy(i))) {
+      if (s.zcInFlight || s.zcSpare || int(i) == activeIdx || (s.zcMapped && isBusy(i))) {
         ++acct.busySkips;
         continue;
       }
@@ -154,8 +157,31 @@ struct LruCache {
       ++acct.zcMaps;
     }
   }
+  bool pushZcSpare(unsigned idx) {
+    if (idx >= Capacity || !slots[idx].occupied || !slots[idx].zcMapped || slots[idx].zcSpare || spareCount >= Capacity)
+      return false;
+    slots[idx].zcInFlight = false;
+    slots[idx].zcSpare = true;
+    spareSlots[spareCount++] = uint8_t(idx);
+    return true;
+  }
+  int popZcSpare() {
+    while (spareCount > 0) {
+      const unsigned idx = spareSlots[--spareCount];
+      if (idx >= Capacity || !slots[idx].zcSpare) continue;
+      slots[idx].zcSpare = false;
+      if (!slots[idx].occupied || !slots[idx].zcMapped || slots[idx].zcInFlight) continue;
+      return int(idx);
+    }
+    return -1;
+  }
+  void clearAllZcSpare() {
+    spareCount = 0;
+    for (unsigned i = 0; i < Capacity; ++i) slots[i].zcSpare = false;
+  }
   template <class UnmapFn>
   void closeAll(bool nativeAlreadyClosed, UnmapFn unmapFn) {
+    clearAllZcSpare();
     for (unsigned i = 0; i < Capacity; ++i) {
       slots[i].zcInFlight = false;
       (void)evictSlot(i, nativeAlreadyClosed, unmapFn);

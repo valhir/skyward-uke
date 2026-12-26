@@ -208,6 +208,19 @@ inline unsigned nearestIndex(const Point *table, unsigned count, uint32_t value,
   return (value - at(first)) <= (at(last) - value) ? first : last;
 }
 
+// Map a macOS brightness request (16.16 fixed-point nits, >= 0) to a panel register code.
+// At the slider's bottom macOS asks for 0 nits; clamp to table[0].code (the panel's lowest
+// non-blank lit level) instead of 0 so a tablet without brightness keys never traps the user
+// on a black screen. Turning the display off is an explicit displayPower / policyBlank request.
+template <class Point>
+inline bool codeForNits(const Point *table, unsigned count, int64_t value, unsigned &outCode)
+{
+  if (!table || count == 0u || value < 0) return false;
+  const uint32_t clamped = value > INT32_MAX ? uint32_t(INT32_MAX) : uint32_t(value);
+  outCode = table[nearestIndex(table, count, clamped, false)].code;
+  return true;
+}
+
 template <class Point>
 inline unsigned stepTarget(const Point *table, unsigned count, unsigned currentCode, int delta, unsigned steps = 16u)
 {

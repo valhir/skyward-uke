@@ -559,6 +559,12 @@ class Flipper {
   uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
   VblankGate vblank;
   uint32_t vblankKeepFrames = 0;
+  // SM8635 INTF_AVR_CONTROL live stretching stays off until verified (待对照 muyu 实时 FDT/厂商模块核实).
+  // When enabled, a stretched 30 Hz front porch exits only on the next VSync IRQ (frameStarted()), never mid-porch.
+  bool stretches = false;     // timing engines prepared for still()
+  bool stretched = false;     // the frames are currently long (30 Hz VFP stretch active)
+  bool leaving = false;       // clear stretch on the next VSync IRQ
+  bool steady = false;        // suppress still() while active (e.g. stylus/steady rate)
   bool rawLatch = true;       // TOP INTR_STATUS latches the vsync with its enable off
   uint32_t foundIntrEn = 0;
   uint32_t mdssBefore = 0;    // MDSS HW_INTR_STATUS after the DPU's enables went off: another block holds the line when not 0
@@ -783,6 +789,37 @@ class Flipper {
       }
     });
   }
+  // With nothing new to show, the panel's frames stretch via INTF_AVR_CONTROL. A long frame is never cut short
+  // mid-porch (the touch controller scans during VFP and a watchdog reset occurs when the porch is cut short);
+  // instead leaving=true defers clearing INTF_AVR_CONTROL until the next frame start (frameStarted() on VSync IRQ).
+  void still(bool on)
+  {
+    if (on && stretches && !steady) stretch(true);
+    else leaving = stretched;
+  }
+  // VSync interrupt handler hook, called under the interrupt lock. True when idle delay expired and VSync IRQ can turn off.
+  bool frameStarted()
+  {
+    if (leaving) stretch(false);
+    if (!vblank.onVsyncIrq()) return false;
+    still(true);
+    return true;
+  }
+  // Hold the panel at its base rate (waiting for any active 30 Hz stretch to finish at VSync) before sleep or mode changes.
+  void hold()
+  {
+    if (!stretches && !__atomic_load_n(&stretched, __ATOMIC_ACQUIRE)) return;
+    vsyncOn();
+    hw.withIntrLock([&] { still(false); });
+    for (uint32_t ms = 0; __atomic_load_n(&stretched, __ATOMIC_ACQUIRE) && ms < cfg.latchMs; ++ms) hw.sleepMs(1);
+  }
+  void stretch(bool on)
+  {
+    for (unsigned i = 1; i <= 2; ++i) hw.wr(kMdp + kIntfBase + kIntfStride * i + kIntfAvrControl, on ? 1u : 0u);
+    hw.barrier();
+    leaving = false;
+    __atomic_store_n(&stretched, on, __ATOMIC_RELEASE);
+  }
   // Underrun bits since the last call (the raw status, and what the handler cleared), cleared.
   uint32_t underruns()
   {
@@ -969,13 +1006,19 @@ class Flipper {
                 hw.vsyncArm();
               } else {
                 hw.irqMiss();
+                if (__atomic_load_n(&stretched, __ATOMIC_ACQUIRE) && !hw.irqLive())
+                  hw.withIntrLock([&] { stretches = false; stretch(false); });
               }
             } else {
               // Flip latched on VSync while SPI 83 failed to wake waitVsync.
               hw.irqMiss();
+              if (__atomic_load_n(&stretched, __ATOMIC_ACQUIRE) && !hw.irqLive())
+                hw.withIntrLock([&] { stretches = false; stretch(false); });
             }
           } else {
             hw.irqMiss();
+            if (__atomic_load_n(&stretched, __ATOMIC_ACQUIRE) && !hw.irqLive())
+              hw.withIntrLock([&] { stretches = false; stretch(false); });
           }
         }
       }
@@ -988,6 +1031,7 @@ class Flipper {
     const uint64_t beforeSeq = hw.lastVsyncSeq();
     vsyncOn();
     const uint32_t mask = program(t, ct, forceRestore, cursorOnlyReuse, cursorDirtyPixels);
+    hw.withIntrLock([&] { still(false); });
     const Latch l = waitLatch(beforeSeq, mask);
     vsyncOff();
     if (!l.ok && cfg.cursorDiagnostics && !faultLogged) faultSnapshot("timeout", fsr(), underruns());

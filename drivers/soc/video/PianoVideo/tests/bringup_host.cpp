@@ -1311,6 +1311,67 @@ static void testSharedVotes()
   quiet(m, "the camera's release");
 }
 
+static void testSharedVotesFloorRollback()
+{
+  // Open PR #764: failed sm8750_mm_votes_update() must roll back shared SM8750_MM_FLOOR0+r words
+  // (both Sm8750MmNoLevel and Sm8750MmSend) so other clients are never poisoned by an invalid or failed floor.
+  struct FakeDrv {
+    int failNext = 0;
+    unsigned sends = 0;
+    static uint32_t addr(void *, unsigned r) { return r == SM8750_MM_MXC ? kAddrMxc : r == SM8750_MM_MMCX ? kAddrMmcx : kAddrMm1; }
+    static int level(void *, unsigned, uint32_t vlvl, uint32_t *h)
+    {
+      if (vlvl == 0) { *h = 0; return 0; }
+      if (vlvl > kVlvlNomL1) return -3;   // rejects invalid floor 0x400
+      *h = vlvl <= 0x40 ? 3 : 8;
+      return 0;
+    }
+    static int send(void *c, const Sm8750MmCmd *, unsigned)
+    {
+      auto *d = static_cast<FakeDrv *>(c);
+      if (d->failNext > 0) { --d->failNext; return -5; }
+      ++d->sends;
+      return 0;
+    }
+    static void sleep(void *, uint32_t) {}
+  };
+  // 1. Invalid floor fails with Sm8750MmNoLevel and restores shared floor to 0; subsequent valid client succeeds.
+  {
+    volatile uint32_t fw[SM8750_MM_WORDS] = {};
+    volatile uint32_t flock = 0;
+    FakeDrv fd;
+    const Sm8750MmVotesOps ops = {&fd, FakeDrv::addr, FakeDrv::level, FakeDrv::send, FakeDrv::sleep, nullptr};
+    Sm8750MmVotes bad{}, good{};
+    bad.words = fw; bad.lock = &flock; bad.tag = Sm8750MmTagVideo; bad.client = SM8750_MM_VIDEO;
+    bad.floor[SM8750_MM_MMCX] = 0x400; bad.ops = &ops;
+    good.words = fw; good.lock = &flock; good.tag = Sm8750MmTagCamera; good.client = SM8750_MM_CAMERA;
+    good.floor[SM8750_MM_MMCX] = kVlvlNomL1; good.ops = &ops;
+    CHECK(sm8750_mm_votes_rails(&bad, 0x40, 0x40) == Sm8750MmNoLevel);
+    CHECK(fw[unsigned(SM8750_MM_FLOOR0) + unsigned(SM8750_MM_MXC)] == 0);
+    CHECK(fw[unsigned(SM8750_MM_FLOOR0) + unsigned(SM8750_MM_MMCX)] == 0);
+    CHECK(sm8750_mm_votes_rails(&good, 0x40, 0x40) == Sm8750MmOk);
+    CHECK(fw[unsigned(SM8750_MM_FLOOR0) + unsigned(SM8750_MM_MMCX)] == kVlvlNomL1 && fd.sends == 1);
+  }
+  // 2. Send failure rolls back newly raised shared floor (both from 0 and from a lower existing floor).
+  {
+    volatile uint32_t sw[SM8750_MM_WORDS] = {};
+    volatile uint32_t slock = 0;
+    FakeDrv sd;
+    const Sm8750MmVotesOps ops = {&sd, FakeDrv::addr, FakeDrv::level, FakeDrv::send, FakeDrv::sleep, nullptr};
+    Sm8750MmVotes c{};
+    c.words = sw; c.lock = &slock; c.tag = Sm8750MmTagCamera; c.client = SM8750_MM_CAMERA;
+    c.floor[SM8750_MM_MMCX] = kVlvlNomL1; c.ops = &ops;
+    sd.failNext = 1;
+    CHECK(sm8750_mm_votes_rails(&c, 0x40, 0x40) == Sm8750MmSend);
+    CHECK(sw[unsigned(SM8750_MM_FLOOR0) + unsigned(SM8750_MM_MMCX)] == 0);
+    // Preserve an existing lower floor on failed raise.
+    sw[unsigned(SM8750_MM_FLOOR0) + unsigned(SM8750_MM_MMCX)] = 0x40;
+    sd.failNext = 1;
+    CHECK(sm8750_mm_votes_rails(&c, 0x40, 0x40) == Sm8750MmSend);
+    CHECK(sw[unsigned(SM8750_MM_FLOOR0) + unsigned(SM8750_MM_MMCX)] == 0x40);
+  }
+}
+
 static void testNoCmdDb()
 {
   Run x(2);
@@ -2172,6 +2233,7 @@ int main()
   testV1OffWarnings();
   testMmcxFloor();
   testSharedVotes();
+  testSharedVotesFloorRollback();
   testNoCmdDb();
   testV2();
   testV2CpuLpiTimeoutCleanup();

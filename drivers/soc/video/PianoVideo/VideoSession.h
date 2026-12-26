@@ -487,7 +487,10 @@ public:
         if (pass == 1) {
           if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
             frameError = true;
-            fail(kErrHfi, type, flags, port, p[5], b[2]);
+            // Corrupt data (0x06000002) and overflow (0x06000004) affect only one picture in streaming mode
+            // (e.g. open-GOP post-seek frames): keep the session alive; 0x06000001 remains fatal.
+            if (type == 0x06000001 || !streaming)
+              fail(kErrHfi, type, flags, port, p[5], b[2]);
           }
           if (type == 0x06000006) {
             if (!drainSent)
@@ -605,6 +608,20 @@ public:
       if (v[10] & 0x10000000u) {
         if (!drainSent) { fail(kErrHfi, Buffers); return; }
         r.last = true;
+      }
+      if (streaming && !cleanup && frameError && !(v[10] & 0x10000000u)) {
+        // Corrupt/overflow picture on a ZC slot: complete this one picture without an image (bytes=0).
+        const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
+        if (!rawStarted || v[6] || ro || outputCount == stream::Credits || !ledger.pictureZc(returnedToken, slot)) {
+          fail(kErrHfi, Buffers, p[2], p[4], p[5], header);
+          return;
+        }
+        z.held = true;
+        outputs[(outputHead + outputCount) % stream::Credits] = {returnedToken, slot, 0u, true};
+        ++outputCount;
+        ++r.decoded;
+        deadline = o.hw.nowUs() + 5000000;
+        return;
       }
       if (!v[7]) {
         if (!(v[10] & 0x10000000u) && !cleanup) {
@@ -729,6 +746,19 @@ public:
       }
       r.last = true;
       o.hw.note("V4 drain LAST raw index %u empty %u", b->index, unsigned(!v[7]));
+    }
+    if (streaming && !cleanup && frameError && !(v[10] & 0x10000000u)) {
+      // Corrupt/overflow picture: complete this one picture without an image (bytes=0) and keep streaming.
+      const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
+      if (!rawStarted || v[6] || b->readonly || outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
+        fail(kErrHfi, Buffers, p[2], p[4], p[5], header);
+        return;
+      }
+      outputs[(outputHead + outputCount) % stream::Credits] = {returnedToken, b->index, 0u, false};
+      ++outputCount;
+      ++r.decoded;
+      deadline = o.hw.nowUs() + 5000000;
+      return;
     }
     if (!v[7]) {
       if (!(v[10] & 0x10000000) && !cleanup) {

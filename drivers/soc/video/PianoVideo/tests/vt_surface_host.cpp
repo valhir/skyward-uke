@@ -57,5 +57,35 @@ int main() {
     bad.close(); pending.closed(); assert(!pending.held());
   }
   p.close(); lease.closed();
+  // zcSpare protection: spare ZC slots cannot be evicted by stale-ID or LRU, reject duplicate pushes,
+  // clear zcSpare on pop, and clear cleanly on ZC fallback / closeAll.
+  {
+    LruCache<2> cache;
+    cache.ensureRootOpen();
+    auto unmapOk = [](unsigned) { return true; };
+    auto notBusy = [](unsigned) { return false; };
+    const int s0 = cache.insert(10, 0x100, 0x200, 4096, -1, unmapOk, notBusy);
+    assert(s0 == 0);
+    cache.markZcMapped(0);
+    assert(cache.pushZcSpare(0));
+    assert(!cache.pushZcSpare(0)); // duplicate push rejected
+    // Stale-ID eviction must NOT evict slot 0 while zcSpare is true.
+    cache.evictStaleId(10, -1, unmapOk);
+    assert(cache.slots[0].occupied && cache.slots[0].zcSpare && cache.acct.staleEvicts == 0);
+    // Insert fills slot 1; subsequent LRU eviction skips spare slot 0 and evicts slot 1.
+    const int s1 = cache.insert(20, 0x101, 0x201, 4096, -1, unmapOk, notBusy);
+    assert(s1 == 1);
+    const int s2 = cache.insert(30, 0x102, 0x202, 4096, -1, unmapOk, notBusy);
+    assert(s2 == 1 && cache.slots[0].occupied && cache.slots[0].id == 10 && cache.slots[0].zcSpare);
+    // Pop returns slot 0 and clears zcSpare; second pop returns -1.
+    assert(cache.popZcSpare() == 0 && !cache.slots[0].zcSpare);
+    assert(cache.popZcSpare() == -1);
+    // clearAllZcSpare releases spare hold (ZC fallback path) so slot 0 becomes evictable again.
+    assert(cache.pushZcSpare(0));
+    cache.clearAllZcSpare();
+    assert(!cache.slots[0].zcSpare && cache.popZcSpare() == -1);
+    cache.closeAll(false, unmapOk);
+    assert(cache.acct.balanced());
+  }
   puts("PianoVideo VT surface tests: repeated-ID/ref-pair/error/cancel bounds pass");
 }

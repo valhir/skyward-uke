@@ -22,7 +22,40 @@ constexpr bool encReplyFitsQueue(uint32_t msgBytes, uint32_t queueBytes = kReply
   return msgBytes > 0u && msgBytes + 4096u <= queueBytes;
 }
 constexpr uint32_t kMaxSurfaceBytes = 128u << 20; // bounded task wiring up to 8K 8-bit/10-bit
+// HEIC tile sessions (dsts / TDsr): canvas up to 8K P010 and tile-start reply buffer (>= 1256 B, fixing -12904).
+constexpr uint32_t kMaxCanvasSide = 7680u, kMaxCanvasBytes = 256u << 20;
+constexpr uint32_t kMinTileSide = 64u;
+constexpr uint32_t kTileStartBytes = 2048u;
+struct Placement { uint32_t x = 0, y = 0, width = 0, height = 0, dx = 0, dy = 0; };
 constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
+
+// TDsr's ,cba: the canvas the host writes a tile into is the decoder's own output format.
+inline int canvasAttributes(vtwire::Plist &p, uint32_t pixelFormat) {
+  const int fmt = p.integer(int(pixelFormat));
+  const int keys[] = {p.string("PixelFormatType"), p.string("IOSurfaceProperties")};
+  const int values[] = {p.array(&fmt, 1), p.dict(nullptr, nullptr, 0)};
+  return p.dict(keys, values, 2);
+}
+// TDsr's ,tdr (kVTTileDecoderRequirement_*): tiles decoded at even 4:2:0 offsets into a canvas within kMaxCanvasSide.
+inline int tileRequirements(vtwire::Plist &p, uint32_t maxWidth = kMaxCanvasSide, uint32_t maxHeight = kMaxCanvasSide) {
+  const int keys[] = {p.string("TileWidthPixelAlignment"), p.string("TileHeightPixelAlignment"), p.string("TileByteAlignment"),
+                      p.string("MinimumTileWidth"), p.string("MinimumTileHeight"), p.string("MaximumTileWidth"),
+                      p.string("MaximumTileHeight"), p.string("MinimumDecodableWidth"), p.string("MinimumDecodableHeight"),
+                      p.string("DecoderCanClipEdges"), p.string("MaximumCanvasWidth"), p.string("MaximumCanvasHeight"),
+                      p.string("MaximumCanvasRowBytes")};
+  const int values[] = {p.integer(2), p.integer(2), p.integer(1), p.integer(kMinTileSide), p.integer(kMinTileSide),
+                        p.integer(maxWidth), p.integer(maxHeight), p.integer(kMinTileSide), p.integer(kMinTileSide),
+                        p.boolean(true), p.integer(kMaxCanvasSide), p.integer(kMaxCanvasSide), p.integer(kMaxCanvasSide * 2u)};
+  return p.dict(keys, values, sizeof(keys) / sizeof(keys[0]));
+}
+inline bool tileStart(vtwire::Writer &w, const uint8_t *uuid, uint32_t pixelFormat,
+                      uint32_t maxWidth, uint32_t maxHeight, vtwire::Plist &p) {
+  const int cba = canvasAttributes(p, pixelFormat), tdr = tileRequirements(p, maxWidth, maxHeight);
+  w.header(vtwire::cc("TDsr"), 0, uuid, 0);
+  w.plist(vtwire::cc(",cba"), p, cba);
+  w.plist(vtwire::cc(",tdr"), p, tdr);
+  return w.ok();
+}
 inline bool atoms(const uint8_t *p, uint32_t n) {
   const uint8_t *at = p, *end = p + n;
   vtwire::Atom a;
@@ -102,8 +135,8 @@ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t c
   const uint32_t bytes = n + kParameterBytes;
   return normalizedAu(out, bytes) ? bytes : 0;
 }
-inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const codec::Config &cfg, bool prepend) {
-  return cfg.normalize(p,n,out,cap,prepend);
+inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const codec::Config &cfg, bool prepend, bool restart = false) {
+  return cfg.normalize(p,n,out,cap,prepend,restart);
 }
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const avc::Config &cfg, bool prepend) {
   return avc::normalize(p,n,out,cap,cfg,prepend);
@@ -121,10 +154,17 @@ inline bool dictionaryEntry(const uint8_t *p, uint32_t n, uint16_t index, const 
     bool match=false;
     if (key.type==vtwire::cc("idxk")) {
       if (key.size!=2) return false;
-      match=(uint32_t(key.body[0])|(uint32_t(key.body[1])<<8))==index;
+      match = index != 0xffffu && (uint32_t(key.body[0])|(uint32_t(key.body[1])<<8))==index;
     } else if (key.type==vtwire::cc("strk")) {
-      char text[128];if(!vtwire::plistString(key.body,key.size,text,sizeof text))return false;
-      match=!strcmp(text,name);
+      char text[128];
+      if (vtwire::plistString(key.body,key.size,text,sizeof text)) {
+        match=!strcmp(text,name);
+      } else {
+        uint32_t len = key.size;
+        if (len && !key.body[len - 1]) --len;
+        if (len && len < sizeof text && !memchr(key.body, 0, len))
+          match = (strlen(name) == len && !memcmp(key.body, name, len));
+      }
     } else return false;
     if (match) { if(present)*present=true;if(found)return false;found=true;out=value; }
   }
@@ -150,14 +190,16 @@ struct ScratchGuard {
   bool own = false;
   ~ScratchGuard() { if (own) delete p; }
 };
+// The size of an H.264 or HEVC picture is the parameter sets', whatever the container says (e.g. 1080 vs 1088);
+// for VP9 and AV1, whose configuration carries no size, the container's vdim decides.
 inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec::Config *scratch=nullptr) {
   using namespace vtwire; Atom media,codec,dimensions,extensions,dictionary,description,configuration;
   auto le32=[](const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;};
   if (!unique(fdsc.body,fdsc.size,cc("mdia"),media) || media.size!=4 || le32(media.body)!=cc("vide") ||
       !unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 ||
       !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 ||
-      le32(dimensions.body)!=cfg.width || le32(dimensions.body+4)!=cfg.height ||
       !unique(fdsc.body,fdsc.size,cc("extn"),extensions) || !unique(extensions.body,extensions.size,cc("dict"),dictionary))return false;
+  const uint32_t width=le32(dimensions.body), height=le32(dimensions.body+4);
   const uint32_t fourcc=le32(codec.body);
   const bool codecMatch=(cfg.kind==session::Codec::Avc && fourcc==cc("avc1")) ||
                         (cfg.kind==session::Codec::Hevc && (fourcc==cc("hvc1") || fourcc==cc("hev1"))) ||
@@ -180,8 +222,8 @@ inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec
     incoming->clear();
     if (cfg.kind==session::Codec::Avc) { if (!avc::config(p,n,incoming->avc)) return false; incoming->syncAvcInPlace(); }
     else if (cfg.kind==session::Codec::Hevc) { if (!hevc::config(p,n,incoming->hevc)) return false; incoming->syncHevcInPlace(); }
-    else if (cfg.kind==session::Codec::Av1) { if (!av1::config(p,n,cfg.width,cfg.height,incoming->av1)) return false; incoming->syncAv1InPlace(); }
-    else if (cfg.kind==session::Codec::Vp9) { if (!vp9::config(p,n,cfg.width,cfg.height,incoming->vp9)) return false; incoming->syncVp9InPlace(); }
+    else if (cfg.kind==session::Codec::Av1) { if (!av1::config(p,n,width,height,incoming->av1)) return false; incoming->syncAv1InPlace(); }
+    else if (cfg.kind==session::Codec::Vp9) { if (!vp9::config(p,n,width,height,incoming->vp9)) return false; incoming->syncVp9InPlace(); }
     else return false;
     return true;
   };
@@ -222,28 +264,52 @@ struct InputReport {
   int64_t token = 0;
   int64_t durVal = 0;
   int32_t durScale = 0;
-  bool hasToken = false, transportReject = false, isKey = false, isHevc = false;
+  bool hasToken = false, transportReject = false, isKey = false, isHevc = false, restart = false;
   bool hasFop = false, sizesPresent = false, timingPresent = false;
   uint32_t flags = 0;
   avc::Picture picture;
   hevc::Picture hevcPicture;
   uint32_t parameterType = 0, bytes = 0;
   const uint8_t *data = nullptr;
+  Placement at;
+  uint8_t canvas[16] = {};
   const char *decision = "frame-parameter";
 };
+inline bool paramPair(const uint8_t *m, uint32_t n, uint32_t key, uint32_t type, uint32_t &a, uint32_t &b) {
+  vtwire::Param p;
+  if (!vtwire::param(m, n, key, p) || p.type != type || p.size != 8 || (p.value[0] & 0x80u) || (p.value[4] & 0x80u)) return false;
+  a = vtwire::be32(p.value); b = vtwire::be32(p.value + 4);
+  return true;
+}
 inline uint32_t completionInfo(uint32_t flags, bool hasImage, int error) {
   const bool sync = !(flags & 1u);
   return (sync ? 0u : 1u) | ((!hasImage || error) ? 2u : 0u);
 }
-inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr, codec::Config *scratch = nullptr) {
+inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr, codec::Config *scratch = nullptr, bool tile = false) {
   r = InputReport{};
-  if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,vtwire::cc(",frm"),r.token))) return false;
+  const uint32_t tokenKey = tile ? vtwire::cc(",til") : vtwire::cc(",frm");
+  if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,tokenKey,r.token))) return false;
   vtwire::Param p; vtwire::Atom sbuf,sdat;
   if (cfg) {
-    if (!vtwire::param(m,n,vtwire::cc(",frm"),p) || p.type != vtwire::cc("=s64") || p.size != 8) { r.transportReject = true; return false; }
+    if (!vtwire::param(m,n,tokenKey,p) || p.type != vtwire::cc("=s64") || p.size != 8) { r.transportReject = true; return false; }
+    if (tile) {
+      r.decision = "tile-placement";
+      if (!paramPair(m,n,vtwire::cc(",tco"),vtwire::cc("=32p"),r.at.x,r.at.y) ||
+          !paramPair(m,n,vtwire::cc(",tcd"),vtwire::cc("=32s"),r.at.width,r.at.height) ||
+          !paramPair(m,n,vtwire::cc(",opb"),vtwire::cc("=32p"),r.at.dx,r.at.dy) ||
+          !vtwire::param(m,n,vtwire::cc(",uui"),p) || p.type != vtwire::cc("=uui") || p.size != 16 ||
+          !r.at.width || !r.at.height || ((r.at.x | r.at.y | r.at.dx | r.at.dy) & 1u) ||
+          r.at.x > cfg->width || r.at.width > cfg->width - r.at.x ||
+          r.at.y > cfg->height || r.at.height > cfg->height - r.at.y) return false;
+      memcpy(r.canvas, p.value, 16);
+    }
     r.decision = "decode-flags";
-    if (!vtwire::param(m,n,vtwire::cc(",dfl"),p) || p.type != vtwire::cc("=u32") || p.size != 4) { r.transportReject = true; return false; }
-    r.flags = vtwire::be32(p.value);
+    if (vtwire::param(m,n,vtwire::cc(",dfl"),p)) {
+      if ((p.type != vtwire::cc("=u32") && p.type != vtwire::cc("=s32")) || p.size != 4) { r.transportReject = true; return false; }
+      r.flags = vtwire::be32(p.value);
+    } else if (!tile) {
+      r.transportReject = true; return false;
+    }
     r.hasFop = vtwire::param(m,n,vtwire::cc(",fop"),p);
   }
   r.decision = "sample-parameter";
@@ -289,6 +355,12 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
     vtwire::Atom fdsc;
     if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) &&
         (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) || !sampleFormat(fdsc,*cfg,scratch)))return false;
+    // kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding (known key 10): true boolean bplist has object byte 9.
+    vtwire::Atom satt, keys, reset;
+    r.restart = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("satt"),satt) &&
+                vtwire::find(satt.body,satt.size,vtwire::cc("dict"),keys) &&
+                dictionaryEntry(keys.body,keys.size,10,"ResetDecoderBeforeDecoding",reset) &&
+                reset.type == vtwire::cc("bulv") && reset.size > 8 && reset.body[8] == 9;
     r.decision = "sample-not-qualified";
     if (cfg->kind == session::Codec::Avc) {
       if (!avc::accessUnit(r.data,r.bytes,cfg->avc,&r.picture)) return false;
@@ -368,8 +440,6 @@ inline bool format(const vtwire::ImageDescription &d, FormatReport *report = nul
     r.avcBytes = avcAtom.size;
     r.decision = "avcC-configuration";
     if (!avc::config(avcAtom.body, avcAtom.size, parsed->avc)) return false;
-    r.decision = "dimensions";
-    if (d.width != parsed->avc.s.width || d.height != parsed->avc.s.height) return false;
     parsed->syncAvcInPlace();
   } else if (isHevc) {
     r.decision = "protected-or-conflict";
@@ -381,8 +451,6 @@ inline bool format(const vtwire::ImageDescription &d, FormatReport *report = nul
     r.avcBytes = hvcAtom.size;
     r.decision = "hvcC-configuration";
     if (!hevc::config(hvcAtom.body, hvcAtom.size, parsed->hevc)) return false;
-    r.decision = "dimensions";
-    if (d.width != parsed->hevc.s.width || d.height != parsed->hevc.s.height) return false;
     parsed->syncHevcInPlace();
   } else if (isAv1) {
     r.decision = "protected-or-conflict";
@@ -482,6 +550,23 @@ inline bool surface(const Surface &s, uint32_t expectW = 320, uint32_t expectH =
     extent(s.plane[0].offset, s.plane[0].stride, expectH, uint64_t(expectW) * bpp, s.size) &&
     extent(s.plane[1].offset, s.plane[1].stride, expectH / 2, uint64_t(expectW) * bpp, s.size) &&
     s.plane[1].offset >= s.plane[0].offset + uint64_t(expectH - 1) * s.plane[0].stride + uint64_t(expectW) * bpp;
+}
+inline bool placement(const Surface &s, uint32_t format, uint32_t width, uint32_t height, const Placement &at) {
+  const bool ten = format == vtwire::cc("x420") || format == vtwire::cc("xf20");
+  const bool fmtOk = ten || format == vtwire::cc("420v") || format == vtwire::cc("420f");
+  if (!fmtOk || !s.size || s.size > kMaxCanvasBytes || s.format != format || s.planes != 2 ||
+      !at.width || !at.height || ((at.x | at.y | at.dx | at.dy) & 1u) ||
+      at.x > width || at.width > width - at.x || at.y > height || at.height > height - at.y)
+    return false;
+  const uint64_t bytes = ten ? 2u : 1u, chromaWidth = (at.width + 1u) / 2u, chromaHeight = (at.height + 1u) / 2u;
+  const Plane &luma = s.plane[0], &chroma = s.plane[1];
+  return !luma.nonlinear && !chroma.nonlinear && luma.width <= kMaxCanvasSide && luma.height <= kMaxCanvasSide &&
+         luma.offset <= s.size && luma.stride <= s.size && chroma.offset <= s.size && chroma.stride <= s.size &&
+         uint64_t(at.dx) + at.width <= luma.width && uint64_t(at.dy) + at.height <= luma.height &&
+         at.dx / 2u + chromaWidth <= chroma.width && at.dy / 2u + chromaHeight <= chroma.height &&
+         !((luma.offset | luma.stride | chroma.offset | chroma.stride) & (bytes - 1u)) &&
+         extent(luma.offset + uint64_t(at.dy) * luma.stride + uint64_t(at.dx) * bytes, luma.stride, at.height, uint64_t(at.width) * bytes, s.size) &&
+         extent(chroma.offset + uint64_t(at.dy / 2u) * chroma.stride + uint64_t(at.dx) * bytes, chroma.stride, chromaHeight, chromaWidth * 2u * bytes, s.size);
 }
 // Native 27.3 IOSurface lookup lock result. Plane+0x6c is a byte:
 // IOSurfaceClientGetBytesPerRowOfPlane 0x1876b7978 uses ldrb, as does
