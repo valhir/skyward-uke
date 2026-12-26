@@ -15,7 +15,9 @@
 extern "C" {
 #endif
 
-#define MUYU_ROTATE_DEFAULT_POLL_MS      100u
+#define MUYU_ROTATE_DEFAULT_POLL_MS      250u
+#define MUYU_ROTATE_SLEEP_POLL_MS        5000u
+#define MUYU_ROTATE_NO_SENSOR_POLL_MS    5000u
 #define MUYU_ROTATE_MIN_POLL_MS          50u
 #define MUYU_ROTATE_MAX_POLL_MS          5000u
 
@@ -78,6 +80,20 @@ static inline uint32_t muyu_rotate_clamp_poll_ms(uint32_t ms)
     if (ms < MUYU_ROTATE_MIN_POLL_MS) return MUYU_ROTATE_MIN_POLL_MS;
     if (ms > MUYU_ROTATE_MAX_POLL_MS) return MUYU_ROTATE_MAX_POLL_MS;
     return ms;
+}
+
+static inline uint32_t muyu_rotate_effective_poll_ms(uint32_t awake_poll_ms,
+                                                     int display_asleep,
+                                                     int has_sensor_service)
+{
+    const uint32_t base = muyu_rotate_clamp_poll_ms(awake_poll_ms);
+    if (display_asleep) {
+        return base > MUYU_ROTATE_SLEEP_POLL_MS ? base : MUYU_ROTATE_SLEEP_POLL_MS;
+    }
+    if (!has_sensor_service) {
+        return base > MUYU_ROTATE_NO_SENSOR_POLL_MS ? base : MUYU_ROTATE_NO_SENSOR_POLL_MS;
+    }
+    return base;
 }
 
 static inline uint32_t muyu_rotate_clamp_dwell_ms(uint32_t ms)

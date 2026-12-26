@@ -202,6 +202,10 @@ static void testWatchdogSleepUs()
   CHECK(msiIrqEffectiveSleepUs(true, false, true, 1000u, 2000u, kMsiMbiWatchdogMaxMs) == 1000000u);
   CHECK(msiIrqEffectiveSleepUs(true, false, true, 2000u, 2000u, kMsiMbiWatchdogMaxMs) == 1000000u);
   CHECK(msiIrqEffectiveSleepUs(true, true, true, 250u, 500u, kMsiMbiWatchdogMaxMs) == 500u);
+  // With full GICv3 MBI + DP SRNG MSIs active (mbiDpIrqActive=true), disable 2,000 Hz active polling.
+  CHECK(msiIrqEffectiveSleepUs(true, true, true, 250u, 500u, kMsiMbiWatchdogMaxMs, true) == 250000u);
+  CHECK(msiIrqEffectiveSleepUs(true, true, false, 250u, 500u, kMsiMbiWatchdogMaxMs, true) == 500u);
+  CHECK(msiIrqEffectiveSleepUs(false, true, true, 250u, 500u, kMsiMbiWatchdogMaxMs, true) == 500u);
   CHECK(msiIrqEffectiveSleepUs(true, false, false, 250u, 2000u, kMsiMbiWatchdogMaxMs) == 2000u);
   CHECK(msiIrqEffectiveSleepUs(false, false, true, 250u, 2000u, kMsiMbiWatchdogMaxMs) == 2000u);
 }

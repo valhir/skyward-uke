@@ -647,11 +647,48 @@ static void testStartFailureAndBufferReuseContract()
 #endif
 }
 
+static void testSpmiIrqHelpers()
+{
+  CHECK(kSpmiPeriphIntidSm8635 == 513u);
+  CHECK(kSpmiPeriphIntidSm8750 == 778u);
+  uint32_t words[4] = {};
+  auto m0 = spmiClassifyOwnerStatus(words, 4u, 7, 35);
+  CHECK(!m0.pon && !m0.gpio && !m0.foreign);
+
+  words[0] = (1u << 7);
+  auto m1 = spmiClassifyOwnerStatus(words, 4u, 7, 35);
+  CHECK(m1.pon && !m1.gpio && !m1.foreign);
+
+  words[1] = (1u << 3);
+  auto m2 = spmiClassifyOwnerStatus(words, 4u, 7, 35);
+  CHECK(m2.pon && m2.gpio && !m2.foreign);
+
+  words[2] = (1u << 1);
+  auto m3 = spmiClassifyOwnerStatus(words, 4u, 7, 35);
+  CHECK(m3.pon && m3.gpio && m3.foreign);
+
+  CHECK(irqWatchdogPeriodMs(false, false, false, 100u) == 100u);
+  CHECK(irqWatchdogPeriodMs(true, true, false, 100u) == kPollMs);
+  CHECK(irqWatchdogPeriodMs(true, false, false, 100u) == kIrqIdleWatchdogMs);
+  CHECK(irqWatchdogPeriodMs(true, false, true, 200u) == kIrqDarkWatchdogMs);
+
+  // Both PIC ACC_ENABLE and QPNPINT EN_SET must arm all button bits before stretching to 1-2 s.
+  const uint8_t ponBits = uint8_t(kPonPowerBit | kPonVolUpBit | kPonVolDownBit);
+  const uint8_t gpioBits = uint8_t(kGpioVolUpBit | kGpioVolDownBit);
+  CHECK(spmiIrqSourcesArmed(kSpmiPicAccEnableBit, ponBits, ponBits, true, kSpmiPicAccEnableBit, gpioBits, gpioBits));
+  CHECK(!spmiIrqSourcesArmed(0u, ponBits, ponBits, true, kSpmiPicAccEnableBit, gpioBits, gpioBits));
+  CHECK(!spmiIrqSourcesArmed(kSpmiPicAccEnableBit, 0u, ponBits, true, kSpmiPicAccEnableBit, gpioBits, gpioBits));
+  CHECK(!spmiIrqSourcesArmed(kSpmiPicAccEnableBit, ponBits, ponBits, true, 0u, gpioBits, gpioBits));
+  CHECK(!spmiIrqSourcesArmed(kSpmiPicAccEnableBit, ponBits, ponBits, true, kSpmiPicAccEnableBit, 0u, gpioBits));
+  CHECK(spmiIrqSourcesArmed(kSpmiPicAccEnableBit, ponBits, ponBits, false, 0u, 0u, 0u));
+}
+
 int main()
 {
   testBoardConstants();
   testSpmi();
   testSpmiLock();
+  testSpmiIrqHelpers();
   testDecode();
   testDebounce();
   testDarkPolling();

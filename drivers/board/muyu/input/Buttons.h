@@ -43,8 +43,17 @@ constexpr uint8_t kRegIntSetType = 0x11u, kRegIntPolarityHigh = 0x12u, kRegIntPo
 constexpr uint32_t kPollMs = 10u, kDebounceMs = 20u;
 constexpr uint32_t kIdlePollMs = 100u, kActiveHoldMs = 1000u, kIdlePollMaxMs = 200u;
 constexpr uint32_t kDefaultDarkPollMs = 200u;
+constexpr uint32_t kIrqIdleWatchdogMs = 1000u;
+constexpr uint32_t kIrqDarkWatchdogMs = 2000u;
 static_assert(kDefaultDarkPollMs > kIdlePollMs && kDefaultDarkPollMs <= kIdlePollMaxMs,
               "default dark-screen poll must stretch past idle poll within max cap");
+
+inline uint32_t irqWatchdogPeriodMs(bool irqLive, bool filterBusy, bool dark, uint32_t fallbackPeriodMs)
+{
+  if (!irqLive) return fallbackPeriodMs;
+  if (filterBusy) return kPollMs;
+  return dark ? kIrqDarkWatchdogMs : kIrqIdleWatchdogMs;
+}
 
 // Decode PON INT_RT_STS (active high) and PMIC GPIO INT_RT_STS (active low) into HidReports.h kKey* bits.
 inline uint8_t decodeKeys(uint8_t pon, uint8_t gpio)

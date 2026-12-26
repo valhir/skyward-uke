@@ -40,8 +40,22 @@ static void testLinkAndSettleGating()
   ScanAirHistory air{};
   const uint32_t ch[] = {2412u, 5180u};
 
-  // Disconnected or empty cache always scans on air.
+  // Disconnected first scan (empty air history) goes on air; repeat scans within
+  // kScanUnassocCooldownMs (8 s) are throttled to stop airportd scan storms.
   CHECK(scanShouldGoOnAir(air, ScanLinkState::None, 0, true, ch, 2, 1000));
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::None, 0, false, ch, 2, 1000));
+  scanAirMark(air, ch, 2, 1000);
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::None, 0, true, ch, 2, 1000 + kScanUnassocCooldownMs - 1u));
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::None, 0, false, ch, 2, 1000 + kScanUnassocCooldownMs - 1u));
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::None, 0, true, ch, 2, 1000 + kScanUnassocCooldownMs));
+  // Full-band scan while unassociated suppresses follow-up full/targeted scans for kScanUnassocCooldownMs.
+  scanAirMark(air, nullptr, 0, 20000);
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::None, 0, true, nullptr, 0, 20000 + kScanUnassocCooldownMs - 1u));
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::None, 0, true, ch, 2, 20000 + kScanUnassocCooldownMs - 1u));
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::None, 0, true, nullptr, 0, 20000 + kScanUnassocCooldownMs));
+
+  // Empty cache on Joining/Up still scans on air.
+  air = ScanAirHistory{};
   CHECK(scanShouldGoOnAir(air, ScanLinkState::Joining, 0, false, ch, 2, 1000));
   CHECK(scanShouldGoOnAir(air, ScanLinkState::Up, 1000, false, ch, 2, 1000));
 

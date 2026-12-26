@@ -8491,10 +8491,11 @@ void waitForTx(bool blocked, bool controlBusy, uint64_t now)
     const uint32_t maxIdleMs = effectiveIrqWatchdogMs(irqActive, msiMode, dpMsiEnabled, bgScanInFlight);
     __atomic_store_n(&gEffectiveIrqWatchdogMs, maxIdleMs, __ATOMIC_RELEASE);
     const uint32_t backoffSleepUs = gTxIdleBackoff.nextSleepUs(active, gArgs.pollUs, allowBackoff, maxIdleMs);
+    const bool mbiDpIrqActive = dpMsiActive && msiMode == kWifiMsiModeMbi;
     const uint32_t maxWatchdogMs =
-        (!bgScanInFlight && dpMsiActive && msiMode == kWifiMsiModeMbi) ? kMsiMbiWatchdogMaxMs : kTxIdlePollMaxMs;
+        (!bgScanInFlight && mbiDpIrqActive) ? kMsiMbiWatchdogMaxMs : kTxIdlePollMaxMs;
     const uint32_t rawSleepUs =
-        msiIrqEffectiveSleepUs(irqActive, active, allowBackoff, maxIdleMs, backoffSleepUs, maxWatchdogMs);
+        msiIrqEffectiveSleepUs(irqActive, active, allowBackoff, maxIdleMs, backoffSleepUs, maxWatchdogMs, mbiDpIrqActive);
     const uint64_t bgScanTimeoutAt = gBgScanAt + gArgs.scanWaitMs + 3000u;
     const uint32_t sleepUs = boundBgScanSleepUs(rawSleepUs, bgScanInFlight, bgScanDone, now, bgScanTimeoutAt);
     if (sleepUs == 0u) {
@@ -10723,6 +10724,7 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   // ---- level 6 ---------------------------------------------------------------------------------------------------------
   if (gArgs.defer == 3) {
     gSyncAfterLevel5 = 1;
+    deferFlush();
     note("log: piano-wifi-defer=3: from here every line is printed at once (the held ones first)");
   }
   // level 6's own overall bound (six message steps and the scan) is inside its hard deadline

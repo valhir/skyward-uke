@@ -106,8 +106,9 @@ inline uint32_t applyPowerModeGpuCap(uint32_t thermalGpuCap, int powerMode) {
 // slashing P/X4 to 70%/60% on unplug. When muyu-thermal-performance=1 or
 // kern.muyu_power_mode=2 is enabled, profile()/applyPowerMode() selects Performance
 // (100/100/100 and 84/89/94 C smooth burst window) on both AC and battery;
-// low-battery hysteresis, SmoothThermalState, and hard 92/99/105 C limits still win.
-inline CpuEpssTargets limitTargets(CpuEpssTargets requested, Profile mode) {
+// when coolInputBoost is true (stage == 0 && band == 0, not Park/Low), AC/Battery/Unknown
+// do not clip interactive input-boost headroom below 100% (thermal/user overrides still win).
+inline CpuEpssTargets limitTargets(CpuEpssTargets requested, Profile mode, bool coolInputBoost = false) {
     CpuEpssTargets limits{{100, 85, 80}}; // battery and unavailable telemetry
     switch (mode) {
         case Profile::Park: limits = {{25, 20, 15}}; break;
@@ -115,6 +116,9 @@ inline CpuEpssTargets limitTargets(CpuEpssTargets requested, Profile mode) {
         case Profile::AC: limits = {{100, 85, 80}}; break;
         case Profile::Performance: limits = {{100, 100, 100}}; break;
         default: break;
+    }
+    if (coolInputBoost && (mode == Profile::AC || mode == Profile::Battery || mode == Profile::Unknown)) {
+        limits = {{100, 100, 100}};
     }
     for (unsigned d = 0; d < 3; ++d)
         if (requested.pct[d] > limits.pct[d]) requested.pct[d] = limits.pct[d];

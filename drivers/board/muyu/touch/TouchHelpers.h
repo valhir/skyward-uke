@@ -361,8 +361,11 @@ struct ActiveMoveDivider {
 //     the flushed frame's scan timestamp (pendingScanUs) rather than wakeup wall clock.
 //   - Uses signed 64-bit modular differences to handle UINT64_MAX wraparound cleanly while
 //     guarding against small out-of-order timestamps (within kMaxOutOfOrderUs).
+//   - Default interval (7000 us, strictly below 120.585 Hz = 8293 us panel period) passes
+//     every steady 120 Hz frame immediately without beat-frequency hitching while still
+//     coalescing >140 Hz bursts.
 struct MoveLatchCoalescer {
-    static constexpr uint32_t kDefaultMinIntervalUs = 8333u;  // 120 Hz VSync (1,000,000 / 120)
+    static constexpr uint32_t kDefaultMinIntervalUs = 7000u;  // < 8293 us (120.585 Hz): zero beat hitch
     static constexpr uint32_t kMaxMinIntervalUs = 20000u;
     static constexpr uint64_t kMaxOutOfOrderUs = 1000000ULL;
 

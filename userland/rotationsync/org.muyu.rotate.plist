@@ -13,7 +13,7 @@
 	<array>
 		<string>/usr/local/libexec/muyu-rotate</string>
 		<string>--poll-ms</string>
-		<string>100</string>
+		<string>250</string>
 		<string>--dwell-ms</string>
 		<string>100</string>
 		<string>--cooldown-ms</string>

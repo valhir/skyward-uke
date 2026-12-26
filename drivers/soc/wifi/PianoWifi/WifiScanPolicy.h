@@ -20,6 +20,7 @@ namespace pianowifi {
 inline constexpr uint32_t kScanHeldMaxAgeMs = 60000u;
 inline constexpr uint32_t kScanLinkSettleMs = 15000u;
 inline constexpr uint32_t kScanRescanCooldownMs = 20000u;
+inline constexpr uint32_t kScanUnassocCooldownMs = 8000u;
 inline constexpr size_t kScanAirChannelSlots = 64u;
 
 // Apple80211 26C5035r scan record geometry for timestamp/IE clamping helpers.
@@ -112,18 +113,30 @@ inline void scanAirMark(ScanAirHistory &air, const uint32_t *mhz, size_t count, 
   }
 }
 
-inline bool scanAirRecent(uint64_t atMs, uint64_t nowMs)
+inline bool scanAirRecent(uint64_t atMs, uint64_t nowMs, uint32_t cooldownMs = kScanRescanCooldownMs)
 {
-  return atMs != 0 && nowMs >= atMs && (nowMs - atMs) < kScanRescanCooldownMs;
+  return atMs != 0 && nowMs >= atMs && (nowMs - atMs) < cooldownMs;
 }
 
 // Decide whether a scan request should go on the air or be served from held results.
 // linkMs: elapsed time since link became up. held: whether non-stale held results exist.
 // mhz/count: requested channel frequencies (count == 0: every channel).
+// In unassociated state (ScanLinkState::None), apply a bounded kScanUnassocCooldownMs (8 s)
+// cooldown to stop airportd back-to-back scan storms while keeping join discovery responsive.
 inline bool scanShouldGoOnAir(const ScanAirHistory &air, ScanLinkState link, uint64_t linkMs, bool held,
                               const uint32_t *mhz, size_t count, uint64_t nowMs)
 {
-  if (link == ScanLinkState::None || !held) return true;
+  if (link == ScanLinkState::None) {
+    if (scanAirRecent(air.everyMs, nowMs, kScanUnassocCooldownMs)) return false;
+    if (!count || !mhz) return true;
+    for (size_t i = 0; i < count; ++i) {
+      size_t slot = 0;
+      while (slot < kScanAirChannelSlots && air.mhz[slot] != mhz[i]) ++slot;
+      if (slot == kScanAirChannelSlots || !scanAirRecent(air.atMs[slot], nowMs, kScanUnassocCooldownMs)) return true;
+    }
+    return false;
+  }
+  if (!held) return true;
   if (link == ScanLinkState::Joining || linkMs < kScanLinkSettleMs) return false;
   if (scanAirRecent(air.everyMs, nowMs)) return false;
   if (!count) return true;

@@ -512,13 +512,16 @@ inline constexpr bool dpMsiWatchdogActive(bool irqActive, bool dpMsiEnabled)
 }
 
 // Computes waitForTx() sleep duration (us) when MSI IRQ delivery is active:
-// when idle backoff is allowed and we are outside the active traffic window, sleeps up to idlePollMaxMs
-// (capped at maxWatchdogMs: 100 ms legacy, up to 1000 ms for verified live GICv3 MBI) as a safety watchdog;
-// otherwise preserves fallbackSleepUs.
+// when idle backoff is allowed and either we are outside the active traffic window OR full
+// GICv3 MBI + DP SRNG MSIs are live (mbiDpIrqActive, so TX/RX completions wake waitForTx via IRQ
+// without 2,000 Hz active polling), sleeps up to idlePollMaxMs (capped at maxWatchdogMs: 100 ms
+// legacy, up to 1000 ms for verified live GICv3 MBI) as a safety watchdog; otherwise fallbackSleepUs.
 inline uint32_t msiIrqEffectiveSleepUs(bool irqActive, bool active, bool allowBackoff, uint32_t idlePollMaxMs,
-                                       uint32_t fallbackSleepUs, uint32_t maxWatchdogMs = 100u)
+                                       uint32_t fallbackSleepUs, uint32_t maxWatchdogMs = 100u,
+                                       bool mbiDpIrqActive = false)
 {
-  if (!irqActive || active || !allowBackoff) return fallbackSleepUs;
+  if (!irqActive || !allowBackoff) return fallbackSleepUs;
+  if (active && !mbiDpIrqActive) return fallbackSleepUs;
   const uint32_t capMs = maxWatchdogMs < 2u ? 2u : (maxWatchdogMs > kMsiMbiWatchdogMaxMs ? kMsiMbiWatchdogMaxMs : maxWatchdogMs);
   const uint32_t watchdogMs = idlePollMaxMs < 2u ? 2u : (idlePollMaxMs > capMs ? capMs : idlePollMaxMs);
   return watchdogMs * 1000u;

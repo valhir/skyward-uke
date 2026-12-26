@@ -28,6 +28,71 @@ constexpr uint32_t kSpmiCoreBytes = 0x3000u, kSpmiCnfgBytes = 0x1000u, kSpmiObsv
 constexpr uint32_t kSpmiApidMap = 0x2000u, kObsvStride = 0x20u, kObsvCmd = 0x00u, kObsvStatus = 0x08u, kObsvData = 0x18u;
 constexpr uint32_t kOpExtReadL = 1u, kStatusDone = 1u << 0, kStatusErrors = 0xeu;
 
+// SPMI PMIC arbiter v7 PIC interrupt aggregator ("intr" + "chnls") and GIC INTIDs:
+//   - SM8635 muyu-stock-abl.dtb: spmi0_bus@c42d000 <pdc 1> -> qcom,pdc-ranges <0 480 94> -> INTID 513
+//   - SM8750 legacy reference:   spmi@c400000      <pdc 1> -> qcom,pdc-ranges <0 745 51> -> INTID 778
+constexpr uint64_t kSpmiIntrPa = 0x0c4c0000ULL;
+constexpr uint64_t kSpmiChnlsPa = 0x0c500000ULL;
+constexpr uint32_t kSpmiIntrBytes = 0x1000u;
+constexpr uint32_t kSpmiChnlStride = 0x1000u;
+constexpr uint32_t kSpmiPicAccEnable = 0x100u;
+constexpr uint32_t kSpmiPicAccEnableBit = (1u << 0);
+constexpr uint32_t kSpmiPicIrqStatus = 0x104u;
+constexpr uint32_t kSpmiPicIrqClear = 0x108u;
+constexpr uint32_t kSpmiMaxOwnerWords = 32u;
+constexpr uint32_t kSpmiPeriphIntidSm8635 = 513u;
+constexpr uint32_t kSpmiPeriphIntidSm8750 = 778u;
+
+// Verify that BOTH SPMI PIC ACC_ENABLE and PMIC QPNPINT EN_SET actually arm all active button bits
+// before allowing PianoInput to stretch polling into long IRQ-watchdog intervals.
+inline bool spmiIrqSourcesArmed(uint32_t ponAccEnable, uint8_t ponIntEnable, uint8_t ponMaskBits,
+                                bool needsGpio, uint32_t gpioAccEnable, uint8_t gpioIntEnable,
+                                uint8_t gpioMaskBits)
+{
+  if ((ponAccEnable & kSpmiPicAccEnableBit) == 0u) return false;
+  if (ponMaskBits != 0u && (ponIntEnable & ponMaskBits) != ponMaskBits) return false;
+  if (needsGpio) {
+    if ((gpioAccEnable & kSpmiPicAccEnableBit) == 0u) return false;
+    if (gpioMaskBits != 0u && (gpioIntEnable & gpioMaskBits) != gpioMaskBits) return false;
+  }
+  return true;
+}
+
+struct SpmiIrqMatch {
+  bool pon = false;
+  bool gpio = false;
+  bool foreign = false;
+};
+
+// Classify EE0 OWNER_ACC_STATUS words against owned button APIDs.
+// Any foreign APID bit set on the shared level-high line must disable the line and fall back to polling.
+inline SpmiIrqMatch spmiClassifyOwnerStatus(const uint32_t *words, uint32_t wordCount, int ponApid, int gpioApid)
+{
+  SpmiIrqMatch m{};
+  if (!words) return m;
+  const uint32_t n = wordCount > kSpmiMaxOwnerWords ? kSpmiMaxOwnerWords : wordCount;
+  for (uint32_t w = 0u; w < n; ++w) {
+    uint32_t bits = words[w];
+    if (!bits) continue;
+    if (ponApid >= 0 && uint32_t(ponApid) / 32u == w) {
+      const uint32_t bit = 1u << (uint32_t(ponApid) & 31u);
+      if (bits & bit) {
+        m.pon = true;
+        bits &= ~bit;
+      }
+    }
+    if (gpioApid >= 0 && uint32_t(gpioApid) / 32u == w) {
+      const uint32_t bit = 1u << (uint32_t(gpioApid) & 31u);
+      if (bits & bit) {
+        m.gpio = true;
+        bits &= ~bit;
+      }
+    }
+    if (bits != 0u) m.foreign = true;
+  }
+  return m;
+}
+
 enum class Window : uint8_t { core, cnfg, obsv };
 
 struct Io {

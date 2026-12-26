@@ -331,6 +331,13 @@ static void batteryCapsAndThermalSafety() {
     assert(profile(p, false, false) == Profile::Battery);
     assert(limitTargets(full, applyPowerMode(profile(p, false, false), int(PowerMode::Auto))) ==
            (CpuEpssTargets{{100, 85, 80}}));
+    // Cool input-boost headroom: when thermally cool (stage==0, band==0), AC/Battery/Unknown do not
+    // clip input boost below 100%, while Park and Low still clamp strictly.
+    assert(limitTargets(full, Profile::Battery, true) == (CpuEpssTargets{{100, 100, 100}}));
+    assert(limitTargets(full, Profile::AC, true) == (CpuEpssTargets{{100, 100, 100}}));
+    assert(limitTargets(full, Profile::Unknown, true) == (CpuEpssTargets{{100, 100, 100}}));
+    assert(limitTargets(full, Profile::Low, true) == (CpuEpssTargets{{48, 48, 40}}));
+    assert(limitTargets(full, Profile::Park, true) == (CpuEpssTargets{{25, 20, 15}}));
     // Explicit kern.muyu_power_mode=1 (Low) and =2 (High) control battery envelope.
     assert(limitTargets(full, applyPowerMode(profile(p, false, false), int(PowerMode::Low))) ==
            (CpuEpssTargets{{48, 48, 40}}));

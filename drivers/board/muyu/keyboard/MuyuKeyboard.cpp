@@ -868,49 +868,54 @@ void MuyuKeyboard::runRuntimeLoop(TlmmBusCtx &busCtx, BitI2c &i2c, bool mcuAlive
 
     bool hadInput = false;
     if (busCtx.readIrqAsserted() || (now - lastKeepAliveMs) >= PollPlan::kDetachedMs) {
-      uint8_t frame[kFrameBytes] = {};
-      if (i2c.readReg(kI2cAddr, kRegRuntime, frame, sizeof(frame)) == I2cStatus::ok) {
+      for (unsigned drain = 0; drain < PollPlan::kMaxReadAgainDrain &&
+                               !__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE) &&
+                               !__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE); ++drain) {
+        uint8_t frame[kFrameBytes] = {};
+        if (i2c.readReg(kI2cAddr, kRegRuntime, frame, sizeof(frame)) != I2cStatus::ok) break;
         const FrameResult fr = parseFrame(frame, &fKeys.keyboard);
-        if (fr.validHeader && fr.frameSumOk) {
-          __atomic_fetch_add(&gDiagFrames, 1u, __ATOMIC_RELAXED);
-          if (fr.hasVendor && fr.vendor.hasAttach) {
-            const bool nextAttached = fr.vendor.attached;
-            if (attached && !nextAttached) {
-              emitReleaseAll(now);
-            }
-            attached = nextAttached;
-            __atomic_store_n(&gDiagAttached, attached ? 1 : 0, __ATOMIC_RELEASE);
-            setProperty("muyu-keyboard-attached", attached ? kOSBooleanTrue : kOSBooleanFalse);
+        if (!fr.validHeader || !fr.frameSumOk) break;
+        __atomic_fetch_add(&gDiagFrames, 1u, __ATOMIC_RELAXED);
+        const uint32_t frameNow = drain == 0u ? now : monotonicMs();
+        if (fr.hasVendor && fr.vendor.hasAttach) {
+          const bool nextAttached = fr.vendor.attached;
+          if (attached && !nextAttached) {
+            emitReleaseAll(frameNow);
           }
-          if (fr.hasKeyboard) {
-            fKeys.onKeyboard(fr.keyboard);
-            uint8_t kbWire[kCoverKeyboardReportBytes] = {};
-            packCoverKeyboardReport(fr.keyboard, kbWire);
-            if (fHid) fHid->submitKeyboard(kbWire);
-            hadInput = true;
-          }
-          if (fr.hasConsumer) {
-            fKeys.onConsumer(fr.consumer);
-            uint8_t consWire[kCoverConsumerReportBytes] = {};
-            packCoverConsumerReport(fr.consumer, consWire);
-            if (fHid) fHid->submitConsumer(consWire);
-            hadInput = true;
-          }
-          if (fr.hasTouchpad) {
-            MtBatch batch{};
-            const unsigned nframes = fMt.processTouchpad(fr.touchpad, now, batch);
-            if (nframes > 0 && fHid) {
-              fHid->submitTrackpadBatch(batch);
-              __atomic_store_n(&gDiagMtSent, fMt.sent, __ATOMIC_RELEASE);
-            }
-            hadInput = true;
-          }
+          attached = nextAttached;
+          __atomic_store_n(&gDiagAttached, attached ? 1 : 0, __ATOMIC_RELEASE);
+          setProperty("muyu-keyboard-attached", attached ? kOSBooleanTrue : kOSBooleanFalse);
         }
+        if (fr.hasKeyboard) {
+          fKeys.onKeyboard(fr.keyboard);
+          uint8_t kbWire[kCoverKeyboardReportBytes] = {};
+          packCoverKeyboardReport(fr.keyboard, kbWire);
+          if (fHid) fHid->submitKeyboard(kbWire);
+          hadInput = true;
+        }
+        if (fr.hasConsumer) {
+          fKeys.onConsumer(fr.consumer);
+          uint8_t consWire[kCoverConsumerReportBytes] = {};
+          packCoverConsumerReport(fr.consumer, consWire);
+          if (fHid) fHid->submitConsumer(consWire);
+          hadInput = true;
+        }
+        if (fr.hasTouchpad) {
+          MtBatch batch{};
+          const unsigned nframes = fMt.processTouchpad(fr.touchpad, frameNow, batch);
+          if (nframes > 0 && fHid) {
+            fHid->submitTrackpadBatch(batch);
+            __atomic_store_n(&gDiagMtSent, fMt.sent, __ATOMIC_RELEASE);
+          }
+          hadInput = true;
+        }
+        if (!fr.readAgain) break;
       }
     }
 
+    const uint32_t pollNow = monotonicMs();
     IOLockLock(fLock);
-    fPoll.noteMcuAlive(attached, hadInput);
+    fPoll.noteMcuAlive(attached, hadInput, pollNow);
     const uint32_t delayMs = fPoll.nextPollMs();
     const int32_t st = static_cast<int32_t>(fPoll.state);
     IOLockUnlock(fLock);
