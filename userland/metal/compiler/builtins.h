@@ -33,4 +33,13 @@ nir_def *quadBallot(nir_builder *, nir_def *);
 // texture.cpp
 Value emitTexture(const Call &);
 
+// matrix.cpp
+Value loadMatrix(const Call &);
+Value storeMatrix(const Call &);
+Value filledMatrix(const Call &);
+Value diagonalMatrix(const Call &);
+Value elementsPerThread(const Call &);
+Value elementCoordinates(const Call &);
+Value multiplyAccumulate(const Call &);
+
 }  // namespace compiler

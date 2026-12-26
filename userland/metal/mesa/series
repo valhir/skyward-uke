@@ -25,3 +25,5 @@
 0023-ir3-Read-an-input-at-a-corner-of-the-triangle.patch
 0024-ir3-round-default-rne.patch
 0025-tu-a735-gmem-tile-budget.patch
+0026-nir-deref-vec3-f16-word.patch
+0027-tu-wait-for-me-preemption.patch
