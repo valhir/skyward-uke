@@ -99,12 +99,14 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
         if (b.read(1u)) skipScalingList(b, i < 6u ? 16u : 64u);
     }
   }
-  s.frameBits = b.ue() + 4u;
+  const uint32_t frameM4 = b.ue();
   s.pocType = b.ue();
-  if (s.frameBits > 16u || s.pocType > 2u) return false;
+  if (!b.good || frameM4 > 12u || s.pocType > 2u) return false;
+  s.frameBits = frameM4 + 4u;
   if (s.pocType == 0u) {
-    s.pocBits = b.ue() + 4u;
-    if (s.pocBits > 16u) return false;
+    const uint32_t pocM4 = b.ue();
+    if (!b.good || pocM4 > 12u) return false;
+    s.pocBits = pocM4 + 4u;
   } else if (s.pocType == 1u) {
     b.skip(1u); b.se(); b.se();
     const uint32_t cnt = b.ue();
@@ -114,19 +116,21 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
   s.refs = b.ue();
   if (s.refs > 16u) return false;
   b.skip(1u); // gaps_in_frame_num_value_allowed_flag
-  const uint32_t mbW = b.ue() + 1u, mbH = b.ue() + 1u;
+  const uint32_t mbWm1 = b.ue(), mbHm1 = b.ue();
   if (!b.read(1u)) return false; // frame_mbs_only_flag == 1 (progressive frames only)
   b.skip(1u); // direct_8x8_inference_flag
-  if (!b.good || mbW > 7680u / 16u || mbH > 7680u / 16u) return false;
-  s.codedWidth = mbW * 16u;
-  s.codedHeight = mbH * 16u;
+  if (!b.good || mbWm1 >= 7680u / 16u || mbHm1 >= 7680u / 16u) return false;
+  s.codedWidth = (mbWm1 + 1u) * 16u;
+  s.codedHeight = (mbHm1 + 1u) * 16u;
   if (s.codedWidth < 64u || s.codedHeight < 64u ||
       uint64_t(s.codedWidth) * uint64_t(s.codedHeight) > 138240ull * 256ull) return false;
+  uint64_t cl = 0, cr = 0, ct = 0, cb = 0;
   if (b.read(1u)) { // frame_cropping_flag
-    s.cropLeft = b.ue() * 2u; s.cropRight = b.ue() * 2u;
-    s.cropTop = b.ue() * 2u; s.cropBottom = b.ue() * 2u;
+    cl = b.ue(); cr = b.ue(); ct = b.ue(); cb = b.ue();
   }
-  if (!b.good || s.cropLeft + s.cropRight >= s.codedWidth || s.cropTop + s.cropBottom >= s.codedHeight) return false;
+  if (!b.good || (cl + cr) * 2ull >= s.codedWidth || (ct + cb) * 2ull >= s.codedHeight) return false;
+  s.cropLeft = uint32_t(cl * 2ull); s.cropRight = uint32_t(cr * 2ull);
+  s.cropTop = uint32_t(ct * 2ull); s.cropBottom = uint32_t(cb * 2ull);
   s.width = s.codedWidth - s.cropLeft - s.cropRight;
   s.height = s.codedHeight - s.cropTop - s.cropBottom;
   if (s.width < 64u || s.width > 7680u || s.height < 64u || s.height > 7680u ||

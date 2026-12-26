@@ -105,24 +105,26 @@ inline bool parseSps(const uint8_t *p, uint32_t n, Sps &s) {
   if (s.codedWidth < 64u || s.codedWidth > 7680u || s.codedHeight < 64u || s.codedHeight > 7680u ||
       uint64_t(s.codedWidth) * uint64_t(s.codedHeight) > 138240ull * 256ull) return false;
   if ((s.codedWidth & 1u) || (s.codedHeight & 1u)) return false;
+  uint64_t cl = 0, cr = 0, ct = 0, cb = 0;
   if (b.read(1u)) { // conformance_window_flag
-    s.cropLeft = b.ue() * 2u;
-    s.cropRight = b.ue() * 2u;
-    s.cropTop = b.ue() * 2u;
-    s.cropBottom = b.ue() * 2u;
+    cl = b.ue(); cr = b.ue(); ct = b.ue(); cb = b.ue();
   }
-  if (!b.good || s.cropLeft + s.cropRight >= s.codedWidth || s.cropTop + s.cropBottom >= s.codedHeight) return false;
+  if (!b.good || (cl + cr) * 2ull >= s.codedWidth || (ct + cb) * 2ull >= s.codedHeight) return false;
+  s.cropLeft = uint32_t(cl * 2ull);
+  s.cropRight = uint32_t(cr * 2ull);
+  s.cropTop = uint32_t(ct * 2ull);
+  s.cropBottom = uint32_t(cb * 2ull);
   s.width = s.codedWidth - s.cropLeft - s.cropRight;
   s.height = s.codedHeight - s.cropTop - s.cropBottom;
   if (s.width < 64u || s.width > 7680u || s.height < 64u || s.height > 7680u ||
       uint64_t(s.width) * uint64_t(s.height) > 138240ull * 256ull || (s.width & 1u) || (s.height & 1u)) return false;
-  const uint32_t bitL = b.ue() + 8u, bitC = b.ue() + 8u;
-  if ((bitL != 8u && bitL != 10u) || bitC != bitL) return false;
-  s.bitDepth = bitL;
-  if (!b.good) return false;
+  const uint32_t bitLm8 = b.ue(), bitCm8 = b.ue();
+  if (!b.good || (bitLm8 != 0u && bitLm8 != 2u) || bitCm8 != bitLm8) return false;
+  s.bitDepth = bitLm8 + 8u;
   if (b.moreRbspData()) {
-    const uint32_t pocBits = b.ue() + 4u;
-    if (b.good && b.moreRbspData()) {
+    const uint32_t pocM4 = b.ue();
+    const uint32_t pocBits = (b.good && pocM4 <= 12u) ? (pocM4 + 4u) : 0u;
+    if (pocBits && b.moreRbspData()) {
       const bool subOrd = b.read(1u) != 0;
       uint32_t maxDpbM1 = 0, maxReorder = 0;
       for (unsigned i = subOrd ? 0u : maxSub; i <= maxSub && b.good; ++i) {
@@ -134,7 +136,7 @@ inline bool parseSps(const uint8_t *p, uint32_t n, Sps &s) {
         s.maxDpb = maxDpbM1 + 1u;
         s.maxReorder = maxReorder;
       }
-      if (b.good && pocBits <= 16u && b.moreRbspData()) parseColour(b, pocBits, s);
+      if (b.good && b.moreRbspData()) parseColour(b, pocBits, s);
     }
   }
   return true;

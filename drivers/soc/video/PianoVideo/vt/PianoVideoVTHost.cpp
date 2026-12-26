@@ -65,6 +65,7 @@ struct CachedSurface {
   bool cacheable = true;
   bool zcMapped = false;
   bool zcInFlight = false;
+  bool zcSpare = false;
   uint32_t zcBytes = 0;
   uint8_t zcUuid[16] = {};
   contract::Surface meta;
@@ -210,6 +211,7 @@ bool evictSlot(Session *s, unsigned idx, bool nativeAlreadyClosed = false) {
     }
     c.zcMapped = false;
     c.zcInFlight = false;
+    c.zcSpare = false;
     ++s->zcUnmaps;
   }
   if (c.map) { OSSafeReleaseNULL(c.map); ++s->mapsReleased; }
@@ -281,7 +283,7 @@ bool lookupSurface(Session *s,uint32_t id,contract::Surface &v,const contract::P
   }
   // Evict stale entry sharing this recycled IOSurface ID before allocating a new mapping.
   for(unsigned i=0;i<kSurfaceCacheSize;++i){
-    if(s->mapCache[i].id==id && !s->mapCache[i].zcInFlight && &s->mapCache[i]!=s->activeSlot){
+    if(s->mapCache[i].id==id && !s->mapCache[i].zcInFlight && !s->mapCache[i].zcSpare && &s->mapCache[i]!=s->activeSlot){
       if(evictSlot(s,i,false)) ++s->staleEvicts;
     }
   }
@@ -349,7 +351,7 @@ bool lookupSurface(Session *s,uint32_t id,contract::Surface &v,const contract::P
   int victim=-1;
   for(unsigned i=0;i<kSurfaceCacheSize;++i){
     const CachedSurface &cs=s->mapCache[i];
-    if(cs.zcInFlight || &cs==s->activeSlot){++s->busySkips;continue;}
+    if(cs.zcInFlight || cs.zcSpare || &cs==s->activeSlot){++s->busySkips;continue;}
     if(cs.zcMapped && s->native && piano_video_native_zc_slot_busy(s->native,i)){++s->busySkips;continue;}
     if(!cs.surf){victim=int(i);break;}
     if(victim<0||cs.lastUsed<s->mapCache[victim].lastUsed)victim=int(i);
@@ -456,8 +458,10 @@ bool releaseSurface(Session *s){
 }
 void closeSurface(Session *s, bool nativeAlreadyClosed = false){
   releaseSurface(s);
+  s->spareSurfaces=0;
   for(unsigned i=0;i<kSurfaceCacheSize;++i){
     s->mapCache[i].zcInFlight=false;
+    s->mapCache[i].zcSpare=false;
     (void)evictSlot(s,i,nativeAlreadyClosed);
   }
   if(s->surfaceRootSvc){OSSafeReleaseNULL(s->surfaceRootSvc);++s->surfaceCloses;}
@@ -576,6 +580,7 @@ void worker(void *arg,wait_result_t){
           if(s->directMode.allowsDirect())continue; // request another surface before committing to copy
           s->zcState=Session::ZcDisabled;
           s->spareSurfaces=0;
+          for(auto &cs:s->mapCache)cs.zcSpare=false;
           if(s->native)(void)piano_video_native_zc_fallback(s->native);
         }
       }else if(stage==cc("Dbuf")){
@@ -699,8 +704,10 @@ void worker(void *arg,wait_result_t){
           } else if(zcIdx<kSurfaceCacheSize){
             s->mapCache[zcIdx].zcInFlight=false;
             // Reclaim the unused ZC surface so a later frame reuses it without a redundant guest Dbuf.
-            if(s->mapCache[zcIdx].zcMapped && s->spareSurfaces<kSurfaceCacheSize)
+            if(s->mapCache[zcIdx].zcMapped && !s->mapCache[zcIdx].zcSpare && s->spareSurfaces<kSurfaceCacheSize){
+              s->mapCache[zcIdx].zcSpare=true;
               s->spareZcSlots[s->spareSurfaces++]=uint8_t(zcIdx);
+            }
           }
           const uint8_t *zcU=noImage?nullptr:s->mapCache[zcIdx].zcUuid;
           const int released=piano_video_native_frame_release(s->native,&s->frame);
@@ -769,6 +776,8 @@ void worker(void *arg,wait_result_t){
           const unsigned spareIdx=s->spareZcSlots[--s->spareSurfaces];
           if(spareIdx>=kSurfaceCacheSize)continue;
           CachedSurface &slot=s->mapCache[spareIdx];
+          if(!slot.zcSpare)continue;
+          slot.zcSpare=false;
           if(!slot.zcMapped||slot.zcInFlight||!slot.zcBytes)continue;
           if(pianovideo::direct::needsCacheMaint(piano_video_native_dma_coherent(), slot.cacheable) &&
              slot.dst && slot.meta.plane[0].offset + slot.zcBytes <= slot.mapLen) {
@@ -841,12 +850,15 @@ void worker(void *arg,wait_result_t){
           if(rc==2){
             didWork=true;
             IOLockLock(s->lock);auto *f=s->frames.find(noOutput);const bool valid=f&&f->phase==pianovideo::stream::Phase::Submitted;
+            const unsigned fIdx=valid?unsigned(f-s->frames.frames):pianovideo::stream::Credits;
             const uint32_t flags=valid?f->flags:1u;const bool isSync=valid&&f->sync;const uint64_t syncReq=valid?f->syncRequest:0;
             if(valid){f->phase=pianovideo::stream::Phase::Delivering;f->sync=false;f->syncRequest=0;}
             IOLockUnlock(s->lock);
             if(!valid){failure(s,76,kBadData);break;}
             s->current=true;s->currentAccepted=true;s->currentToken=noOutput;
-            s->currentFlags=flags;s->currentSync=isSync;s->currentSyncRequest=syncReq;emitFrame(s,0);
+            s->currentFlags=flags;s->currentSync=isSync;s->currentSyncRequest=syncReq;
+            if(s->tiles&&fIdx<pianovideo::stream::Credits) emitFrame(s,0,s->tile[fIdx].canvas,false);
+            else emitFrame(s,0);
           }else if(rc==1){
             didWork=true;
             IOLockLock(s->lock);const bool done=s->frames.pending==0;
@@ -889,13 +901,16 @@ void worker(void *arg,wait_result_t){
   // Cancellation suppresses success before STOP/CLOSE. Old epoch replies cannot
   // enter a new session: teardown joins this worker before releasing the client.
   IOLockLock(s->lock);const bool invalidated=s->invalidating;s->stopping=true;s->guest.cancel();
-  const bool finish=s->finishWanted;const uint64_t finishID=s->finishRequest;s->finishWanted=false;
+  const bool finish=s->finishWanted;const uint64_t finishID=s->finishRequest;
+  const uint32_t finishType=s->finishType?s->finishType:cc("dfin");s->finishWanted=false;
+  const uint32_t emitType=s->tiles?cc("TDem"):cc("Demt");
+  const uint32_t tokKey=s->tiles?cc(",til"):cc(",frm");
   // Error dispositions are sent exactly once. Invalidation instead aborts the
   // old epoch and joins; it never sends a successful late frame.
   const int termErr=pianovideo::stream::externalDecodeError(s->firstError);
   if(!invalidated && s->current && !s->currentAccepted && !s->currentEmitted){
-    uint8_t b[160];Writer w(b,sizeof b);w.header(cc("Demt"),FlagHostRequest,s->uuid,s->nextRequest++);
-    w.s64(cc(",frm"),int64_t(s->currentToken));w.s32(cc(",err"),termErr);w.u32(cc(",inf"),contract::completionInfo(s->currentFlags,false,termErr));
+    uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,s->nextRequest++);
+    w.s64(tokKey,int64_t(s->currentToken));w.s32(cc(",err"),termErr);w.u32(cc(",inf"),contract::completionInfo(s->currentFlags,false,termErr));
     IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);
   }
   if(s->current && s->currentSync && s->currentSyncRequest){
@@ -904,20 +919,22 @@ void worker(void *arg,wait_result_t){
   }
   contract::RejectedFrame rejection;
   while(s->rejected.pop(rejection))if(!invalidated){
-    uint8_t b[160];Writer w(b,sizeof b);w.header(cc("Demt"),FlagHostRequest,s->uuid,s->nextRequest++);
-    w.s64(cc(",frm"),rejection.token);w.s32(cc(",err"),kDecodeError);w.u32(cc(",inf"),3);
+    uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,s->nextRequest++);
+    w.s64(tokKey,rejection.token);w.s32(cc(",err"),kDecodeError);w.u32(cc(",inf"),3);
     IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);
   }
   contract::DroppedFrame dropFrame;
   while(s->droppedNoOutput.pop(dropFrame))if(!invalidated){
-    uint8_t b[160];Writer w(b,sizeof b);w.header(cc("Demt"),FlagHostRequest,s->uuid,s->nextRequest++);
-    w.s64(cc(",frm"),dropFrame.token);w.s32(cc(",err"),0);w.u32(cc(",inf"),contract::completionInfo(dropFrame.sync?0u:1u,false,0));
+    uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,s->nextRequest++);
+    w.s64(tokKey,dropFrame.token);w.s32(cc(",err"),0);w.u32(cc(",inf"),contract::completionInfo(dropFrame.sync?0u:1u,false,0));
     IOLockUnlock(s->lock);send(s->client,w,b);if(dropFrame.sync&&dropFrame.syncRequest)sendSyncReply(s,dropFrame.syncRequest,0,false);IOLockLock(s->lock);
   }
-  if(!invalidated)for(auto &f:s->frames.frames){
+  if(!invalidated)for(unsigned i=0;i<pianovideo::stream::Credits;++i){
+    auto &f=s->frames.frames[i];
     if(f.phase!=pianovideo::stream::Phase::Free && f.phase!=pianovideo::stream::Phase::Emitted){
-      uint8_t b[160];Writer w(b,sizeof b);w.header(cc("Demt"),FlagHostRequest,s->uuid,s->nextRequest++);
-      w.s64(cc(",frm"),int64_t(f.token));w.s32(cc(",err"),termErr);w.u32(cc(",inf"),contract::completionInfo(f.flags,false,termErr));
+      uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,s->nextRequest++);
+      w.s64(tokKey,int64_t(f.token));w.s32(cc(",err"),termErr);w.u32(cc(",inf"),contract::completionInfo(f.flags,false,termErr));
+      if(s->tiles)w.uuid(cc(",uui"),s->tile[i].canvas);
       IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);f.phase=pianovideo::stream::Phase::Emitted;
     }
     if(f.phase!=pianovideo::stream::Phase::Free && f.sync && f.syncRequest){
@@ -933,7 +950,7 @@ void worker(void *arg,wait_result_t){
   if(s->native)piano_video_native_cancel(s->native);
   if((s->frame.memory||s->frame.zcSlot>=0)&&s->native)piano_video_native_frame_release(s->native,&s->frame);
   for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,in.alloc);in={};}
-  if(finish){Header h;h.type=cc("dfin");h.request=finishID;memcpy(h.uuid,s->uuid,16);status(s->client,h,kDecodeError);}
+  if(finish){Header h;h.type=finishType;h.request=finishID;memcpy(h.uuid,s->uuid,16);status(s->client,h,kDecodeError);}
   const uint32_t closedSid=s->native;
   s->closeError=s->native?piano_video_native_close(s->native):0;
   IOLockLock(s->lock);s->native=0;IOLockUnlock(s->lock);

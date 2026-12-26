@@ -646,4 +646,66 @@ static void multiCodecTests(){
     CHECK(vtcontract::inputRequest(dtilBuf,dw.size(),tr,&tcfg,nullptr,true));
     CHECK(tr.token==42&&tr.at.width==512&&tr.at.height==512&&tr.at.dx==512&&tr.at.dy==1024&&!memcmp(tr.canvas,canvasUuid,16));
   }
+  // 12. 32-bit unsigned overflow guards in H.264 & HEVC SPS crop and bit-width checks.
+  {
+    auto putUe32 = [](BitWriter &bw, uint32_t v) {
+      const uint64_t code = uint64_t(v) + 1ull;
+      unsigned bits = 0;
+      for (uint64_t t = code; t; t >>= 1) ++bits;
+      bw.put(0, bits - 1u);
+      if (bits <= 32u) bw.put(uint32_t(code), bits);
+      else { bw.put(uint32_t(code >> 32), bits - 32u); bw.put(uint32_t(code), 32u); }
+    };
+    // H.264 crop overflow: cropLeft_ue=cropRight_ue=0x40000000 -> (cl+cr)*2 wraps in u32!
+    for (uint32_t c0 : {0x40000000u, 0x80000000u}) {
+      BitWriter bw;
+      bw.put(77,8); bw.put(0x40,8); bw.put(31,8); bw.ue(0);
+      bw.ue(0); bw.ue(0); bw.ue(0); // frameM4, pocType=0, pocM4
+      bw.ue(2); bw.put(0,1); bw.ue(19); bw.ue(14); bw.put(1,1); bw.put(1,1);
+      bw.put(1,1); // frame_cropping_flag=1
+      putUe32(bw, c0); putUe32(bw, c0); bw.ue(0); bw.ue(0);
+      bw.put(0,1);
+      auto badSps = bw.nal(0x67);
+      avc::Sps parsed;
+      CHECK(!avc::sps(badSps.data(), uint32_t(badSps.size()), parsed));
+    }
+    // H.264 frameM4 / pocM4 wrap: 0xfffffffc + 4 wraps to 0 in u32!
+    for (bool wrapPoc : {false, true}) {
+      BitWriter bw;
+      bw.put(77,8); bw.put(0x40,8); bw.put(31,8); bw.ue(0);
+      if (!wrapPoc) putUe32(bw, 0xfffffffcu); else bw.ue(0);
+      bw.ue(0); // pocType=0
+      if (wrapPoc) putUe32(bw, 0xfffffffcu); else bw.ue(0);
+      bw.ue(2); bw.put(0,1); bw.ue(19); bw.ue(14); bw.put(1,1); bw.put(1,1); bw.put(0,1); bw.put(0,1);
+      auto badSps = bw.nal(0x67);
+      avc::Sps parsed;
+      CHECK(!avc::sps(badSps.data(), uint32_t(badSps.size()), parsed));
+    }
+    // HEVC crop overflow (0x40000000 / 0x80000000) and bitDepth near-UINT32_MAX wrap.
+    for (uint32_t c0 : {0x40000000u, 0x80000000u}) {
+      BitWriter bw;
+      bw.put(0,4); bw.put(0,3); bw.put(1,1);
+      bw.put(0,2); bw.put(0,1); bw.put(1,5); bw.put(1u<<30,32); bw.put(0,32); bw.put(0,16); bw.put(120,8);
+      bw.ue(0); bw.ue(1); bw.ue(1920); bw.ue(1080);
+      bw.put(1,1); putUe32(bw, c0); putUe32(bw, c0); bw.ue(0); bw.ue(0);
+      bw.ue(0); bw.ue(0);
+      auto n = bw.nal(0x42);
+      std::vector<uint8_t> badSps = {uint8_t(33u<<1), 0x01};
+      badSps.insert(badSps.end(), n.begin()+1, n.end());
+      hevc::Sps parsed;
+      CHECK(!hevc::parseSps(badSps.data(), uint32_t(badSps.size()), parsed));
+    }
+    for (uint32_t bd : {0xfffffff8u, 0xfffffffau}) {
+      BitWriter bw;
+      bw.put(0,4); bw.put(0,3); bw.put(1,1);
+      bw.put(0,2); bw.put(0,1); bw.put(1,5); bw.put(1u<<30,32); bw.put(0,32); bw.put(0,16); bw.put(120,8);
+      bw.ue(0); bw.ue(1); bw.ue(1920); bw.ue(1080);
+      bw.put(0,1); putUe32(bw, bd); putUe32(bw, bd);
+      auto n = bw.nal(0x42);
+      std::vector<uint8_t> badSps = {uint8_t(33u<<1), 0x01};
+      badSps.insert(badSps.end(), n.begin()+1, n.end());
+      hevc::Sps parsed;
+      CHECK(!hevc::parseSps(badSps.data(), uint32_t(badSps.size()), parsed));
+    }
+  }
 }
