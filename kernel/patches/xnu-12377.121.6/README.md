@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 227 项；另有 3 个独立平台补丁，共 230 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 152 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 229 项；另有 3 个独立平台补丁，共 232 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 154 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 152 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 154 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -151,3 +151,8 @@
 ## Wave Z53b s2idle PDC/SPMI 路由与停泊从核吞中断修复注记（`series` #227）
 
 - `local/muyu-sm8635-s2idle-spi-park-and-swallow.patch`（`series` #227，洁净室 `APSL-2.0`）：在 `piano_s2idle_enter()` 停泊从核及关中断/关抢占前调用 `ArmCpu` 导出的 `armcpu_spi_park_to_boot(1)`，将全部已注册 SPI（含 `PIANO_PDC_SPMI_INTID=513` 与 `PIANO_IPCC_INTID=261`）路由至 CPU 0，并于所有正常唤醒及中止/取消退出路径在恢复中断与抢占后 1:1 配对调用 `armcpu_spi_park_to_boot(0)`（失败时拒绝启用 PDC SPI 并回退至 CPU 0 本地定时快速轮询）；收紧 `piano_swallow_pending()` 仅对 IPI（SGI `< 16` 或 ArmCpu SPI-IPI `1004..1019`）执行 `IAR1+EOIR1`，拒绝盲目 `EOIR1` 非 IPI 电平 SPI（改为经 `armcpu_spi_set_enabled(id, false)` 屏蔽并在持久挂起时避免紧循环重入 `llcc-off`）；在 `machdep.piano_sleep` 保留既有字段并新增 `pon_arm`/`rtc_arm`/`park`/`park_err`/`stray_spi` 诊断（实机休眠唤醒与 CXSD/AOSD/DDR 计数待对照 muyu 实时 FDT/厂商模块核实）。
+
+## Wave Z54 Track 5 MacOSX 配置补齐与 PSCI `cpuidle` 延迟放行注记（`series` #228–#229）
+
+- `local/config-take-the-rest-of-the-options-a-Mac-s-kernel-has.patch`（`series` #228，`APSL-2.0`，适配自 `erhai@bb625f3c`）：在 `config/MASTER.arm64.bcm2837` 补齐 7 项缺失的 `MASTER.arm64.MacOSX` 内核配置——`config_appledouble`（修复 exFAT/FAT `setxattr()` `ENOTSUP` / Finder `-1426`）、`config_arm_pfz`（启用 commpage `OSAtomicFifoEnqueue`/`Dequeue` PFZ，4K 与 `mixed16k` 通用）、`config_sched_auto_join`、`config_proc_udata_storage`、`config_delay_idle_sleep`、`config_user_notification`、`config_voucher_deprecated`。
+- `local/arm64-suspend-CPUs-only-from-launchd-on.patch`（`series` #229，`APSL-2.0`，适配自 `erhai@c0db519e` + `afa79040`）：将 `PSCI_SET_SUSPEND_MODE(OS-initiated)` 与 `piano_cpuidle_cur` 从 0（WFI）放行至 `piano_cpuidle_max` 的时机延后至 `bsdinit_task()`（`vm_init_before_launchd()` 之后、启动 `launchd` 之前），并确保仅启 `piano-sleep=1` 时仍设置 OSI；以 `release`/`acquire` 配对发布 `piano_osi` 与 `piano_cpuidle_cur`，完整保留 SM8635 `deepest < 3` 门限、`piano-cpuidle-apc1-railpc` 限幅以及 `#227` s2idle SPI 停泊与吞中断不变量（SM8635 Gunyah PSCI 早期启动丢核概率与实机收益待对照 muyu 实时 FDT/厂商模块核实）。

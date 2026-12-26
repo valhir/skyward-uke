@@ -471,10 +471,11 @@ class ProjectLinksTests(unittest.TestCase):
                 any("-delete" in ln and ";DisabledTags;SecureToken" in ln for ln in dscl_log.read_text().splitlines())
             )
 
-            # 4. Defaults written for BT GATT MTU 512, ScreenSharing, AirDrop.
+            # 4. Defaults written for BT GATT MTU 512, ScreenSharing, AirPlay 4:2:0, AirDrop.
             def_lines = defaults_log.read_text().splitlines()
             self.assertTrue(any("com.apple.MobileBluetooth.debug GATT -dict-add MTU -int 512" in ln for ln in def_lines))
             self.assertTrue(any("preventHighPerformanceConnections -bool true" in ln for ln in def_lines))
+            self.assertTrue(any("com.apple.airplay senderSupports4k60444 -int 0" in ln for ln in def_lines))
             self.assertTrue(any("PINPairingAirDrop -bool false" in ln for ln in def_lines))
 
             # 5. org.unixnu.spotlight-off.plist installed & bootstrapped.
@@ -766,12 +767,82 @@ class ProjectLinksTests(unittest.TestCase):
                 "/Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist",
             )
 
+    def test_airplay_420_fallback_writes_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            lctl_log = root / "lctl.log"
+            lctl_log.write_text("")
+            defaults_log = root / "defaults.log"
+            defaults_log.write_text("")
+            airplay_state = root / "airplay_val"
+            lctl = _make_fake_launchctl(root, lctl_log)
+            defaults = root / "defaults"
+            defaults.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{defaults_log}"\n'
+                'if [ "$1" = "read" ] && [ "$3" = "senderSupports4k60444" ]; then\n'
+                f'  if [ -f "{airplay_state}" ]; then cat "{airplay_state}"; exit 0; fi\n'
+                "  exit 1\n"
+                "fi\n"
+                'if [ "$1" = "write" ] && [ "$3" = "senderSupports4k60444" ]; then\n'
+                f'  printf "%s\\n" "$5" > "{airplay_state}"\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "$1" = "read" ]; then exit 1; fi\n'
+                "exit 0\n"
+            )
+            defaults.chmod(0o755)
+            empty_jobs = root / "empty"
+            empty_jobs.write_text("")
+            env = {
+                "MUYU_DEFAULTS": str(defaults),
+                "MUYU_DSCL": "/usr/bin/true",
+                "MUYU_CHFLAGS": "/usr/bin/true",
+            }
+
+            # 1) Missing key -> writes senderSupports4k60444 -int 0.
+            res1 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            writes1 = [
+                ln for ln in defaults_log.read_text().splitlines()
+                if ln.startswith("write ") and "com.apple.airplay" in ln
+            ]
+            self.assertEqual(len(writes1), 1, writes1)
+            self.assertIn("com.apple.airplay senderSupports4k60444 -int 0", writes1[0])
+
+            # 2) Key already 0 -> idempotent no-op (no second write).
+            defaults_log.write_text("")
+            res2 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            writes2 = [
+                ln for ln in defaults_log.read_text().splitlines()
+                if ln.startswith("write ") and "com.apple.airplay" in ln
+            ]
+            self.assertEqual(writes2, [])
+
+            # 3) Key set to 1 -> corrected back to 0.
+            airplay_state.write_text("1\n")
+            defaults_log.write_text("")
+            res3 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            writes3 = [
+                ln for ln in defaults_log.read_text().splitlines()
+                if ln.startswith("write ") and "com.apple.airplay" in ln
+            ]
+            self.assertEqual(len(writes3), 1, writes3)
+            self.assertIn("com.apple.airplay senderSupports4k60444 -int 0", writes3[0])
+
     def test_winz53_quiet_profile_safety_gate_and_cursor_default(self) -> None:
         profile_path = REPO_ROOT / "boards/muyu/profiles/winZ53-16k-daily-quiet.plist"
         if shutil.which("plutil"):
             subprocess.run(["plutil", "-lint", str(profile_path)], check=True, capture_output=True)
         doc = plistlib.loads(profile_path.read_bytes())
-        tokens = doc["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"].split()
+        guid = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+        boot_args = doc["NVRAM"]["Add"][guid]["boot-args"]
+        perf_args = doc["Misc"]["Profiles"]["Performance"]["BootArgs"]
+        delete_args = doc["NVRAM"]["Delete"][guid]
+        tokens = boot_args.split()
         # Safety gate: piano-sleep-max=45 (not 3600) until live power-key wake is proven.
         self.assertIn("piano-sleep-max=45", tokens)
         self.assertNotIn("piano-sleep-max=3600", tokens)
@@ -785,6 +856,12 @@ class ProjectLinksTests(unittest.TestCase):
             "piano-dpu-cursor=1",
         ):
             self.assertNotIn(forbidden, tokens)
+        # OpenGL A/B readiness: muyu-gpu-gl stays 0 by omission, is not stripped by
+        # NVRAM.Delete, and merged(boot-args + Performance + muyu-gpu-gl=1) stays <= 894 B.
+        self.assertNotIn("boot-args:muyu-gpu-gl", delete_args)
+        merged = f"{boot_args} {perf_args}"
+        self.assertLessEqual(len(merged.encode("ascii")), 894)
+        self.assertLessEqual(len(f"{merged} muyu-gpu-gl=1".encode("ascii")), 894)
 
 
 if __name__ == "__main__":
