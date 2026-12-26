@@ -671,6 +671,16 @@ static void testSpmiIrqHelpers()
   CHECK(irqWatchdogPeriodMs(true, true, false, 100u) == kPollMs);
   CHECK(irqWatchdogPeriodMs(true, false, false, 100u) == kIrqIdleWatchdogMs);
   CHECK(irqWatchdogPeriodMs(true, false, true, 200u) == kIrqDarkWatchdogMs);
+
+  // Both PIC ACC_ENABLE and QPNPINT EN_SET must arm all button bits before stretching to 1-2 s.
+  const uint8_t ponBits = uint8_t(kPonPowerBit | kPonVolUpBit | kPonVolDownBit);
+  const uint8_t gpioBits = uint8_t(kGpioVolUpBit | kGpioVolDownBit);
+  CHECK(spmiIrqSourcesArmed(kSpmiPicAccEnableBit, ponBits, ponBits, true, kSpmiPicAccEnableBit, gpioBits, gpioBits));
+  CHECK(!spmiIrqSourcesArmed(0u, ponBits, ponBits, true, kSpmiPicAccEnableBit, gpioBits, gpioBits));
+  CHECK(!spmiIrqSourcesArmed(kSpmiPicAccEnableBit, 0u, ponBits, true, kSpmiPicAccEnableBit, gpioBits, gpioBits));
+  CHECK(!spmiIrqSourcesArmed(kSpmiPicAccEnableBit, ponBits, ponBits, true, 0u, gpioBits, gpioBits));
+  CHECK(!spmiIrqSourcesArmed(kSpmiPicAccEnableBit, ponBits, ponBits, true, kSpmiPicAccEnableBit, 0u, gpioBits));
+  CHECK(spmiIrqSourcesArmed(kSpmiPicAccEnableBit, ponBits, ponBits, false, 0u, 0u, 0u));
 }
 
 int main()

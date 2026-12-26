@@ -36,11 +36,27 @@ constexpr uint64_t kSpmiChnlsPa = 0x0c500000ULL;
 constexpr uint32_t kSpmiIntrBytes = 0x1000u;
 constexpr uint32_t kSpmiChnlStride = 0x1000u;
 constexpr uint32_t kSpmiPicAccEnable = 0x100u;
+constexpr uint32_t kSpmiPicAccEnableBit = (1u << 0);
 constexpr uint32_t kSpmiPicIrqStatus = 0x104u;
 constexpr uint32_t kSpmiPicIrqClear = 0x108u;
 constexpr uint32_t kSpmiMaxOwnerWords = 32u;
 constexpr uint32_t kSpmiPeriphIntidSm8635 = 513u;
 constexpr uint32_t kSpmiPeriphIntidSm8750 = 778u;
+
+// Verify that BOTH SPMI PIC ACC_ENABLE and PMIC QPNPINT EN_SET actually arm all active button bits
+// before allowing PianoInput to stretch polling into long IRQ-watchdog intervals.
+inline bool spmiIrqSourcesArmed(uint32_t ponAccEnable, uint8_t ponIntEnable, uint8_t ponMaskBits,
+                                bool needsGpio, uint32_t gpioAccEnable, uint8_t gpioIntEnable,
+                                uint8_t gpioMaskBits)
+{
+  if ((ponAccEnable & kSpmiPicAccEnableBit) == 0u) return false;
+  if (ponMaskBits != 0u && (ponIntEnable & ponMaskBits) != ponMaskBits) return false;
+  if (needsGpio) {
+    if ((gpioAccEnable & kSpmiPicAccEnableBit) == 0u) return false;
+    if (gpioMaskBits != 0u && (gpioIntEnable & gpioMaskBits) != gpioMaskBits) return false;
+  }
+  return true;
+}
 
 struct SpmiIrqMatch {
   bool pon = false;

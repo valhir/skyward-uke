@@ -39,6 +39,7 @@ static uint32_t g_cached_display_rot = 0u;
 static int g_have_cached_display_rot = 0;
 static uint32_t g_last_orient = 0u;
 static uint32_t g_last_orient_seq = 0u;
+static int g_last_locked = -1;
 static int g_have_last_orient = 0;
 static CFRunLoopRef g_runloop = NULL;
 static CFRunLoopTimerRef g_timer = NULL;
@@ -224,6 +225,7 @@ static void on_reconfig(CGDirectDisplayID display, CGDisplayChangeSummaryFlags f
     (void)display;
     (void)flags;
     (void)userInfo;
+    g_have_last_orient = 0;
     sync_touch_only();
 }
 
@@ -243,16 +245,21 @@ static void on_timer(CFRunLoopTimerRef timer, void *info) {
         schedule_next_tick(0);
         return;
     }
-    if (g_have_last_orient && ori == g_last_orient && seq == g_last_orient_seq && g_state.pending_deg < 0) {
+    const int locked = is_rotation_locked(&g_cfg);
+    const uint32_t cur = get_cached_display_rotation();
+    const int mapped = muyu_rotate_orient_to_deg(ori, g_cfg.core.orient_map, g_cfg.core.offset_deg);
+    const int already_matches = (mapped < 0 || (uint32_t)mapped == cur);
+    if (g_have_last_orient && ori == g_last_orient && seq == g_last_orient_seq &&
+        locked == g_last_locked && g_state.pending_deg < 0 &&
+        (locked || already_matches)) {
         schedule_next_tick(1);
         return;
     }
     g_last_orient = ori;
     g_last_orient_seq = seq;
+    g_last_locked = locked;
     g_have_last_orient = 1;
 
-    const int locked = is_rotation_locked(&g_cfg);
-    const uint32_t cur = get_cached_display_rotation();
     const uint64_t now = monotonic_ms();
     uint32_t want = 0u;
     if (muyu_rotate_step(&g_state, &g_cfg.core, cur, ori, locked, now, &want)) {

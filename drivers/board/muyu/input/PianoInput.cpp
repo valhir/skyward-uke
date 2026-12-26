@@ -11,7 +11,7 @@
 //   piano-input-mask=N   bitmask of keys reported to macOS (bit 0 power, bit 1 vol+, bit 2 vol-; default 7)
 //   piano-input-idle=MS  poll period in ms while idle (default 100; 0/<=10: 10 ms always; capped at 200)
 //   piano-input-dark=MS  poll period in ms while display is off (NativeGopDisplay piano-display-power; default 200, <= 200)
-//   piano-input-irq=0/1  attach SPMI periph_irq (default 1; falls back cleanly to polling if unavailable/owned by PDC)
+//   piano-input-irq=0/1  attach SPMI periph_irq (default 0 opt-in until live SM8635 QPNPINT/PIC unmask + PDC INTID 513 coexistence is verified)
 //   piano-input-irq-intid=N  SPMI periph_irq GIC INTID (default 513 on SM8635 cliffs; 778 on SM8750)
 //   piano-wake-log=S     periodic wakeup summary period in seconds (default 60, 0 disables)
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -76,7 +76,7 @@ void readArgs()
   gArgs.mask = bootArg("piano-input-mask", kKeysAll) & kKeysAll;
   gArgs.idle = PollPlan::clampIdle(bootArg("piano-input-idle", kIdlePollMs));
   gArgs.dark = clampDark(bootArg("piano-input-dark", kDefaultDarkPollMs));
-  gArgs.irq = bootArg("piano-input-irq", 1u);
+  gArgs.irq = bootArg("piano-input-irq", 0u);
   gArgs.irqIntid = bootArg("piano-input-irq-intid", kSpmiPeriphIntidSm8635);
 }
 
@@ -257,6 +257,7 @@ class PianoInput : public IOService {
   pianoirq::SpiLine fIrqLine{};
   pianoirq::Waiter fIrqWait{};
   volatile uint32_t fIrqFallback = 0u;
+  volatile uint32_t fIrqSourcesArmed = 0u;
   volatile uint64_t fIrqCount = 0u;
   Debounce fFilter;
   uint8_t fDown = 0, fSent = 0, fPon = 0, fGpio = 0xffu;
@@ -272,8 +273,12 @@ class PianoInput : public IOService {
   uint32_t fSleeps = 0;
 
   bool probeKeys();
+  bool refreshIrqSourcesArmed();
   void setupSpmiIrq();
-  bool irqLive() const { return fIrqLine.live() && __atomic_load_n(&fIrqFallback, __ATOMIC_ACQUIRE) == 0u; }
+  bool irqLive() const {
+    return fIrqLine.live() && __atomic_load_n(&fIrqFallback, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&fIrqSourcesArmed, __ATOMIC_ACQUIRE) != 0u;
+  }
   bool publishButtons();
   void poll();
   void send(uint8_t keys);
@@ -516,6 +521,30 @@ void PianoInput::spmiIrqHandler(void *context)
   }
 }
 
+bool PianoInput::refreshIrqSourcesArmed()
+{
+  if (!gPonChnl.va || (kNeedsGpio && !gGpioChnl.va)) {
+    __atomic_store_n(&fIrqSourcesArmed, 0u, __ATOMIC_RELEASE);
+    return false;
+  }
+  const uint32_t ponAcc = rd32(gPonChnl.va + kSpmiPicAccEnable);
+  uint8_t ponEn = 0u;
+  const bool ponOk = spmiRead8(gIo, fPonApid, kRegIntEnable, &ponEn) == ReadResult::ok;
+  uint32_t gpioAcc = 0u;
+  uint8_t gpioEn = 0u;
+  bool gpioOk = !kNeedsGpio;
+  if (kNeedsGpio) {
+    gpioAcc = rd32(gGpioChnl.va + kSpmiPicAccEnable);
+    gpioOk = spmiRead8(gIo, fGpioApid, kRegIntEnable, &gpioEn) == ReadResult::ok;
+  }
+  const uint8_t ponMaskBits = uint8_t(kPonPowerBit | kPonVolUpBit | kPonVolDownBit);
+  const uint8_t gpioMaskBits = uint8_t(kGpioVolUpBit | kGpioVolDownBit);
+  const bool armed = ponOk && gpioOk &&
+                     spmiIrqSourcesArmed(ponAcc, ponEn, ponMaskBits, kNeedsGpio, gpioAcc, gpioEn, gpioMaskBits);
+  __atomic_store_n(&fIrqSourcesArmed, armed ? 1u : 0u, __ATOMIC_RELEASE);
+  return armed;
+}
+
 void PianoInput::setupSpmiIrq()
 {
   if (!gArgs.irq || !gArgs.irqIntid) {
@@ -532,15 +561,23 @@ void PianoInput::setupSpmiIrq()
     note("spmi-irq: failed to map SPMI PIC intr/chnls, falling back to adaptive poll");
     return;
   }
+  // Never stretch polling to 1-2 s or unmask INTID 513 unless PIC ACC_ENABLE and QPNPINT EN_SET
+  // actually arm all active button sources (avoids missing short presses while awake).
+  if (!refreshIrqSourcesArmed()) {
+    note("spmi-irq: PIC ACC_ENABLE or QPNPINT EN_SET not armed for PON/GPIO6, falling back to adaptive poll");
+    return;
+  }
   // Refuse attaching level-high SPMI line if a foreign APID is already asserted.
   uint32_t words[kSpmiMaxOwnerWords] = {};
   for (uint32_t w = 0u; w < fArbiterWords; ++w) words[w] = rd32(gIntr.va + 4u * w);
   if (spmiClassifyOwnerStatus(words, fArbiterWords, fPonApid, fGpioApid).foreign) {
+    __atomic_store_n(&fIrqSourcesArmed, 0u, __ATOMIC_RELEASE);
     note("spmi-irq: foreign SPMI APID already pending on INTID %u, falling back to adaptive poll", gArgs.irqIntid);
     return;
   }
   const IOReturn rc = fIrqLine.attach(gArgs.irqIntid, false, spmiIrqHandler, this);
   if (rc != kIOReturnSuccess) {
+    __atomic_store_n(&fIrqSourcesArmed, 0u, __ATOMIC_RELEASE);
     note("spmi-irq: INTID %u unavailable (%#x; e.g. owned by kernel PDC), falling back to adaptive poll",
          gArgs.irqIntid, rc);
     return;
@@ -782,7 +819,12 @@ bool PianoInput::park()
     fParked = false;
   }
   IOLockUnlock(fLock);
-  if (pauseIrq && irqLive()) (void)armcpu_spi_set_enabled(gArgs.irqIntid, true);
+  if (pauseIrq) {
+    // Re-check PIC ACC_ENABLE + QPNPINT EN_SET after s2idle wake (piano_pdc_disarm_s2idle masks PON QPNPINT).
+    if (refreshIrqSourcesArmed() && irqLive()) {
+      (void)armcpu_spi_set_enabled(gArgs.irqIntid, true);
+    }
+  }
   return parking;
 }
 

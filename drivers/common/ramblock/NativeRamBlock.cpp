@@ -212,7 +212,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   unsigned directWriteBarrier = 0;
   unsigned directActive = 0;
   unsigned directActiveWrites = 0;
-  unsigned directFallbackQueued = 0;
+  unsigned directFallbackWritesQueued = 0;
   thread_call_t directFinishCall = nullptr;
   DirectAsyncReq *directDeferredHead = nullptr;
   bool directDeferredScheduled = false;
@@ -569,8 +569,8 @@ class NativeRamBlock : public IOBlockStorageDevice {
     unsigned reqIdx = 0, rangeIdx = 0;
     IOLockLock(gate);
     const uint64_t freeMask = ((1ULL << kMaxActiveRanges) - 1ULL) & ~activeRangeMask;
-    if (!online || power.held || directBarrier || (write && directWriteBarrier) || !directAsyncFree || !freeMask ||
-        hasRangeConflictLocked(write, firstPage, lastPage)) {
+    if (!online || power.held || directBarrier || (write && directWriteBarrier) || directFallbackWritesQueued ||
+        !directAsyncFree || !freeMask || hasRangeConflictLocked(write, firstPage, lastPage)) {
       IOLockUnlock(gate);
       buffer->complete(dir);
       return kDirectTryFallback;
@@ -1319,17 +1319,18 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   if (fast == kDirectTryError) return kIOReturnIOError;
 
   __atomic_fetch_add(&perfFbCount, 1ULL, __ATOMIC_RELAXED);
+  const bool write = buffer->getDirection() == kIODirectionOut;
   uint64_t fallbackFlag = 0;
-  if (direct && directConcurrent && gate) {
+  if (write && direct && directConcurrent && gate) {
     IOLockLock(gate);
-    ++directFallbackQueued;
+    ++directFallbackWritesQueued;
     IOLockUnlock(gate);
     fallbackFlag = 1;
   }
   const IOReturn r = io.submit(this, buffer, block, count, *completion, fallbackFlag);
   if (r != kIOReturnSuccess && fallbackFlag) {
     IOLockLock(gate);
-    if (directFallbackQueued) --directFallbackQueued;
+    if (directFallbackWritesQueued) --directFallbackWritesQueued;
     IOLockUnlock(gate);
   }
   return r;
@@ -1342,7 +1343,7 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
   IOLockLock(gate);
   auto dropFallback = [&]() {
     if (fallbackFlag) {
-      if (directFallbackQueued) --directFallbackQueued;
+      if (directFallbackWritesQueued) --directFallbackWritesQueued;
       fallbackFlag = 0;
     }
   };
