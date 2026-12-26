@@ -2,16 +2,25 @@
 #import "Device.h"
 #import "ArgumentBuffer.h"
 #import "Buffer.h"
+#import "CounterSamples.h"
 #import "Events.h"
+#import "GLDrawable.h"
 #import "Heap.h"
 #import "IndirectCommands.h"
 #import "Queue.h"
 #import "ResidencySet.h"
 #import "States.h"
+#import "Submissions.h"
 #include "SurfaceCache.h"
 #import "Texture.h"
+#import "metal4/ArgumentTable.h"
+#import "metal4/CommandBuffer4.h"
+#import "metal4/Compiler4.h"
+#import "metal4/CounterHeap.h"
+#import "metal4/Queue4.h"
 #include "../../../drivers/common/include/SurfacePixels.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <mach/mach_time.h>
@@ -26,6 +35,7 @@ using Clock = std::chrono::steady_clock;
 constexpr size_t memorylessKept = 4;
 constexpr std::chrono::seconds memorylessIdle(2);
 constexpr std::chrono::milliseconds surfaceTrimMinDelay(250);
+constexpr uint64_t isSpecial = uint64_t(1) << 32;      // in a MTLResourceID, of which shaders read the lower half
 
 bool appUbwcEnabled() {
     const char *env = std::getenv("TURNIP_METAL_APP_UBWC");
@@ -80,16 +90,19 @@ void startThread(const char *name, std::function<void()> run) {
 }
 
 @implementation AdrenoDevice {
-    MTLCompiler *_compiler;
+    MTLCompiler *_compiler, *_openGLCompiler;
+    std::once_flag _openGL;
     io_service_t _accelerator;
     id _acceleratorService;
     __weak id _wrapper;
     NSMapTable<NSNumber *, AdrenoMemory *> *_surfaces;
+    NSMapTable<NSNumber *, AdrenoTexture *> *_specialTextures;          // by slot
     SurfaceLruCache<AdrenoMemory *, Clock> _surfaceLru;
     std::mutex _surfaceLock;
     bool _trimmingSurfaces;
     dispatch_source_t _pressureSource;
-    NSHashTable<AdrenoQueue *> *_queues;
+    std::vector<std::weak_ptr<Submissions>> _queues;
+    std::mutex _queuesLock;
     adreno::Queue *_queue;                             // for work of the driver's own
     std::mutex _queueLock;
 
@@ -106,10 +119,10 @@ void startThread(const char *name, std::function<void()> run) {
 
 - (instancetype)initWithAccelerator:(io_service_t)accelerator {
     if (!(self = [super init]) || !(_gpu = adreno::open(accelerator)) || !(_queue = adreno::makeQueue(_gpu))) return nil;
-    if (!(_compiler = [self newCompiler])) return nil;
+    if (!(_compiler = [self newCompilerWithFlags:shader::serviceFlags])) return nil;
     _surfaces = [NSMapTable strongToWeakObjectsMapTable];
+    _specialTextures = [NSMapTable strongToWeakObjectsMapTable];
     _surfaceLru.configure(SurfaceLruCache<AdrenoMemory *, Clock>::policyForWorkingSet(_gpu->limits.workingSetBytes));
-    _queues = [NSHashTable weakObjectsHashTable];
     _noMemory = [AdrenoMemory noneYetOn:self];
     IOObjectRetain(accelerator);
     _accelerator = accelerator;
@@ -211,6 +224,15 @@ void startThread(const char *name, std::function<void()> run) {
     });
 }
 
+- (MTLResourceID)resourceIDOfSpecial:(AdrenoTexture *)texture {
+    @synchronized(_specialTextures) { [_specialTextures setObject:texture forKey:@(texture->_slot)]; }
+    return {texture->_slot | isSpecial};
+}
+- (AdrenoTexture *)specialTextureAt:(MTLResourceID)resource {
+    if (!(resource._impl & isSpecial)) return nil;
+    @synchronized(_specialTextures) { return [_specialTextures objectForKey:@(uint32_t(resource._impl))]; }
+}
+
 - (AdrenoMemory *)takeMemoryless:(MTLSizeAndAlign)size {
     {
         std::lock_guard lock(_memorylessLock);
@@ -247,20 +269,24 @@ void startThread(const char *name, std::function<void()> run) {
     });
 }
 
-- (void)add:(AdrenoQueue *)queue {
-    @synchronized(_queues) { [_queues addObject:queue]; }
+- (void)add:(const std::shared_ptr<Submissions> &)queue {
+    std::lock_guard lock(_queuesLock);
+    std::erase_if(_queues, [](const auto &one) { return one.expired(); });
+    _queues.push_back(queue);
 }
-- (NSArray<AdrenoQueue *> *)queues {
-    @synchronized(_queues) { return _queues.allObjects; }
+- (std::vector<std::shared_ptr<Submissions>>)queues {
+    std::lock_guard lock(_queuesLock);
+    std::vector<std::shared_ptr<Submissions>> live;
+    for (const auto &one : _queues)
+        if (auto queue = one.lock()) live.push_back(std::move(queue));
+    return live;
 }
 - (bool)isUsing:(AdrenoMemory *)memory {
-    for (AdrenoQueue *queue in self.queues)
-        if ([queue newestValueUsing:memory]) return true;
-    return false;
+    return std::ranges::any_of(self.queues, [&](const auto &queue) { return queue->newestUsing(memory) != 0; });
 }
 - (void)waitForUseOf:(AdrenoMemory *)memory {
-    for (AdrenoQueue *queue in self.queues)
-        if (const uint64_t value = [queue newestValueUsing:memory]) [queue waitForValue:value];
+    for (const auto &queue : self.queues)
+        if (const uint64_t value = queue->newestUsing(memory)) queue->wait(value);
 }
 
 // ---- buffers
@@ -306,8 +332,8 @@ void startThread(const char *name, std::function<void()> run) {
     if (slice) logRefusal(@"a slice of an IOSurface");
     return slice ? nil : [self newTextureWithDescriptor:descriptor iosurface:surface plane:plane];
 }
-// The surface behind a texture that another process can open; Metal adds what the texture is.
-- (NSDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)descriptor {
+// The surface behind a texture that another process can open; Metal mutates the dictionary to add what the texture is (afe4b5ab).
+- (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)descriptor {
     if (!descriptor) return nil;
     const format::Info &info = format::info(descriptor.pixelFormat);
     if (descriptor.textureType != MTLTextureType2D || descriptor.mipmapLevelCount != 1 || info.blockWidth != 1 || !info.blockBytes) return nil;
@@ -346,7 +372,7 @@ void startThread(const char *name, std::function<void()> run) {
                         (__bridge NSString *)kIOSurfacePlaneSize: @(allocSize),
                         @"IOSurfacePlaneCompressionType": @(SurfaceCompressionAgx),
                     };
-                    return @{
+                    return [@{
                         (__bridge NSString *)kIOSurfaceWidth: @(width),
                         (__bridge NSString *)kIOSurfaceHeight: @(height),
                         (__bridge NSString *)kIOSurfacePixelFormat: @(fourCC),
@@ -354,20 +380,20 @@ void startThread(const char *name, std::function<void()> run) {
                         (__bridge NSString *)kIOSurfaceBytesPerRow: @(row),
                         (__bridge NSString *)kIOSurfaceAllocSize: @(allocSize),
                         (__bridge NSString *)kIOSurfacePlaneInfo: @[plane],
-                    };
+                    } mutableCopy];
                 }
             }
         }
     }
     const NSUInteger alignment = _gpu->limits.linearTextureAlignment;
     const NSUInteger bytesPerRow = (descriptor.width * info.blockBytes + alignment - 1) / alignment * alignment;
-    return @{
+    return [@{
         (__bridge NSString *)kIOSurfaceWidth: @(descriptor.width),
         (__bridge NSString *)kIOSurfaceHeight: @(descriptor.height),
         (__bridge NSString *)kIOSurfaceBytesPerElement: @(info.blockBytes),
         (__bridge NSString *)kIOSurfaceBytesPerRow: @(bytesPerRow),
         (__bridge NSString *)kIOSurfaceAllocSize: @(bytesPerRow * descriptor.height),
-    };
+    } mutableCopy];
 }
 
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format sampleCount:(NSUInteger)samples { return {}; }
@@ -412,7 +438,26 @@ void startThread(const char *name, std::function<void()> run) {
 - (id<MTLSharedEvent>)newSharedEventWithMachPort:(mach_port_t)port { return [[AdrenoEvent alloc] initWithDevice:self port:port label:nil]; }
 
 - (void)sampleTimestamps:(MTLTimestamp *)cpu gpuTimestamp:(MTLTimestamp *)gpu {
-    *cpu = *gpu = mach_absolute_time();                // command buffers give their GPU times on the CPU's clock
+    static const mach_timebase_info_data_t base = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    const uint64_t now = mach_absolute_time();
+    if (cpu) *cpu = now * base.numer / base.denom;     // in nanoseconds
+    if (gpu) *gpu = adreno::gpuTime(_gpu, now);        // in nanoseconds (Open PR #767)
+}
+
+- (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor error:(NSError **)error {
+    const bool valid = descriptor && descriptor.sampleCount && [descriptor.counterSet.name isEqualToString:MTLCommonCounterSetTimestamp] &&
+                       (descriptor.storageMode == MTLStorageModeShared || descriptor.storageMode == MTLStorageModePrivate);
+    AdrenoCounterSampleBuffer *samples = valid ? [[AdrenoCounterSampleBuffer alloc] initWithDevice:self descriptor:descriptor] : nil;
+    if (!samples && error)
+        *error = [NSError errorWithDomain:MTLCounterErrorDomain
+                                     code:valid ? MTLCounterSampleBufferErrorOutOfMemory : MTLCounterSampleBufferErrorInvalid
+                                 userInfo:@{NSLocalizedDescriptionKey: valid ? @"out of memory for the samples"
+                                                                             : @"not a shared or private buffer of timestamps"}];
+    return samples;
 }
 
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
@@ -434,6 +479,69 @@ void startThread(const char *name, std::function<void()> run) {
 }
 - (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:(_MTLIndirectArgumentBufferLayout *)layout {
     return [[AdrenoArgumentEncoder alloc] initWithDevice:self layout:(AdrenoArgumentLayout *)layout];
+}
+
+// ---- Metal 4
+
+- (id<MTL4CommandQueue>)newMTL4CommandQueue { return [self newMTL4CommandQueueWithDescriptor:[MTL4CommandQueueDescriptor new] error:nil]; }
+- (id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor error:(NSError **)error {
+    AdrenoQueue4 *queue = [[AdrenoQueue4 alloc] initWithDevice:self descriptor:descriptor];
+    if (!queue && error) *error = driverError(@"the kernel has no queue left");
+    return queue;
+}
+- (id<MTL4CommandAllocator>)newCommandAllocator {
+    return [self newCommandAllocatorWithDescriptor:[MTL4CommandAllocatorDescriptor new] error:nil];
+}
+- (id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)descriptor error:(NSError **)error {
+    return [[AdrenoCommandAllocator alloc] initWithDevice:self descriptor:descriptor];
+}
+- (id<MTL4CommandBuffer>)newCommandBuffer { return [[AdrenoCommandBuffer4 alloc] initWithDevice:self]; }
+- (id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor error:(NSError **)error {
+    return [[AdrenoArgumentTable alloc] initWithDevice:self descriptor:descriptor];
+}
+- (id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor error:(NSError **)error {
+    return [[AdrenoCompiler4 alloc] initWithDevice:self descriptor:descriptor];
+}
+- (id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor error:(NSError **)error {
+    AdrenoCounterHeap *heap = [[AdrenoCounterHeap alloc] initWithDevice:self descriptor:descriptor];
+    if (!heap && error) *error = driverError(@"out of memory for the counters");
+    return heap;
+}
+- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type { return sizeof(MTL4TimestampHeapEntry); }
+- (uint64_t)queryTimestampFrequency { return NSEC_PER_SEC; }
+
+#define NOT_SUPPORTED(WHAT, ...)                                                                                                      \
+    - (id)__VA_ARGS__ error:(NSError **)error REFUSAL {                                                                               \
+        logRefusal(NSStringFromSelector(_cmd));                                                                                       \
+        if (error) *error = driverError(WHAT @" are not supported");                                                                  \
+        return nil;                                                                                                                   \
+    }
+NOT_SUPPORTED(@"archives of pipelines", newArchiveWithURL:(NSURL *)url)
+NOT_SUPPORTED(@"pools of texture views", newTextureViewPoolWithDescriptor:(MTLResourceViewPoolDescriptor *)descriptor)
+NOT_SUPPORTED(@"tensors", newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor)
+NOT_SUPPORTED(@"tensors", newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor attachments:(id)attachments)
+- (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor *)descriptor { return {}; }
+REFUSED_OBJECT(newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options placementSparsePageSize:(MTLSparsePageSize)page)
+REFUSED_OBJECT(functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function)
+
+// ---- OpenGL
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                           options:(MTLPipelineOption)options
+                                                        reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
+                                                             error:(NSError **)error {
+    if (!descriptor.openGLModeEnabled) return [super newRenderPipelineStateWithDescriptor:descriptor options:options reflection:reflection error:error];
+    std::call_once(_openGL, [self] { self->_openGLCompiler = [self newCompilerWithFlags:shader::openGLServiceFlags]; });
+    return [_openGLCompiler newRenderPipelineStateWithDescriptor:descriptor options:options reflection:reflection error:error completionHandler:nil];
+}
+- (id)newGLDrawable { return [[AdrenoGLDrawable alloc] initWithDevice:self]; }
+- (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)width height:(uint32_t *)height forId:(uint32_t)window {
+    adreno::Window found;
+    if (!adreno::findWindow(_gpu, window, &found)) return kIOReturnNotFound;
+    if (mode) *mode = found.mode;
+    if (width) *width = found.width;
+    if (height) *height = found.height;
+    return 0;
 }
 
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor { return {}; }

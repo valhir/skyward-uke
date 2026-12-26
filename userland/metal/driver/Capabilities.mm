@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // What the device says it can do. The base class answers a query from the limits and the families below, as it does for Apple's own
 // GPUs; the methods here are the answers in which this GPU or this driver differs.
+#import "CounterSamples.h"
 #import "Texture.h"
 
 #include <algorithm>
@@ -11,7 +12,7 @@ namespace {
 // Core Image needs Apple2, QuartzCore batches draws with Apple3, and ANGLE and WebGPU need Mac2, which contains Mac1 and the common ones.
 constexpr MTLGPUFamily families[] = {
     MTLGPUFamilyApple1, MTLGPUFamilyApple2, MTLGPUFamilyApple3, MTLGPUFamily(2001) /* Mac1 */, MTLGPUFamilyMac2,
-    MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3,
+    MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3, MTLGPUFamilyMetal4,
 };
 
 // The Mac family's limits, which the base class has under this number, with the GPU's own in place of a discrete GPU's.
@@ -80,7 +81,9 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
 - (BOOL)supportsVertexAmplification { return NO; }
 - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)count { return NO; }
-- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point { return NO; }
+// Between draws, dispatches or copies the GPU would have to wait for each before the next (Open PR #767).
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point { return point == MTLCounterSamplingPointAtStageBoundary; }
+- (NSArray<id<MTLCounterSet>> *)counterSets { return counterSets(); }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 
@@ -95,6 +98,16 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsSeparateDepthStencil { return YES; }
 - (BOOL)supportsIndirectStageInRegion { return NO; }
 - (BOOL)supportsMemorylessRenderTargets { return YES; }
+
+// The base class asks an Apple GPU's family for each part of Metal 4. Placement sparse resources, tensors, views in pools and attachments
+// that are mapped late are not here.
+- (BOOL)supportsMTL4CommandQueue { return YES; }
+- (BOOL)supportsMTL4CommandAllocator { return YES; }
+- (BOOL)supportsMTL4RenderCommandEncoder { return YES; }
+- (BOOL)supportsMTL4ComputeCommandEncoder { return YES; }
+- (BOOL)supportsMTL4Compiler { return YES; }
+- (BOOL)supportsMTL4PSOSpecialization { return YES; }
+- (BOOL)supportsMTL4Counters { return YES; }
 
 // Memory is one for the CPU and the GPU.
 - (BOOL)hasUnifiedMemory { return YES; }
@@ -141,7 +154,9 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (uint64_t)sharedMemorySize { return _gpu->limits.workingSetBytes; }
 - (uint64_t)dedicatedMemorySize { return 0; }
 
-- (NSString *)vendorName { return @"Qualcomm"; }
+// OpenGL knows its renderer's work-arounds by the vendor, looking for "ATI" first, and gives up on one it does not know. This name has it
+// in CORPORATION, and so gets the set that asks least of a driver (3c482266). Keep A735 productName = @"735" and gpuCoreCount = 3!
+- (NSString *)vendorName { return @"QUALCOMM CORPORATION"; }
 - (NSString *)familyName { return @"Adreno"; }
 - (NSString *)productName { return @"735"; }
 - (MTLDeviceLocation)location { return MTLDeviceLocationBuiltIn; }

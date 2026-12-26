@@ -271,16 +271,20 @@ void testSourceInvariants() {
     assert(heapCc.find("d->limits.cachedMemory") != std::string::npos);
     assert(heapCc.find("copyDescriptors(") != std::string::npos);
 
+    const std::string drawsMm = readFile("userland/metal/driver/Draws.mm");
+    assert(drawsMm.find("_directTexSampDirty") != std::string::npos);
+    assert(drawsMm.find("adreno::copyDescriptors(") != std::string::npos);
+    assert(drawsMm.find("hasRenderTargetBarrier = true") != std::string::npos);
+
     const std::string renderEnc = readFile("userland/metal/driver/RenderEncoder.mm");
-    assert(renderEnc.find("_directTexSampDirty") != std::string::npos);
-    assert(renderEnc.find("adreno::copyDescriptors(") != std::string::npos);
     assert(renderEnc.find("MTLResourceUsageRead | MTLResourceUsageWrite") != std::string::npos);
-    assert(renderEnc.find("hasRenderTargetBarrier = true") != std::string::npos);
 
     const std::string computeEnc = readFile("userland/metal/driver/ComputeEncoder.mm");
     assert(computeEnc.find("written:true") != std::string::npos);
-    assert(computeEnc.find("pipelineForThreadgroup:") != std::string::npos);
     assert(computeEnc.find("bit(UnitCommand)") != std::string::npos);
+
+    const std::string dispatchesMm = readFile("userland/metal/driver/Dispatches.mm");
+    assert(dispatchesMm.find("pipelineForThreadgroup:") != std::string::npos);
 
     // B3-UMD: memory.cc never downgrades Storage::Private to Storage::Shared; Device.mm drains boCache on pressure.
     const std::string memoryCc = readFile("userland/metal/backend/memory.cc");

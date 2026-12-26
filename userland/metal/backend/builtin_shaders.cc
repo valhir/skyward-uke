@@ -2,8 +2,10 @@
 // Runs at build time. Prints the header of Turnip's turnip-builtin-shaders option: its builtin shaders and, for conversions.cc, the
 // backend's own.
 #include <cstdio>
+#include <iterator>
 #include "../shader_abi.h"
 #include "coded_rows.h"
+#include "gpu_abi.h"
 #include "tu_clear_blit.h"
 #include "tu_device.h"
 #include "tu_shader.h"
@@ -32,6 +34,8 @@ nir_def *fromLinear(nir_builder *b, nir_def *x) {
 
 // The 10 bits of an extended range are 384 for black and 510 more for white.
 constexpr double black = 384, range = 510;
+// 19.2 MHz always-on counter: 12 ticks = 625 nanoseconds (matches GpuTicksToNs in gpu_abi.h).
+constexpr uint64_t clockTicks = 12, clockNs = 625;
 
 struct Rows {
     nir_builder *b;
@@ -117,6 +121,16 @@ void encode(const Rows &rows) {
     nir_pop_if(b, nullptr);
 }
 
+void nanoseconds(const Rows &rows) {
+    nir_builder *b = rows.b;
+    nir_def *from = rows.texel(offsetof(adreno::CopiedRows, from), offsetof(adreno::CopiedRows, bytesPerRowFrom), 8);
+    nir_def *to = rows.texel(offsetof(adreno::CopiedRows, to), offsetof(adreno::CopiedRows, bytesPerRowTo), 8);
+    nir_def *ticks = nir_pack_64_2x32(b, nir_load_global(b, 2, 32, from, .align_mul = 8));
+    nir_def *time = nir_udiv_imm(b, nir_imul_imm(b, ticks, clockNs), clockTicks);
+    time = nir_bcsel(b, nir_ieq_imm(b, ticks, UINT64_MAX), ticks, time);
+    nir_store_global(b, nir_unpack_64_2x32(b, time), to, .align_mul = 4);       // Metal's minConstantBufferAlignmentBytes
+}
+
 nir_shader *conversion(const nir_shader_compiler_options *options, void (*convert)(const Rows &)) {
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, "conversion");
     b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = adreno::conversionThreads;
@@ -194,9 +208,14 @@ int main() {
         printf("{tu_builtin_shader_%u, %zu},\n", i, sizes[i]);
     printf("};\n");
 
-    const size_t decoder = printConversion(compiler, 0, decode), encoder = printConversion(compiler, 1, encode);
-    if (!decoder || !encoder)
-        return 1;
-    printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_conversions[] = "   // by adreno::Conversion
-           "{{adreno_conversion_0, %zu}, {adreno_conversion_1, %zu}};\n", decoder, encoder);
+    void (*const conversions[])(const Rows &) = {decode, encode, nanoseconds};
+    size_t conversionSizes[std::size(conversions)];
+    for (unsigned i = 0; i < std::size(conversions); i++) {
+        conversionSizes[i] = printConversion(compiler, i, conversions[i]);
+        if (!conversionSizes[i]) return 1;
+    }
+    printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_conversions[] = {");   // by adreno::Conversion
+    for (unsigned i = 0; i < std::size(conversions); i++)
+        printf("{adreno_conversion_%u, %zu},", i, conversionSizes[i]);
+    printf("};\n");
 }

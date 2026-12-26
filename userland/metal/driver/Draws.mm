@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#import "Draws.h"
+#import "IndirectCommands.h"
+#import "States.h"
+
+#include <algorithm>
+#include <iterator>
+
+namespace {
+
+constexpr uint32_t queriesPerPool = 64;
+
+VkIndexType vulkanType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32; }
+
+}  // namespace
+
+const Draws::Topology Draws::topologies[] = {
+    {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, false},
+    {VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false},
+    {VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, true},
+    {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false},
+    {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, true},
+};
+static_assert(MTLPrimitiveTypePoint == 0 && MTLPrimitiveTypeTriangleStrip == 4);
+const Draws::Topology Draws::patches = {VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, false};
+
+Draws::Draws(Recording &recording, RenderPass &pass, PassPart &part, Upkeep &upkeep)
+    : upkeep(upkeep), _recording(recording), _pass(pass), _part(part) {
+    _commands = _part.commands = pass.beginPart(recording.device->_gpu);
+    upkeep.retain(_commands);
+    const MTLViewport whole = {0, 0, double(pass.width()), double(pass.height()), 0, 1};
+    setViewports(&whole, 1);
+    setCullMode(MTLCullModeNone);
+    setFrontFacing(MTLWindingClockwise);
+    setFillMode(MTLTriangleFillModeFill);
+    setLineWidth(1);
+    setDepthClipMode(MTLDepthClipModeClip);
+    setDepthBias(0, 0, 0);
+    setDepthBounds(0, 1);
+    setBlendColor(0, 0, 0, 0);
+    setStencilReferences(0, 0);
+    setDepthStencil(nil);
+}
+
+void Draws::end() {
+    endQuery();
+    if (vkEndCommandBuffer(_commands) != VK_SUCCESS) _recording.failWithoutMemoryFor(@"commands");
+}
+
+// ---- state
+
+void Draws::setPipeline(AdrenoRenderPipeline *pipeline) {
+    if (pipeline == _pipeline) return;
+    upkeep.retain(pipeline);
+    _pipeline = pipeline;
+    _pipelineChanged = true;
+}
+
+void Draws::setDepthStencil(AdrenoDepthStencil *state) {
+    if (state) return [state setIn:_commands];
+    vkCmdSetDepthTestEnable(_commands, false);
+    vkCmdSetDepthWriteEnable(_commands, false);
+    vkCmdSetStencilTestEnable(_commands, false);
+}
+
+void Draws::setViewports(const MTLViewport *viewports, NSUInteger count) {
+    if (!viewports || !count) return;
+    count = std::min<NSUInteger>(count, 16);
+    VkViewport flipped[16];
+    for (NSUInteger i = 0; i < count; i++) {
+        const MTLViewport &one = viewports[i];         // Metal's clip space points up, Vulkan's down
+        flipped[i] = {float(one.originX), float(one.originY + one.height), float(one.width), float(-one.height), float(one.znear), float(one.zfar)};
+    }
+    vkCmdSetViewportWithCount(_commands, uint32_t(count), flipped);
+    if (count != _viewports) {
+        _viewports = uint32_t(count);
+        applyScissors();
+    }
+}
+
+void Draws::setScissors(const MTLScissorRect *rects, NSUInteger count) {
+    if (!rects || !count) return;
+    count = std::min<NSUInteger>(count, 16);
+    for (NSUInteger i = 0; i < count; i++) {
+        const uint32_t x = uint32_t(std::min<NSUInteger>(rects[i].x, _pass.width())), y = uint32_t(std::min<NSUInteger>(rects[i].y, _pass.height()));
+        const uint32_t width = uint32_t(std::min<NSUInteger>(rects[i].width, _pass.width() - x));
+        const uint32_t height = uint32_t(std::min<NSUInteger>(rects[i].height, _pass.height() - y));
+        _scissors[i] = {{int32_t(x), int32_t(y)}, {width, height}};
+    }
+    _scissorsSet = uint32_t(count);
+    applyScissors();
+}
+
+// Vulkan wants one for each viewport. Metal's are the whole target until they are set.
+void Draws::applyScissors() {
+    _scissor = {};
+    for (uint32_t i = 0; i < _viewports; i++) {
+        if (i >= _scissorsSet) _scissors[i] = {{0, 0}, {_pass.width(), _pass.height()}};
+        _scissor = join(_scissor, _scissors[i]);
+    }
+    vkCmdSetScissorWithCount(_commands, _viewports, _scissors);
+}
+
+void Draws::setCullMode(MTLCullMode mode) {
+    static constexpr VkCullModeFlags modes[] = {VK_CULL_MODE_NONE, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_BACK_BIT};
+    vkCmdSetCullMode(_commands, mode < std::size(modes) ? modes[mode] : VK_CULL_MODE_NONE);
+}
+void Draws::setFrontFacing(MTLWinding winding) {
+    vkCmdSetFrontFace(_commands, winding == MTLWindingClockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+}
+void Draws::setFillMode(MTLTriangleFillMode mode) {
+    vkCmdSetPolygonModeEXT(_commands, mode == MTLTriangleFillModeFill ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE);
+}
+void Draws::setDepthClipMode(MTLDepthClipMode mode) {
+    vkCmdSetDepthClampEnableEXT(_commands, mode == MTLDepthClipModeClamp);
+    vkCmdSetDepthClipEnableEXT(_commands, mode == MTLDepthClipModeClip);
+}
+void Draws::setDepthBias(float bias, float slope, float clamp) {
+    vkCmdSetDepthBiasEnable(_commands, bias != 0 || slope != 0);
+    vkCmdSetDepthBias(_commands, bias, clamp, slope);
+}
+void Draws::setDepthBounds(float min, float max) {
+    vkCmdSetDepthBoundsTestEnable(_commands, min > 0 || max < 1);
+    vkCmdSetDepthBounds(_commands, min, max);
+}
+void Draws::setBlendColor(float red, float green, float blue, float alpha) {
+    const float constants[4] = {red, green, blue, alpha};
+    vkCmdSetBlendConstants(_commands, constants);
+}
+void Draws::setStencilReferences(uint32_t front, uint32_t back) {
+    vkCmdSetStencilReference(_commands, VK_STENCIL_FACE_FRONT_BIT, front);
+    vkCmdSetStencilReference(_commands, VK_STENCIL_FACE_BACK_BIT, back);
+}
+void Draws::setLineWidth(float width) { vkCmdSetLineWidth(_commands, std::clamp(width, 1.f, _recording.device.limits->maxLineWidth)); }
+
+void Draws::setTessellationFactors(uint64_t address, AdrenoMemory *memory, NSUInteger instanceStride) {
+    _factorMemory = memory;
+    _factors.address = address;
+    _factors.instanceStride = uint32_t(instanceStride);
+    _vertex.rewrite();
+}
+void Draws::setTessellationFactorScale(float scale) {
+    _factors.scale = scale;
+    _vertex.rewrite();
+}
+void Draws::setControlPointIndices(uint64_t address) {
+    _factors.controlPointIndices = address;
+    _vertex.rewrite();
+}
+
+void Draws::setTable(const StageArguments &table, MTLRenderStages stages) {
+    if (stages & MTLRenderStageVertex) _vertex.set(table);
+    if (stages & MTLRenderStageFragment) {
+        _fragment.set(table);
+        _directTexSampDirty = true;
+    }
+    if (&table != &vertex && &table != &fragment) {
+        // Metal 4 argument tables pass raw GPU addresses without AdrenoMemory*, so ensure end-of-CB cache flush.
+        _part.hasIndirectWrites = true;
+        _recording.hasIndirectWrites = true;
+        _recording.hazards.markIndirectWrites(unitsOf(stages));
+    }
+}
+
+// ---- counting visible samples
+
+void Draws::endQuery() {
+    if (_counting) vkCmdEndQuery(_commands, _queries, _queriesUsed - 1);
+    _counting = false;
+}
+
+void Draws::setVisibilityResult(MTLVisibilityResultMode mode, NSUInteger offset) {
+    endQuery();
+    if (mode == MTLVisibilityResultModeDisabled) return;
+    if (!_pass.hasVisibilityBuffer()) return _recording.fail(@"setVisibilityResultMode: without a visibility result buffer");
+    if (!_queries || _queriesUsed == queriesPerPool) {
+        const VkQueryPoolCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_OCCLUSION,
+            .queryCount = queriesPerPool,
+        };
+        if (vkCreateQueryPool(_recording.device->_gpu->handle, &info, nullptr, &_queries) != VK_SUCCESS)
+            return _recording.failWithoutMemoryFor(@"queries");
+        upkeep.retain(_queries);
+        _queriesUsed = 0;
+    }
+    _part.queries.push_back({_queries, _queriesUsed, offset});
+    vkCmdBeginQuery(_commands, _queries, _queriesUsed++, mode == MTLVisibilityResultModeCounting ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    _counting = true;
+}
+
+// ---- draws
+
+void Draws::use(AdrenoMemory *__unsafe_unretained memory, Units units, bool written) {
+    if (!memory) return;
+    Access &access = _part.accesses[memory];
+    access.reads |= units;
+    if (written) access.writes |= units;
+}
+
+void Draws::writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const shader::TessellationFactors *factors) {
+    const shader::Arguments &arguments = function.arguments;
+    const Units unit = bit(stage == shader::Stage::Vertex ? UnitVertex : UnitFragment);
+    bound->forEachMemory(arguments, [&](AdrenoMemory *__unsafe_unretained memory, bool written) { use(memory, unit, written); });
+    bound->forEachCopy(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { _part.copies.add(texture, written); });
+    const uint64_t record = bound->write(upkeep, function, nullptr, factors);
+    vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(stage), sizeof record, &record);
+    bound.written();
+    // Preserve MUYU A735 SP_FS_PREFETCH direct descriptor set 1 emission (works for both Metal 3 and Metal 4 ArgumentTable!).
+    if (stage == shader::Stage::Fragment && (function.directTextures | function.directSamplers)) {
+        const uint64_t texSampVer = bound->texSampVersion();
+        if (_directBound && !_directTexSampDirty && _directTexSampVersion == texSampVer &&
+            _boundDirectTexMask == function.directTextures && _boundDirectSampMask == function.directSamplers) {
+            return;
+        }
+        uint32_t directSlots[shader::directDescriptorCount];
+        std::fill_n(directSlots, shader::directDescriptorCount, UINT32_MAX);
+        for (unsigned i = 0; i < shader::directTextureCount; i++) {
+            if (!(function.directTextures >> i & 1)) continue;
+            directSlots[i] = bound->textureSlot(i);
+        }
+        for (unsigned i = 0; i < shader::directSamplerCount; i++) {
+            if (!(function.directSamplers >> i & 1)) continue;
+            directSlots[shader::directSamplerBase + i] = bound->sampler(i);
+        }
+        for (unsigned i = 0; i < shader::directConstSamplerCount; i++) {
+            if (!(function.directSamplers >> (4 + i) & 1)) continue;
+            directSlots[shader::directConstSamplerBase + i] = function.constantSamplers[i];
+        }
+        if (_directBound && _boundDirectTexMask == function.directTextures && _boundDirectSampMask == function.directSamplers &&
+            memcmp(directSlots, _boundDirectSlots, sizeof directSlots) == 0) {
+            _directTexSampVersion = texSampVer;
+            _directTexSampDirty = false;
+            return;
+        }
+        const Slice direct = upkeep.allocate(shader::directDescriptorBytes, shader::heapSlotBytes);
+        adreno::copyDescriptors(_recording.device->_gpu, directSlots, direct.contents);
+        adreno::bindDirectDescriptors(_recording.device->_gpu, _commands, direct.address);
+        _boundDirectTexMask = function.directTextures;
+        _boundDirectSampMask = function.directSamplers;
+        memcpy(_boundDirectSlots, directSlots, sizeof directSlots);
+        _directTexSampVersion = texSampVer;
+        _directTexSampDirty = false;
+        _directBound = true;
+    }
+}
+
+void Draws::bindVertexBuffers() {
+    const VertexBuffers &wanted = _pipeline->_vertexBuffers;
+    if (!wanted.used || upkeep.lacksMemory()) return;
+    adreno::Memory buffers[31] = {};
+    VkDeviceSize strides[31] = {};
+    forEachBit(wanted.used, [&](unsigned i) {
+        const BoundBuffer &bound = _vertex->buffer(i);
+        buffers[i] = {bound.address(), bound.bytes()};
+        strides[i] = wanted.dynamicStrides >> i & 1 ? bound.stride : wanted.strides[i];
+        if (bound.memory) use(bound.memory, bit(UnitVertex), false);
+    });
+    // The whole range at once: each call has the GPU load every buffer again.
+    const uint32_t first = std::countr_zero(wanted.used), count = std::bit_width(wanted.used) - first;
+    adreno::bindVertexBuffers(_commands, first, {buffers + first, count}, strides + first);
+}
+
+// Everything a draw needs besides itself; false when it cannot be drawn.
+bool Draws::prepare(const Topology &topology) {
+    if (!_pipeline) {
+        _recording.fail(@"a draw without a render pipeline");
+        return false;
+    }
+    if (_pipelineChanged || _fragment.changed()) {
+        // The fragment function is compiled for the textures that hold codes.
+        AdrenoRenderPipeline *fitting = [_pipeline pipelineForCodedTextures:_fragment->coded(_pipeline->_fragment.arguments) in:_recording];
+        if (!fitting) return false;
+        if (fitting->_pipeline != _bound) {
+            vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fitting->_pipeline);
+            _bound = fitting->_pipeline;
+            _directTexSampDirty = true;
+        }
+        writeArguments(_fragment, fitting->_fragment, shader::Stage::Fragment, nullptr);
+    }
+    if (_pipelineChanged || _vertex.vbChanged(_pipeline->_vertexBuffers.used)) {
+        bindVertexBuffers();
+        _vertex.vbWritten();
+    }
+    if (_pipelineChanged || _vertex.changed()) {
+        if (_vertex->coded(_pipeline->_vertex.arguments)) {
+            _recording.fail(@"a texture of video or an extended range in a vertex function");
+            return false;
+        }
+        const bool tessellated = _pipeline->_tessellation.vertices != 0;
+        shader::TessellationFactors factors = _factors;
+        if (tessellated) {
+            const MTLTessellationFactorStepFunction step = _pipeline->_factorStep;
+            const bool perPatch = step == MTLTessellationFactorStepFunctionPerPatch || step == MTLTessellationFactorStepFunctionPerPatchAndPerInstance;
+            const bool perInstance = step == MTLTessellationFactorStepFunctionPerInstance || step == MTLTessellationFactorStepFunctionPerPatchAndPerInstance;
+            const uint32_t bytes = _pipeline->_tessellation.vertices == 3 ? sizeof(MTLTriangleTessellationFactorsHalf) : sizeof(MTLQuadTessellationFactorsHalf);
+            factors.patchStride = perPatch ? bytes : 0;
+            if (!perInstance) factors.instanceStride = 0;
+            if (!_pipeline->_scalesFactors) factors.scale = 1;
+            factors.most = _pipeline->_mostFactor;
+            if (_factorMemory) use(_factorMemory, bit(UnitVertex), false);
+        }
+        writeArguments(_vertex, _pipeline->_vertex, shader::Stage::Vertex, tessellated ? &factors : nullptr);
+    }
+    _part.usedColors |= _pipeline->_usedColors;
+    _pipelineChanged = false;
+    if (topology.vulkan != _topology) {
+        _topology = topology.vulkan;
+        vkCmdSetPrimitiveTopology(_commands, topology.vulkan);
+        vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
+    }
+    _part.drawn = join(_part.drawn, _scissor);
+    _part.draws = true;
+    return true;
+}
+
+void Draws::draw(MTLPrimitiveType type, NSUInteger start, NSUInteger count, NSUInteger instances, NSUInteger baseInstance) {
+    if (type >= std::size(topologies)) return _recording.fail(@"drawPrimitives: with invalid primitive type");
+    if (prepare(topologies[type])) vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
+}
+void Draws::drawIndexed(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, NSUInteger count, NSUInteger instances,
+                        NSInteger baseVertex, NSUInteger baseInstance) {
+    if (type >= std::size(topologies)) return _recording.fail(@"drawIndexedPrimitives: with invalid primitive type");
+    if (!prepare(topologies[type])) return;
+    adreno::bindIndices(_commands, indices, vulkanType(indexType));
+    vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), 0, int32_t(baseVertex), uint32_t(baseInstance));
+}
+
+// Metal and Vulkan lay the arguments of indirect draws out alike.
+void Draws::drawIndirect(MTLPrimitiveType type, uint64_t arguments) {
+    static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == sizeof(VkDrawIndirectCommand));
+    if (type >= std::size(topologies)) return _recording.fail(@"drawPrimitives:indirectBuffer: with invalid primitive type");
+    if (prepare(topologies[type])) adreno::drawIndirect(_commands, arguments);
+}
+void Draws::drawIndexedIndirect(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, uint64_t arguments) {
+    static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand));
+    if (type >= std::size(topologies)) return _recording.fail(@"drawIndexedPrimitives:indirectBuffer: with invalid primitive type");
+    if (!prepare(topologies[type])) return;
+    adreno::bindIndices(_commands, indices, vulkanType(indexType));
+    adreno::drawIndexedIndirect(_commands, arguments);
+}
+
+// A patch is one vertex, whose index is the patch's; see shader::TessellationFactors.
+void Draws::drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory &indices, NSUInteger instances, NSUInteger baseInstance) {
+    if (!prepare(patches)) return;
+    if (!indices.address) return vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
+    adreno::bindIndices(_commands, indices, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), 0, uint32_t(baseInstance));
+}
+
+bool Draws::execute(AdrenoIndirectCommands *commands, NSRange range) {
+    if (!commands) return false;
+    upkeep.retain(commands);
+    AdrenoRenderPipeline *ownPipeline = _pipeline;
+    const StageArguments &prevVertexTable = _vertex.table();
+    const StageArguments &prevFragmentTable = _fragment.table();
+    const bool externalVertex = &prevVertexTable != &vertex;
+    const bool externalFragment = &prevFragmentTable != &fragment;
+    const StageArguments savedVertex = vertex, savedFragment = fragment;
+    vertex = prevVertexTable;
+    fragment = prevFragmentTable;
+    _vertex.set(vertex);
+    _fragment.set(fragment);
+    _directTexSampDirty = true;
+    const bool executed = [commands executeRange:range withDraws:*this];
+    vertex = savedVertex;
+    fragment = savedFragment;
+    _vertex.set(externalVertex ? prevVertexTable : vertex);
+    _fragment.set(externalFragment ? prevFragmentTable : fragment);
+    _directTexSampDirty = true;
+    setPipeline(ownPipeline);
+    return executed;
+}
+bool Draws::execute(AdrenoIndirectCommands *, uint64_t) {
+    // GPU-driven ICB range execution requires A8XX GPU ICB packets (ee5a05d1), intentionally skipped on A735.
+    return false;
+}
+
+// ---- order
+
+void Draws::barrier(MTLRenderStages after, MTLRenderStages before, bool attachments) {
+    // Draws find their arguments and commands before their vertex functions run.
+    Barrier barrier;
+    barrier.add(unitsOf(after), unitsOf(before) | (before & MTLRenderStageVertex ? bit(UnitCommand) : 0));
+    // The client reads its attachments as textures now, at any place: naming the vertex functions as readers takes the pass out of tile
+    // memory, where only an attachment's own pixel could be read.
+    if (attachments) {
+        barrier.add(bit(UnitAttachment), unitsOf(before) | bit(UnitVertex));
+        _part.hasRenderTargetBarrier = true;
+    }
+    record(_commands, barrier, VK_DEPENDENCY_BY_REGION_BIT);
+}

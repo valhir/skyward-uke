@@ -84,7 +84,7 @@ struct State : Device {
     std::mutex submitting;
     Jobs jobs;
     std::mutex conversionsMutex;
-    VkPipeline conversions[2] = {};                    // by Conversion
+    VkPipeline conversions[3] = {};                    // by Conversion (Decode, Encode, Nanoseconds)
 
     ~State();
 };

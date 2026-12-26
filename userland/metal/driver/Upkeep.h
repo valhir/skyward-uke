@@ -10,15 +10,12 @@ NS_ASSUME_NONNULL_BEGIN
 // Memory for what a client passes by value and for the argument records, in blocks that go from one command buffer to the next.
 struct ArgumentBlock {
     adreno::Allocation memory;
-    VkBuffer buffer;
     bool isOfGpu() const { return memory.memory; }
 };
 
 struct Slice {
     void *contents;                                    // write combined: written in order, never read
     uint64_t address;
-    VkBuffer buffer;
-    VkDeviceSize offset;
 };
 
 // What encoded work needs for as long as the GPU may run it.
@@ -31,11 +28,12 @@ public:
 
     void retain(AdrenoResource *_Nullable resource) { if (resource) retain(resource, resource->_retainer); }
     void retain(id object, std::atomic<uint64_t> &retainer) {
+        if (!object) return;
         if (retainer.load(std::memory_order_relaxed) == _serial) return;
         retainer.store(_serial, std::memory_order_relaxed);
         _objects.push_back(object);
     }
-    void retain(id object) { _objects.push_back(object); }
+    void retain(id _Nullable object) { if (object) _objects.push_back(object); }
     void retain(VkCommandBuffer commands) { _commands.push_back(commands); }
     void retain(VkQueryPool queries) { _queries.push_back(queries); }
 

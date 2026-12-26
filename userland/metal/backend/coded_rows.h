@@ -13,6 +13,11 @@ struct CodedRows {
     uint32_t srgb;                                     // the codes are of colours encoded with sRGB's curve, see shader::TextureCodes
     uint32_t texture;                                  // its slot, with one level to write
 };
+// Rows of words or 64-bit timestamps to copy/convert to other rows.
+struct CopiedRows {
+    uint64_t from, to;                                 // addresses of the first entries
+    uint32_t bytesPerRowFrom, bytesPerRowTo;           // zero to repeat one row
+};
 constexpr uint32_t conversionThreads = 8;              // in a row and in a column of a threadgroup
 
 }  // namespace adreno

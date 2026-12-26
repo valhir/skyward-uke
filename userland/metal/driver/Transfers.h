@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The copies of one encoder: Metal 3's of a blit encoder, Metal 4's of a compute encoder.
+#pragma once
+#import "Buffer.h"
+#import "Texture.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class AdrenoCounterSampleBuffer, AdrenoIndirectCommands;
+
+class Transfers {
+public:
+    // COPIES are the encoder's, which writes them back when it ends. A serial encoder's commands wait for each other where they have to.
+    Transfers(Recording &recording, Copies &copies, bool serial) : _recording(recording), _copies(copies), _serial(serial) {}
+
+    // A place in a texture, and the bytes of a buffer whose rows show a part of it.
+    struct Place {
+        AdrenoTexture *texture;
+        NSUInteger slice, level;
+        MTLOrigin origin;
+    };
+    struct Rows {
+        AdrenoBuffer *buffer;
+        NSUInteger offset, bytesPerRow, bytesPerImage;
+    };
+
+    void copy(AdrenoBuffer *_Nullable source, NSUInteger sourceOffset, AdrenoBuffer *_Nullable destination, NSUInteger destinationOffset, NSUInteger bytes);
+    void fill(AdrenoBuffer *_Nullable buffer, NSRange range, uint32_t pattern);
+    void generateMipmaps(AdrenoTexture *_Nullable texture);
+    // False for what cannot be copied.
+    bool copy(const Rows &source, const Place &destination, MTLSize size, MTLBlitOption options);
+    bool copy(const Place &source, const Rows &destination, MTLSize size, MTLBlitOption options);
+    bool copy(const Place &source, const Place &destination, MTLSize size);
+    bool copy(const Place &source, const Place &destination, NSUInteger slices, NSUInteger levels);
+    bool copy(AdrenoTexture *_Nullable source, AdrenoTexture *_Nullable destination);           // as many levels as they have in common
+    bool reset(AdrenoIndirectCommands *_Nullable commands, NSRange range);
+    bool copy(AdrenoIndirectCommands *_Nullable source, NSRange range, AdrenoIndirectCommands *_Nullable destination, NSUInteger index);
+    bool resolve(AdrenoCounterSampleBuffer *_Nullable samples, NSRange range, AdrenoBuffer *_Nullable destination, NSUInteger offset);
+
+private:
+    void refresh(AdrenoResource *_Nullable resource, bool written);
+    void order(AdrenoResource *_Nullable source, AdrenoResource *destination);
+    void copy(AdrenoTexture *source, AdrenoTexture *destination, const std::vector<VkImageCopy> &regions);
+
+    Recording &_recording;
+    Copies &_copies;
+    const bool _serial;
+};
+
+NS_ASSUME_NONNULL_END

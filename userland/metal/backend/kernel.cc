@@ -37,4 +37,10 @@ kern_return_t call(GpuMethod method, const void *in, size_t inBytes, void *out, 
     return result == KERN_SUCCESS && returned != outBytes ? kIOReturnBadMessageID : result;
 }
 
+kern_return_t callRaw(uint32_t selector, const void *in, size_t inBytes, void *out, size_t outBytes) {
+    size_t returned = outBytes;
+    const kern_return_t result = IOConnectCallMethod(connection, selector, nullptr, 0, in, inBytes, nullptr, nullptr, out, out ? &returned : nullptr);
+    return result == KERN_SUCCESS && returned != outBytes ? kIOReturnBadMessageID : result;
+}
+
 }  // namespace kernel

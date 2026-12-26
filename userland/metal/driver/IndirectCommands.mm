@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "IndirectCommands.h"
-#import "ComputeEncoder.h"
-#import "RenderEncoder.h"
+#import "Dispatches.h"
+#import "Draws.h"
 
 #include <algorithm>
 
@@ -11,6 +11,10 @@ namespace {
 enum Setting : uint32_t {
     SetPipeline, SetRegion, SetVertexBuffer = 0x100, SetFragmentBuffer = 0x200, SetKernelBuffer = 0x300, SetThreadgroupMemory = 0x400,
 };
+
+adreno::Memory bufferSlice(AdrenoBuffer *buffer, NSUInteger offset) {
+    return buffer ? adreno::Memory{buffer->_address + offset, buffer->_length > offset ? buffer->_length - offset : 0} : adreno::Memory{};
+}
 
 }  // namespace
 
@@ -65,25 +69,25 @@ enum Setting : uint32_t {
     other->_refused = other->_refused ?: _refused;
 }
 
-- (bool)executeRange:(NSRange)range inRenderEncoder:(AdrenoRenderEncoder *)encoder {
+- (bool)executeRange:(NSRange)range withDraws:(Draws &)draws {
     if (_refused || NSMaxRange(range) > _render.size()) return false;
     for (NSUInteger i = range.location; i < NSMaxRange(range); i++) {
         const auto &command = _render[i];
         if (!command.run) continue;
-        for (const auto &[setting, call] : command.state) call(encoder);
-        command.run(encoder);
+        for (const auto &[setting, call] : command.state) call(draws);
+        command.run(draws);
     }
     return true;
 }
 
-- (bool)executeRange:(NSRange)range inComputeEncoder:(AdrenoComputeEncoder *)encoder {
+- (bool)executeRange:(NSRange)range withDispatches:(Dispatches &)dispatches {
     if (_refused || NSMaxRange(range) > _compute.size()) return false;
     for (NSUInteger i = range.location; i < NSMaxRange(range); i++) {
         const auto &command = _compute[i];
-        if (command.barrier) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+        if (command.barrier) dispatches.wait(bit(UnitCompute), bit(UnitCommand) | bit(UnitCompute));
         if (!command.run) continue;
-        for (const auto &[setting, call] : command.state) call(encoder);
-        command.run(encoder);
+        for (const auto &[setting, call] : command.state) call(dispatches);
+        command.run(dispatches);
     }
     return true;
 }
@@ -136,7 +140,7 @@ enum Setting : uint32_t {
     return self;
 }
 
-using RenderCall = IndirectCommand<AdrenoRenderEncoder *>::Call;
+using RenderCall = IndirectCommand<Draws>::Call;
 - (void)set:(uint32_t)setting to:(RenderCall)call __attribute__((objc_direct)) { _commands->_render[_index].state[setting] = std::move(call); }
 - (void)run:(RenderCall)call __attribute__((objc_direct)) { _commands->_render[_index].run = std::move(call); }
 - (void)refuse:(SEL)method {
@@ -149,18 +153,28 @@ using RenderCall = IndirectCommand<AdrenoRenderEncoder *>::Call;
 - (void)clearBarrier { _commands->_render[_index].barrier = false; }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline {
-    [self set:SetPipeline to:[=](AdrenoRenderEncoder *encoder) { [encoder setRenderPipelineState:pipeline]; }];
+    [self set:SetPipeline to:[=](Draws &draws) { draws.setPipeline((AdrenoRenderPipeline *)pipeline); }];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    [self set:SetVertexBuffer + index to:[=](AdrenoRenderEncoder *encoder) { [encoder setVertexBuffer:buffer offset:offset atIndex:index]; }];
+    [self set:SetVertexBuffer + index to:[=](Draws &draws) {
+        AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
+        draws.upkeep.retain(bound);
+        draws.vertex.setBuffer(bound, offset, index);
+    }];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    [self set:SetVertexBuffer + index to:[=](AdrenoRenderEncoder *encoder) {
-        [encoder setVertexBuffer:buffer offset:offset attributeStride:stride atIndex:index];
+    [self set:SetVertexBuffer + index to:[=](Draws &draws) {
+        AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
+        draws.upkeep.retain(bound);
+        draws.vertex.setBuffer(bound, offset, index, stride);
     }];
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    [self set:SetFragmentBuffer + index to:[=](AdrenoRenderEncoder *encoder) { [encoder setFragmentBuffer:buffer offset:offset atIndex:index]; }];
+    [self set:SetFragmentBuffer + index to:[=](Draws &draws) {
+        AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
+        draws.upkeep.retain(bound);
+        draws.fragment.setBuffer(bound, offset, index);
+    }];
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)type
@@ -168,9 +182,7 @@ using RenderCall = IndirectCommand<AdrenoRenderEncoder *>::Call;
            vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances
           baseInstance:(NSUInteger)base {
-    [self run:[=](AdrenoRenderEncoder *encoder) {
-        [encoder drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances baseInstance:base];
-    }];
+    [self run:[=](Draws &draws) { draws.draw(type, start, count, instances, base); }];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
                    indexCount:(NSUInteger)count
@@ -180,9 +192,12 @@ using RenderCall = IndirectCommand<AdrenoRenderEncoder *>::Call;
                 instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
-    [self run:[=](AdrenoRenderEncoder *encoder) {
-        [encoder drawIndexedPrimitives:type indexCount:count indexType:indices indexBuffer:buffer indexBufferOffset:offset
-                         instanceCount:instances baseVertex:baseVertex baseInstance:baseInstance];
+    [self run:[=](Draws &draws) {
+        AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
+        if (!bound) return;
+        draws.upkeep.retain(bound);
+        draws.use(bound->_memory, bit(UnitVertex), false);
+        draws.drawIndexed(type, bufferSlice(bound, offset), indices, count, instances, baseVertex, baseInstance);
     }];
 }
 - (void)drawPatches:(NSUInteger)controlPoints
@@ -195,10 +210,16 @@ using RenderCall = IndirectCommand<AdrenoRenderEncoder *>::Call;
            tessellationFactorBuffer:(id<MTLBuffer>)factors
      tessellationFactorBufferOffset:(NSUInteger)factorOffset
 tessellationFactorBufferInstanceStride:(NSUInteger)stride {
-    [self run:[=](AdrenoRenderEncoder *encoder) {
-        [encoder setTessellationFactorBuffer:factors offset:factorOffset instanceStride:stride];
-        [encoder drawPatches:controlPoints patchStart:start patchCount:count patchIndexBuffer:indices patchIndexBufferOffset:indexOffset
-               instanceCount:instances baseInstance:base];
+    [self run:[=](Draws &draws) {
+        AdrenoBuffer *factorBuf = (AdrenoBuffer *)factors;
+        draws.upkeep.retain(factorBuf);
+        draws.setTessellationFactors(factorBuf ? factorBuf->_address + factorOffset : 0, factorBuf ? factorBuf->_memory : nil, stride);
+        AdrenoBuffer *indexBuf = (AdrenoBuffer *)indices;
+        if (indexBuf) {
+            draws.upkeep.retain(indexBuf);
+            draws.use(indexBuf->_memory, bit(UnitVertex), false);
+        }
+        draws.drawPatches(start, count, bufferSlice(indexBuf, indexOffset), instances, base);
     }];
 }
 
@@ -239,7 +260,7 @@ REFUSED(setMeshBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(N
     return self;
 }
 
-using ComputeCall = IndirectCommand<AdrenoComputeEncoder *>::Call;
+using ComputeCall = IndirectCommand<Dispatches>::Call;
 - (void)set:(uint32_t)setting to:(ComputeCall)call __attribute__((objc_direct)) { _commands->_compute[_index].state[setting] = std::move(call); }
 - (void)run:(ComputeCall)call __attribute__((objc_direct)) { _commands->_compute[_index].run = std::move(call); }
 - (void)refuse:(SEL)method {
@@ -252,22 +273,22 @@ using ComputeCall = IndirectCommand<AdrenoComputeEncoder *>::Call;
 - (void)clearBarrier { _commands->_compute[_index].barrier = false; }
 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline {
-    [self set:SetPipeline to:[=](AdrenoComputeEncoder *encoder) { [encoder setComputePipelineState:pipeline]; }];
+    [self set:SetPipeline to:[=](Dispatches &dispatches) { dispatches.setPipeline((AdrenoComputePipeline *)pipeline); }];
 }
 - (void)setKernelBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    [self set:SetKernelBuffer + index to:[=](AdrenoComputeEncoder *encoder) { [encoder setBuffer:buffer offset:offset atIndex:index]; }];
+    [self set:SetKernelBuffer + index to:[=](Dispatches &dispatches) { dispatches.setBuffer((AdrenoBuffer *)buffer, offset, index); }];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
-    [self set:SetThreadgroupMemory + index to:[=](AdrenoComputeEncoder *encoder) { [encoder setThreadgroupMemoryLength:length atIndex:index]; }];
+    [self set:SetThreadgroupMemory + index to:[=](Dispatches &dispatches) { dispatches.setThreadgroupMemory(length, index); }];
 }
 - (void)setStageInRegion:(MTLRegion)region {
-    [self set:SetRegion to:[=](AdrenoComputeEncoder *encoder) { [encoder setStageInRegion:region]; }];
+    [self set:SetRegion to:[=](Dispatches &dispatches) { dispatches.setStageInRegion(region); }];
 }
 - (void)concurrentDispatchThreadgroups:(MTLSize)threadgroups threadsPerThreadgroup:(MTLSize)threads {
-    [self run:[=](AdrenoComputeEncoder *encoder) { [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threads]; }];
+    [self run:[=](Dispatches &dispatches) { dispatches.dispatchThreadgroups(threadgroups, threads); }];
 }
 - (void)concurrentDispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)threads {
-    [self run:[=](AdrenoComputeEncoder *encoder) { [encoder dispatchThreads:grid threadsPerThreadgroup:threads]; }];
+    [self run:[=](Dispatches &dispatches) { dispatches.dispatchThreads(grid, threads); }];
 }
 
 REFUSED(setImageblockWidth:(NSUInteger)width height:(NSUInteger)height)
