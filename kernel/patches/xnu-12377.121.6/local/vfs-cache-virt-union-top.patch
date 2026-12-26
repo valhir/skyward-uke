@@ -113,7 +113,7 @@ index c4c57a9..689e9d9 100644
  mount_t
  virt_union_top(mount_t mp)
  {
-@@ -13575,11 +13608,36 @@ virt_union_top(mount_t mp)
+@@ -13575,11 +13608,37 @@ virt_union_top(mount_t mp)
  	if (mp == NULL || !virt_union_hide_lower_enabled()) {
  		return mp;
  	}
@@ -141,6 +141,7 @@ index c4c57a9..689e9d9 100644
 +			uint64_t cur = os_atomic_load(&slot->seq, relaxed);
 +			if ((cur & 1ULL) == 0ULL &&
 +			    os_atomic_cmpxchg(&slot->seq, cur, cur + 1ULL, acquire)) {
++				os_atomic_thread_fence(acq_rel);
 +				os_atomic_store(&slot->gen, gen, relaxed);
 +				os_atomic_store(&slot->mp, mp, relaxed);
 +				os_atomic_store(&slot->top, top, relaxed);
