@@ -2600,10 +2600,15 @@ static void testPresentFeedbackTracker()
   CHECK(r.timestampAbs == 1000000 && r.source == PresentSource::HardwareLatch && !r.clamped);
   CHECK(tr.hwLatchCount == 1);
 
-  // Stale HW latch (> 4 periods old) falls back to fresh HW VSync.
+  // Stale HW latch (> 2 periods old OR older than fresh VSync by > 1 period) falls back to fresh HW VSync.
+  r = tr.resolve(1000000, 1450000, 1440000, 1500000, period120, true);
+  CHECK(r.timestampAbs == 1450000 && r.source == PresentSource::HardwareVsync && !r.clamped);
+  CHECK(tr.hwVsyncCount == 1);
+
+  // Stale HW latch (> 4 periods old) also falls back to fresh HW VSync.
   r = tr.resolve(1000000, 1900000, 1890000, 1950000, period120, true);
   CHECK(r.timestampAbs == 1900000 && r.source == PresentSource::HardwareVsync && !r.clamped);
-  CHECK(tr.hwVsyncCount == 1);
+  CHECK(tr.hwVsyncCount == 2);
 
   // Future timestamp (> nowAbs) rejected; stale VSync (> 2 periods) falls back to familyTime.
   r = tr.resolve(2600000, 1900000, 2400000, 2500000, period144, true);
@@ -3671,6 +3676,89 @@ static void testZ33UbwcGuardInFlightAndVblHysteresis()
   CHECK(!h.idle && h.idleGraceLeft == goprefresh::kVblIdleGraceFrames);
 }
 
+static void testZ53DefaultsAndAsyncCursorOvertake()
+{
+  // 1. fVrrMinHz=0 default when piano-dpu-idle-refresh=0 (B6) & fStatusLog=0 default (C4) & ModeBlock (B18).
+  CHECK(goprefresh::defaultVrrMinHz(false, 0u) == 0u);
+  CHECK(goprefresh::defaultVrrMinHz(false, 1u) == 30u);
+  CHECK(goprefresh::defaultVrrMinHz(false, 2u) == 30u);
+  CHECK(goprefresh::defaultVrrMinHz(true, 1u) == 0u);
+  CHECK(goprefresh::kDefaultStatusLog == 0u);
+  CHECK(goprefresh::kModeBlock == 0x41u && sizeof(goprefresh::ModeBlock) == 44u);
+
+  uint64_t words[goprefresh::kWords] = {};
+  const uint32_t defMin = goprefresh::defaultVrrMinHz(false, 0u);
+  CHECK(!(defMin >= 24u && defMin < 120u));
+  CHECK(goprefresh::fixedAttributes(120u, [](uint64_t ns) { return ns; }, words));
+  CHECK(words[goprefresh::kMinFixed] == words[goprefresh::kMaxFixed] && words[goprefresh::kStepFixed] == 0u);
+
+  // 2. erhai PR #571 async cursor overtake: pure Layer-1 moves overtake slow Layer-0 GPU frames,
+  //    while ordered (Layer 0 + Layer 1, or show/hide Layer 1) swaps stay strictly ordered.
+  int sBase0 = 1, sBase1 = 2, sCur0 = 10, sCur1 = 11;
+  gopcompose::Pipeline pipe;
+  gopcompose::Slot slot;
+  gopcompose::Busy busy;
+  gopcompose::InFlight<int, 16> flight;
+  gopcompose::LayerChange ch{};
+
+  // Initial swap shows base0 + cur0 together -> ordered = true.
+  gopcompose::SwapLayers sw1{};
+  sw1.mask = 3u;
+  sw1.surface[0] = &sBase0;
+  sw1.surface[1] = &sCur0;
+  sw1.x1 = 100; sw1.y1 = 100;
+  gopcompose::Job j1 = pipe.swapJob(sw1, false, 0, true, &ch);
+  CHECK(j1.ordered && j1.kind == gopcompose::Job::kFull);
+
+  // Frame 2 updates base1 alone (slow GPU frame) -> ordered = false.
+  gopcompose::SwapLayers sw2{};
+  sw2.mask = 1u;
+  sw2.surface[0] = &sBase1;
+  gopcompose::Job j2 = pipe.swapJob(sw2, true, 10, true, &ch);
+  CHECK(!j2.ordered && j2.kind == gopcompose::Job::kFull);
+  gopcompose::Job disp{};
+  CHECK(gopcompose::offer(slot, j2, &disp) == gopcompose::Offer::Taken);
+  int req2 = 2, req3 = 3, req4 = 4;
+  CHECK(flight.push({&req2, 2, j2.serial, 100, false}));
+  gopcompose::Job active{};
+  CHECK(gopcompose::takeJob(slot, busy, &active));
+
+  // Cursor move while j2 waits on GPU: layer 1 only, stays visible -> ordered = false, cursor overtake eligible!
+  gopcompose::SwapLayers sw3{};
+  sw3.mask = 2u;
+  sw3.surface[1] = &sCur1;
+  sw3.x1 = 1590; sw3.y1 = 400;
+  gopcompose::Job j3 = pipe.swapJob(sw3, false, 0, true, &ch);
+  CHECK(!j3.ordered && j3.kind == gopcompose::Job::kCursor);
+  CHECK(gopcompose::offer(slot, j3, &disp) == gopcompose::Offer::Taken);
+  CHECK(flight.push({&req3, 3, j3.serial, 110, true}));
+
+  const gopcompose::CursorTaken taken = gopcompose::takeCursor(slot, busy, active);
+  CHECK(taken.show && !taken.shared && taken.dropped.overlay == &sCur0);
+  CHECK(active.overlay == &sCur1 && active.x1 == 1590 && active.y1 == 400);
+  CHECK(active.cursorContent == j3.content && active.newestContent() == j3.content);
+  CHECK(!slot.busy && busy.cursor == j3.serial);
+
+  // Async cursor swap completes BEFORE slower j2!
+  gopcompose::InFlight<int, 16>::Entry popped{};
+  CHECK(flight.popDone(/*done=*/j1.serial, /*cursorShown=*/busy.cursor, &popped));
+  CHECK(popped.id == 3u && popped.cursor);
+  // j2 still waits until done >= j2.serial.
+  CHECK(!flight.popDone(j1.serial, busy.cursor, &popped));
+
+  // Hiding cursor is ordered (must wait for frame) and takeCursor refuses to overtake!
+  gopcompose::SwapLayers sw4{};
+  sw4.mask = 2u;
+  sw4.surface[1] = nullptr;
+  gopcompose::Job j4 = pipe.swapJob(sw4, false, 0, true, &ch);
+  CHECK(j4.ordered && j4.kind == gopcompose::Job::kCursor);
+  CHECK(gopcompose::offer(slot, j4, &disp) == gopcompose::Offer::Taken);
+  CHECK(flight.push({&req4, 4, j4.serial, 120, false}));
+  active.overlayChanged = false;
+  const gopcompose::CursorTaken blocked = gopcompose::takeCursor(slot, busy, active);
+  CHECK(!blocked.show && slot.busy);
+}
+
 int main()
 {
     testZ33UbwcGuardInFlightAndVblHysteresis();
@@ -3695,6 +3783,7 @@ int main()
     testWimgMapPolicyAndPr18AndThrottle();
     testHwCursorAndUbwcLayout();
     testPresentFeedbackTracker();
+    testZ53DefaultsAndAsyncCursorOvertake();
     testSwapSyncAndHoldFenceCover();
     testSwapChainTimeline();
     testGpuFrameSurfacePixelsAndFlipRelatch();

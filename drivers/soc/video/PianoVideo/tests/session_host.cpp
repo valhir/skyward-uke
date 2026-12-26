@@ -577,12 +577,90 @@ static void vp9InitResAndComvSkipTest()
   (void)vs.shutdown();
   CHECK(vs.r.stage == Finished && vp.hw.lastStage == errStage);
 }
+static void hevc10BitHighTierReconfigureTest()
+{
+  // C6 / C18 regression test: HEVC 10-bit Main10 High-Tier (tier=1) PSC must send HFI_PROP_TIER (0x03000109)
+  // on Port 2 Reconfigure (previously dead loop bound i <= 9 skipped i == 10 for Codec::Hevc).
+  struct HevcTierPeer : Peer {
+    bool resumed = false;
+    bool sentPort2P010 = false;
+    bool sentPort2TierAfterResume = false;
+    uint32_t port2TierVal = 0;
+    int send(unsigned bytes, const char *)
+    {
+      CHECK(hfi::write(mem, hfi::kCmdq, tx, bytes, [] {}) == 0);
+      uint32_t data[hfi::kBufferWords], size = 0;
+      CHECK(hfi::read(mem, hfi::kCmdq, data, sizeof data, &size, [] {}) == 0);
+      const uint32_t *p = data + 8;
+      const uint32_t type = p[1], port = p[4];
+      if (type == 0x01000003) {
+        activeSid = p[8];
+        return 0;
+      }
+      if (type == 0x01000008) {
+        resumed = true;
+        return 0;
+      }
+      if (type == 0x01000009 && p[8] == 1) {
+        std::vector<uint32_t> b(p + 8, p + 24);
+        b[7] = 0;
+        b[8] = b[9] = 0;
+        reply({packet(type, 0, 1, 5, b)});
+        // Emit HEVC Main10 (profile=2) High-Tier (tier=1) 10-bit (0x000a000a) PSC.
+        reply({packet(0x0100000c, 0, 1, 0),
+               packet(0x03000103, 0, 1, 1, {0x014000f0u}),
+               packet(0x03000105, 0, 1, 13, {0, 0}),
+               packet(0x0300010f, 0, 1, 1, {0x000a000au}),
+               packet(0x03000124, 0, 1, 1, {4u}),
+               packet(0x03000107, 0, 1, 1, {2u}),
+               packet(0x03000108, 0, 1, 1, {150u}),
+               packet(0x03000109, 0, 1, 1, {1u}),
+               packet(0x03000127, 0, 1, 1, {2u}),
+               packet(0x03000155, 0, 1, 1, {0x14000003u})});
+        return 0;
+      }
+      if (type == 0x03000101 && port == 2 && p[0] >= 36 && p[8] == 3u)
+        sentPort2P010 = true;
+      if (resumed && type == 0x03000109 && port == 2 && p[0] >= 36) {
+        sentPort2TierAfterResume = true;
+        port2TierVal = p[8];
+      }
+      if (type == 0x01000006 || type == 0x01000004)
+        reply({packet(type, 1, port, 0)});
+      return 0;
+    }
+  } hp;
+  Layout l;
+  CHECK(l.init(Codec::Hevc, 320, 240, 12, 0, 0, /*isTenBit=*/true));
+  hp.arena.resize(l.arenaBytes, 0);
+  hp.dma.arena = hp.arena.data();
+  SelfTest<HevcTierPeer> hs(hp, l);
+  hs.codec = Codec::Hevc;
+  hs.expectedWidth = 320;
+  hs.expectedHeight = 240;
+  hs.expectedCodedW = 320;
+  hs.expectedCodedH = 240;
+  hs.expectedProfile = 2;
+  hs.expectedLevel = 150;
+  hs.expectedTier = 1;  // High-Tier Main10: must be echoed on Port 2 Reconfigure after Resume!
+  hs.expectedBitDepth = 10;
+  std::vector<uint8_t> hevcAu(32, 0x42u);
+  hs.accessUnit = hevcAu.data();
+  hs.accessUnitBytes = uint32_t(hevcAu.size());
+  hs.deadline = 100000;
+  (void)hs.transaction();
+  CHECK(hp.resumed);
+  CHECK(hp.sentPort2P010);
+  CHECK(hp.sentPort2TierAfterResume && hp.port2TierVal == 1u);
+}
+
 int main()
 {
   nativeTests();
   layoutTests();
   dynamicMultiCodecTests();
   vp9InitResAndComvSkipTest();
+  hevc10BitHighTierReconfigureTest();
   for (unsigned n : {1u, 4u, 7u, 64u})
     happy(n);
   for (unsigned i = 0; i < 17; ++i)

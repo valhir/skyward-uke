@@ -448,4 +448,23 @@ constexpr uint32_t packSwapWaitC(uint32_t lastCompleted, uint32_t options)
     return (lastCompleted & 0x00ffffffu) | ((options & 0x7fu) << 24) | (options & 0x80000000u);
 }
 
+// Default native-gop-display-status logging policy: 0 (off) avoids per-frame fCopyLock wait-log
+// contention and 10 s GOPSTATUS bursts into pstore-console / UFS NVRAM log flushes (C4).
+constexpr uint32_t kDefaultStatusLog = 0u;
+
+// Default VRR minimum refresh rate: 0 (fixed rate, matching erhai fixedAttributes(120)) when
+// piano-dpu-idle-refresh=0 so CoreAnimation never stamps 60/40/30 Hz ProMotion targets onto a
+// fixed-120 Hz DPU; 30 Hz when idle refresh is explicitly enabled on the internal panel.
+constexpr uint32_t defaultVrrMinHz(bool external, uint32_t idleRefresh)
+{
+    return (!external && idleRefresh != 0u) ? 30u : 0u;
+}
+
+// IOMobileFramebufferGetDigitalOutMode's block: the color and timing element a display runs in.
+constexpr unsigned kModeBlock = 0x41u;
+struct ModeBlock {
+    uint32_t zero, colorID, timingID, rest[8];
+};
+static_assert(sizeof(ModeBlock) == 44, "the size WindowServer asks for");
+
 }   // namespace goprefresh
