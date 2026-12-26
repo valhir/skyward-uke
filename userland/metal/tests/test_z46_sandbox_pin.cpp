@@ -83,13 +83,22 @@ void testWebKitGpuSilentSelectors() {
             if (a == sel) return true;
         return false;
     };
+    auto isDefinedMethod = [](uint32_t m) {
+        return m <= uint32_t(GpuMethodClose) || m >= uint32_t(GpuMethodWindow);
+    };
     for (uint32_t m = 0; m < GpuMethodCount; ++m) {
+        // Gap selectors 10..15 have no normalized GpuMethod entry (10/14/15 are wire aliases).
+        if (!isDefinedMethod(m)) continue;
         const uint32_t wire = expectedWireSelector(GpuMethod(m));
         assert(allowed(wire));
-        // No two methods map to the same wire selector.
-        for (uint32_t n = m + 1; n < GpuMethodCount; ++n)
+        // No two defined methods map to the same wire selector.
+        for (uint32_t n = m + 1; n < GpuMethodCount; ++n) {
+            if (!isDefinedMethod(n)) continue;
             assert(wire != expectedWireSelector(GpuMethod(n)));
+        }
     }
+    assert(expectedWireSelector(GpuMethodWindow) == 16);
+    assert(expectedWireSelector(GpuMethodWindowImage) == 17);
 }
 
 }  // namespace
