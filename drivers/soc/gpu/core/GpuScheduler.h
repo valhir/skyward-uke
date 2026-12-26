@@ -21,13 +21,15 @@ struct GpuJob {
     GpuJob *next_marked=nullptr;                       /* jobs whose surfaces one thread marks */
     bool marking=false;                                /* that is not done: not on the ring yet */
     uint32_t cold=0;                                   /* of its surfaces, those whose pages are not the GPU's yet; under the scheduler's lock */
-    bool skipped=false;                                /* it runs nothing and waits for nothing, and still signals */
+    bool skipped=false;                                /* it runs nothing and still signals */
     bool stood=false;                                  /* the GPU was in it when a recovery that blamed nobody began */
     Rank rank=Rest;                                    /* Desktop (render_server), Before (hurried prerequisite), or Rest */
     uint8_t lane=0;                                    /* ring lane (0=High, 1=Low) it was emitted onto */
     uint16_t ibs=0,surfaces=0,writes=0,signals=0;      /* writes: how many of its surfaces, the first ones, it writes */
     uint16_t waits=0;                                  /* one per surface, for the write it follows, and the caller's */
 
+    /* Each surface remembers only its latest writer. Even a skipped writer must retire after its predecessor. */
+    unsigned waitCount() const {return skipped?writes:waits;}
     GpuMoment *wait() {return reinterpret_cast<GpuMoment *>(this+1);}
     GpuMoment *signal() {return wait()+waits;}
     GpuSurface **surface() {return reinterpret_cast<GpuSurface **>(signal()+signals);}
@@ -68,12 +70,20 @@ public:
     bool pending() const {return __atomic_load_n(&pending_.first,__ATOMIC_RELAXED)!=nullptr;}
     bool dual() const {return dual_;}
     bool laneRunning(unsigned lane) const {return lane<Lanes && __atomic_load_n(&lanes_[lane].running.first,__ATOMIC_RELAXED)!=nullptr;}
-    bool needsTurn() const {return dual_ && preempt_.turn && (laneRunning(High) || laneRunning(Low));}
+    bool laneBusy(unsigned lane) const
+    {
+        return lane<Lanes && (laneRunning(lane) || __atomic_load_n(&lanes_[lane].probe_seq,__ATOMIC_ACQUIRE)!=0u);
+    }
+    bool needsTurn() const {return dual_ && preempt_.turn && (laneBusy(High) || laneBusy(Low));}
+    uint32_t desktopCount() const {return __atomic_load_n(&desktop_,__ATOMIC_ACQUIRE);}
     /* Puts every job that can run on the ring(s); placed: whether there was one. The GPU is held awake. */
     IOReturn place(bool *placed);
     /* Called from deferred CP_SW completion handler under the device lock with the GPU awake. */
     bool preemptComplete();
     void halt(bool halted) {halted_=halted;}
+    /* About once a second, the GPU held awake. A job that has had it to itself since the last tick is probed with a CP_NOP
+     * on the other lane (in dual-ring mode), or if it is a skipped job of a closed client, halted for recovery once alone. */
+    bool tick();
     /* Any context, the fence interrupt's included: publishes what the ring(s) finished; whether that was anything. */
     bool complete();
     bool running() const {return laneRunning(High) || (dual_ && laneRunning(Low));}
@@ -84,8 +94,9 @@ public:
     /* False when the timeline has moved on since. */
     bool ran(const GpuMoment &,GpuRun *);
     /* The GPU stopped for a recovery. The job it stood in is skipped when the hang can be a job's fault (or it stood there twice); the rest
-     * go back to the front of the line. replayed: how many, without those of the same program. */
-    GpuJob *rewind(bool blame,uint32_t *replayed);
+     * go back to the front of the line. Other queues of the same connection can run again unless the connection is closed or revoked. */
+    struct Replay {uint32_t others=0,siblings=0;};
+    GpuJob *rewind(bool blame,Replay &replay);
     template<class F> void eachPending(F f) {for(GpuJob *job=pending_.first;job;job=job->next)f(job);}
     GpuSpin &completion() {return completion_;}
 
@@ -95,6 +106,8 @@ private:
         GpuJobList running;                            /* under completion_; in ring order */
         uint64_t busy_since=0;                         /* under completion_ */
         uint32_t seen=0;
+        uint32_t ticked=0;                             /* head seq observed on previous tick(), under completion_ */
+        uint32_t probe_seq=0;                          /* pending tick() CP_NOP liveness probe fence, 0 when none */
     };
     RingLane lanes_[Lanes]{};
     GpuPreemptOps preempt_{};
@@ -107,7 +120,9 @@ private:
     uint64_t retired_count_=0;                         /* monotonic count of finished jobs across all lanes */
     uint32_t next_seq_=0;                              /* monotonic fence counter shared across lanes */
     uint32_t rest_on_ring_=0;                          /* in-flight Rest jobs across lanes */
-    uint64_t desktop_at_=0;                            /* mach_absolute_time of last Desktop activity */
+    uint32_t desktop_=0;                               /* Desktop jobs in pending_ + on ring(s) */
+    uint64_t desktop_at_=0;                            /* mach_absolute_time when the last Desktop job finished */
+    uint64_t placed_=0;                                /* monotonic placement counter for round-robin in_turn */
     /* Room for MaxIbs IBs (4 dwords each) plus 7-dword between-IB yield markers on Low ring. */
     uint32_t words_[MaxIbs*11]{};
     uint8_t laneFor(const GpuJob *job) const {return (dual_ && job->rank==GpuJob::Rest)?uint8_t(Low):uint8_t(High);}

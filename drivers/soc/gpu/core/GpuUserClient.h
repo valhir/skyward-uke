@@ -2,6 +2,7 @@
 #ifndef GPU_USER_CLIENT_H
 #define GPU_USER_CLIENT_H
 #include "GpuDevice.h"
+#include "GpuWindows.h"
 class IOService;
 class IOUserClient;
 class IOMemoryMap;

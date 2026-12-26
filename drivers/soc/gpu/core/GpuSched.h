@@ -34,9 +34,13 @@ typedef struct thread_call A830Call;
 static inline uint64_t a830Now(void) {return mach_absolute_time();}
 static inline uint64_t a830NsToAbs(uint64_t ns) {uint64_t abs=0;nanoseconds_to_absolutetime(ns,&abs);return abs;}
 static inline uint64_t a830AbsToNs(uint64_t abs) {uint64_t ns=0;absolutetime_to_nanoseconds(abs,&ns);return ns;}
-static inline int a830AssertWait(void *event,uint64_t deadline,bool signals=true)
+static inline int a830AssertWait(void *event,uint64_t deadline,bool signals=true,bool exact=false)
 {
-    return assert_wait_deadline(static_cast<event_t>(event),signals?THREAD_ABORTSAFE:THREAD_INTERRUPTIBLE,deadline);
+    const wait_interrupt_t interruptible=signals?THREAD_ABORTSAFE:THREAD_INTERRUPTIBLE;
+    if(exact)
+        return assert_wait_deadline_with_leeway(static_cast<event_t>(event),interruptible,
+                                                TIMEOUT_URGENCY_SYS_CRITICAL,deadline,0);
+    return assert_wait_deadline(static_cast<event_t>(event),interruptible,deadline);
 }
 static inline int a830Block(void) {return thread_block(THREAD_CONTINUE_NULL);}
 static inline void a830ClearWait(void) {clear_wait(current_thread(),THREAD_AWAKENED);}
@@ -60,6 +64,15 @@ uint64_t a830Now(void);
 uint64_t a830NsToAbs(uint64_t ns);
 uint64_t a830AbsToNs(uint64_t abs);
 int a830AssertWait(void *event,uint64_t deadline,bool signals=true);
+#if defined(MUYU_GPU_HOST_TEST_EXACT_WAIT)
+int a830AssertWait(void *event,uint64_t deadline,bool signals,bool exact);
+#else
+static inline int a830AssertWait(void *event,uint64_t deadline,bool signals,bool exact)
+{
+    (void)exact;
+    return a830AssertWait(event,deadline,signals);
+}
+#endif
 int a830Block(void);
 void a830ClearWait(void);
 void a830Wakeup(void *event);

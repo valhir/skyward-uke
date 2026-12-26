@@ -33,10 +33,19 @@ inline uint32_t absToUsSat(uint64_t abs_ticks)
 
 /* ---- buffers */
 
-uint64_t GpuDevice::softSurfaceCap() const
+/* Not its surfaces: any program can make those. */
+uint64_t GpuDevice::keptLocked() const
+{
+    uint64_t has=0;
+    for(const GpuConnection *c=connections_;c;c=c->next)if(c->render_server)has+=c->bytes;
+    return has<config_.render_reserve?config_.render_reserve-has:0;
+}
+
+uint64_t GpuDevice::softSurfaceCapLocked() const
 {
     const uint64_t limit=config_.info.budget_bytes;
-    const uint64_t usable=limit>config_.render_reserve?limit-config_.render_reserve:0;
+    const uint64_t kept=keptLocked();
+    const uint64_t usable=limit>kept?limit-kept:0;
     /* 3/8 of usable non-reserved budget (= half of the 3/4 pressure threshold), clamped to 2.5 GiB. */
     const uint64_t scaled=usable?(usable/8)*3:(limit/4);
     return scaled<SoftSurfaceCapBytes?scaled:SoftSurfaceCapBytes;
@@ -49,7 +58,8 @@ uint64_t GpuDevice::orphanSurfaceCap() const
 bool GpuDevice::underPressureLocked() const
 {
     const uint64_t limit=config_.info.budget_bytes;
-    const uint64_t usable=limit>config_.render_reserve?limit-config_.render_reserve:0;
+    const uint64_t kept=keptLocked();
+    const uint64_t usable=limit>kept?limit-kept:0;
     return wired_>usable-usable/4;
 }
 bool GpuDevice::hasOpenConnectionLocked() const
@@ -63,7 +73,7 @@ IOReturn GpuDevice::charge(uint64_t bytes,bool render_server)
     for(unsigned pass=0;;++pass) {
         {
             GpuHeld held(lock_);
-            if(wired_+bytes+keptFrom(render_server)<=config_.info.budget_bytes) {wired_+=bytes;return kIOReturnSuccess;}
+            if(wired_+bytes+(render_server?0:keptLocked())<=config_.info.budget_bytes) {wired_+=bytes;return kIOReturnSuccess;}
         }
         if(pass==0)sweep(false);                       /* what was closed or aged out may be all that is missing */
         else if(pass==1) {
@@ -71,7 +81,7 @@ IOReturn GpuDevice::charge(uint64_t bytes,bool render_server)
             bool ok=false;
             while(giveBack(true)) {
                 GpuHeld held(lock_);
-                if(wired_+bytes+keptFrom(render_server)<=config_.info.budget_bytes) {wired_+=bytes;ok=true;break;}
+                if(wired_+bytes+(render_server?0:keptLocked())<=config_.info.budget_bytes) {wired_+=bytes;ok=true;break;}
             }
             bury();
             if(ok)return kIOReturnSuccess;
@@ -650,7 +660,7 @@ bool GpuDevice::giveBack(bool reclaim)
                 unlinkSurfaceLocked(gone,oldest_orphan_at);
             }
             if(!gone && oldest_wired) {
-                const uint32_t idle_limit=(pressure || surface_bytes_>softSurfaceCap())?IdleTicksPressure:IdleTicksHot;
+                const uint32_t idle_limit=(pressure || surface_bytes_>softSurfaceCapLocked())?IdleTicksPressure:IdleTicksHot;
                 if(reclaim || oldest_wired_age>=idle_limit) {
                     cold=oldest_wired;
                     cold->pages=GpuSurfacePages::Leaving;
@@ -690,9 +700,25 @@ void GpuDevice::tick()
     __atomic_fetch_add(&ticks_,1,__ATOMIC_RELAXED);
     a830CallEnter(sweeper_);
 }
+void GpuDevice::probe()
+{
+    const uint32_t tick=__atomic_load_n(&ticks_,__ATOMIC_RELAXED);
+    if(tick==probed_)return;
+    probed_=tick;
+    const GpuServices &services=config_.services;
+    if(!scheduler_.running() || services.acquire(services.context))return;
+    bool well;
+    {
+        GpuHeld held(lock_);
+        well=scheduler_.tick();
+    }
+    services.release(services.context);
+    if(!well)services.ring_failed(services.context);
+}
 void GpuDevice::sweepCall(void *self,void *)
 {
     auto *device=static_cast<GpuDevice *>(self);
     if(device->scheduler_.complete())device->retired();
+    device->probe();
     device->sweep();
 }

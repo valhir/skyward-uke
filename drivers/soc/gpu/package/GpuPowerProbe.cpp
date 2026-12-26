@@ -2352,6 +2352,9 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
 }
 extern "C" {
 extern uint64_t gPhysSize;
+// Exported by ARMPlatformStandIn (drivers/common/smmu/Sm8750SmmuLock.cpp) and imported via MuyuGpu.json.
+extern volatile uint32_t sm8750_gcc_vote_owner;
+bool muyu_gpu_turnip_cx_on(void *);
 }
 void armGmuBusyCounter();
 uint64_t gpuBusyTicks();
@@ -2374,6 +2377,15 @@ bool turnipIfpcEnabled(void *) { return gIfpcWanted; }
 IOReturn turnipRestartGpu(void *, uint32_t completed) { return gpuRestart(nullptr, &gRing, completed); }
 void turnipSetActlr(void *) { gpuSetActlr(); }
 uint64_t turnipRamBytes(void *) { return gPhysSize; }
+bool turnipGxOn(void *) { return gxOn(); }
+bool turnipReadRbbmStatus(void *, uint32_t *out) {
+    if (!out || !gxOn()) return false;
+    *out = gpuRd(A740_RBBM_STATUS);
+    return true;
+}
+bool turnipHfiPoisoned(void *) {
+    return __atomic_load_n(&gColdDevice.hfi.poisoned, __ATOMIC_ACQUIRE) != 0u;
+}
 bool turnipAuxEnter(void *) {
     if (__atomic_load_n(&gGpuRestarting, __ATOMIC_ACQUIRE)) return false;
     __atomic_fetch_add(&gGpuAuxReaders, 1u, __ATOMIC_ACQ_REL);
@@ -2535,7 +2547,8 @@ void gpuStart() {
                 turnipArmBusyCounter, turnipReadBusyTicks, turnipVoteLevel, turnipCurrentLevel,
                 turnipIfpcHoldGx, turnipIfpcAllowCollapse, turnipIfpcEnabled, turnipRestartGpu,
                 turnipSetActlr, turnipRamBytes, turnipAuxEnter, turnipAuxExit,
-                gPreemptWanted ? &gRing1 : nullptr, turnipPreemptIo, ringNow
+                gPreemptWanted ? &gRing1 : nullptr, turnipPreemptIo, ringNow,
+                muyu_gpu_turnip_cx_on, turnipGxOn, turnipReadRbbmStatus, turnipHfiPoisoned
             };
             const IOReturn pub = muyu_gpu_turnip_start(&hwOps);
             snprintf(row, sizeof row, "PT s%x fsr%x", unsigned(pub), gpuFsr());
@@ -2758,6 +2771,8 @@ static volatile uint32_t gGpuCeilingSlots[muyu_gpu_dcvs::kCeilingSlotCount] = {}
 extern "C" void muyu_gpu_set_ceiling_slot(unsigned slot, unsigned maxLevel) {
     if (slot >= muyu_gpu_dcvs::kCeilingSlotCount) return;
     __atomic_store_n(&gGpuCeilingSlots[slot], maxLevel, __ATOMIC_RELEASE);
+    if (muyu_gpu_turnip_enabled())
+        muyu_gpu_turnip_set_ceiling_slot(slot, maxLevel);
     IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE);
     if (lk) {
         IOLockLock(lk);
@@ -3367,7 +3382,7 @@ void gmuPrerequisites(const gpb_result &r) {
         //   and the hub/gmu CFG low bits after the switch (505 = GPLL0/3, 303 = PLL1/2)
         native_gpu_power_stage = 0x61;
         gpb_gmu_clock_on &o = native_gpu_gmu_clock_on;
-        gpb_gmu_clocks_on(&io, &scratch, &k, &o);
+        gpb_gmu_clocks_on_locked(&io, &scratch, &k, &o, &sm8750_gcc_vote_owner, GPB_GCC_VOTE_OWNER_GPU);
         snprintf(row, sizeof row, "C s%u f%u l%u u%u/%u p%08x o%x h%03x g%03x", o.step, o.failed, o.lock_polls, o.hub_polls,
                  o.gmu_polls, o.pll1_mode, o.pll1_opmode, o.hub_cfg & 0x7ff, o.gmu_cfg & 0x7ff);
         setRow(5, row);
@@ -3984,14 +3999,13 @@ int pmGateClocksAndCollapseCx(void *, bool *cxCollapsedOut) {
     bool collapsed = false;
     rc = muyu_gpu_suspend::collapseCxGdsc(&io, &collapsed);
     if (rc) return rc;
-    // Drop GCC GPLL0 votes only when CX actually collapsed (do not yank under another CX voter).
+    // Drop GCC GPLL0 votes only when CX actually collapsed (do not yank under another CX voter),
+    // serialized via sm8750_gcc_vote_owner against concurrent peripheral RMWs on GPB_GCC_PLL_VOTE.
     if (collapsed) {
-        uint32_t vote = 0;
-        if (!rd(nullptr, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &vote) && (vote & GPB_GPLL0_VOTES)) {
-            (void)wr(nullptr, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, vote & ~GPB_GPLL0_VOTES);
-        }
+        (void)gpb_gcc_vote_update_locked(&io, &sm8750_gcc_vote_owner, GPB_GCC_VOTE_OWNER_GPU,
+                                         GPB_GPLL0_VOTES, 0u, nullptr);
     }
-    gPmCxCollapsed = collapsed;
+    __atomic_store_n(&gPmCxCollapsed, collapsed, __ATOMIC_RELEASE);
     if (cxCollapsedOut) *cxCollapsedOut = collapsed;
     return 0;
 }
@@ -4001,7 +4015,13 @@ int pmRestoreCxAndClocks(void *) {
     // 1. Restore CX GDSC if collapsed.
     int rc = muyu_gpu_suspend::restoreCxGdsc(&io);
     if (rc) return rc;
-    // 2. Re-read GPUCC/GCC state and bring up GCC GPLL0 votes, PLL0/PLL1, Hub/GMU RCGs, and branches.
+    __atomic_store_n(&gPmCxCollapsed, false, __ATOMIC_RELEASE);
+    // 2. Assert GCC GPLL0 votes under sm8750_gcc_vote_owner before gpb_gmu_clocks_on(),
+    // then bring up PLL0/PLL1, Hub/GMU RCGs, and branches.
+    if (gpb_gcc_vote_update_locked(&io, &sm8750_gcc_vote_owner, GPB_GCC_VOTE_OWNER_GPU,
+                                   0u, GPB_GPLL0_VOTES, nullptr))
+        return -1;
+    IODelay(10);
     gpb_result scratch = native_gpu_power_result;
     scratch.cc = GPB_DONE;
     (void)rd(nullptr, GPB_WIN_GCC_GPU, GPB_GCC_GPU_CFG_AHB, &scratch.cfg_ahb_after);
@@ -4009,7 +4029,7 @@ int pmRestoreCxAndClocks(void *) {
     gpb_gmu_clocks k{};
     gpb_read_gmu_clocks(&io, &scratch, &k);
     gpb_gmu_clock_on o{};
-    gpb_gmu_clocks_on(&io, &scratch, &k, &o);
+    gpb_gmu_clocks_on_locked(&io, &scratch, &k, &o, &sm8750_gcc_vote_owner, GPB_GCC_VOTE_OWNER_GPU);
     if (o.step != 7u || o.failed != 0) {
         IOLog("MuyuGpu: pm clock restore failed step=%u fail=%d cx=%#x cxgmu=%#x smmu=%#x pll1=%#x/%#x hub=%#x gmu=%#x\n",
               o.step, o.failed, scratch.cx_gdscr, o.cx_gmu, o.cc_smmu,
@@ -4386,6 +4406,15 @@ extern "C" int muyu_gpu_pm_resume(char *logBuf, size_t logSize) {
     }
     if (gPmLock) IOLockUnlock(gPmLock);
     return static_cast<int>(rc);
+}
+
+extern "C" bool muyu_gpu_turnip_cx_on(void *) {
+    if (__atomic_load_n(&gPmCxCollapsed, __ATOMIC_ACQUIRE))
+        return false;
+    uint32_t gdscr = 0u;
+    if (rd(nullptr, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &gdscr) != 0)
+        return false;
+    return gpb_gdsc_on(gdscr) != 0;
 }
 
 extern "C" void sheng_gpu_power_probe(void) {

@@ -14,7 +14,8 @@
     "com.apple.kpi.libkern": "18.0.0",
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
-    "com.apple.kpi.unsupported": "18.0.0"
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0"
   },
   "personalities": {
     "MuyuGpu": {
@@ -31,7 +32,8 @@
       "IOProviderClass": "NativeAdrenoGpuPublished",
       "IOMatchCategory": "IOAccelerator",
       "MetalPluginName": "NativeAdrenoMetalV2",
-      "MetalPluginClassName": "NativeAdrenoMetalDevice"
+      "MetalPluginClassName": "NativeAdrenoMetalDevice",
+      "gpu-core-count": 3
     }
   },
   "vtable": [

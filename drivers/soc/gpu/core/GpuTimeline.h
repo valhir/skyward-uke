@@ -66,6 +66,7 @@ struct GpuTimeline {
     uint32_t waiting=0;                                /* threads of the kernel asleep on it, as GpuSlots::waiting */
     /* Of a queue. */
     uint64_t submitted=0;                              /* the value of its newest job */
+    uint64_t served=0;                                 /* last placement sequence, for round-robin in_turn */
     uint32_t on_ring=0;
     GpuView faults{};                                  /* where the newest job skipped shows; under the completion lock */
     GpuRun run{};                                      /* of the job that brought it to value; under the completion lock */
