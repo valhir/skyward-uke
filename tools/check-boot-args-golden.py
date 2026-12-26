@@ -20,7 +20,7 @@ DEFAULT_BASELINE = ROOT / "boards/muyu/Sample.plist"
 APPLE_COMMON_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 DEFAULT_DRIVER_DEFAULTS = {
     "piano-dpu-smmu": 2,
-    "piano-dpu-cursor": 0,
+    "piano-dpu-cursor": 1,
     "piano-dpu-ubwc": 2,
 }
 HEADER_FMT = "<4I1024s"
@@ -245,10 +245,10 @@ class GoldenBootArgsLintTest(unittest.TestCase):
         self.assertEqual(allow, set())
         self.assertEqual(golden_vals.get("muyu-thermal-performance"), "1")
         self.assertNotIn("piano-dpu-smmu", golden_vals)  # PianoDpu.cpp:78 default is 2
-        self.assertNotIn("piano-dpu-cursor", golden_vals)  # DpuFlip.cpp:1092 default is 0
+        self.assertNotIn("piano-dpu-cursor", golden_vals)  # DpuFlip.cpp default is 1
         self.assertNotIn("piano-dpu-ubwc", golden_vals)  # DpuFlip.cpp:1093 default is 2
         self.assertEqual(data["defaults"]["piano-dpu-smmu"], 2)
-        self.assertEqual(data["defaults"]["piano-dpu-cursor"], 0)
+        self.assertEqual(data["defaults"]["piano-dpu-cursor"], 1)
         self.assertEqual(data["defaults"]["piano-dpu-ubwc"], 2)
 
         build_mod = runpy.run_path(str(ROOT / "tools/build"))
