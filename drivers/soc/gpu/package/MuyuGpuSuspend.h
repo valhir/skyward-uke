@@ -302,6 +302,15 @@ inline bool shouldDropOobGxOnRelease(bool ifpcWanted) {
     return ifpcWanted;
 }
 
+// Pure policy helper for gpuHwInit() RBBM_INT_0_MASK selection:
+// While PM cold-restart keeps GIC SPI 332 and gGpuIrqResetting gated (keepIrqMasked == true),
+// gpuHwInit() MUST keep RBBM_INT_0_MASK == 0 so no level-triggered SPI 332 can assert until
+// Machine::resume() / pmSetIrqEnabled(true) clears pending status, restores the mask, clears
+// gGpuIrqResetting, and re-enables GIC SPI 332.
+inline uint32_t hwInitRbbmIntMask(bool keepIrqMasked) {
+    return keepIrqMasked ? 0u : kGpuRbbmInt0MaskDefault;
+}
+
 // Pure helper: check whether CX GDSC is powered on, consistent with restoreCxGdsc()
 // (accepts either GDS_HW_CTRL bit 31 PWR_ON or CFG_GDSCR bit 16 POWER_UP_COMPLETE).
 inline bool isCxPoweredOn(const gpb_io *io, uint32_t *hwCtrlOut = nullptr, uint32_t *cfgOut = nullptr) {
@@ -783,6 +792,7 @@ public:
 
         // 1. Restore CX GDSC, GCC GPLL0 votes, PLL0/PLL1, Hub/GMU RCGs, and GPUCC branches.
         if (ops.restoreCxAndClocks && ops.restoreCxAndClocks(ctx) != 0) {
+            if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, false);
             cxPowerDown_ = true;  // CX may still be powered down; keep gSuspendPaused set.
             ++stats_.failures;
             stats_.fail_stage = FailRestore;
@@ -804,6 +814,7 @@ public:
             ++stats_.cold_restarts;
             didColdRestart = true;
             if (!ops.coldRestart || ops.coldRestart(ctx) != 0) {
+                if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, false);
                 ++stats_.failures;
                 stats_.fail_stage = FailColdRestart;
                 stats_.last_err = static_cast<int32_t>(ErrorCode::ColdRestartFailed);
@@ -838,6 +849,7 @@ public:
             }
             if (ops.acquireGx && heldGx && ops.releaseGx) ops.releaseGx(ctx);
             if (!gxReady) {
+                if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, false);
                 ++stats_.failures;
                 stats_.fail_stage = FailPostWakeGx;
                 stats_.last_err = static_cast<int32_t>(ErrorCode::WakeFailed);
@@ -941,6 +953,7 @@ private:
     }
 
     ErrorCode failHard(ErrorCode err, uint64_t t0, const Ops &ops, void *ctx) {
+        if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, false);
         ++stats_.failures;
         stats_.last_err = static_cast<int32_t>(err);
         recordFirstFailure(err, stats_.fail_stage, stats_.busy_reason);

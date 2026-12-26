@@ -867,8 +867,10 @@ extern "C" {
 uint32_t native_gpu_irq[6];
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
                            uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 extern volatile uint64_t armcpu_spi_unhandled;
 }
+constexpr uint32_t kGpuIrq = 332u;  // SPI 300 (sm8550.dtsi gpu interrupts, IRQ_TYPE_LEVEL_HIGH) = INTID 332
 volatile uint32_t gIrqLast, gIrqSeen, gIrqEmpty;
 static thread_call_t gPreemptCall = nullptr;
 static thread_call_t gFaultLogCall = nullptr;
@@ -1009,7 +1011,7 @@ void irqAndTimer() {
         PE_parse_boot_argn("gpu-fault-irq", &faultIrq, sizeof faultIrq);
         gFaultIrqEnabled = (faultIrq != 0);
     }
-    q[0] = uint32_t(armcpu_spi_attach(332, false, gpuIrq, nullptr, &readback, &router));
+    q[0] = uint32_t(armcpu_spi_attach(kGpuIrq, false, gpuIrq, nullptr, &readback, &router));
     gIrqAttached = q[0] == 0;
     q[1] = readback;
     IOSleep(20);
@@ -2053,11 +2055,23 @@ void gpuHwInit() {
     gpuWr(A740_CP_APERTURE_CNTL_HOST, 0);           // PIPE_NONE
     gpuWr(A740_UCHE_MODE_CNTL, 3u << 21);
     gpuWr(A740_RBBM_NC_MODE_CNTL, 1);
-    // A7XX_INT_MASK: bits 1,6,7,8,9,15,17,20,22,23,24,25,28,29. Release gGpuIrqResetting right before unmasking so
-    // CP_ME_INIT's fence interrupt is serviced normally immediately after gpuHwInit().
-    if (!__atomic_load_n(&gPmKeepIrqMasked, __ATOMIC_ACQUIRE))
+    // A7XX_INT_MASK: bits 1,6,7,8,9,15,17,20,22,23,24,25,28,29.
+    // When gPmKeepIrqMasked == 1 (PM cold-restart while GIC SPI 332 & gGpuIrqResetting are gated),
+    // keep RBBM_INT_0_MASK == 0 and clear latched status until Machine::resume()/pmSetIrqEnabled(true)
+    // restores RBBM_INT_0_MASK and re-enables SPI 332. Otherwise release gGpuIrqResetting right before
+    // unmasking so CP_ME_INIT's fence interrupt is serviced normally immediately after gpuHwInit().
+    const bool keepIrqMasked = (__atomic_load_n(&gPmKeepIrqMasked, __ATOMIC_ACQUIRE) != 0u);
+    if (!keepIrqMasked)
         __atomic_store_n(&gGpuIrqResetting, 0u, __ATOMIC_RELEASE);
-    gpuWr(A740_RBBM_INT_0_MASK, 0x33d283c2);
+    const uint32_t rbbmMask = muyu_gpu_suspend::hwInitRbbmIntMask(keepIrqMasked);
+    if (rbbmMask == 0u) {
+        gpuWr(A740_RBBM_INT_0_MASK, 0u);
+        gpuWr(A740_RBBM_INT_CLEAR_CMD, ~0u);
+        (void)gpuRd(A740_RBBM_INT_0_MASK);
+        __asm__ volatile("dsb sy" ::: "memory");
+    } else {
+        gpuWr(A740_RBBM_INT_0_MASK, rbbmMask);
+    }
     gpuWr64(A740_CP_SQE_INSTR_BASE, gGpuBuffers[0].iova);
 }
 // The GPU restart after a hang (NativeAdrenoSubmit::recover, under the publish lock): a6xx_recover's reset for a GPU whose GMU it does
@@ -3679,17 +3693,40 @@ void pmStartTimers(void *) {
     }
 }
 
+bool pmAcquireGx(void *);
+void pmReleaseGx(void *);
+
 void pmSetIrqEnabled(void *, bool enabled) {
     if (!enabled) {
         __atomic_store_n(&gIrqDeferredPaused, 1u, __ATOMIC_RELEASE);
+        // Disable level-triggered GIC SPI 332 BEFORE gating gGpuIrqResetting so gpuIrq()
+        // can never be re-dispatched in a storm while returning early without clearing RBBM status.
+        if (gIrqAttached)
+            (void)armcpu_spi_set_enabled(kGpuIrq, false);
         __atomic_store_n(&gGpuIrqResetting, 1u, __ATOMIC_RELEASE);
         for (unsigned w = 0; w < 5000u && __atomic_load_n(&gGpuIrqActive, __ATOMIC_ACQUIRE) != 0u; ++w)
             IODelay(1);
         if (gFaultLogCall) (void)thread_call_cancel_wait(gFaultLogCall);
         if (gPreemptCall) (void)thread_call_cancel_wait(gPreemptCall);
     } else {
+        // Clear any pending RBBM status and ensure RBBM_INT_0_MASK is unmasked while SPI 332
+        // is still disabled, then clear gGpuIrqResetting strictly BEFORE re-enabling GIC SPI 332.
+        if (pmAcquireGx(nullptr)) {
+            if (gxOn() && muyu_gpu_ifpc::ahbFenceClean(&kIfpcOps, nullptr)) {
+                gpuWr(A740_RBBM_INT_CLEAR_CMD, ~0u);
+                if (gpuRd(A740_RBBM_INT_0_MASK) == 0u)
+                    gpuWr(A740_RBBM_INT_0_MASK, muyu_gpu_suspend::kGpuRbbmInt0MaskDefault);
+                (void)gpuRd(A740_RBBM_INT_0_MASK);
+                __asm__ volatile("dsb sy" ::: "memory");
+            }
+            pmReleaseGx(nullptr);
+        }
+        gIrqEmpty = 0;
         __atomic_store_n(&gGpuIrqResetting, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gIrqDeferredPaused, 0u, __ATOMIC_RELEASE);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (gIrqAttached)
+            (void)armcpu_spi_set_enabled(kGpuIrq, true);
     }
 }
 
@@ -4107,22 +4144,34 @@ int pmColdRestart(void *) {
         }
     }
     gpuSetActlr();
-    // Keep gGpuIrqResetting masked and OOB_GPU_SET held across BOTH gpuRestart() AND
-    // post-restart restore so ~GmuOobRestartGuard() cannot drop OOB_GPU_SET or
-    // re-arm gIfpcActive=1 before state is restored.
-    __atomic_store_n(&gPmKeepIrqMasked, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gPmKeepOobHeld, 1u, __ATOMIC_RELEASE);
+    // Keep gGpuIrqResetting & RBBM_INT_0_MASK masked and OOB_GPU_SET held across BOTH
+    // gpuRestart() AND post-restart restore so ~GmuOobRestartGuard() cannot drop OOB_GPU_SET
+    // or re-arm gIfpcActive=1 and gpuHwInit() cannot unmask RBBM_INT_0_MASK before
+    // Machine::resume() / pmSetIrqEnabled(true) re-enables SPI 332.
+    struct PmColdRestartGuard {
+        bool active = true;
+        PmColdRestartGuard() {
+            __atomic_store_n(&gPmKeepIrqMasked, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPmKeepOobHeld, 1u, __ATOMIC_RELEASE);
+        }
+        void release() {
+            if (!active) return;
+            active = false;
+            __atomic_store_n(&gPmKeepOobHeld, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPmKeepIrqMasked, 0u, __ATOMIC_RELEASE);
+        }
+        ~PmColdRestartGuard() { release(); }
+    } pmGuard;
     const IOReturn rst = gpuRestart(nullptr, &gRing, completed);
-    __atomic_store_n(&gPmKeepIrqMasked, 0u, __ATOMIC_RELEASE);
     if (rst != kIOReturnSuccess) {
-        __atomic_store_n(&gPmKeepOobHeld, 0u, __ATOMIC_RELEASE);
+        pmGuard.release();
         if (gIfpcWanted) gmuClearOobGpuSet();
         IOLog("MuyuGpu: pm cold-restart gpuRestart failed rc=%#x\n", unsigned(rst));
         return -1;
     }
     // Restore Turnip core state (or legacy gSubmit table VM, secondary ring, and preemption engine state).
     const IOReturn subRc = turnipMode ? muyu_gpu_turnip_after_cold_restart() : gSubmit.resetAfterColdRestart(completed);
-    __atomic_store_n(&gPmKeepOobHeld, 0u, __ATOMIC_RELEASE);
+    pmGuard.release();
     {
         ScopedIrqDisable irqGuard;
         (void)gIfpcKeepaliveRef.reset(&kIfpcOps, nullptr);
