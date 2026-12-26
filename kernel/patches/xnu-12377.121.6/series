@@ -222,3 +222,6 @@ local/droidvm-io-throttle-overflow.patch
 local/uke-idle-timer-rearm.patch
 local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch
 local/iokit-rootdomain-lowpowermode-setting.patch
+local/vfs-cache-virt-union-top.patch
+local/vm-preserve-transient-shared-cache-page-faults.patch
+local/iokit-disable-alloc-match-debug.patch

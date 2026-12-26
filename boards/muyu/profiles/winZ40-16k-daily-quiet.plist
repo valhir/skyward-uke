@@ -68,14 +68,19 @@
 			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
 			<dict>
 				<key>boot-args</key>
-				<!-- Z40/Z42 safe quiet baseline: inherits k27-deny-exec, pstore-console-size=0x100000, and droidvm-timebase-hz=24000000 from the seeded embedded bundle; adds kernel_stack_pages=2 (32 KiB 16K kernel stack, compatible with k27_amfi_page_shift=31). All new Z40 experimental flags default to 0 (outside-splash-tail=0, outside-unused-pil=0, piano-sleep-wdt-suspend=0, timebase-user=0, muyu-adc5-ntc=0, aks-keybag=0, piano-dpu-cursor=0, piano-dpu-idle-refresh=0) so merged(boot-args + Performance) stays at 893 B (<= 895 B MUYU_CORE_HEAD_CAP and <= 1023 B BOOT_LINE_LENGTH-1). -->
-				<string>piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 kernel_stack_pages=2 vm_compressor=4 vm_compressor_validation=0 acm_fastsim=1 panic_on_crash_disabled=1 piano-nvram-log=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-cpuidle-period=0 piano-sleep=1 piano-sleep-state=5 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-mmcx-release=1 piano-sleep-wdt=1 piano-sleep-max=3600 sheng-gpu-timeline=1 muyu-gpu-suspend=1 sm8750-policy-lid=1 piano-dpu-panel=2 native-ufs-suspend=1</string>
+				<!-- Z40/Z53 daily quiet baseline: no -v, no native-gop-display-status=1, no piano-nvram-log=1, no sheng-gpu-timeline=1; piano-sleep-max=3600; piano-irq-spread=0 and muyu-gpu-gl=0 (by omission); NVRAM.Delete strips legacy embedded bundle flags at zero HEAD cost so merged(boot-args + Performance) stays <= 894 B (MUYU_CORE_HEAD_CAP-1). -->
+				<string>piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 kernel_stack_pages=2 vm_compressor=4 vm_compressor_validation=0 acm_fastsim=1 panic_on_crash_disabled=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-cpuidle-period=0 piano-sleep=1 piano-sleep-state=5 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-mmcx-release=1 piano-sleep-wdt=1 piano-sleep-max=3600 muyu-gpu-suspend=1 sm8750-policy-lid=1 piano-dpu-panel=2 native-ufs-suspend=1</string>
 			</dict>
 		</dict>
 		<key>Delete</key>
 		<dict>
 			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
-			<array/>
+			<array>
+				<string>boot-args:-v</string>
+				<string>boot-args:native-gop-display-status</string>
+				<string>boot-args:piano-nvram-log</string>
+				<string>boot-args:sheng-gpu-timeline</string>
+			</array>
 		</dict>
 	</dict>
 	<key>PlatformInfo</key>

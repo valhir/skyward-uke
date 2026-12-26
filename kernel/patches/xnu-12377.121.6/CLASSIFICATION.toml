@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 148
+local = 151
 platform = 3
 
 [categories]
@@ -1250,8 +1250,8 @@ duplicate_check = "与 #11 互补（不修改已导入 droidvm/0011 文件；保
 
 [patches."local/pmap-batch-wimg-flush.patch"]
 classification = "sm8635_cliffs"
-summary = "[PATCH] arm/pmap: flush PoC dcache on cacheable->WCOMB batch attribute transitions"
-risk = "APSL-2.0 适配自 breezeczz/UniXNU-caihong@83d6ea5（BSD-2-Clause-Patent）；!APPLE_ARM64_ARCH_FAMILY 批处理 WIMG 变更对齐 pmap_sync_wimg() 并执行 FlushPoC_DcacheRegion（DC CIVAC），消除非一致 DPU/GPU WCOMB 表面脏缓存回写"
+summary = "[PATCH] arm/pmap: flush PoC dcache on cacheable->non-cacheable batch attribute transitions with coalesced batched DSB SY"
+risk = "APSL-2.0 适配自 breezeczz/UniXNU-caihong@83d6ea5（BSD-2-Clause-Patent）并按 Wave Z53 B11 加固；修复 WTHRU 布尔重言式与 COPYBACK->INNERWBACK 过度刷写，合并连续物理页并以单次前导 dmb sy + 尾随 dsb sy 批量执行 dc civac；具体 SM8635 每页刷写吞吐待对照 muyu 实时 FDT/厂商模块核实"
 duplicate_check = "无重复（补充多页 pmap_batch_set_cache_attributes_internal 与单页 pmap_sync_wimg 的一致性）"
 
 [patches."local/ntstat-tcp-v26-abi.patch"]
@@ -1307,3 +1307,21 @@ classification = "generic_k27"
 summary = "[PATCH] iokit: register LowPowerMode PM setting and feature in IOPMrootDomain::start"
 risk = "洁净室 APSL-2.0；在 IOPMrootDomain::start() 将 LowPowerMode 加入 settingsArr（允许 setProperties/setPMSetting/copyPMSetting）并调用 publishFeature(\"LowPowerMode\")"
 duplicate_check = "无重复"
+
+[patches."local/vfs-cache-virt-union-top.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd/vfs: add lock-free O(1) cache to virt_union_top() and avoid repeated calls per stat/getattrlist"
+risk = "洁净室 APSL-2.0；在 virt_union_top() 新增 16 槽无锁 seqlock 映射缓存并随 mount_list_add/mount_list_remove/dounmount 失效，且在 attr_pack_common() 与 vn_stat_noauth() 复用局部变量，消除每次 stat()/getattrlist() 1-4 次 APFS VFS_ROOT()+vnode_put() 开销"
+duplicate_check = "与 droidvm/0002、local/arm64-baremetal-guards-and-hotpath-offload.patch 互补"
+
+[patches."local/vm-preserve-transient-shared-cache-page-faults.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: preserve transient shared-cache page faults"
+risk = "APSL-2.0 移植自 GuangYiDing/UniXNU@67d81121（经 erhai）；修复 4K 内核下 16K 共享缓存滑移邻页缺页的窗口聚簇边界并保留 VM_FAULT_BUSY/VM_FAULT_INTERRUPTED 瞬态返回，避免并发启动误报 KERN_MEMORY_ERROR/SIGBUS"
+duplicate_check = "与 droidvm/0013 互补"
+
+[patches."local/iokit-disable-alloc-match-debug.patch"]
+classification = "generic_k27"
+summary = "[PATCH] iokit: disable IOALLOCDEBUG and IOMATCHDEBUG in Makefile.template"
+risk = "洁净室 APSL-2.0；将 iokit/conf/Makefile.template 的 -DIOMATCHDEBUG=1 -DIOALLOCDEBUG=1 改为 0（保留宏定义以兼容 #ifdef 头文件守卫），消除全部 29 个 C++ kext 及 IOKit 的 8 核全局 debug_iomalloc_size 原子缓存行争用"
+duplicate_check = "与 local/xnu-dev-no-assertions.patch 互补"
