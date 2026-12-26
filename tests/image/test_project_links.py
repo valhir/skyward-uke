@@ -19,6 +19,13 @@ SCRIPT = REPO_ROOT / "image" / "bringup" / "project-links.sh"
 PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.project-links.plist"
 SPOTLIGHT_PLIST = REPO_ROOT / "image" / "bringup" / "org.unixnu.spotlight-off.plist"
 DISABLED_JOBS = REPO_ROOT / "image" / "disabled-jobs"
+ROTATE_PLIST = REPO_ROOT / "userland" / "rotationsync" / "org.muyu.rotate.plist"
+LEGACY_REENABLE_SYSTEM_CALLS = [
+    "enable system/com.apple.security.cryptexd",
+    "enable system/com.apple.PerfPowerServices",
+    "enable system/com.apple.PerfPowerServicesExtended",
+    "enable system/com.apple.powerlogHelperd",
+]
 
 
 def _make_fake_launchctl(
@@ -198,14 +205,14 @@ class ProjectLinksTests(unittest.TestCase):
                 expected_hash,
             )
 
-            # 2) Second run with unchanged file -> zero launchctl calls
+            # 2) Second run with unchanged file -> only unconditional legacy system re-enables, zero disable/incremental calls
             log.write_text("")
             res2 = self._run(DISABLED_JOBS, state_dir, lctl)
             self.assertEqual(res2.returncode, 0, res2.stderr)
-            self.assertEqual(log.read_text(), "")
+            self.assertEqual(log.read_text().splitlines(), LEGACY_REENABLE_SYSTEM_CALLS)
             self.assertEqual(res2.stderr, "")
 
-            # 3) Comment/blank/CRLF-only edit -> hash updates, zero launchctl calls
+            # 3) Comment/blank/CRLF-only edit -> hash updates, only unconditional legacy system re-enables
             custom = root / "disabled-jobs"
             custom.write_bytes(
                 b"\r\n# leading comment\r\n"
@@ -215,7 +222,7 @@ class ProjectLinksTests(unittest.TestCase):
             log.write_text("")
             res3 = self._run(custom, state_dir, lctl)
             self.assertEqual(res3.returncode, 0, res3.stderr)
-            self.assertEqual(log.read_text(), "")
+            self.assertEqual(log.read_text().splitlines(), LEGACY_REENABLE_SYSTEM_CALLS)
             self.assertEqual(
                 (state_dir / "muyu-disabled-jobs.sha256").read_text().strip(),
                 hashlib.sha256(custom.read_bytes()).hexdigest(),
@@ -240,7 +247,8 @@ class ProjectLinksTests(unittest.TestCase):
             ]
             self.assertEqual(
                 calls4,
-                [
+                LEGACY_REENABLE_SYSTEM_CALLS
+                + [
                     "disable system/com.example.newdaemon",
                     "enable system/com.apple.endpointsecurity.endpointsecurityd",
                     "enable system/com.apple.modelcatalogd",
@@ -331,10 +339,10 @@ class ProjectLinksTests(unittest.TestCase):
             log.write_text("")
             lctl = _make_fake_launchctl(root, log, fail_on="system/com.apple.prngseedd")
 
-            # Missing source exits cleanly with zero launchctl calls.
+            # Missing source exits cleanly after unconditional legacy system re-enables (zero disables).
             res_missing = self._run(root / "does-not-exist", state_dir, lctl)
             self.assertEqual(res_missing.returncode, 0)
-            self.assertEqual(log.read_text(), "")
+            self.assertEqual(log.read_text().splitlines(), LEGACY_REENABLE_SYSTEM_CALLS)
 
             # Failure commits actually-applied entries to STATE, omits failed entry,
             # and does NOT advance STATE_HASH so next boot retries the failed entry.
@@ -542,6 +550,241 @@ class ProjectLinksTests(unittest.TestCase):
                     "disable system/com.apple.prngseedd",
                 ],
             )
+
+    def test_gui_quiet_agent_installed_valid_xml_and_disables_bootouts_gui_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            log = root / "calls.log"
+            log.write_text("")
+            lctl = _make_fake_launchctl(root, log, gui_session_up=False)
+
+            res = self._run(DISABLED_JOBS, state_dir, lctl)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            agent_plist = root / "_sandbox/data/Library/LaunchAgents/org.muyu.gui-quiet.plist"
+            self.assertTrue(agent_plist.is_file())
+            self.assertFalse(agent_plist.is_symlink())
+            self.assertEqual(stat.S_IMODE(agent_plist.stat().st_mode), 0o644)
+            if shutil.which("plutil"):
+                subprocess.run(["plutil", "-lint", str(agent_plist)], check=True, capture_output=True)
+
+            parsed = plistlib.loads(agent_plist.read_bytes())
+            self.assertEqual(parsed["Label"], "org.muyu.gui-quiet")
+            self.assertTrue(parsed["RunAtLoad"])
+            self.assertEqual(parsed["LimitLoadToSessionType"], "Aqua")
+            self.assertEqual(parsed["ProgramArguments"][:2], ["/bin/sh", "-c"])
+
+            # Belt-and-suspenders: early-boot disabled.501.plist setup is still preserved.
+            if Path("/usr/libexec/PlistBuddy").is_file():
+                d501 = root / "_sandbox/data/private/var/db/com.apple.xpc.launchd/disabled.501.plist"
+                self.assertTrue(d501.is_file())
+                self.assertIs(plistlib.loads(d501.read_bytes())["com.apple.mediaanalysisd"], True)
+
+            # Second run is idempotent (no re-install message).
+            res2 = self._run(DISABLED_JOBS, state_dir, lctl)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertNotIn("org.muyu.gui-quiet.plist", res2.stderr)
+
+            # Execute the generated LaunchAgent's ProgramArguments in a live Aqua uid=501 sandbox
+            # against the real image/disabled-jobs file.
+            gui_log = root / "gui-agent.log"
+            gui_log.write_text("")
+            gui_bin = root / "gui_bin"
+            gui_bin.mkdir()
+            gui_lctl = _make_fake_launchctl(gui_bin, gui_log, gui_session_up=True)
+            agent_env = dict(os.environ)
+            agent_env["MUYU_LAUNCHCTL"] = str(gui_lctl)
+            agent_env["MUYU_GUI_QUIET_UID"] = "501"
+            agent_env["MUYU_DISABLED_JOBS_SRC"] = str(DISABLED_JOBS)
+            run_agent = subprocess.run(
+                parsed["ProgramArguments"],
+                env=agent_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(run_agent.returncode, 0, run_agent.stderr)
+            agent_calls = gui_log.read_text().splitlines()
+            for label in (
+                "com.apple.mediaanalysisd",
+                "com.apple.photoanalysisd",
+                "com.apple.ModelCatalogAgent",
+                "com.apple.SoftwareUpdateNotificationManager",
+            ):
+                self.assertIn(f"disable gui/501/{label}", agent_calls)
+                self.assertIn(f"bootout gui/501/{label}", agent_calls)
+            for c in agent_calls:
+                self.assertNotIn("system/", c)
+                self.assertNotIn("watchdogd", c)
+                self.assertNotIn("sshd", c)
+                self.assertNotIn("WindowServer", c)
+
+            # Fallback when disabled-jobs source is absent still disables/boots out mediaanalysisd & photoanalysisd.
+            gui_log.write_text("")
+            agent_env["MUYU_DISABLED_JOBS_SRC"] = str(root / "missing-disabled-jobs")
+            run_fallback = subprocess.run(
+                parsed["ProgramArguments"],
+                env=agent_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(run_fallback.returncode, 0, run_fallback.stderr)
+            fb_calls = gui_log.read_text().splitlines()
+            self.assertIn("disable gui/501/com.apple.mediaanalysisd", fb_calls)
+            self.assertIn("bootout gui/501/com.apple.mediaanalysisd", fb_calls)
+            self.assertIn("disable gui/501/com.apple.photoanalysisd", fb_calls)
+            self.assertIn("bootout gui/501/com.apple.photoanalysisd", fb_calls)
+
+            # Safety guard: even if a hostile/misconfigured file listed watchdogd/sshd/WindowServer,
+            # the GUI agent must refuse to touch them.
+            bad_jobs = root / "bad-gui-jobs"
+            bad_jobs.write_text(
+                "gui/com.apple.watchdogd\n"
+                "gui/com.openssh.sshd\n"
+                "gui/com.apple.WindowServer\n"
+                "gui/com.apple.mediaanalysisd\n"
+            )
+            gui_log.write_text("")
+            agent_env["MUYU_DISABLED_JOBS_SRC"] = str(bad_jobs)
+            run_guard = subprocess.run(
+                parsed["ProgramArguments"],
+                env=agent_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(run_guard.returncode, 0, run_guard.stderr)
+            guard_calls = gui_log.read_text().splitlines()
+            self.assertEqual(
+                guard_calls,
+                [
+                    "disable gui/501/com.apple.mediaanalysisd",
+                    "bootout gui/501/com.apple.mediaanalysisd",
+                ],
+            )
+
+    def test_unconditional_reenable_legacy_system_services_without_previous_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            log = root / "calls.log"
+            log.write_text("")
+            lctl = _make_fake_launchctl(root, log, gui_session_up=False)
+
+            # 1) Fresh state (no $STATE / empty $previous): all 4 legacy system services are
+            #    unconditionally re-enabled even though none appear in $previous.
+            res1 = self._run(DISABLED_JOBS, state_dir, lctl)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            calls1 = log.read_text().splitlines()
+            for expected in LEGACY_REENABLE_SYSTEM_CALLS:
+                self.assertIn(expected, calls1)
+
+            # 2) Upgrade boot where STATE_HASH already matches image/disabled-jobs:
+            #    all 4 legacy system services MUST STILL be re-enabled before the hash early-exit!
+            log.write_text("")
+            res2 = self._run(DISABLED_JOBS, state_dir, lctl)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(log.read_text().splitlines(), LEGACY_REENABLE_SYSTEM_CALLS)
+
+        # Cross-check: none of the 4 re-enabled services are in Sample.plist k27-deny-exec.
+        sample = plistlib.loads((REPO_ROOT / "boards/muyu/Sample.plist").read_bytes())
+        boot_args = sample["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"]
+        for svc in ("cryptexd", "PerfPowerServices", "PerfPowerServicesExtended", "powerlogHelperd"):
+            self.assertNotIn(svc, boot_args)
+
+    def test_wire_rotate_agent_symlinks_and_idempotence(self) -> None:
+        self.assertTrue(ROTATE_PLIST.is_file())
+        if shutil.which("plutil"):
+            subprocess.run(["plutil", "-lint", str(ROTATE_PLIST)], check=True, capture_output=True)
+        rotate_doc = plistlib.loads(ROTATE_PLIST.read_bytes())
+        self.assertEqual(rotate_doc["Label"], "org.muyu.rotate")
+        self.assertEqual(rotate_doc["ProgramArguments"][0], "/usr/local/libexec/muyu-rotate")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            sys_root = root / "sys"
+            data_root = root / "data"
+            log = root / "calls.log"
+            log.write_text("")
+            lctl = _make_fake_launchctl(root, log)
+            empty_jobs = root / "empty-jobs"
+            empty_jobs.write_text("")
+            env = {
+                "MUYU_SYS_ROOT": str(sys_root),
+                "MUYU_DATA_ROOT": str(data_root),
+                "MUYU_DEFAULTS": "/usr/bin/true",
+                "MUYU_DSCL": "/usr/bin/true",
+                "MUYU_CHFLAGS": "/usr/bin/true",
+            }
+
+            # 1) Guard: when overlay does NOT stage rotate files, no symlinks are created.
+            res0 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res0.returncode, 0, res0.stderr)
+            plist_link = data_root / "Library/LaunchAgents/org.muyu.rotate.plist"
+            bin_link = data_root / "usr/local/libexec/muyu-rotate"
+            self.assertFalse(plist_link.exists() or plist_link.is_symlink())
+            self.assertFalse(bin_link.exists() or bin_link.is_symlink())
+
+            # 2) Stage overlay files -> both symlinks created pointing to overlay targets.
+            staged_plist = sys_root / "Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist"
+            staged_plist.parent.mkdir(parents=True, exist_ok=True)
+            staged_plist.write_bytes(ROTATE_PLIST.read_bytes())
+            staged_plist.chmod(0o644)
+            staged_bin = sys_root / "Library/Application Support/Muyu/libexec/muyu-rotate"
+            staged_bin.parent.mkdir(parents=True, exist_ok=True)
+            staged_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+            staged_bin.chmod(0o755)
+
+            res1 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertTrue(plist_link.is_symlink())
+            self.assertEqual(
+                os.readlink(plist_link),
+                "/Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist",
+            )
+            self.assertTrue(bin_link.is_symlink())
+            self.assertEqual(
+                os.readlink(bin_link),
+                "/Library/Application Support/Muyu/libexec/muyu-rotate",
+            )
+
+            # 3) Second run is a clean idempotent no-op (no re-link log).
+            res2 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertNotIn("linked", res2.stderr)
+
+            # 4) Broken/wrong symlink target is self-healed on next run.
+            plist_link.unlink()
+            plist_link.symlink_to("/nonexistent/broken.plist")
+            res3 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertEqual(
+                os.readlink(plist_link),
+                "/Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist",
+            )
+
+    def test_winz53_quiet_profile_safety_gate_and_cursor_default(self) -> None:
+        profile_path = REPO_ROOT / "boards/muyu/profiles/winZ53-16k-daily-quiet.plist"
+        if shutil.which("plutil"):
+            subprocess.run(["plutil", "-lint", str(profile_path)], check=True, capture_output=True)
+        doc = plistlib.loads(profile_path.read_bytes())
+        tokens = doc["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"].split()
+        # Safety gate: piano-sleep-max=45 (not 3600) until live power-key wake is proven.
+        self.assertIn("piano-sleep-max=45", tokens)
+        self.assertNotIn("piano-sleep-max=3600", tokens)
+        # Anti-regression & quiet defaults preserved.
+        for forbidden in (
+            "-v",
+            "native-gop-display-status=1",
+            "piano-nvram-log=1",
+            "piano-irq-spread=1",
+            "muyu-gpu-gl=1",
+            "piano-dpu-cursor=1",
+        ):
+            self.assertNotIn(forbidden, tokens)
 
 
 if __name__ == "__main__":

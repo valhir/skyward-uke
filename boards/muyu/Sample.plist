@@ -20,7 +20,7 @@
 
   Driver defaults preserved by omission:
     - piano-dpu-smmu: default 2 (drivers/soc/display/PianoDpu/PianoDpu.cpp)
-    - piano-dpu-cursor: default 0 (drivers/soc/display/PianoDpu/DpuFlip.cpp)
+    - piano-dpu-cursor: default 1 (drivers/soc/display/PianoDpu/DpuFlip.cpp; piano-dpu-cursor=0 rolls back)
     - piano-dpu-ubwc: default 2 (drivers/soc/display/PianoDpu/DpuFlip.cpp)
 
   Validate before copying to ESP:

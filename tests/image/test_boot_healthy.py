@@ -594,7 +594,17 @@ class ProjectLinksBootHealthyWiringTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertTrue((root / "data/usr/local/bin/boot-switch").is_symlink())
             self.assertFalse((root / "data/Library/LaunchDaemons/org.muyu.boot-healthy.plist").exists())
-            self.assertEqual(lctl_log.read_text(encoding="utf-8"), "")
+            calls = lctl_log.read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any("boot-healthy" in c or c.startswith("bootstrap ") for c in calls), calls)
+            self.assertEqual(
+                calls,
+                [
+                    "enable system/com.apple.security.cryptexd",
+                    "enable system/com.apple.PerfPowerServices",
+                    "enable system/com.apple.PerfPowerServicesExtended",
+                    "enable system/com.apple.powerlogHelperd",
+                ],
+            )
 
 
 class BootSwitchBuildTests(unittest.TestCase):

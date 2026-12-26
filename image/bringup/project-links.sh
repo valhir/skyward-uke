@@ -28,13 +28,23 @@
 #      /Library/Application Support/Muyu/LaunchDaemons/org.unixnu.spotlight-off.plist
 #      (and not opted back in via .unixnu-spotlight-enable), install and bootstrap
 #      /Library/LaunchDaemons/org.unixnu.spotlight-off.plist.
-#   6. Idempotent erhai runtime defaults: SkipBluetoothAutomaticFirmwareUpdate,
+#   6. Display override, muyu-rotate LaunchAgent/libexec symlinks, and Aqua
+#      org.muyu.gui-quiet.plist LaunchAgent (idempotent): wire HiDPI override,
+#      link /usr/local/libexec/muyu-rotate and /Library/LaunchAgents/org.muyu.rotate.plist
+#      when staged in the overlay, and install /Library/LaunchAgents/org.muyu.gui-quiet.plist
+#      so noisy GUI agents (mediaanalysisd, photoanalysisd, ModelCatalogAgent,
+#      SoftwareUpdateNotificationManager) are disabled and booted out after gui/<uid>
+#      is live (defeating launchd overwriting disabled.501.plist at login).
+#   7. Idempotent erhai runtime defaults: SkipBluetoothAutomaticFirmwareUpdate,
 #      SetupAssistant.managed.plist (chflags uchg), SecureToken tag cleanup for
 #      UID 501 (paired with no-effaceable-storage=1), BT GATT MTU 512, Screen
 #      Sharing preventHighPerformanceConnections, and AirDrop PINPairingAirDrop.
-#   7. Incremental launchd disabled-jobs sync from image/disabled-jobs staged into
-#      the overlay (default: /Library/Application Support/Muyu/share/disabled-jobs),
-#      compared by SHA-256 against /private/var/db/muyu-disabled-jobs.sha256.
+#   8. Unconditional re-enable of legacy system services (cryptexd, PerfPowerServices,
+#      PerfPowerServicesExtended, powerlogHelperd) that older overlays may have left
+#      stuck disabled outside $STATE, followed by incremental launchd disabled-jobs
+#      sync from image/disabled-jobs staged into the overlay (default:
+#      /Library/Application Support/Muyu/share/disabled-jobs), compared by SHA-256
+#      against /private/var/db/muyu-disabled-jobs.sha256.
 #      For gui/<uid> jobs, updates disabled.<uid>.plist directly via PlistBuddy
 #      so early boot succeeds before the user session exists, and also notifies
 #      launchd when the session is already up.
@@ -97,6 +107,13 @@ SPOTLIGHT_OFF_DATA_PLIST="${MUYU_SPOTLIGHT_OFF_DATA_PLIST:-${DATA_ROOT}/Library/
 SPOTLIGHT_ENABLE_MARKER="${MUYU_SPOTLIGHT_ENABLE_MARKER:-${STATE_DIR}/.unixnu-spotlight-enable}"
 DISPLAY_OVERRIDE_SRC="${MUYU_DISPLAY_OVERRIDE_SRC:-${SYS_ROOT}/Library/Application Support/Muyu/share/Displays/DisplayVendorID-610/DisplayProductID-8635}"
 DISPLAY_OVERRIDE_DST="${MUYU_DISPLAY_OVERRIDE_DST:-${DATA_ROOT}/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-8635}"
+ROTATE_BIN_SRC="${MUYU_ROTATE_BIN_SRC:-${SYS_ROOT}/Library/Application Support/Muyu/libexec/muyu-rotate}"
+ROTATE_BIN_LINK="${MUYU_ROTATE_BIN_LINK:-${DATA_ROOT}/usr/local/libexec/muyu-rotate}"
+ROTATE_BIN_TARGET="${MUYU_ROTATE_BIN_TARGET:-/Library/Application Support/Muyu/libexec/muyu-rotate}"
+ROTATE_PLIST_SRC="${MUYU_ROTATE_PLIST_SRC:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist}"
+ROTATE_PLIST_LINK="${MUYU_ROTATE_PLIST_LINK:-${DATA_ROOT}/Library/LaunchAgents/org.muyu.rotate.plist}"
+ROTATE_PLIST_TARGET="${MUYU_ROTATE_PLIST_TARGET:-/Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist}"
+GUI_QUIET_PLIST="${MUYU_GUI_QUIET_PLIST:-${DATA_ROOT}/Library/LaunchAgents/org.muyu.gui-quiet.plist}"
 LAUNCHD_DB_DIR="${MUYU_LAUNCHD_DB_DIR:-${DATA_ROOT}/private/var/db/com.apple.xpc.launchd}"
 PLISTBUDDY="${MUYU_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
 CHFLAGS="${MUYU_CHFLAGS:-/usr/bin/chflags}"
@@ -603,6 +620,139 @@ wire_display_override() {
     fi
 }
 
+# Step E3: Idempotent muyu-rotate binary and LaunchAgent symlink wiring.
+# org.muyu.rotate.plist invokes /usr/local/libexec/muyu-rotate, so link both
+# the libexec binary and the LaunchAgent plist from the read-only Project Overlay.
+wire_rotate_agent() {
+    if [ -f "$ROTATE_BIN_SRC" ] && [ -r "$ROTATE_BIN_SRC" ]; then
+        rbin_dir="$(dirname "$ROTATE_BIN_LINK")"
+        if mkdir -p "$rbin_dir" 2>/dev/null; then
+            cur_target=""
+            if [ -L "$ROTATE_BIN_LINK" ]; then
+                cur_target="$(readlink "$ROTATE_BIN_LINK" 2>/dev/null || true)"
+            fi
+            if [ "$cur_target" != "$ROTATE_BIN_TARGET" ]; then
+                if ln -sfn "$ROTATE_BIN_TARGET" "$ROTATE_BIN_LINK" 2>/dev/null; then
+                    if [ "$(id -u)" -eq 0 ]; then
+                        chown -h 0:0 "$ROTATE_BIN_LINK" 2>/dev/null || true
+                    fi
+                    printf 'muyu-project-links: linked %s -> %s\n' "$ROTATE_BIN_LINK" "$ROTATE_BIN_TARGET" >&2
+                else
+                    printf 'muyu-project-links: failed to link %s -> %s\n' "$ROTATE_BIN_LINK" "$ROTATE_BIN_TARGET" >&2
+                fi
+            fi
+        else
+            printf 'muyu-project-links: failed to create %s\n' "$rbin_dir" >&2
+        fi
+    fi
+
+    if [ -f "$ROTATE_PLIST_SRC" ] && [ -r "$ROTATE_PLIST_SRC" ]; then
+        rpl_dir="$(dirname "$ROTATE_PLIST_LINK")"
+        if mkdir -p "$rpl_dir" 2>/dev/null; then
+            cur_target=""
+            if [ -L "$ROTATE_PLIST_LINK" ]; then
+                cur_target="$(readlink "$ROTATE_PLIST_LINK" 2>/dev/null || true)"
+            fi
+            if [ "$cur_target" != "$ROTATE_PLIST_TARGET" ]; then
+                if ln -sfn "$ROTATE_PLIST_TARGET" "$ROTATE_PLIST_LINK" 2>/dev/null; then
+                    if [ "$(id -u)" -eq 0 ]; then
+                        chown -h 0:0 "$ROTATE_PLIST_LINK" 2>/dev/null || true
+                    fi
+                    printf 'muyu-project-links: linked %s -> %s\n' "$ROTATE_PLIST_LINK" "$ROTATE_PLIST_TARGET" >&2
+                else
+                    printf 'muyu-project-links: failed to link %s -> %s\n' "$ROTATE_PLIST_LINK" "$ROTATE_PLIST_TARGET" >&2
+                fi
+            fi
+        else
+            printf 'muyu-project-links: failed to create %s\n' "$rpl_dir" >&2
+        fi
+    fi
+}
+
+# Step E4: Idempotent Aqua LaunchAgent to disable and bootout noisy user-session
+# agents (mediaanalysisd, photoanalysisd, ModelCatalogAgent, SoftwareUpdateNotificationManager)
+# after gui/<uid> is live. Early-boot edits to disabled.501.plist via PlistBuddy can be
+# overwritten by launchd at UID 501 login; running inside the Aqua session commits the
+# disable state directly into the live gui/<uid> domain.
+wire_gui_quiet_agent() {
+    gq_dir="$(dirname "$GUI_QUIET_PLIST")"
+    if ! mkdir -p "$gq_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$gq_dir" >&2
+        return 0
+    fi
+
+    gq_tmp="${GUI_QUIET_PLIST}.tmp.$$"
+    if ! cat > "$gq_tmp" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.muyu.gui-quiet</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+LAUNCHCTL="${MUYU_LAUNCHCTL:-/bin/launchctl}"
+UID_VAL="${MUYU_GUI_QUIET_UID:-$(id -u)}"
+JOBS_SRC="${MUYU_DISABLED_JOBS_SRC:-/Library/Application Support/Muyu/share/disabled-jobs}"
+case "$UID_VAL" in
+    ''|*[!0-9]*) exit 0 ;;
+esac
+[ "$UID_VAL" -ge 500 ] || exit 0
+if [ -f "$JOBS_SRC" ]; then
+    labels="$(tr -d '\r' &lt; "$JOBS_SRC" | sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | sed -n 's|^gui/||p')"
+else
+    labels="com.apple.mediaanalysisd
+com.apple.photoanalysisd
+com.apple.ModelCatalogAgent
+com.apple.SoftwareUpdateNotificationManager"
+fi
+printf '%s\n' "$labels" | while IFS= read -r label || [ -n "$label" ]; do
+    case "$label" in
+        ''|*[!A-Za-z0-9._-]*|*watchdogd*|*sshd*|*WindowServer*) continue ;;
+    esac
+    "$LAUNCHCTL" disable "gui/${UID_VAL}/${label}" &gt;/dev/null 2&gt;&amp;1 || true
+    "$LAUNCHCTL" bootout "gui/${UID_VAL}/${label}" &gt;/dev/null 2&gt;&amp;1 || true
+done
+exit 0</string>
+	</array>
+</dict>
+</plist>
+EOF
+    then
+        rm -f "$gq_tmp" 2>/dev/null || true
+        printf 'muyu-project-links: failed to stage %s\n' "$GUI_QUIET_PLIST" >&2
+        return 0
+    fi
+
+    if [ -f "$GUI_QUIET_PLIST" ] && [ ! -L "$GUI_QUIET_PLIST" ] && cmp -s "$gq_tmp" "$GUI_QUIET_PLIST"; then
+        rm -f "$gq_tmp" 2>/dev/null || true
+        return 0
+    fi
+
+    chmod 0644 "$gq_tmp" 2>/dev/null || true
+    if [ "$(id -u)" -eq 0 ]; then
+        chown 0:0 "$gq_tmp" 2>/dev/null || true
+    fi
+    if mv -f "$gq_tmp" "$GUI_QUIET_PLIST" 2>/dev/null; then
+        printf 'muyu-project-links: installed %s\n' "$GUI_QUIET_PLIST" >&2
+    else
+        rm -f "$gq_tmp" 2>/dev/null || true
+        printf 'muyu-project-links: failed to install %s\n' "$GUI_QUIET_PLIST" >&2
+    fi
+}
+
 # Step F: Idempotent erhai runtime defaults (BlueTool skip flag, SetupAssistant uchg,
 # SecureToken tag cleanup for UID 501, Bluetooth GATT MTU, Screen Sharing, AirDrop).
 apply_erhai_runtime_defaults() {
@@ -706,13 +856,31 @@ discover_gui_uids() {
     fi
 }
 
+# Step G: Unconditionally re-enable system services that legacy (Z51) overlays
+# may have left stuck disabled in launchd's disabled.plist outside $STATE.
+reenable_legacy_system_services() {
+    if [ ! -x "$LAUNCHCTL" ]; then
+        return 0
+    fi
+    for svc in \
+        com.apple.security.cryptexd \
+        com.apple.PerfPowerServices \
+        com.apple.PerfPowerServicesExtended \
+        com.apple.powerlogHelperd; do
+        "$LAUNCHCTL" enable "system/${svc}" >/dev/null 2>&1 || true
+    done
+}
+
 retire_legacy_gpubundles
 bootstrap_ssh
 install_lab_ssh_keys
 wire_boot_healthy
 wire_spotlight_off
 wire_display_override
+wire_rotate_agent
+wire_gui_quiet_agent
 apply_erhai_runtime_defaults
+reenable_legacy_system_services
 
 if [ ! -f "$SRC" ]; then
     printf 'muyu-project-links: source missing (%s); skipping\n' "$SRC" >&2
