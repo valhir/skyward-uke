@@ -1600,6 +1600,13 @@ class ProjectLinksFreshSeedTests(unittest.TestCase):
             self.assertFalse(marker.exists())
             self.assertEqual(len(keygen_log.read_text().splitlines()), 1)
 
+            legacy_reenable = [
+                "enable system/com.apple.security.cryptexd",
+                "enable system/com.apple.PerfPowerServices",
+                "enable system/com.apple.PerfPowerServicesExtended",
+                "enable system/com.apple.powerlogHelperd",
+            ]
+
             # 2) If launchctl enable fails (even after keygen creates key), marker must NOT be written.
             lctl_log.write_text("")
             keygen_log.write_text("")
@@ -1609,7 +1616,10 @@ class ProjectLinksFreshSeedTests(unittest.TestCase):
             self.assertEqual(res_noen.returncode, 0, res_noen.stderr)
             self.assertTrue((ssh_dir / "ssh_host_ed25519_key").is_file())
             self.assertFalse(marker.exists())
-            self.assertEqual(lctl_log.read_text().splitlines(), ["enable system/com.openssh.sshd"])
+            self.assertEqual(
+                lctl_log.read_text().splitlines(),
+                ["enable system/com.openssh.sshd", *legacy_reenable],
+            )
             self.assertEqual(keygen_log.read_text().splitlines(), [f"-A -f {data_root}"])
 
             # 3) Retry when enable succeeds (even if bootstrap returns rc=5 already-loaded):
@@ -1627,19 +1637,21 @@ class ProjectLinksFreshSeedTests(unittest.TestCase):
                 [
                     "enable system/com.openssh.sshd",
                     f"bootstrap system {ssh_plist}",
+                    *legacy_reenable,
                 ],
             )
             for call in lctl_log.read_text().splitlines():
                 self.assertNotIn("kickstart", call)
 
-            # 4) Subsequent run with marker present is a strict no-op (respects user toggling Remote Login off).
+            # 4) Subsequent run with marker present does NOT re-enable/bootstrap sshd
+            #    (respects user toggling Remote Login off; only unconditional legacy system re-enables run).
             lctl_log.write_text("")
             keygen_log.write_text("")
             res_noop = self._run_sandbox(
                 root, disabled_jobs=empty_jobs, launchctl=lctl_ok, killall=killall, ssh_keygen=keygen_ok
             )
             self.assertEqual(res_noop.returncode, 0, res_noop.stderr)
-            self.assertEqual(lctl_log.read_text(), "")
+            self.assertEqual(lctl_log.read_text().splitlines(), legacy_reenable)
             self.assertEqual(keygen_log.read_text(), "")
 
     def test_fresh_seed_boot1_completes_gpu_retire_and_ssh_even_if_gui_job_fails(self) -> None:

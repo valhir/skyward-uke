@@ -14,8 +14,8 @@
 #   - muyu-touch-doze-rearm=1 is intentionally omitted (110 ms first-touch freeze bug)
 # Driver defaults preserved by omission:
 #   - piano-dpu-smmu: default 2 (drivers/soc/display/PianoDpu/PianoDpu.cpp:78)
-#   - piano-dpu-cursor: default 0 (drivers/soc/display/PianoDpu/DpuFlip.cpp:1092,
-#       drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp:1275-1276, boards/muyu/board.toml:154)
+#   - piano-dpu-cursor: default 1 (drivers/soc/display/PianoDpu/DpuFlip.cpp,
+#       drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp, boards/muyu/board.toml)
 #   - piano-dpu-ubwc: default 2 (drivers/soc/display/PianoDpu/DpuFlip.cpp:1093,
 #       drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp:1265-1266, boards/muyu/board.toml:153)
 
@@ -29,7 +29,7 @@ reset_after = 0
 [defaults]
 # Expected driver defaults when omitted from boot-args.
 piano-dpu-smmu = 2
-piano-dpu-cursor = 0
+piano-dpu-cursor = 1
 piano-dpu-ubwc = 2
 
 [baseline]
