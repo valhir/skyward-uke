@@ -148,10 +148,14 @@ static void test_parsers_and_clamps(void)
     CHECK(muyu_rotate_parse_map("uke", &m) && m == MUYU_ROTATE_MAP_UKE);
     CHECK(!muyu_rotate_parse_map("invalid", &m));
 
+    CHECK(MUYU_ROTATE_DEFAULT_POLL_MS == 250u);
     CHECK(muyu_rotate_clamp_poll_ms(1u) == MUYU_ROTATE_MIN_POLL_MS);
     CHECK(muyu_rotate_clamp_poll_ms(99999u) == MUYU_ROTATE_MAX_POLL_MS);
     CHECK(muyu_rotate_clamp_dwell_ms(99999u) == MUYU_ROTATE_MAX_DWELL_MS);
     CHECK(muyu_rotate_clamp_cooldown_ms(99999u) == MUYU_ROTATE_MAX_COOLDOWN_MS);
+    CHECK(muyu_rotate_effective_poll_ms(250u, 0, 1) == 250u);
+    CHECK(muyu_rotate_effective_poll_ms(250u, 1, 1) == MUYU_ROTATE_SLEEP_POLL_MS);
+    CHECK(muyu_rotate_effective_poll_ms(250u, 0, 0) == MUYU_ROTATE_NO_SENSOR_POLL_MS);
 }
 
 int main(void)

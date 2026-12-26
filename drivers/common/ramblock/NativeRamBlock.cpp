@@ -209,7 +209,9 @@ class NativeRamBlock : public IOBlockStorageDevice {
   DirectAsyncReq directAsyncReqs[kDirectStages];
   uint32_t directAsyncFree = 0;
   unsigned directBarrier = 0;
+  unsigned directWriteBarrier = 0;
   unsigned directActive = 0;
+  unsigned directActiveWrites = 0;
   unsigned directFallbackQueued = 0;
   thread_call_t directFinishCall = nullptr;
   DirectAsyncReq *directDeferredHead = nullptr;
@@ -392,6 +394,35 @@ class NativeRamBlock : public IOBlockStorageDevice {
     io.endBarrier();
   }
 
+  // Write-only barrier for APFS syncDirectStore(): blocks new writes/UNMAPs and drains all
+  // in-flight writes while allowing non-conflicting concurrent Data reads through.
+  bool beginWriteBarrier() {
+    if (!gate) return io.beginBarrier();
+    IOLockLock(gate);
+    if (!online) {
+      IOLockUnlock(gate);
+      return false;
+    }
+    ++directWriteBarrier;
+    while (directActiveWrites > 0) IOLockSleep(gate, &activeRanges, THREAD_UNINT);
+    const bool stillOnline = online;
+    if (!stillOnline && directWriteBarrier && --directWriteBarrier == 0) {
+      IOLockWakeup(gate, &activeRanges, false);
+    }
+    IOLockUnlock(gate);
+    return stillOnline;
+  }
+
+  void endWriteBarrier() {
+    if (!gate) {
+      io.endBarrier();
+      return;
+    }
+    IOLockLock(gate);
+    if (directWriteBarrier && --directWriteBarrier == 0) IOLockWakeup(gate, &activeRanges, false);
+    IOLockUnlock(gate);
+  }
+
   static void directDeferredFinishFn(thread_call_param_t param0, thread_call_param_t) {
     auto *self = static_cast<NativeRamBlock *>(param0);
     for (;;) {
@@ -459,6 +490,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
       activeRanges[rangeIdx].used = false;
       directAsyncFree |= 1U << reqIdx;
       if (directActive) --directActive;
+      if (write && directActiveWrites) --directActiveWrites;
       IOLockWakeup(gate, &activeRanges, false);
       IOLockUnlock(gate);
       this->release();
@@ -495,6 +527,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
     activeRanges[rangeIdx].used = false;
     directAsyncFree |= 1U << reqIdx;
     if (directActive) --directActive;
+    if (write && directActiveWrites) --directActiveWrites;
     IOLockWakeup(gate, &activeRanges, false);
     IOLockUnlock(gate);
 
@@ -536,7 +569,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
     unsigned reqIdx = 0, rangeIdx = 0;
     IOLockLock(gate);
     const uint64_t freeMask = ((1ULL << kMaxActiveRanges) - 1ULL) & ~activeRangeMask;
-    if (!online || power.held || directBarrier || directFallbackQueued || !directAsyncFree || !freeMask ||
+    if (!online || power.held || directBarrier || (write && directWriteBarrier) || !directAsyncFree || !freeMask ||
         hasRangeConflictLocked(write, firstPage, lastPage)) {
       IOLockUnlock(gate);
       buffer->complete(dir);
@@ -548,6 +581,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
     activeRangeMask |= 1ULL << rangeIdx;
     activeRanges[rangeIdx] = { true, write, firstPage, lastPage };
     ++directActive;
+    if (write) ++directActiveWrites;
     IOLockUnlock(gate);
 
     const unsigned expectedCmds = (totalPages + kDirectStageMaxPages - 1U) / kDirectStageMaxPages;
@@ -577,6 +611,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
       activeRanges[rangeIdx].used = false;
       directAsyncFree |= 1U << reqIdx;
       if (directActive) --directActive;
+      if (write && directActiveWrites) --directActiveWrites;
       IOLockWakeup(gate, &activeRanges, false);
       IOLockUnlock(gate);
       buffer->release();
@@ -677,8 +712,8 @@ class NativeRamBlock : public IOBlockStorageDevice {
       NativeRamBlock *self;
       void lockSync() { IOLockLock(self->syncLock); }
       void unlockSync() { IOLockUnlock(self->syncLock); }
-      bool beginBarrier() { return self->beginAllBarriers(); }
-      void endBarrier() { self->endAllBarriers(); }
+      bool beginBarrier() { return self->beginWriteBarrier(); }
+      void endBarrier() { self->endWriteBarrier(); }
       bool isOnline() {
         IOLockLock(self->gate);
         const bool ok = self->online;
@@ -1318,7 +1353,8 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
     const uint64_t offset = block * 512;
     const uint64_t firstPage = offset / 4096;
     const uint64_t lastPage = (offset + bytes - 1) / 4096;
-    while (power.held || !directStageFree || hasRangeConflictLocked(write, firstPage, lastPage)) {
+    while (power.held || (write && directWriteBarrier) || !directStageFree ||
+           hasRangeConflictLocked(write, firstPage, lastPage)) {
       if (power.held) { ++powerWaits; IOLockSleep(gate, &power, THREAD_UNINT); }
       else IOLockSleep(gate, &activeRanges, THREAD_UNINT);
       if (!online) { dropFallback(); IOLockUnlock(gate); return {kIOReturnNotReady, 0}; }
@@ -1329,6 +1365,7 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
     directStageFree &= ~(1U << stageIdx);
     activeRangeMask |= 1ULL << rangeIdx;
     activeRanges[rangeIdx] = { true, write, firstPage, lastPage };
+    if (write) ++directActiveWrites;
     dropFallback();
     IOLockUnlock(gate);
 
@@ -1356,6 +1393,7 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
     IOLockLock(gate);
     activeRangeMask &= ~(1ULL << rangeIdx);
     activeRanges[rangeIdx].used = false;
+    if (write && directActiveWrites) --directActiveWrites;
     directStageFree |= 1U << stageIdx;
     IOLockWakeup(gate, &activeRanges, false);
     IOLockUnlock(gate);
@@ -1695,7 +1733,7 @@ IOReturn NativeRamBlock::unmapDirectConcurrent(IOBlockStorageDeviceExtent *exten
 
     IOLockLock(gate);
     for (;;) {
-      while (power.held || directBarrier) {
+      while (power.held || directBarrier || directWriteBarrier) {
         if (power.held) { ++powerWaits; IOLockSleep(gate, &power, THREAD_UNINT); }
         else IOLockSleep(gate, &activeRanges, THREAD_UNINT);
         if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
@@ -1719,6 +1757,7 @@ IOReturn NativeRamBlock::unmapDirectConcurrent(IOBlockStorageDeviceExtent *exten
         activeRangeMask |= 1ULL << r;
         activeRanges[r] = { true, true, firstPage, lastPage };
         ++directActive;
+        ++directActiveWrites;
         rangeIdx[batch] = r;
         rels[batch] = run.block;
         counts[batch] = run.count;
@@ -1755,6 +1794,7 @@ IOReturn NativeRamBlock::unmapDirectConcurrent(IOBlockStorageDeviceExtent *exten
       activeRangeMask &= ~(1ULL << rangeIdx[k]);
       activeRanges[rangeIdx[k]].used = false;
       if (directActive) --directActive;
+      if (directActiveWrites) --directActiveWrites;
     }
     IOLockWakeup(gate, &activeRanges, false);
     IOLockUnlock(gate);

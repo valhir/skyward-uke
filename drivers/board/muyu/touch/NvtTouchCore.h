@@ -28,7 +28,7 @@
 #define NVT_FRAME_HZ            120
 #define NVT_MIN_CUTOFF_MHZ      300
 #define NVT_CUTOFF_PER_SPEED    0    // linear mHz per (unit/s), halved (0 = rely on smooth quadratic ramp)
-#define NVT_SPEED_CUTOFF_MHZ    1100
+#define NVT_SPEED_CUTOFF_MHZ    5000
 #define NVT_CUTOFF_SPEED_SQ_DIV 260  // quadratic mHz = speed^2 / 260 (C1-smooth, zero resting bleed)
 // Fixed-point sub-unit precision for the filtered position accumulator (4096 sub-units per 0.1 px
 // coordinate unit, eliminating truncate-toward-zero deadzones even at low resting cutoffs).
@@ -42,7 +42,7 @@
 #define NVT_MERGE_SPAN          2
 // Frames a tracked finger may go unseen before it counts as lifted (8.3 ms each at 120 Hz).
 // The finger is reported where it was meanwhile.
-#define NVT_HOLD_FRAMES         3
+#define NVT_HOLD_FRAMES         1
 #define NVT_SLOTS               12
 #define NVT_STARTUP_FRAMES      72
 // Output axes (short axis follows 40 rows, long axis follows 60 columns), before any display orientation.

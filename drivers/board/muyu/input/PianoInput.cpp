@@ -11,6 +11,8 @@
 //   piano-input-mask=N   bitmask of keys reported to macOS (bit 0 power, bit 1 vol+, bit 2 vol-; default 7)
 //   piano-input-idle=MS  poll period in ms while idle (default 100; 0/<=10: 10 ms always; capped at 200)
 //   piano-input-dark=MS  poll period in ms while display is off (NativeGopDisplay piano-display-power; default 200, <= 200)
+//   piano-input-irq=0/1  attach SPMI periph_irq (default 1; falls back cleanly to polling if unavailable/owned by PDC)
+//   piano-input-irq-intid=N  SPMI periph_irq GIC INTID (default 513 on SM8635 cliffs; 778 on SM8750)
 //   piano-wake-log=S     periodic wakeup summary period in seconds (default 60, 0 disables)
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -45,6 +47,7 @@ using namespace pianoinput;
 
 extern "C" {
 volatile int32_t piano_input_stage = 0;
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 }
 
 namespace {
@@ -54,6 +57,8 @@ struct Args {
   uint32_t mask;
   uint32_t idle;
   uint32_t dark;
+  uint32_t irq;
+  uint32_t irqIntid;
 };
 Args gArgs;
 sm8750display::Follow gDisplay;
@@ -71,6 +76,8 @@ void readArgs()
   gArgs.mask = bootArg("piano-input-mask", kKeysAll) & kKeysAll;
   gArgs.idle = PollPlan::clampIdle(bootArg("piano-input-idle", kIdlePollMs));
   gArgs.dark = clampDark(bootArg("piano-input-dark", kDefaultDarkPollMs));
+  gArgs.irq = bootArg("piano-input-irq", 1u);
+  gArgs.irqIntid = bootArg("piano-input-irq-intid", kSpmiPeriphIntidSm8635);
 }
 
 inline uint32_t rd32(uintptr_t a)
@@ -119,7 +126,7 @@ uint64_t nowMs()
   return ns / 1000000ULL;
 }
 
-Region gCore, gCnfg, gObsv;
+Region gCore, gCnfg, gObsv, gIntr, gPonChnl, gGpioChnl;
 
 uintptr_t windowBase(Window w) { return w == Window::core ? gCore.va : w == Window::cnfg ? gCnfg.va : gObsv.va; }
 uint32_t ioRd(void *, Window w, uint32_t offset) { return rd32(windowBase(w) + offset); }
@@ -246,6 +253,11 @@ class PianoInput : public IOService {
   IOBufferMemoryDescriptor *fReportBuf = nullptr;
   IONotifier *fPublished = nullptr;
   int fPonApid = -1, fGpioApid = -1;
+  uint32_t fPonOwner = 0xffu, fGpioOwner = 0xffu, fArbiterWords = 0u;
+  pianoirq::SpiLine fIrqLine{};
+  pianoirq::Waiter fIrqWait{};
+  volatile uint32_t fIrqFallback = 0u;
+  volatile uint64_t fIrqCount = 0u;
   Debounce fFilter;
   uint8_t fDown = 0, fSent = 0, fPon = 0, fGpio = 0xffu;
   uint64_t fSamples = 0, fStartMs = 0;
@@ -260,6 +272,8 @@ class PianoInput : public IOService {
   uint32_t fSleeps = 0;
 
   bool probeKeys();
+  void setupSpmiIrq();
+  bool irqLive() const { return fIrqLine.live() && __atomic_load_n(&fIrqFallback, __ATOMIC_ACQUIRE) == 0u; }
   bool publishButtons();
   void poll();
   void send(uint8_t keys);
@@ -267,6 +281,7 @@ class PianoInput : public IOService {
   void askPolicy(uint32_t heldMs, uint8_t report);
   bool park();
   void describe(uint64_t seconds);
+  static void spmiIrqHandler(void *context);
   static void pollThread(void *self, wait_result_t);
   static bool eventServicePublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
 
@@ -289,7 +304,10 @@ IOService *PianoInput::probe(IOService *provider, SInt32 *score)
 
 static void unmapKeys()
 {
-  gCore.va = gCnfg.va = gObsv.va = 0;
+  gCore.va = gCnfg.va = gObsv.va = gIntr.va = gPonChnl.va = gGpioChnl.va = 0;
+  OSSafeReleaseNULL(gGpioChnl.map);
+  OSSafeReleaseNULL(gPonChnl.map);
+  OSSafeReleaseNULL(gIntr.map);
   OSSafeReleaseNULL(gObsv.map);
   OSSafeReleaseNULL(gCnfg.map);
   OSSafeReleaseNULL(gCore.map);
@@ -309,6 +327,7 @@ bool PianoInput::start(IOService *provider)
     IOService::stop(provider);
     return false;
   }
+  setupSpmiIrq();
   if (gArgs.dark > gArgs.idle && gDisplay.start(nullptr, nullptr))
     note("piano-input-dark=%u: every %u ms while idle with the display off (NativeGopDisplay's messages)", gArgs.dark, gArgs.dark);
   stage(5, "poll thread");
@@ -381,7 +400,11 @@ bool PianoInput::probeKeys()
     return false;
   }
   fPonApid = pon.apid;
+  fPonOwner = pon.owner;
   fGpioApid = kNeedsGpio ? gpio.apid : -1;
+  fGpioOwner = kNeedsGpio ? gpio.owner : 0u;
+  fArbiterWords = (arbiter.count + 31u) / 32u;
+  if (fArbiterWords > kSpmiMaxOwnerWords) fArbiterWords = kSpmiMaxOwnerWords;
 
   stage(3, "raw key registers, read once");
   struct Raw {
@@ -454,6 +477,76 @@ bool PianoInput::probeKeys()
        keys & kKeyPower ? "DOWN" : "up", keys & kKeyVolumeDown ? "DOWN" : "up", keys & kKeyVolumeUp ? "DOWN" : "up", fPon, fGpio,
        keys ? "; a key down now is reported only after it has been up once" : "");
   return true;
+}
+
+void PianoInput::spmiIrqHandler(void *context)
+{
+  auto *self = static_cast<PianoInput *>(context);
+  uint32_t words[kSpmiMaxOwnerWords] = {};
+  const uint32_t n = self->fArbiterWords;
+  for (uint32_t w = 0u; w < n; ++w) {
+    words[w] = gIntr.va ? rd32(gIntr.va + 4u * w) : 0u;
+  }
+  const SpmiIrqMatch match = spmiClassifyOwnerStatus(words, n, self->fPonApid, self->fGpioApid);
+  if (match.foreign) {
+    // Foreign SPMI APID asserted on the shared level-high line: disable immediately and fall back to polling.
+    self->fIrqLine.disable();
+    __atomic_store_n(&self->fIrqFallback, 1u, __ATOMIC_RELEASE);
+    self->fIrqWait.kick();
+    return;
+  }
+  if (match.pon && gPonChnl.va) {
+    const uint32_t sts = rd32(gPonChnl.va + kSpmiPicIrqStatus);
+    if (sts) wr32(gPonChnl.va + kSpmiPicIrqClear, sts);
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
+  if (match.gpio && gGpioChnl.va) {
+    const uint32_t sts = rd32(gGpioChnl.va + kSpmiPicIrqStatus);
+    if (sts) wr32(gGpioChnl.va + kSpmiPicIrqClear, sts);
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
+  if (match.pon || match.gpio) {
+    __atomic_fetch_add(&self->fIrqCount, 1u, __ATOMIC_RELAXED);
+    self->fIrqWait.kick();
+    return;
+  }
+  if (self->fIrqLine.stray()) {
+    __atomic_store_n(&self->fIrqFallback, 1u, __ATOMIC_RELEASE);
+    self->fIrqWait.kick();
+  }
+}
+
+void PianoInput::setupSpmiIrq()
+{
+  if (!gArgs.irq || !gArgs.irqIntid) {
+    note("spmi-irq: disabled (piano-input-irq=0), using adaptive poll");
+    return;
+  }
+  if (fPonOwner != 0u || (kNeedsGpio && fGpioOwner != 0u)) {
+    note("spmi-irq: non-EE0 owner (PON EE%u, GPIO6 EE%u), falling back to adaptive poll", fPonOwner, fGpioOwner);
+    return;
+  }
+  if (!mapRegion(gIntr, kSpmiIntrPa, kSpmiIntrBytes) ||
+      !mapRegion(gPonChnl, kSpmiChnlsPa + uint64_t(fPonApid) * kSpmiChnlStride, kSpmiChnlStride) ||
+      (kNeedsGpio && !mapRegion(gGpioChnl, kSpmiChnlsPa + uint64_t(fGpioApid) * kSpmiChnlStride, kSpmiChnlStride))) {
+    note("spmi-irq: failed to map SPMI PIC intr/chnls, falling back to adaptive poll");
+    return;
+  }
+  // Refuse attaching level-high SPMI line if a foreign APID is already asserted.
+  uint32_t words[kSpmiMaxOwnerWords] = {};
+  for (uint32_t w = 0u; w < fArbiterWords; ++w) words[w] = rd32(gIntr.va + 4u * w);
+  if (spmiClassifyOwnerStatus(words, fArbiterWords, fPonApid, fGpioApid).foreign) {
+    note("spmi-irq: foreign SPMI APID already pending on INTID %u, falling back to adaptive poll", gArgs.irqIntid);
+    return;
+  }
+  const IOReturn rc = fIrqLine.attach(gArgs.irqIntid, false, spmiIrqHandler, this);
+  if (rc != kIOReturnSuccess) {
+    note("spmi-irq: INTID %u unavailable (%#x; e.g. owned by kernel PDC), falling back to adaptive poll",
+         gArgs.irqIntid, rc);
+    return;
+  }
+  note("spmi-irq: attached INTID %u (PON APID %d, GPIO6 APID %d, watchdog %u/%u ms)",
+       gArgs.irqIntid, fPonApid, fGpioApid, kIrqIdleWatchdogMs, kIrqDarkWatchdogMs);
 }
 
 bool PianoInput::publishButtons()
@@ -538,21 +631,37 @@ void PianoInput::pollThread(void *self, wait_result_t)
       input->describe(elapsed / 1000ULL);
       nextDescribe = nextDescribe < 60000ULL ? 60000ULL : nextDescribe + 300000ULL;
     }
-    const uint32_t period = darkPeriod(plan.next(input->fFilter, now), gArgs.dark > gArgs.idle && gDisplay.dark(), gArgs.dark);
+    const bool dark = gArgs.dark > gArgs.idle && gDisplay.dark();
+    const uint32_t fallbackPeriod = darkPeriod(plan.next(input->fFilter, now), dark, gArgs.dark);
+    const bool useIrq = input->irqLive();
+    const uint32_t period = irqWatchdogPeriodMs(useIrq, input->fFilter.busy(), dark, fallbackPeriod);
     pianoirq::WakeStats::Window w;
     if (wakes.due(now, &w)) {
-      note("idle: %u wakeups in %u s, irq 0 (polled: %u at %u ms while a key was busy, %u at %u ms idle)", w.wakeups,
-           w.seconds, fastWakes, kPollMs, w.wakeups - fastWakes, gArgs.idle);
+      note("idle: %u wakeups in %u s, irq %u (mode=%s: %u at %u ms while a key was busy, %u at %u ms idle)", w.wakeups,
+           w.seconds, w.irqs, useIrq ? "spmi-irq" : "poll", fastWakes, kPollMs, w.wakeups - fastWakes,
+           useIrq ? kIrqIdleWatchdogMs : gArgs.idle);
       fastWakes = 0;
     }
     if (period == kPollMs) ++fastWakes;
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(period, kMillisecondScale, &deadline);
-    IOLockLock(input->fLock);
-    if (!input->fStopping && !input->fSleepWanted)
-      IOLockSleepDeadline(input->fLock, &input->fStopping, deadline, THREAD_UNINT);
-    IOLockUnlock(input->fLock);
-    wakes.count(pianoirq::Woke::timeout);
+    if (useIrq) {
+      const uint32_t seen = input->fIrqWait.now();
+      bool quitOrSleep = false;
+      IOLockLock(input->fLock);
+      quitOrSleep = input->fStopping || input->fSleepWanted;
+      IOLockUnlock(input->fLock);
+      if (!quitOrSleep) {
+        const bool wokeByIrq = input->fIrqWait.wait(seen, period);
+        wakes.count(wokeByIrq ? pianoirq::Woke::irq : pianoirq::Woke::timeout);
+      }
+    } else {
+      uint64_t deadline = 0;
+      clock_interval_to_deadline(period, kMillisecondScale, &deadline);
+      IOLockLock(input->fLock);
+      if (!input->fStopping && !input->fSleepWanted)
+        IOLockSleepDeadline(input->fLock, &input->fStopping, deadline, THREAD_UNINT);
+      IOLockUnlock(input->fLock);
+      wakes.count(pianoirq::Woke::timeout);
+    }
   }
   IOLockLock(input->fLock);
   input->fRunning = false;
@@ -662,6 +771,8 @@ void PianoInput::askPolicy(uint32_t heldMs, uint8_t report)
 bool PianoInput::park()
 {
   if (!__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) return false;
+  const bool pauseIrq = irqLive();
+  if (pauseIrq) (void)armcpu_spi_set_enabled(gArgs.irqIntid, false);
   IOLockLock(fLock);
   const bool parking = fSleepWanted;
   if (parking) {
@@ -671,6 +782,7 @@ bool PianoInput::park()
     fParked = false;
   }
   IOLockUnlock(fLock);
+  if (pauseIrq && irqLive()) (void)armcpu_spi_set_enabled(gArgs.irqIntid, true);
   return parking;
 }
 
@@ -683,8 +795,9 @@ IOReturn PianoInput::setPowerState(unsigned long state, IOService *)
     return sm8750power::kAckNow;
   }
   if (state == sm8750power::kOff) {
-    IOLockWakeup(fLock, &fStopping, false);
     __atomic_store_n(&fSleepWanted, true, __ATOMIC_RELEASE);
+    IOLockWakeup(fLock, &fStopping, false);
+    fIrqWait.kick();
     uint64_t deadline = 0;
     clock_interval_to_deadline(500, kMillisecondScale, &deadline);
     while (!fStopping && !fParked && IOLockSleepDeadline(fLock, &fParked, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
@@ -760,6 +873,7 @@ void PianoInput::describe(uint64_t seconds)
 
 void PianoInput::stop(IOService *provider)
 {
+  if (fIrqLine.up) fIrqLine.disable();
   if (fLock) {
     IOLockLock(fLock);
     const bool joined = fRunning;
@@ -768,6 +882,7 @@ void PianoInput::stop(IOService *provider)
     IOLockWakeup(fLock, &fSleepWanted, false);
     IOLockWakeup(fLock, &fParked, false);
     IOLockWakeup(fLock, &fStopping, false);
+    fIrqWait.kick();
     while (fRunning) IOLockSleep(fLock, &fRunning, THREAD_UNINT);
     IOLockUnlock(fLock);
     if (joined) PMstop();

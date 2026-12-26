@@ -398,14 +398,29 @@ static void testHallAndPollPlan() {
   p.noteSleep(false);
   CHECK(p.state == LinkState::absentParked && p.nextPollMs() == 0u);
 
-  // Alive states
+  // Alive states & active-hold grace window (prevents 4 ms -> 30 ms drop on first idle poll)
   p.reset(true);
-  p.noteMcuAlive(false, false);
+  p.noteMcuAlive(false, false, 100u);
   CHECK(p.nextPollMs() == PollPlan::kDetachedMs);
-  p.noteMcuAlive(true, false);
+  p.noteMcuAlive(true, false, 200u);
   CHECK(p.nextPollMs() == PollPlan::kIdleMs);
-  p.noteMcuAlive(true, true);
+  p.noteMcuAlive(true, true, 1000u);
   CHECK(p.nextPollMs() == PollPlan::kActiveMs);
+  // Idle polls within kActiveHoldMs (350 ms) stay at 4 ms (250 Hz) instead of dropping to 30 ms!
+  p.noteMcuAlive(true, false, 1004u);
+  CHECK(p.state == LinkState::attachedActive && p.nextPollMs() == PollPlan::kActiveMs);
+  p.noteMcuAlive(true, false, 1000u + PollPlan::kActiveHoldMs - 1u);
+  CHECK(p.state == LinkState::attachedActive && p.nextPollMs() == PollPlan::kActiveMs);
+  // Once grace expires, cleanly drops to 30 ms idle polling.
+  p.noteMcuAlive(true, false, 1000u + PollPlan::kActiveHoldMs);
+  CHECK(p.state == LinkState::attachedIdle && p.nextPollMs() == PollPlan::kIdleMs);
+  // Detach clears active hold immediately.
+  p.noteMcuAlive(true, true, 2000u);
+  CHECK(p.nextPollMs() == PollPlan::kActiveMs);
+  p.noteMcuAlive(false, false, 2010u);
+  CHECK(p.nextPollMs() == PollPlan::kDetachedMs);
+  p.noteMcuAlive(true, false, 2020u);
+  CHECK(p.nextPollMs() == PollPlan::kIdleMs);
 }
 
 static void testHidDescriptors() {

@@ -35,7 +35,23 @@ typedef struct {
 static RuntimeConfig g_cfg;
 static MuyuRotateState g_state;
 static uint32_t g_last_synced_rot = 999u;
+static uint32_t g_cached_display_rot = 0u;
+static int g_have_cached_display_rot = 0;
+static uint32_t g_last_orient = 0u;
+static uint32_t g_last_orient_seq = 0u;
+static int g_have_last_orient = 0;
 static CFRunLoopRef g_runloop = NULL;
+static CFRunLoopTimerRef g_timer = NULL;
+static IONotificationPortRef g_notify_port = NULL;
+static io_iterator_t g_sensors_match_it = 0;
+static io_iterator_t g_sensors_term_it = 0;
+static io_iterator_t g_touch_match_it = 0;
+static io_iterator_t g_touch_term_it = 0;
+static io_service_t g_sensors_svc = 0;
+static io_service_t g_resources_svc = 0;
+static io_service_t g_touch_svc = 0;
+static io_service_t g_display_svc = 0;
+static CFStringRef g_touch_prop_key = NULL;
 
 static uint64_t monotonic_ms(void) {
     static mach_timebase_info_data_t tb = {0, 0};
@@ -51,44 +67,55 @@ static void on_signal(int sig) {
     if (g_runloop) CFRunLoopStop(g_runloop);
 }
 
+static void release_cached_service(io_service_t *slot) {
+    if (slot && *slot) {
+        IOObjectRelease(*slot);
+        *slot = 0;
+    }
+}
+
+static io_service_t get_cached_service(io_service_t *slot, const char *service_name) {
+    if (!slot || !service_name) return 0;
+    if (!*slot) {
+        *slot = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service_name));
+    }
+    return *slot;
+}
+
 static int set_touch_rotation_zero(const RuntimeConfig *cfg) {
     /* WindowServer binds MuyuTouch to the built-in display via displayUUID (IOMFBUUID)
      * and already applies CGDisplayRotation; keep any kernel touch-rotation override at 0
      * to avoid double-rotating coordinates. */
     if (!cfg || !cfg->touch_service || !cfg->touch_prop) return -1;
+    io_service_t svc = get_cached_service(&g_touch_svc, cfg->touch_service);
+    if (!svc) return -1;
+    if (!g_touch_prop_key) {
+        g_touch_prop_key = CFStringCreateWithCString(kCFAllocatorDefault,
+                                                     cfg->touch_prop, kCFStringEncodingUTF8);
+        if (!g_touch_prop_key) return -1;
+    }
+    CFTypeRef existing = IORegistryEntryCreateCFProperty(svc, g_touch_prop_key, kCFAllocatorDefault, 0);
+    if (!existing) return -1;
+    CFRelease(existing);
     int32_t hw_deg = 0;
-    io_iterator_t it = 0;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault,
-                                     IOServiceMatching(cfg->touch_service), &it) != KERN_SUCCESS) {
-        return -1;
-    }
     int ok = 0;
-    CFStringRef propKey = CFStringCreateWithCString(kCFAllocatorDefault,
-                                                    cfg->touch_prop, kCFStringEncodingUTF8);
-    if (!propKey) {
-        IOObjectRelease(it);
-        return -1;
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &hw_deg);
+    if (num) {
+        if (IORegistryEntrySetCFProperty(svc, g_touch_prop_key, num) == KERN_SUCCESS) ok = 1;
+        CFRelease(num);
     }
-    io_service_t svc;
-    while ((svc = IOIteratorNext(it)) != 0) {
-        CFTypeRef existing = IORegistryEntryCreateCFProperty(svc, propKey, kCFAllocatorDefault, 0);
-        if (existing) {
-            CFRelease(existing);
-            CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &hw_deg);
-            if (num) {
-                if (IORegistryEntrySetCFProperty(svc, propKey, num) == KERN_SUCCESS) ok = 1;
-                CFRelease(num);
-            }
-        }
-        IOObjectRelease(svc);
-    }
-    CFRelease(propKey);
-    IOObjectRelease(it);
     return ok ? 0 : -1;
 }
 
-static uint32_t get_display_rotation(void) {
-    return muyu_rotate_normalize_deg(CGDisplayRotation(CGMainDisplayID()));
+static uint32_t query_display_rotation(void) {
+    g_cached_display_rot = muyu_rotate_normalize_deg(CGDisplayRotation(CGMainDisplayID()));
+    g_have_cached_display_rot = 1;
+    return g_cached_display_rot;
+}
+
+static uint32_t get_cached_display_rotation(void) {
+    if (!g_have_cached_display_rot) return query_display_rotation();
+    return g_cached_display_rot;
 }
 
 static int set_display_rotation(uint32_t deg, const RuntimeConfig *cfg) {
@@ -131,17 +158,27 @@ static int read_u32_prop(io_registry_entry_t entry, CFStringRef key, uint32_t *o
     return ok;
 }
 
-static int read_orient_from_service(const char *service_name, CFStringRef state_key,
-                                    CFStringRef seq_key, uint32_t *state_out, uint32_t *seq_out) {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service_name));
+static int read_orient_from_cached(io_service_t *slot, const char *service_name,
+                                   CFStringRef state_key, CFStringRef seq_key,
+                                   uint32_t *state_out, uint32_t *seq_out) {
+    io_service_t svc = get_cached_service(slot, service_name);
     if (!svc) return -1;
     const int ok = read_u32_prop(svc, state_key, state_out);
-    if (seq_out && seq_key) {
+    if (ok == 0 && seq_out && seq_key) {
         uint32_t seq = 0u;
         if (read_u32_prop(svc, seq_key, &seq) == 0) *seq_out = seq;
     }
-    IOObjectRelease(svc);
     return ok;
+}
+
+static int is_display_asleep_cached(void) {
+    io_service_t svc = get_cached_service(&g_display_svc, "NativeGopDisplay");
+    if (!svc) return 0;
+    uint32_t power = 1u;
+    if (read_u32_prop(svc, CFSTR("piano-display-power"), &power) == 0) {
+        return power == 0u ? 1 : 0;
+    }
+    return 0;
 }
 
 static int read_orient_state(const RuntimeConfig *cfg, uint32_t *state_out,
@@ -151,21 +188,21 @@ static int read_orient_state(const RuntimeConfig *cfg, uint32_t *state_out,
     if (src_out) *src_out = "none";
 
     if (cfg->core.orient_map == MUYU_ROTATE_MAP_UKE) {
-        if (read_orient_from_service("IOResources", CFSTR("UkeOrientState"),
-                                     CFSTR("UkeOrientSeq"), state_out, seq_out) == 0) {
+        if (read_orient_from_cached(&g_resources_svc, "IOResources", CFSTR("UkeOrientState"),
+                                    CFSTR("UkeOrientSeq"), state_out, seq_out) == 0) {
             if (src_out) *src_out = "IOResources:UkeOrientState";
             return 0;
         }
         return -1;
     }
 
-    if (read_orient_from_service("MuyuSensors", CFSTR("muyu-sensors-orient"),
-                                 CFSTR("muyu-sensors-orient-seq"), state_out, seq_out) == 0) {
+    if (read_orient_from_cached(&g_sensors_svc, "MuyuSensors", CFSTR("muyu-sensors-orient"),
+                                CFSTR("muyu-sensors-orient-seq"), state_out, seq_out) == 0) {
         if (src_out) *src_out = "MuyuSensors";
         return 0;
     }
-    if (read_orient_from_service("IOResources", CFSTR("MuyuOrientState"),
-                                 CFSTR("MuyuOrientSeq"), state_out, seq_out) == 0) {
+    if (read_orient_from_cached(&g_resources_svc, "IOResources", CFSTR("MuyuOrientState"),
+                                CFSTR("MuyuOrientSeq"), state_out, seq_out) == 0) {
         if (src_out) *src_out = "IOResources:MuyuOrientState";
         return 0;
     }
@@ -177,7 +214,7 @@ static int is_rotation_locked(const RuntimeConfig *cfg) {
 }
 
 static void sync_touch_only(void) {
-    const uint32_t rot = get_display_rotation();
+    const uint32_t rot = query_display_rotation();
     if (rot != g_last_synced_rot) {
         if (set_touch_rotation_zero(&g_cfg) == 0) g_last_synced_rot = rot;
     }
@@ -190,22 +227,114 @@ static void on_reconfig(CGDirectDisplayID display, CGDisplayChangeSummaryFlags f
     sync_touch_only();
 }
 
+static void schedule_next_tick(int has_sensor_service) {
+    if (!g_timer) return;
+    const int asleep = is_display_asleep_cached();
+    const uint32_t next_ms = muyu_rotate_effective_poll_ms(g_cfg.core.poll_ms, asleep, has_sensor_service);
+    CFRunLoopTimerSetNextFireDate(g_timer, CFAbsoluteTimeGetCurrent() + (double)next_ms / 1000.0);
+}
+
 static void on_timer(CFRunLoopTimerRef timer, void *info) {
     (void)timer;
     (void)info;
-    sync_touch_only();
-    const int locked = is_rotation_locked(&g_cfg);
     uint32_t ori = 0u, seq = 0u;
-    if (read_orient_state(&g_cfg, &ori, &seq, NULL) != 0) return;
-    const uint32_t cur = get_display_rotation();
+    const int have_orient = (read_orient_state(&g_cfg, &ori, &seq, NULL) == 0);
+    if (!have_orient) {
+        schedule_next_tick(0);
+        return;
+    }
+    if (g_have_last_orient && ori == g_last_orient && seq == g_last_orient_seq && g_state.pending_deg < 0) {
+        schedule_next_tick(1);
+        return;
+    }
+    g_last_orient = ori;
+    g_last_orient_seq = seq;
+    g_have_last_orient = 1;
+
+    const int locked = is_rotation_locked(&g_cfg);
+    const uint32_t cur = get_cached_display_rotation();
     const uint64_t now = monotonic_ms();
     uint32_t want = 0u;
     if (muyu_rotate_step(&g_state, &g_cfg.core, cur, ori, locked, now, &want)) {
         if (set_display_rotation(want, &g_cfg) == 0) {
             muyu_rotate_commit(&g_state, now);
+            g_cached_display_rot = want;
+            g_have_cached_display_rot = 1;
             g_last_synced_rot = want;
         }
     }
+    schedule_next_tick(1);
+}
+
+static void on_service_matched(void *refcon, io_iterator_t it) {
+    io_service_t *slot = (io_service_t *)refcon;
+    io_service_t svc = 0;
+    int updated = 0;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        release_cached_service(slot);
+        *slot = svc;
+        updated = 1;
+    }
+    if (updated && slot == &g_touch_svc) {
+        (void)set_touch_rotation_zero(&g_cfg);
+    }
+    if (updated && slot == &g_sensors_svc && g_timer) {
+        g_have_last_orient = 0;
+        CFRunLoopTimerSetNextFireDate(g_timer, CFAbsoluteTimeGetCurrent() + 0.05);
+    }
+}
+
+static void on_service_terminated(void *refcon, io_iterator_t it) {
+    io_service_t *slot = (io_service_t *)refcon;
+    io_service_t svc = 0;
+    while ((svc = IOIteratorNext(it)) != 0) {
+        IOObjectRelease(svc);
+        release_cached_service(slot);
+    }
+}
+
+static void setup_service_notifications(void) {
+    g_notify_port = IONotificationPortCreate(kIOMainPortDefault);
+    if (!g_notify_port) return;
+    CFRunLoopAddSource(g_runloop, IONotificationPortGetRunLoopSource(g_notify_port), kCFRunLoopCommonModes);
+
+    if (IOServiceAddMatchingNotification(g_notify_port, kIOFirstMatchNotification,
+                                         IOServiceMatching("MuyuSensors"),
+                                         on_service_matched, &g_sensors_svc, &g_sensors_match_it) == KERN_SUCCESS) {
+        on_service_matched(&g_sensors_svc, g_sensors_match_it);
+    }
+    if (IOServiceAddMatchingNotification(g_notify_port, kIOTerminatedNotification,
+                                         IOServiceMatching("MuyuSensors"),
+                                         on_service_terminated, &g_sensors_svc, &g_sensors_term_it) == KERN_SUCCESS) {
+        io_service_t svc;
+        while ((svc = IOIteratorNext(g_sensors_term_it)) != 0) IOObjectRelease(svc);
+    }
+    if (g_cfg.touch_service) {
+        if (IOServiceAddMatchingNotification(g_notify_port, kIOFirstMatchNotification,
+                                             IOServiceMatching(g_cfg.touch_service),
+                                             on_service_matched, &g_touch_svc, &g_touch_match_it) == KERN_SUCCESS) {
+            on_service_matched(&g_touch_svc, g_touch_match_it);
+        }
+        if (IOServiceAddMatchingNotification(g_notify_port, kIOTerminatedNotification,
+                                             IOServiceMatching(g_cfg.touch_service),
+                                             on_service_terminated, &g_touch_svc, &g_touch_term_it) == KERN_SUCCESS) {
+            io_service_t svc;
+            while ((svc = IOIteratorNext(g_touch_term_it)) != 0) IOObjectRelease(svc);
+        }
+    }
+}
+
+static void cleanup_service_notifications(void) {
+    if (g_sensors_match_it) { IOObjectRelease(g_sensors_match_it); g_sensors_match_it = 0; }
+    if (g_sensors_term_it) { IOObjectRelease(g_sensors_term_it); g_sensors_term_it = 0; }
+    if (g_touch_match_it) { IOObjectRelease(g_touch_match_it); g_touch_match_it = 0; }
+    if (g_touch_term_it) { IOObjectRelease(g_touch_term_it); g_touch_term_it = 0; }
+    if (g_notify_port) { IONotificationPortDestroy(g_notify_port); g_notify_port = NULL; }
+    release_cached_service(&g_sensors_svc);
+    release_cached_service(&g_resources_svc);
+    release_cached_service(&g_touch_svc);
+    release_cached_service(&g_display_svc);
+    if (g_touch_prop_key) { CFRelease(g_touch_prop_key); g_touch_prop_key = NULL; }
 }
 
 static void apply_env_defaults(RuntimeConfig *cfg) {
@@ -305,7 +434,8 @@ int main(int argc, char **argv) {
 
     if (do_rotate) {
         const int rc = set_display_rotation(rotate_deg, &g_cfg);
-        printf("display_rot=%u requested=%u rc=%d\n", get_display_rotation(), rotate_deg, rc);
+        printf("display_rot=%u requested=%u rc=%d\n", query_display_rotation(), rotate_deg, rc);
+        cleanup_service_notifications();
         return rc == 0 ? 0 : 1;
     }
 
@@ -315,8 +445,9 @@ int main(int argc, char **argv) {
         const int has_ori = (read_orient_state(&g_cfg, &ori, &seq, &src) == 0);
         const int mapped = has_ori ? muyu_rotate_orient_to_deg(ori, g_cfg.core.orient_map, g_cfg.core.offset_deg) : -1;
         printf("display_rot=%u src=%s ori=%u seq=%u mapped=%d locked=%d offset=%u\n",
-               get_display_rotation(), src, ori, seq, mapped,
+               query_display_rotation(), src, ori, seq, mapped,
                is_rotation_locked(&g_cfg), g_cfg.core.offset_deg);
+        cleanup_service_notifications();
         return 0;
     }
 
@@ -324,17 +455,27 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
 
+    setup_service_notifications();
     sync_touch_only();
     CGDisplayRegisterReconfigurationCallback(on_reconfig, NULL);
-    const double period_s = (double)g_cfg.core.poll_ms / 1000.0;
-    CFRunLoopTimerRef t = CFRunLoopTimerCreate(kCFAllocatorDefault,
-                                               CFAbsoluteTimeGetCurrent() + period_s,
-                                               period_s, 0, 0, on_timer, NULL);
-    if (!t) return 1;
-    CFRunLoopAddTimer(g_runloop, t, kCFRunLoopCommonModes);
+    const uint32_t init_ms = muyu_rotate_effective_poll_ms(g_cfg.core.poll_ms,
+                                                           is_display_asleep_cached(),
+                                                           g_sensors_svc != 0);
+    g_timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
+                                   CFAbsoluteTimeGetCurrent() + (double)init_ms / 1000.0,
+                                   (double)MUYU_ROTATE_SLEEP_POLL_MS / 1000.0,
+                                   0, 0, on_timer, NULL);
+    if (!g_timer) {
+        CGDisplayRemoveReconfigurationCallback(on_reconfig, NULL);
+        cleanup_service_notifications();
+        return 1;
+    }
+    CFRunLoopAddTimer(g_runloop, g_timer, kCFRunLoopCommonModes);
     CFRunLoopRun();
-    CFRunLoopTimerInvalidate(t);
-    CFRelease(t);
+    CFRunLoopTimerInvalidate(g_timer);
+    CFRelease(g_timer);
+    g_timer = NULL;
     CGDisplayRemoveReconfigurationCallback(on_reconfig, NULL);
+    cleanup_service_notifications();
     return 0;
 }

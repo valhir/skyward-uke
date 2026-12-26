@@ -455,17 +455,23 @@ enum class LinkState : uint8_t {
 
 struct PollPlan {
   static constexpr uint32_t kActiveMs = 4u;
+  static constexpr uint32_t kActiveHoldMs = 350u;
   static constexpr uint32_t kIdleMs = 30u;
   static constexpr uint32_t kDetachedMs = 200u;
   static constexpr uint32_t kMaxProbeErrors = 3u;
+  static constexpr unsigned kMaxReadAgainDrain = 8u;
 
   LinkState state = LinkState::disabled;
   uint32_t consecutiveProbeErrors = 0;
+  uint32_t lastInputMs = 0;
+  bool hasLastInput = false;
   bool absentLogged = false;
 
   void reset(bool enabled) {
     state = enabled ? LinkState::probing : LinkState::disabled;
     consecutiveProbeErrors = 0;
+    lastInputMs = 0;
+    hasLastInput = false;
     absentLogged = false;
   }
 
@@ -474,6 +480,7 @@ struct PollPlan {
     if (state == LinkState::absentParked || state == LinkState::disabled) return false;
     if (++consecutiveProbeErrors >= kMaxProbeErrors) {
       state = LinkState::absentParked;
+      hasLastInput = false;
       if (!absentLogged) {
         absentLogged = true;
         return true;
@@ -482,19 +489,26 @@ struct PollPlan {
     return false;
   }
 
-  void noteMcuAlive(bool attached, bool hadInput) {
+  void noteMcuAlive(bool attached, bool hadInput, uint32_t nowMs = 0u) {
     consecutiveProbeErrors = 0;
     if (!attached) {
+      hasLastInput = false;
       state = LinkState::detachedIdle;
     } else if (hadInput) {
+      lastInputMs = nowMs;
+      hasLastInput = true;
+      state = LinkState::attachedActive;
+    } else if (hasLastInput && (nowMs - lastInputMs) < kActiveHoldMs) {
       state = LinkState::attachedActive;
     } else {
+      hasLastInput = false;
       state = LinkState::attachedIdle;
     }
   }
 
   void noteSleep(bool sleep) {
     if (sleep) {
+      hasLastInput = false;
       state = LinkState::sleeping;
     } else if (state == LinkState::sleeping) {
       state = absentLogged ? LinkState::absentParked : LinkState::probing;

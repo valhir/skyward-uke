@@ -647,11 +647,38 @@ static void testStartFailureAndBufferReuseContract()
 #endif
 }
 
+static void testSpmiIrqHelpers()
+{
+  CHECK(kSpmiPeriphIntidSm8635 == 513u);
+  CHECK(kSpmiPeriphIntidSm8750 == 778u);
+  uint32_t words[4] = {};
+  auto m0 = spmiClassifyOwnerStatus(words, 4u, 7, 35);
+  CHECK(!m0.pon && !m0.gpio && !m0.foreign);
+
+  words[0] = (1u << 7);
+  auto m1 = spmiClassifyOwnerStatus(words, 4u, 7, 35);
+  CHECK(m1.pon && !m1.gpio && !m1.foreign);
+
+  words[1] = (1u << 3);
+  auto m2 = spmiClassifyOwnerStatus(words, 4u, 7, 35);
+  CHECK(m2.pon && m2.gpio && !m2.foreign);
+
+  words[2] = (1u << 1);
+  auto m3 = spmiClassifyOwnerStatus(words, 4u, 7, 35);
+  CHECK(m3.pon && m3.gpio && m3.foreign);
+
+  CHECK(irqWatchdogPeriodMs(false, false, false, 100u) == 100u);
+  CHECK(irqWatchdogPeriodMs(true, true, false, 100u) == kPollMs);
+  CHECK(irqWatchdogPeriodMs(true, false, false, 100u) == kIrqIdleWatchdogMs);
+  CHECK(irqWatchdogPeriodMs(true, false, true, 200u) == kIrqDarkWatchdogMs);
+}
+
 int main()
 {
   testBoardConstants();
   testSpmi();
   testSpmiLock();
+  testSpmiIrqHelpers();
   testDecode();
   testDebounce();
   testDarkPolling();

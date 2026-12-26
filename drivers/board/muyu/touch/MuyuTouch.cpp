@@ -361,7 +361,7 @@ volatile uint32_t gDozeRearmEnabled = 0u;  // default 0 (opt-in for live A/B)
 volatile uint32_t gIdleDiv = 1u;           // default 1 (valid 1..8)
 volatile uint32_t gActiveDiv = 1u;         // default 1 (valid 1..4; coalesces steady-state MOVE only)
 volatile uint32_t gDeadband = 0u;          // default 0 (valid 0..512 HID units)
-volatile uint32_t gMinIntervalUs = MoveLatchCoalescer::kDefaultMinIntervalUs; // default 8333 us (120 Hz VSync; valid 0..20000)
+volatile uint32_t gMinIntervalUs = MoveLatchCoalescer::kDefaultMinIntervalUs; // default 7000 us (< 8293 us 120.585 Hz; valid 0..20000)
 volatile uint32_t gUseHwTs = 1u;           // default 1 (handleReportWithTime; 0=handleReport)
 constexpr uint32_t kMaxDeadband = 512u;
 
@@ -1463,13 +1463,18 @@ void MuyuTouchHID::submitNativeOut(const NativeOut &o, uint64_t scanAbs, uint64_
         deliverNative(o, scanAbs);
         return;
     }
+    // Unify MoveLatchCoalescer & ReportPacer on one post-SPI delivery clock domain (nowUs) so
+    // pre-SPI scanAbs (~2.5 ms earlier) cannot shift elapsed time negative and falsely latch
+    // steady 120 Hz MOVE frames; scanAbs is still preserved untouched for handleReportWithTime().
+    (void)frameUs;
+    const uint64_t nowUs = nowNs() / 1000ULL;
     if (!bypass && o.count == 1u) {
         if (reportPacer.hasPending()) {
             // Preserve strict FIFO ordering without dropping the MOVE or advancing lastDeliverUs.
-            moveLatch.latchMove(o.report[0], scanAbs, frameUs);
+            moveLatch.latchMove(o.report[0], scanAbs, nowUs);
             return;
         }
-        if (moveLatch.submitMove(o.report[0], scanAbs, frameUs, minIntervalUs, false)) {
+        if (moveLatch.submitMove(o.report[0], scanAbs, nowUs, minIntervalUs, false)) {
             if (deliverRawReport(o.report[0], scanAbs)) {
                 thermalPerf.notify(pianoperf::kTouch);
                 notifyGpuInput();
@@ -1484,7 +1489,6 @@ void MuyuTouchHID::submitNativeOut(const NativeOut &o, uint64_t scanAbs, uint64_
     moveLatch.pendingScanAbs = 0;
     moveLatch.pendingScanUs = 0;
     moveLatch.havePendingScanUs = false;
-    const uint64_t nowUs = nowNs() / 1000ULL;
     unsigned startIdx = 0u;
     if (!reportPacer.hasPending() && reportPacer.canDeliverNow(nowUs, minIntervalUs)) {
         const bool sent = deliverRawReport(o.report[0], scanAbs);
@@ -1497,7 +1501,7 @@ void MuyuTouchHID::submitNativeOut(const NativeOut &o, uint64_t scanAbs, uint64_
         startIdx = 1u;
     }
     for (unsigned i = startIdx; i < o.count; ++i) {
-        reportPacer.enqueueReport(o.report[i], scanAbs, frameUs);
+        reportPacer.enqueueReport(o.report[i], scanAbs, nowUs);
     }
 }
 
@@ -2248,10 +2252,10 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
             const bool bypass = stateChange || (activeMask == 0u) || (no.count > 1u);
             submitNativeOut(no, scanAbs, frameUs, minIntervalUs, bypass);
         } else {
-            flushPendingMove(frameUs, false);
+            flushPendingMove(nowNs() / 1000ULL, false);
         }
     } else {
-        flushPendingMove(frameUs, false);
+        flushPendingMove(nowNs() / 1000ULL, false);
     }
     if (firstFinger >= 0 && st.loggedTouches < 5) {
         ++st.loggedTouches;
@@ -2419,7 +2423,9 @@ void MuyuTouchHID::pump()
                 }
                 scanAbs = mach_absolute_time();
                 irqPin.mask();
-                irqPin.clear();
+                if (wokeByIrq) {
+                    irqPin.clear();
+                }
                 if (__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
                     break;
                 }

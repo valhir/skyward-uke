@@ -2733,8 +2733,10 @@ void portManager(IOService *self)
     // must never consume a controller loan or erase its own failure evidence.
     if (!controllerClassPresent()) { stage(-40, "A2 class unavailable before release"); return; }
   }
+  bool ucsiWakeOk = false;
   if (ucsiOn) {
-    if (!sm8750_usbc_wake_attach(usbcWake, nullptr)) note("UCSI wake unavailable, polling");
+    ucsiWakeOk = sm8750_usbc_wake_attach(usbcWake, nullptr);
+    if (!ucsiWakeOk) note("UCSI wake unavailable, polling");
     muyu_power_set_usb_role_monitor(true);
   }
   if (gArgs.handoff && bootArg("piano-usbhost-test-loan", 0)) registerLoanSysctl();
@@ -2950,7 +2952,7 @@ void portManager(IOService *self)
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
     earliest(rs.deadline());
     if (settling) earliest(settle.deadline);
-    if (ucsiOn) earliest(nowMs() + 250);
+    if (ucsiOn && !ucsiWakeOk) earliest(nowMs() + 250);
     if (gLive.active) {
       earliest(gLive.nextPoll);
       if (!deferred && !gLoan.diagnostic) earliest(trial.until);

@@ -256,8 +256,12 @@ static void testBusOppEncoding() {
         CHECK(lightCpu == 10000000ull);
         const struct muyu_bus_vote cpuLight = {lightCpu, lightCpu, true, true};
         CHECK(muyu_bus_vote(&arb, MUYU_BUS_CLIENT_CPU, &cpuLight, &dec) == MUYU_BUS_OK);
-        CHECK(!muyu_bus_hyst_update(&hyst, &dec, 1005ull)); // within 8 ms up-hysteresis
-        CHECK(muyu_bus_hyst_update(&hyst, &dec, 1015ull));
+#if MUYU_BUS_HYST_UP_MS > 0
+        CHECK(!muyu_bus_hyst_update(&hyst, &dec, 1005ull)); // within up-hysteresis
+        CHECK(muyu_bus_hyst_update(&hyst, &dec, 1005ull + MUYU_BUS_HYST_UP_MS + 2ull));
+#else
+        CHECK(muyu_bus_hyst_update(&hyst, &dec, 1005ull)); // immediate ramp when MUYU_BUS_HYST_UP_MS == 0
+#endif
         CHECK(hyst.cur_ddr_idx == 2u && hyst.cur_llcc_idx == 4u);
 
         // High CPU (45 GB/s) + display (3.94 GB/s) + UFS/GPU (8 GB/s) = 56.94 GB/s -> DDR idx 7 (3686 MHz)!
@@ -267,8 +271,12 @@ static void testBusOppEncoding() {
         const struct muyu_bus_vote ufsVote = {8000000ull, 8000000ull, false, true};
         CHECK(muyu_bus_vote(&arb, MUYU_BUS_CLIENT_CPU, &cpuHigh, &dec) == MUYU_BUS_OK);
         CHECK(muyu_bus_vote(&arb, MUYU_BUS_CLIENT_UFS, &ufsVote, &dec) == MUYU_BUS_OK);
+#if MUYU_BUS_HYST_UP_MS > 0
         CHECK(!muyu_bus_hyst_update(&hyst, &dec, 1020ull));
-        CHECK(muyu_bus_hyst_update(&hyst, &dec, 1030ull));
+        CHECK(muyu_bus_hyst_update(&hyst, &dec, 1020ull + MUYU_BUS_HYST_UP_MS + 2ull));
+#else
+        CHECK(muyu_bus_hyst_update(&hyst, &dec, 1020ull));
+#endif
         CHECK(hyst.cur_ddr_idx == 7u && hyst.cur_llcc_idx == 5u);
         const auto v3686 = encodeBusOppVote(hyst.cur_ddr_idx, hyst.cur_llcc_idx);
         CHECK(v3686.ddrMhz == 3686u && v3686.llccMhzX10 == 10660u);
@@ -278,8 +286,12 @@ static void testBusOppEncoding() {
         CHECK(peakCpu == 60000000ull);
         const struct muyu_bus_vote cpuPeak = {peakCpu, peakCpu, true, true};
         CHECK(muyu_bus_vote(&arb, MUYU_BUS_CLIENT_CPU, &cpuPeak, &dec) == MUYU_BUS_OK);
+#if MUYU_BUS_HYST_UP_MS > 0
         CHECK(!muyu_bus_hyst_update(&hyst, &dec, 1040ull));
-        CHECK(muyu_bus_hyst_update(&hyst, &dec, 1050ull));
+        CHECK(muyu_bus_hyst_update(&hyst, &dec, 1040ull + MUYU_BUS_HYST_UP_MS + 2ull));
+#else
+        CHECK(muyu_bus_hyst_update(&hyst, &dec, 1040ull));
+#endif
         CHECK(hyst.cur_ddr_idx == 8u && hyst.cur_llcc_idx == 5u);
         const auto v4224 = encodeBusOppVote(hyst.cur_ddr_idx, hyst.cur_llcc_idx);
         CHECK(v4224.ddrMhz == 4224u && (v4224.mc0Data & 0x3fffu) == 0x3edcu);

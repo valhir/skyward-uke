@@ -2311,8 +2311,11 @@ static void testDedupLatchAndTiming()
     nativeUpdate(r, &dSmall, 1, 32000, 21360, o, 0u);
     CHECK(o.count == 1 && r.dupSkipped == 2u);
 
-    // (c) MoveLatchCoalescer: default 8333 us (120 Hz VSync), latch latest + flush final resting coordinate.
-    CHECK(MoveLatchCoalescer::kDefaultMinIntervalUs == 8333u);
+    // (c) MoveLatchCoalescer: default 7000 us (< 8293 us 120.585 Hz), latch latest + flush final resting coordinate.
+    CHECK(NVT_SPEED_CUTOFF_MHZ >= 4000 && NVT_SPEED_CUTOFF_MHZ <= 6000);
+    CHECK(NVT_HOLD_FRAMES == 1);
+    CHECK(MoveLatchCoalescer::kDefaultMinIntervalUs == 7000u);
+    CHECK(MoveLatchCoalescer::kDefaultMinIntervalUs < 8293u);
     CHECK(MoveLatchCoalescer::kMaxMinIntervalUs == 20000u);
     MoveLatchCoalescer mc;
     auto makeRep = [](uint8_t marker, uint8_t out[kScreenReportBytes]) {
@@ -2606,9 +2609,10 @@ static void testCoalescerBeatDriftAndSafety()
         return res;
     };
 
-    // New default (8333 us, exact deadline + exact sub-ms wait): 1000 frames of 240 Hz & 120 Hz.
-    const SimResult r240Clean = runSim(240u, MoveLatchCoalescer::kDefaultMinIntervalUs, false, 0, 0u, 1000u);
-    const SimResult r240Jit = runSim(240u, MoveLatchCoalescer::kDefaultMinIntervalUs, false, 200, 500u, 1000u);
+    // Explicit 8333 us VSync-locked pacing (240 Hz -> 120 Hz) and default 7000 us (< 8293 us 120.585 Hz)
+    // zero-beat 120 Hz pass-through.
+    const SimResult r240Clean = runSim(240u, 8333u, false, 0, 0u, 1000u);
+    const SimResult r240Jit = runSim(240u, 8333u, false, 200, 500u, 1000u);
     const SimResult r120Clean = runSim(120u, MoveLatchCoalescer::kDefaultMinIntervalUs, false, 0, 0u, 1000u);
     const SimResult r120Jit = runSim(120u, MoveLatchCoalescer::kDefaultMinIntervalUs, false, 200, 500u, 1000u);
     // Legacy comparisons:

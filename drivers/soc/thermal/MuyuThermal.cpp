@@ -710,26 +710,28 @@ static void applyCpuEpssMapped(const char *tag, IOMemoryMap *const maps[3], cons
                     needLower = true;
             }
             if (needRaise || needLower) {
-                if (schedState.fcLock[d]) {
-                    FcGuard guard(schedState.fcLock[d]);
-                    // If slot 0 already holds targetIdx while DOMAIN_STATE is stuck lower,
-                    // step down all active slots by 1 first so EPSS latches a fresh upward transition.
-                    if (!needLower && curIdx == targetIdx && liveMhzBefore < targetMhz && targetIdx > 0u) {
+                // If slot 0 already holds targetIdx while DOMAIN_STATE is stuck lower,
+                // step down all active slots by 1 first so EPSS latches a fresh upward transition.
+                // Release FcGuard (IRQ-disabled spinlock) BEFORE IODelay(100) so no core stalls IRQ-off.
+                if (!needLower && curIdx == targetIdx && liveMhzBefore < targetMhz && targetIdx > 0u) {
+                    if (schedState.fcLock[d]) {
+                        FcGuard guard(schedState.fcLock[d]);
                         for (unsigned i = 0; i < slots; ++i)
                             regs[(kRegPerfState / 4) + i] = targetIdx - 1u;
                         __asm__ volatile("dsb sy" ::: "memory");
-                        IODelay(100);
+                    } else {
+                        for (unsigned i = 0; i < slots; ++i)
+                            regs[(kRegPerfState / 4) + i] = targetIdx - 1u;
+                        __asm__ volatile("dsb sy" ::: "memory");
                     }
+                    IODelay(100);
+                }
+                if (schedState.fcLock[d]) {
+                    FcGuard guard(schedState.fcLock[d]);
                     for (unsigned i = 0; i < slots; ++i)
                         regs[(kRegPerfState / 4) + i] = targetIdx;
                     __asm__ volatile("dsb sy" ::: "memory");
                 } else {
-                    if (!needLower && curIdx == targetIdx && liveMhzBefore < targetMhz && targetIdx > 0u) {
-                        for (unsigned i = 0; i < slots; ++i)
-                            regs[(kRegPerfState / 4) + i] = targetIdx - 1u;
-                        __asm__ volatile("dsb sy" ::: "memory");
-                        IODelay(100);
-                    }
                     for (unsigned i = 0; i < slots; ++i)
                         regs[(kRegPerfState / 4) + i] = targetIdx;
                     __asm__ volatile("dsb sy" ::: "memory");
@@ -1555,28 +1557,90 @@ static uint32_t gBusArbiterAppliedTier = uint32_t(muyu_thermal::BusTier::High);
 static uint32_t gBusArbiterAppliedDdrIdx = 6u;  // 3187 MHz boot baseline
 static uint32_t gBusArbiterAppliedLlccIdx = 4u; // 933 MHz boot baseline
 
+struct PublishCache {
+    bool valid = false;
+    uint64_t lastSampleTimePublishMs = 0;
+    Profile mode = Profile::Unknown;
+    bool fallback = false, critical = false, shutdown = false;
+    bool busyValid = false, powerValid = false, onAc = false, pmicValid = false;
+    bool bgOffPrime = false;
+    uint32_t eBusy = 0, pBusy = 0, xBusy = 0;
+    uint32_t lastInputSource = 0, cpuGov = 0, powerMode = 0, deadlineDvfs = 0;
+    uint32_t edgeFrameRole = 0, edgeThreePset = 0, bgQosEcorePin = 0;
+    int32_t batteryPct = -2;
+    uint32_t interval = 0, stage = 0, band = 0, validSensors = 0, gpuCap = 0;
+    int32_t socMax = kTempInvalidDeci, cpuMax = kTempInvalidDeci, gpuMax = kTempInvalidDeci;
+    int32_t video = kTempInvalidDeci, ddr = kTempInvalidDeci, camera = kTempInvalidDeci;
+    int32_t modem = kTempInvalidDeci, aoss = kTempInvalidDeci, batt = kTempInvalidDeci, pmic = kTempInvalidDeci;
+    uint64_t inputBoosts = 0, cswBad = 0;
+    uint64_t wiNotify = 0, wiLate = 0, wiFloorHits = 0, wiOverrun = 0;
+    uint64_t roleLeases = 0, roleFloorHits = 0;
+    uint64_t bgEcorePins = 0, thermalSheds = 0, clusterPicks[3] = {};
+    uint32_t live[3] = {}, req[3] = {}, episodes[3] = {}, lowLive[3] = {}, transLow[3] = {};
+    uint32_t domCount[3] = {}, nextLevel[3] = {}, maxLevel[3] = {};
+    bool epssReady[3] = {};
+    uint64_t levelChanges[3] = {}, cswUpdates[3] = {}, cswSeen[3] = {}, commitFail[3] = {}, commitSkip[3] = {};
+};
+
+static PublishCache gPublishCache;
+
 static void publish(IOService *svc, const Snapshot &s)
 {
+    auto &c = gPublishCache;
+    const bool init = !c.valid;
+    bool anyDirty = init;
+    auto setNum32 = [&](const char *key, uint32_t &slot, uint32_t value) {
+        if (init || slot != value) {
+            slot = value;
+            svc->setProperty(key, value, 32);
+            anyDirty = true;
+        }
+    };
+    auto setNum64 = [&](const char *key, uint64_t &slot, uint64_t value) {
+        if (init || slot != value) {
+            slot = value;
+            svc->setProperty(key, value, 64);
+            anyDirty = true;
+        }
+    };
+    auto setBool = [&](const char *key, bool &slot, bool value) {
+        if (init || slot != value) {
+            slot = value;
+            svc->setProperty(key, value);
+            anyDirty = true;
+        }
+    };
+    auto setTemp = [&](const char *key, int32_t &slot, int32_t value) {
+        if (init || slot != value) {
+            slot = value;
+            if (value == kTempInvalidDeci) svc->removeProperty(key);
+            else svc->setProperty(key, uint32_t(value), 32); // signed deci-C, including subzero readings
+            anyDirty = true;
+        }
+    };
+
     const auto &t = s.sample;
-    auto number = [svc](const char *key, uint32_t value) { svc->setProperty(key, value, 32); };
-    svc->setProperty("SampleTimeMs", s.timeMs, 64);
-    svc->setProperty("PowerProfile", profileName(s.mode));
-    svc->setProperty("SensorFallback", s.fallback);
-    svc->setProperty("CriticalSustained", s.critical);
-    svc->setProperty("ShutdownEnabled", s.shutdown);
-    svc->setProperty("CpuBusyValid", s.activity.hasBusyPct);
-    number("Cpu0BusyPct", s.activity.eBusyPct);
-    number("Cpu1BusyPct", s.activity.pBusyPct);
-    number("Cpu2BusyPct", s.activity.xBusyPct);
-    svc->setProperty("PowerValid", s.power.valid);
-    svc->setProperty("OnAC", s.power.ac);
-    svc->setProperty("PmicTempValid", isValidPmicDeci(s.power.pmic));
-    number("LastInputSource", __atomic_load_n(&gLastInputSource, __ATOMIC_RELAXED));
-    number("CpuGovernor", uint32_t(__atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED)));
-    number("PowerMode", uint32_t(__atomic_load_n(&gPowerMode, __ATOMIC_RELAXED)));
-    number("CpuDeadlineDvfs", uint32_t(__atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED)));
-    svc->setProperty("CpuInputBoosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
-    svc->setProperty("CpuCswCpuIdBad", __atomic_load_n(&schedState.cswCpuIdBad, __ATOMIC_RELAXED), 64);
+    if (init || c.mode != s.mode) {
+        c.mode = s.mode;
+        svc->setProperty("PowerProfile", profileName(s.mode));
+        anyDirty = true;
+    }
+    setBool("SensorFallback", c.fallback, s.fallback);
+    setBool("CriticalSustained", c.critical, s.critical);
+    setBool("ShutdownEnabled", c.shutdown, s.shutdown);
+    setBool("CpuBusyValid", c.busyValid, s.activity.hasBusyPct);
+    setNum32("Cpu0BusyPct", c.eBusy, s.activity.eBusyPct);
+    setNum32("Cpu1BusyPct", c.pBusy, s.activity.pBusyPct);
+    setNum32("Cpu2BusyPct", c.xBusy, s.activity.xBusyPct);
+    setBool("PowerValid", c.powerValid, s.power.valid);
+    setBool("OnAC", c.onAc, s.power.ac);
+    setBool("PmicTempValid", c.pmicValid, isValidPmicDeci(s.power.pmic));
+    setNum32("LastInputSource", c.lastInputSource, __atomic_load_n(&gLastInputSource, __ATOMIC_RELAXED));
+    setNum32("CpuGovernor", c.cpuGov, uint32_t(__atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED)));
+    setNum32("PowerMode", c.powerMode, uint32_t(__atomic_load_n(&gPowerMode, __ATOMIC_RELAXED)));
+    setNum32("CpuDeadlineDvfs", c.deadlineDvfs, uint32_t(__atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED)));
+    setNum64("CpuInputBoosts", c.inputBoosts, __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED));
+    setNum64("CpuCswCpuIdBad", c.cswBad, __atomic_load_n(&schedState.cswCpuIdBad, __ATOMIC_RELAXED));
     uint64_t wiNotifyTotal = 0, wiLateTotal = 0, wiFloorHitsTotal = 0, wiOverrunTotal = 0;
     for (unsigned d = 0; d < 3; ++d) {
         wiNotifyTotal += __atomic_load_n(&tracker.deadline[d].notifyCount, __ATOMIC_RELAXED);
@@ -1584,73 +1648,116 @@ static void publish(IOService *svc, const Snapshot &s)
         wiFloorHitsTotal += __atomic_load_n(&tracker.deadline[d].floorHits, __ATOMIC_RELAXED);
         wiOverrunTotal += __atomic_load_n(&tracker.deadline[d].overrunCount, __ATOMIC_RELAXED);
     }
-    svc->setProperty("WiNotifyTotal", wiNotifyTotal, 64);
-    svc->setProperty("WiLateTotal", wiLateTotal, 64);
-    svc->setProperty("WiFloorHitsTotal", wiFloorHitsTotal, 64);
-    svc->setProperty("WiOverrunTotal", wiOverrunTotal, 64);
-    number("EdgeFrameRole", uint32_t(__atomic_load_n(&gEdgeFrameRole, __ATOMIC_RELAXED)));
-    number("EdgeThreePset", uint32_t(__atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED)));
-    number("BgQosEcorePin", uint32_t(__atomic_load_n(&gBgQosEcorePin, __ATOMIC_RELAXED)));
-    svc->setProperty("BgOffPrime", __atomic_load_n(&gBgOffPrime, __ATOMIC_RELAXED) != 0);
-    svc->setProperty("FrameRoleLeases", __atomic_load_n(&frameRoleTracker.leaseGrants, __ATOMIC_RELAXED), 64);
-    svc->setProperty("FrameRoleFloorHits", __atomic_load_n(&frameRoleTracker.floorHits, __ATOMIC_RELAXED), 64);
-    svc->setProperty("ClusterBgEcorePins", __atomic_load_n(&clusterPlacementStats.bgEcorePins, __ATOMIC_RELAXED), 64);
-    svc->setProperty("ClusterThermalSheds", __atomic_load_n(&clusterPlacementStats.thermalSheds, __ATOMIC_RELAXED), 64);
-    svc->setProperty("ClusterPicks0", __atomic_load_n(&clusterPlacementStats.clusterPicks[0], __ATOMIC_RELAXED), 64);
-    svc->setProperty("ClusterPicks1", __atomic_load_n(&clusterPlacementStats.clusterPicks[1], __ATOMIC_RELAXED), 64);
-    svc->setProperty("ClusterPicks2", __atomic_load_n(&clusterPlacementStats.clusterPicks[2], __ATOMIC_RELAXED), 64);
-    if (s.power.percent >= 0) number("BatteryPercent", uint32_t(s.power.percent));
-    else svc->removeProperty("BatteryPercent");
-    auto temperature = [svc](const char *key, int32_t value) {
-        if (value == kTempInvalidDeci) svc->removeProperty(key);
-        else svc->setProperty(key, uint32_t(value), 32); // signed deci-C, including subzero readings
-    };
-    number("SampleIntervalMs", s.interval);
-    number("ThermalStage", s.stage);
-    number("SmoothBand", s.band);
-    number("ValidSensors", t.validCount);
-    number("gpuCapLevel", s.cap);
-    temperature("SocMaxDeciC", t.socMaxDeci);
-    temperature("CpuMaxDeciC", t.cpuMaxDeci);
-    temperature("GpuMaxDeciC", t.gpuMaxDeci);
-    temperature("VideoDeciC", t.videoDeci);
-    temperature("DdrDeciC", t.ddrDeci);
-    temperature("CameraMaxDeciC", t.cameraDeci);
-    temperature("ModemMaxDeciC", t.modemDeci);
-    temperature("AossMaxDeciC", t.aossDeci);
-    temperature("BatteryDeciC", s.power.battery);
-    temperature("PmicDieDeciC", s.power.pmic);
+    setNum64("WiNotifyTotal", c.wiNotify, wiNotifyTotal);
+    setNum64("WiLateTotal", c.wiLate, wiLateTotal);
+    setNum64("WiFloorHitsTotal", c.wiFloorHits, wiFloorHitsTotal);
+    setNum64("WiOverrunTotal", c.wiOverrun, wiOverrunTotal);
+    setNum32("EdgeFrameRole", c.edgeFrameRole, uint32_t(__atomic_load_n(&gEdgeFrameRole, __ATOMIC_RELAXED)));
+    setNum32("EdgeThreePset", c.edgeThreePset, uint32_t(__atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED)));
+    setNum32("BgQosEcorePin", c.bgQosEcorePin, uint32_t(__atomic_load_n(&gBgQosEcorePin, __ATOMIC_RELAXED)));
+    setBool("BgOffPrime", c.bgOffPrime, __atomic_load_n(&gBgOffPrime, __ATOMIC_RELAXED) != 0);
+    setNum64("FrameRoleLeases", c.roleLeases, __atomic_load_n(&frameRoleTracker.leaseGrants, __ATOMIC_RELAXED));
+    setNum64("FrameRoleFloorHits", c.roleFloorHits, __atomic_load_n(&frameRoleTracker.floorHits, __ATOMIC_RELAXED));
+    setNum64("ClusterBgEcorePins", c.bgEcorePins, __atomic_load_n(&clusterPlacementStats.bgEcorePins, __ATOMIC_RELAXED));
+    setNum64("ClusterThermalSheds", c.thermalSheds, __atomic_load_n(&clusterPlacementStats.thermalSheds, __ATOMIC_RELAXED));
+    setNum64("ClusterPicks0", c.clusterPicks[0], __atomic_load_n(&clusterPlacementStats.clusterPicks[0], __ATOMIC_RELAXED));
+    setNum64("ClusterPicks1", c.clusterPicks[1], __atomic_load_n(&clusterPlacementStats.clusterPicks[1], __ATOMIC_RELAXED));
+    setNum64("ClusterPicks2", c.clusterPicks[2], __atomic_load_n(&clusterPlacementStats.clusterPicks[2], __ATOMIC_RELAXED));
+    const int32_t nextBattPct = s.power.percent >= 0 ? s.power.percent : -1;
+    if (init || c.batteryPct != nextBattPct) {
+        c.batteryPct = nextBattPct;
+        if (nextBattPct >= 0) svc->setProperty("BatteryPercent", uint32_t(nextBattPct), 32);
+        else svc->removeProperty("BatteryPercent");
+        anyDirty = true;
+    }
+    setNum32("SampleIntervalMs", c.interval, s.interval);
+    setNum32("ThermalStage", c.stage, s.stage);
+    setNum32("SmoothBand", c.band, s.band);
+    setNum32("ValidSensors", c.validSensors, t.validCount);
+    setNum32("gpuCapLevel", c.gpuCap, s.cap);
+    setTemp("SocMaxDeciC", c.socMax, t.socMaxDeci);
+    setTemp("CpuMaxDeciC", c.cpuMax, t.cpuMaxDeci);
+    setTemp("GpuMaxDeciC", c.gpuMax, t.gpuMaxDeci);
+    setTemp("VideoDeciC", c.video, t.videoDeci);
+    setTemp("DdrDeciC", c.ddr, t.ddrDeci);
+    setTemp("CameraMaxDeciC", c.camera, t.cameraDeci);
+    setTemp("ModemMaxDeciC", c.modem, t.modemDeci);
+    setTemp("AossMaxDeciC", c.aoss, t.aossDeci);
+    setTemp("BatteryDeciC", c.batt, s.power.battery);
+    setTemp("PmicDieDeciC", c.pmic, s.power.pmic);
     for (unsigned d = 0; d < 3; ++d) {
         char key[40];
-        snprintf(key, sizeof(key), "Cpu%uLiveMHz", d);
-        number(key, s.dom[d].live);
-        snprintf(key, sizeof(key), "Cpu%uRequestMHz", d);
-        number(key, s.dom[d].requested);
-        snprintf(key, sizeof(key), "Cpu%uClampEpisodes", d);
-        number(key, s.dom[d].episodes);
-        snprintf(key, sizeof(key), "Cpu%uLowLiveSamples", d);
-        number(key, s.dom[d].lowLiveSamples);
-        snprintf(key, sizeof(key), "Cpu%uTransientLowSamples", d);
-        number(key, s.dom[d].transientLowSamples);
-        snprintf(key, sizeof(key), "Cpu%uSchedLevelChanges", d);
-        svc->setProperty(key, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
-        snprintf(key, sizeof(key), "Cpu%uCswUpdates", d);
-        svc->setProperty(key, __atomic_load_n(&schedState.cswUpdates[d], __ATOMIC_RELAXED), 64);
-        snprintf(key, sizeof(key), "Cpu%uCswSeen", d);
-        svc->setProperty(key, __atomic_load_n(&schedState.cswSeen[d], __ATOMIC_RELAXED), 64);
-        snprintf(key, sizeof(key), "Cpu%uDomCount", d);
-        number(key, uint32_t(__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE)));
-        snprintf(key, sizeof(key), "Cpu%uEpssReady", d);
-        svc->setProperty(key, schedState.ep[d].ready());
-        snprintf(key, sizeof(key), "Cpu%uNextLevel", d);
-        number(key, __atomic_load_n(&schedState.sched[d].nextLevel, __ATOMIC_RELAXED));
-        snprintf(key, sizeof(key), "Cpu%uMaxLevel", d);
-        number(key, __atomic_load_n(&schedState.sched[d].maxLevel, __ATOMIC_RELAXED));
-        snprintf(key, sizeof(key), "Cpu%uCommitFail", d);
-        svc->setProperty(key, __atomic_load_n(&schedState.commitFail[d], __ATOMIC_RELAXED), 64);
-        snprintf(key, sizeof(key), "Cpu%uCommitSkip", d);
-        svc->setProperty(key, __atomic_load_n(&schedState.commitSkip[d], __ATOMIC_RELAXED), 64);
+        if (init || c.live[d] != s.dom[d].live) {
+            snprintf(key, sizeof(key), "Cpu%uLiveMHz", d);
+            setNum32(key, c.live[d], s.dom[d].live);
+        }
+        if (init || c.req[d] != s.dom[d].requested) {
+            snprintf(key, sizeof(key), "Cpu%uRequestMHz", d);
+            setNum32(key, c.req[d], s.dom[d].requested);
+        }
+        if (init || c.episodes[d] != s.dom[d].episodes) {
+            snprintf(key, sizeof(key), "Cpu%uClampEpisodes", d);
+            setNum32(key, c.episodes[d], s.dom[d].episodes);
+        }
+        if (init || c.lowLive[d] != s.dom[d].lowLiveSamples) {
+            snprintf(key, sizeof(key), "Cpu%uLowLiveSamples", d);
+            setNum32(key, c.lowLive[d], s.dom[d].lowLiveSamples);
+        }
+        if (init || c.transLow[d] != s.dom[d].transientLowSamples) {
+            snprintf(key, sizeof(key), "Cpu%uTransientLowSamples", d);
+            setNum32(key, c.transLow[d], s.dom[d].transientLowSamples);
+        }
+        const uint64_t lc = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
+        if (init || c.levelChanges[d] != lc) {
+            snprintf(key, sizeof(key), "Cpu%uSchedLevelChanges", d);
+            setNum64(key, c.levelChanges[d], lc);
+        }
+        const uint64_t cu = __atomic_load_n(&schedState.cswUpdates[d], __ATOMIC_RELAXED);
+        if (init || c.cswUpdates[d] != cu) {
+            snprintf(key, sizeof(key), "Cpu%uCswUpdates", d);
+            setNum64(key, c.cswUpdates[d], cu);
+        }
+        const uint64_t cs = __atomic_load_n(&schedState.cswSeen[d], __ATOMIC_RELAXED);
+        if (init || c.cswSeen[d] != cs) {
+            snprintf(key, sizeof(key), "Cpu%uCswSeen", d);
+            setNum64(key, c.cswSeen[d], cs);
+        }
+        const uint32_t dc = uint32_t(__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE));
+        if (init || c.domCount[d] != dc) {
+            snprintf(key, sizeof(key), "Cpu%uDomCount", d);
+            setNum32(key, c.domCount[d], dc);
+        }
+        const bool er = schedState.ep[d].ready();
+        if (init || c.epssReady[d] != er) {
+            snprintf(key, sizeof(key), "Cpu%uEpssReady", d);
+            setBool(key, c.epssReady[d], er);
+        }
+        const uint32_t nl = __atomic_load_n(&schedState.sched[d].nextLevel, __ATOMIC_RELAXED);
+        if (init || c.nextLevel[d] != nl) {
+            snprintf(key, sizeof(key), "Cpu%uNextLevel", d);
+            setNum32(key, c.nextLevel[d], nl);
+        }
+        const uint32_t ml = __atomic_load_n(&schedState.sched[d].maxLevel, __ATOMIC_RELAXED);
+        if (init || c.maxLevel[d] != ml) {
+            snprintf(key, sizeof(key), "Cpu%uMaxLevel", d);
+            setNum32(key, c.maxLevel[d], ml);
+        }
+        const uint64_t cf = __atomic_load_n(&schedState.commitFail[d], __ATOMIC_RELAXED);
+        if (init || c.commitFail[d] != cf) {
+            snprintf(key, sizeof(key), "Cpu%uCommitFail", d);
+            setNum64(key, c.commitFail[d], cf);
+        }
+        const uint64_t ck = __atomic_load_n(&schedState.commitSkip[d], __ATOMIC_RELAXED);
+        if (init || c.commitSkip[d] != ck) {
+            snprintf(key, sizeof(key), "Cpu%uCommitSkip", d);
+            setNum64(key, c.commitSkip[d], ck);
+        }
     }
+    if (anyDirty || s.timeMs - c.lastSampleTimePublishMs >= 2000ull) {
+        c.lastSampleTimePublishMs = s.timeMs;
+        svc->setProperty("SampleTimeMs", s.timeMs, 64);
+    }
+    c.valid = true;
 }
 
 static void observeDomain(ClampMonitor &m, IOMemoryMap *map, unsigned d, uint64_t now, bool busy)
@@ -1667,12 +1774,14 @@ static void observeDomain(ClampMonitor &m, IOMemoryMap *map, unsigned d, uint64_
             const uint64_t nowAbs = mach_absolute_time();
             recentlyCommitted = (lastUpd != 0ull && nowAbs >= lastUpd && (nowAbs - lastUpd) < settleAbs);
         }
+        // Non-blocking re-sample (settleDelayUs=0): avoids 3x IODelay(150) = 450 us busy-spin per tick
+        // while still detecting torn concurrent gov=1 updates and recentlyCommitted PLL ramps.
         sampleEpssDomainSnapshot(
             [r](unsigned word) { return r[word]; },
             kEpssCores[d], kMaxLut,
             requested, live, transient,
-            [](uint32_t us) { IODelay(us); },
-            150u, recentlyCommitted);
+            [](uint32_t) {},
+            0u, recentlyCommitted);
     }
     m.observe(now, requested, live, busy, transient);
 }
@@ -2039,10 +2148,11 @@ static void governorThread(void *context, wait_result_t)
         const int capPrimeOvr = __atomic_load_n(&gCpuCapPrime, __ATOMIC_RELAXED);
 
         // Sample CPU activity continuously (including while panelDark with !gSystemSleeping)
-        // so DarkParkPolicy sees SystemWillSleep/SSH bursts instead of pinning OPP0 blindly.
+        // so DarkParkPolicy sees SystemWillSleep/SSH bursts promptly (200 ms instead of 900 ms).
+        const bool sysSleeping = __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u;
         const uint64_t dtMs = nowMs > lastLoopMs ? nowMs - lastLoopMs : 1ull;
         if (nowMs >= nextLoad) {
-            nextLoad = nowMs + (darkPark ? 900ull : 50ull);
+            nextLoad = nowMs + ((darkPark && sysSleeping) ? 900ull : darkPark ? 200ull : 50ull);
             lastLoopMs = nowMs;
             actDelta = {};
             uint32_t curCoreEv[8] = {};
@@ -2101,7 +2211,6 @@ static void governorThread(void *context, wait_result_t)
                 }
             }
         }
-        const bool sysSleeping = __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u;
         darkPark = darkParkPolicy.update(panelDark, sysSleeping, nowMs, actDelta, maxPeltPermille);
         const bool enteringDarkPark = darkPark && !wasDarkPark;
         __atomic_store_n(&gParked, uint32_t(darkPark), __ATOMIC_RELEASE);
@@ -2288,7 +2397,8 @@ static void governorThread(void *context, wait_result_t)
                 if (thermalDomainCaps.pct[d] != 0u && thermalDomainCaps.pct[d] < ceilingTargets.pct[d])
                     ceilingTargets.pct[d] = thermalDomainCaps.pct[d];
             }
-            ceilingTargets = limitTargets(ceilingTargets, mode);
+            const bool coolForInputBoost = !protection.missingHot && status.stage == 0u && status.band == 0u;
+            ceilingTargets = limitTargets(ceilingTargets, mode, coolForInputBoost);
             desired = ceilingTargets;
             const bool critical = protection.missingHot || status.stage >= 3u;
             const uint64_t nowAbs = mach_absolute_time();
@@ -2390,7 +2500,10 @@ static void governorThread(void *context, wait_result_t)
                     p2 = thermalDomainCaps.pct[2];
                 desired.pct[2] = p2;
             }
-            desired = limitTargets(desired, mode);
+            const bool coolInteractiveBoost =
+                !protection.missingHot && status.stage == 0u && status.band == 0u &&
+                (touchActive || sustainedDrag || compositorBusy);
+            desired = limitTargets(desired, mode, coolInteractiveBoost);
             const bool forceReapply = __atomic_exchange_n(&gForceLegacyReapply, 0u, __ATOMIC_ACQ_REL) != 0;
             const bool govStillLegacy = __atomic_load_n(&gCpuGovernor, __ATOMIC_ACQUIRE) == 0;
             if ((govStillLegacy || trip) &&
@@ -2487,20 +2600,49 @@ static void governorThread(void *context, wait_result_t)
             }
         }
         if (changed || nowMs >= nextPublish) {
-            nextPublish = nowMs + (darkPark ? 1000 : 250);
+            nextPublish = nowMs + (darkPark ? 2000 : 1000);
             status.activity = actDelta;
             const unsigned busy[] = {actDelta.eBusyPct, actDelta.pBusyPct, actDelta.xBusyPct};
             for (unsigned d = 0; d < 3; ++d)
                 observeDomain(status.dom[d], epssMaps[d], d, nowMs, actDelta.hasBusyPct && busy[d] >= 50);
             publish(service, status);
-            service->setProperty("PanelDark", panelDark);
-            service->setProperty("DarkPark", darkPark);
-            service->setProperty("Cpu0TargetPct", desired.pct[0], 32);
-            service->setProperty("Cpu1TargetPct", desired.pct[1], 32);
-            service->setProperty("Cpu2TargetPct", desired.pct[2], 32);
-            service->setProperty("FrameEvents", frames, 32);
-            service->setProperty("CompositorSubmits", wsSub, 64);
-            service->setProperty("FrameFloor", compositorBusy);
+            static bool pubAuxInit = false;
+            static bool pubPanelDark = false, pubDarkPark = false, pubFrameFloor = false;
+            static uint32_t pubTargetPct[3] = {}, pubFrames = 0;
+            static uint64_t pubWsSub = 0;
+            if (!pubAuxInit || pubPanelDark != panelDark) {
+                pubPanelDark = panelDark;
+                service->setProperty("PanelDark", panelDark);
+            }
+            if (!pubAuxInit || pubDarkPark != darkPark) {
+                pubDarkPark = darkPark;
+                service->setProperty("DarkPark", darkPark);
+            }
+            if (!pubAuxInit || pubTargetPct[0] != desired.pct[0]) {
+                pubTargetPct[0] = desired.pct[0];
+                service->setProperty("Cpu0TargetPct", desired.pct[0], 32);
+            }
+            if (!pubAuxInit || pubTargetPct[1] != desired.pct[1]) {
+                pubTargetPct[1] = desired.pct[1];
+                service->setProperty("Cpu1TargetPct", desired.pct[1], 32);
+            }
+            if (!pubAuxInit || pubTargetPct[2] != desired.pct[2]) {
+                pubTargetPct[2] = desired.pct[2];
+                service->setProperty("Cpu2TargetPct", desired.pct[2], 32);
+            }
+            if (!pubAuxInit || pubFrames != frames) {
+                pubFrames = frames;
+                service->setProperty("FrameEvents", frames, 32);
+            }
+            if (!pubAuxInit || pubWsSub != wsSub) {
+                pubWsSub = wsSub;
+                service->setProperty("CompositorSubmits", wsSub, 64);
+            }
+            if (!pubAuxInit || pubFrameFloor != compositorBusy) {
+                pubFrameFloor = compositorBusy;
+                service->setProperty("FrameFloor", compositorBusy);
+            }
+            pubAuxInit = true;
         }
         IOLockLock(gStatusLock);
         gStatus = status;
@@ -2524,7 +2666,7 @@ static void governorThread(void *context, wait_result_t)
         }
         first = false;
         const bool interactive = touchActive || sustainedDrag || compositorBusy;
-        uint64_t deadline = nowMs + (darkPark ? 1000 : interactive ? 50 : 250);
+        uint64_t deadline = nowMs + ((darkPark && sysSleeping) ? 1000 : darkPark ? 200 : interactive ? 50 : 250);
         if (busDcvsEnabled && did6s && __atomic_load_n(&gBusArbiterEnabled, __ATOMIC_RELAXED) != 0) {
             if (gBusHyst.up_pending && deadline > nowMs + MUYU_BUS_HYST_UP_MS)
                 deadline = nowMs + MUYU_BUS_HYST_UP_MS;
