@@ -342,7 +342,7 @@ private:
     uint64_t doneUpTo(const GpuConnection *c) const {return c->first?c->first->serial-1:c->submitted;}
     GpuBuffer *newBuffer(GpuConnection *);
     IOReturn back(GpuBuffer *);                        /* wires and maps; the bytes are charged */
-    void unback(GpuBuffer *,bool restore_cache=true);
+    void unback(GpuBuffer *);
     void destroy(GpuBuffer *);
     static size_t surfaceBucket(const void *p);
     GpuSurface *findSurfaceLocked(const void *surface) const;

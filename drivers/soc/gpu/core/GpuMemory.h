@@ -73,7 +73,7 @@ public:
     /* Pages [offset, offset + bytes) of a descriptor; takes a reference. */
     IOReturn import(IOMemoryDescriptor *,size_t offset,size_t bytes,unsigned bits);
     IOReturn wire(GpuWireTiming *timing=nullptr);
-    void unwire(bool restore_cache=true);
+    void unwire();
     /* The state the pages were in. Volatile and Empty need them unwired. */
     GpuPurge purge(GpuPurge);
     /* Once unwired: pages the owner emptied while they were wired were kept until now. */

@@ -643,7 +643,8 @@ static void testZ53PrivateBoCoherentAndSurfaceHash()
     drainHostCalls();
     assert(gHostRestoreDefCalls == 0u);
 
-    /* Real CPU-mapped WC BO (GpuBoNew, flags=0): Volatile skips restore, Empty/close restores! */
+    /* Real CPU-mapped WC BO (GpuBoNew, flags=0): ALWAYS restores default pmap attributes on unwire
+     * (including Volatile) so VM_WIMG_WCOMB is never leaked back to XNU VM! */
     gHostReassertWcCalls = gHostRestoreDefCalls = 0;
     GpuBoCreated wc{};
     assert(env.device.createBo(c1, reinterpret_cast<void *>(1),
@@ -652,11 +653,12 @@ static void testZ53PrivateBoCoherentAndSurfaceHash()
     uint32_t before = 0;
     assert(env.device.setBoState(c1, {wc.handle, GpuBoVolatile, 0u}, &before) == kIOReturnSuccess);
     drainHostCalls();
-    assert(gHostRestoreDefCalls == 0u); /* Volatile did NOT needlessly restore VM_WIMG_USE_DEFAULT! */
+    assert(gHostRestoreDefCalls == 1u); /* Volatile restores VM_WIMG_USE_DEFAULT before handing pages to XNU VM */
     assert(env.device.setBoState(c1, {wc.handle, GpuBoKeep, 0u}, &before) == kIOReturnSuccess);
+    assert(gHostReassertWcCalls == 2u);
     assert(env.device.closeHandle(c1, wc.handle) == kIOReturnSuccess);
     drainHostCalls();
-    assert(gHostRestoreDefCalls == 1u); /* Destroy restored default attributes cleanly! */
+    assert(gHostRestoreDefCalls == 2u); /* Destroy restores default attributes cleanly! */
 
     /* Surface hash table: verify distinct surface vs watch pointers in importSurface() & waitSurface(). */
     FakeSurfaceObj s0{new HostMemDesc(65536, 16384), 700, 0, false};

@@ -412,7 +412,7 @@ static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsign
     }
     return ArmSmmu4KSuccess;
 }
-typedef struct {uint64_t *retired;size_t capacity,count,kept,leaves,blocks,l3_leaves;int partial_contig,unmapped_block,non_contig_leaf;} Retire;
+typedef struct {uint64_t *retired;size_t capacity,count,kept,leaves,blocks,l3_leaves;int partial_contig,unmapped_block;} Retire;
 static int table_empty(Space *s,const volatile uint64_t *table)
 {
     for(unsigned i=0;i<512;++i) {++s->counters.descriptor_reads;if(table[i])return 0;}
@@ -453,10 +453,7 @@ static ArmSmmu4KStatus unmap_walk(Space *s,volatile uint64_t *table,unsigned lev
                 }
             }
         }
-        if((first&(ArmSmmu4KContiguousPages-1u))!=0u || ((last+1u)&(ArmSmmu4KContiguousPages-1u))!=0u)
-            x->non_contig_leaf=1;
         for(unsigned i=first;i<=last;++i) {
-            if(!(table[i]&ARM_SMMU_4K_PTE_CONTIGUOUS))x->non_contig_leaf=1;
             table[i]=0;++s->counters.descriptor_writes;++x->leaves;++x->l3_leaves;
         }
         if(publish(s,table))return ArmSmmu4KIoError;
@@ -497,15 +494,12 @@ static void finish_plan(Space *s,ArmSmmu4KPagedPlan *plan,const Retire *x,uint64
     else if(x->partial_contig) {plan->kind=ArmSmmu4KPagedTlbAsid;++s->counters.plans_asid;}
     else if(!x->leaves)plan->kind=ArmSmmu4KPagedTlbNone;
     else if(x->blocks && !x->l3_leaves && x->blocks<=ArmSmmu4KPagedTlbPageLimit) {
-        /* Pure 2 MiB L2 block unmap: one TLBIVAL per 2 MiB block avoids nuking shared ASID TLB. */
+        /* Pure 2 MiB L2 block unmap: architecturally guaranteed 1 TLBIVAL per 2 MiB block. */
         plan->kind=ArmSmmu4KPagedTlbPages;plan->iova=iova;plan->pages=x->leaves;
         plan->tlb_stride=(uint32_t)BLOCK;++s->counters.plans_pages;
-    } else if(!x->non_contig_leaf && ((iova|(x->leaves*PAGE))&(ArmSmmu4KContiguousBytes-1u))==0u &&
-              (x->leaves/ArmSmmu4KContiguousPages)<=ArmSmmu4KPagedTlbPageLimit) {
-        /* Every unmapped entry is a 64 KiB Contiguous L3 group (or 2 MiB L2 block). */
-        plan->kind=ArmSmmu4KPagedTlbPages;plan->iova=iova;plan->pages=x->leaves;
-        plan->tlb_stride=ArmSmmu4KContiguousBytes;++s->counters.plans_pages;
     } else if(x->leaves<=ArmSmmu4KPagedTlbPageLimit) {
+        /* Always use strict 4 KiB TLBIVAL stride for L3 leaves (do NOT rely on optional bit-52
+         * CONTIGUOUS TLB coalescing by default; SM8635 bit-52 coalescing 待对照 muyu 实时 FDT/厂商模块核实). */
         plan->kind=ArmSmmu4KPagedTlbPages;plan->iova=iova;plan->pages=x->leaves;
         plan->tlb_stride=(uint32_t)PAGE;++s->counters.plans_pages;
     } else {plan->kind=ArmSmmu4KPagedTlbAsid;++s->counters.plans_asid;}
@@ -520,7 +514,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedUnmap(Space *s,uint64_t iova,uint64_t bytes,const 
     if(status) {++s->counters.refusals;return status;}
     status=check_walk(s,s->root,s->start_level,iova,iova+bytes,expect,expect?ArmSmmu4KPagedLeaf(expect,0):0);
     if(status) {++s->counters.refusals;return status;}
-    Retire x={retired,capacity,0,0,0,0,0,0,0,0};
+    Retire x={retired,capacity,0,0,0,0,0,0,0};
     int empty=0;
     status=unmap_walk(s,s->root,s->start_level,iova,iova+bytes,&x,&empty);
     ++s->generation;
@@ -552,7 +546,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedTrim(Space *s,uint64_t *retired,size_t capacity,Ar
     if(!plan)return ArmSmmu4KArgument;
     *plan=(ArmSmmu4KPagedPlan){0};
     if(!s || !s->prepared || s->poisoned || (capacity && !retired))return ArmSmmu4KArgument;
-    Retire x={retired,capacity,0,0,0,0,0,0,0,0};
+    Retire x={retired,capacity,0,0,0,0,0,0,0};
     int empty=0;
     const ArmSmmu4KStatus status=trim_walk(s,s->root,s->start_level,&x,&empty);
     ++s->generation;++s->counters.trims;
@@ -592,7 +586,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedTrimRange(Space *s,uint64_t iova,uint64_t bytes,ui
     *plan=(ArmSmmu4KPagedPlan){0};
     if(!s || !s->prepared || s->poisoned || (capacity && !retired))return ArmSmmu4KArgument;
     if(!bytes || ((iova|bytes)&(PAGE-1)) || iova>=s->config.iova_end || bytes>s->config.iova_end-iova)return ArmSmmu4KBadRange;
-    Retire x={retired,capacity,0,0,0,0,0,0,0,0};
+    Retire x={retired,capacity,0,0,0,0,0,0,0};
     int empty=0;
     const ArmSmmu4KStatus status=trim_range_walk(s,s->root,s->start_level,iova,iova+bytes,&x,&empty);
     ++s->generation;++s->counters.trims;

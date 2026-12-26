@@ -386,16 +386,17 @@ IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAcc
     }
 }
 /* range null or full_asid: everything of the context. Called WITHOUT lock_ (serialized by tlbi_lock_).
- * Uses strided TLBIVAL (2 MiB L2 blocks, 64 KiB Contiguous L3 groups, or 4 KiB leaves up to
- * ArmSmmu4KTlbPageLimit steps) instead of nuking the entire shared ASID=2 TLB via TLBIASID.
- * Note: SM8635 SMMUv2 hardware bit-52 64 KiB TLB coalescing 待对照 muyu 实时 FDT/厂商模块核实. */
+ * Uses strided TLBIVAL: 2 MiB stride for pure L2 blocks (architecturally guaranteed) and strict 4 KiB
+ * stride for L3 leaves up to ArmSmmu4KPagedTlbPageLimit (512 pages = 2 MiB), avoiding global
+ * TLBIASID(ASID=2) nukes. 64 KiB CONTIGUOUS bit-52 stride is NOT enabled by default (SM8635
+ * hardware bit-52 TLB coalescing 待对照 muyu 实时 FDT/厂商模块核实). */
 void GpuSpace::invalidate(const GpuRange *range,bool full_asid,uint32_t tlb_stride)
 {
     GpuHeld tlbi(tlbi_lock_);
     if(dead())return;
     ArmSmmu4KProgramResult res{};
     ArmSmmu4KStatus status;
-    const uint32_t stride=tlb_stride?tlb_stride:uint32_t(GpuPageSize);
+    const uint32_t stride=(tlb_stride==uint32_t(ARM_SMMU_4K_BLOCK_SIZE))?uint32_t(ARM_SMMU_4K_BLOCK_SIZE):uint32_t(GpuPageSize);
     if(!full_asid && range && range->bytes &&
         ((range->iova|range->bytes)&(uint64_t(stride)-1u))==0u &&
         (range->bytes/uint64_t(stride))<=ArmSmmu4KTlbPageLimit) {

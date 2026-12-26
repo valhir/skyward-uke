@@ -90,7 +90,7 @@ typedef struct {
     ArmSmmu4KPagedTlbKind kind;
     unsigned walk;              /* a table was unlinked: walk caches must go too, so kind is Asid */
     unsigned rolled_back;       /* a map's run was refused after leaves were written: they were cleared again, kind is Asid */
-    uint32_t tlb_stride;        /* kind Pages: safe TLBIVAL stride (4096, 65536 contiguous, or 2097152 L2 block) */
+    uint32_t tlb_stride;        /* kind Pages: safe TLBIVAL stride (4096 for L3 leaves, or 2097152 for pure L2 blocks) */
     uint64_t iova,pages;        /* kind Pages: TLBIVAL of [iova, iova + pages * 4096) at tlb_stride */
     size_t leaves;              /* leaves written (map) or cleared (unmap) */
     size_t tables_new;          /* table pages the map linked */

@@ -280,19 +280,6 @@ static void testGpuMemoryWireZeroChurn()
     bo_partial.unwire();
     CHECK(gTotalPmapSetCalls == 2u + 64u); /* restored default for all 64 WC pages before unwire */
     bo_partial.release();
-
-    /* unwire(false) (Volatile purge) skips GpuCacheRestoreDefault(), avoiding redundant TLBI storm! */
-    gInitDescWc = true;
-    GpuMemory bo_vol;
-    CHECK(bo_vol.create(kBytes, 40u, false) == kIOReturnSuccess);
-    auto *vdesc = static_cast<ScatteredMemDesc *>(bo_vol.descriptor());
-    gPmapAttrs[uint32_t(vdesc->page_pas[3] / 16384u)] = VM_WIMG_DEFAULT;
-    resetCounters();
-    CHECK(bo_vol.wire() == kIOReturnSuccess);
-    CHECK(gTotalPmapSetCalls == 1u && gTotalDcCivacCalls == 1u);
-    bo_vol.unwire(false);
-    CHECK(gTotalPmapSetCalls == 1u); /* zero restore calls on Volatile unwire! */
-    bo_vol.release();
 }
 
 /* ---- Test 4: 64-page batching in GpuCacheReassertWriteCombined (B3-KMD) ---- */

@@ -324,10 +324,10 @@ static void testGpuSpaceMapAndBlockHint()
     space.release(&blk1);
     space.release(&small0);
 
-    /* 2D: Strided TLBI (B16): avoids nuking shared ASID=2 TLB across >64 KiB / 2 MiB ranges!
-     *  - Non-contiguous 4K pages <= 2 MiB (512 pages): 4 KiB TLBIVAL; > 2 MiB: TLBIASID fallback
-     *  - Contiguous 64 KiB L3 groups: 64 KiB-strided TLBIVAL (16x fewer MMIO writes, 0 TLBIASID)
-     *  - Contiguous 2 MiB L2 blocks: 2 MiB-strided TLBIVAL (1 write per 2 MiB block, 0 TLBIASID) */
+    /* 2D: Safe strided TLBI (B16): avoids nuking shared ASID=2 TLB across >64 KiB / 2 MiB ranges!
+     *  - L3 leaves (scattered OR contiguous) <= 2 MiB (512 pages): strict 4 KiB TLBIVAL (does NOT assume
+     *    unverified SM8635 bit-52 CONTIGUOUS TLB coalescing); > 2 MiB: TLBIASID fallback
+     *  - Pure 2 MiB L2 blocks: architecturally guaranteed 2 MiB-strided TLBIVAL (1 write per 2 MiB block) */
     const auto checkUnmapTlb = [&](size_t bytes, bool contig, uint32_t expect_val, uint32_t expect_asid) {
         GpuMemory m;
         CHECK(m.allocate(bytes, 40u, contig) == kIOReturnSuccess);
@@ -348,10 +348,10 @@ static void testGpuSpaceMapAndBlockHint()
     checkUnmapTlb(128u << 10, false, 32u, 0u);  /* 128 KiB scattered = 32 pages -> 32 TLBIVAL (no ASID nuke!) */
     checkUnmapTlb(1u << 20, false, 256u, 0u);   /* 1 MiB scattered = 256 pages -> 256 TLBIVAL (no ASID nuke!) */
     checkUnmapTlb(4u << 20, false, 0u, 1u);     /* 4 MiB scattered = 1024 pages (>512) -> 1 TLBIASID fallback */
-    checkUnmapTlb(64u << 10, true, 1u, 0u);     /* 64 KiB contiguous -> 1x 64K-strided TLBIVAL */
-    checkUnmapTlb(128u << 10, true, 2u, 0u);    /* 128 KiB contiguous -> 2x 64K-strided TLBIVAL */
-    checkUnmapTlb(1u << 20, true, 16u, 0u);     /* 1 MiB contiguous -> 16x 64K-strided TLBIVAL */
-    checkUnmapTlb(2u << 20, true, 32u, 0u);     /* 2 MiB contiguous into reused L3 table -> 32x 64K-strided TLBIVAL */
+    checkUnmapTlb(64u << 10, true, 16u, 0u);    /* 64 KiB contiguous L3 -> safe 4K stride (16 TLBIVAL, no bit-52 assumption!) */
+    checkUnmapTlb(128u << 10, true, 32u, 0u);   /* 128 KiB contiguous L3 -> safe 4K stride (32 TLBIVAL) */
+    checkUnmapTlb(1u << 20, true, 256u, 0u);    /* 1 MiB contiguous L3 -> safe 4K stride (256 TLBIVAL) */
+    checkUnmapTlb(2u << 20, true, 512u, 0u);    /* 2 MiB contiguous into reused L3 table -> safe 4K stride (512 TLBIVAL) */
     /* Fresh L2 slot (never split into L3): 2 MiB / 4 MiB contiguous maps as L2 blocks -> 1 / 2 TLBIVAL! */
     {
         GpuRange blk2{}, blk4{};

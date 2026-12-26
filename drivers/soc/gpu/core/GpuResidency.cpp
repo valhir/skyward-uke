@@ -100,10 +100,10 @@ IOReturn GpuDevice::back(GpuBuffer *b)
     if(status)wired_-=b->memory.bytes();else b->owner->bytes+=b->memory.bytes();
     return status;
 }
-void GpuDevice::unback(GpuBuffer *b,bool restore_cache)
+void GpuDevice::unback(GpuBuffer *b)
 {
     config_.space->unmap(&b->range);
-    b->memory.unwire(restore_cache);
+    b->memory.unwire();
     GpuHeld held(lock_);
     wired_-=b->memory.bytes();b->owner->bytes-=b->memory.bytes();
 }
@@ -662,8 +662,8 @@ bool GpuDevice::giveBack(bool reclaim)
     if(b) {
         if(b->closed)destroy(b);
         else if(b->wanted!=GpuPurge::Keep && b->applied==GpuPurge::Keep) {
-            /* Keep VM_WIMG_WCOMB across Volatile unwire so re-wiring avoids a pmap TLBI storm. */
-            unback(b,b->wanted!=GpuPurge::Volatile);
+            /* Always restore default pmap attributes before returning purgeable pages to XNU VM. */
+            unback(b);
             b->memory.purge(b->wanted);
             b->applied=b->wanted;
         }
