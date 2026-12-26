@@ -24,16 +24,16 @@ public:
     Upkeep() : _serial(nextSerial()) {}
     ~Upkeep() { release(); }
     Upkeep(const Upkeep &) = delete;
-    void begin(AdrenoDevice *device) { _device = device; }   // before anything else
+    void begin(AdrenoDevice *__unsafe_unretained device) { _device = device; }   // before anything else
 
-    void retain(AdrenoResource *_Nullable resource) { if (resource) retain(resource, resource->_retainer); }
-    void retain(id object, std::atomic<uint64_t> &retainer) {
+    void retain(AdrenoResource *__unsafe_unretained _Nullable resource) { if (resource) retain(resource, resource->_retainer); }
+    void retain(__unsafe_unretained id object, std::atomic<uint64_t> &retainer) {
         if (!object) return;
         if (retainer.load(std::memory_order_relaxed) == _serial) return;
         retainer.store(_serial, std::memory_order_relaxed);
         _objects.push_back(object);
     }
-    void retain(id _Nullable object) { if (object) _objects.push_back(object); }
+    void retain(__unsafe_unretained id _Nullable object) { if (object) _objects.push_back(object); }
     void retain(VkCommandBuffer commands) { _commands.push_back(commands); }
     void retain(VkQueryPool queries) { _queries.push_back(queries); }
 

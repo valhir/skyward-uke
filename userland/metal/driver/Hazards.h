@@ -60,12 +60,12 @@ public:
     };
     HazardTable() : _serial(nextSerial()) {}
 
-    State &operator[](Memory *memory) {
+    State &operator[](Memory *__unsafe_unretained memory) {
         const uint64_t place = memory->_place.load(std::memory_order_relaxed);
         return place >> indexBits == _serial ? _entries[place & maxIndex].state : find(memory);
     }
-    bool contains(const Memory *memory) const { return !_index.empty() && _index[slotOf(memory)]; }
-    const State *lookup(const Memory *memory) const {
+    bool contains(const Memory *__unsafe_unretained memory) const { return !_index.empty() && _index[slotOf(memory)]; }
+    const State *lookup(const Memory *__unsafe_unretained memory) const {
         if (_index.empty()) return nullptr;
         const uint32_t entry = _index[slotOf(memory)];
         return entry ? &_entries[entry - 1].state : nullptr;
@@ -80,18 +80,18 @@ public:
 private:
     static constexpr unsigned indexBits = 24;          // which leaves the serial enough to never come round
     static constexpr uint64_t maxIndex = (uint64_t(1) << indexBits) - 1;
-    size_t home(const Memory *memory) const {
+    size_t home(const Memory *__unsafe_unretained memory) const {
         return (uintptr_t(&memory->_place) >> 4) * 0x9e3779b97f4a7c15 >> 32 & (_index.size() - 1);
     }
     size_t next(size_t at) const { return (at + 1) & (_index.size() - 1); }
     // Where in the index MEMORY is, or would go.
-    size_t slotOf(const Memory *memory) const {
+    size_t slotOf(const Memory *__unsafe_unretained memory) const {
         size_t at = home(memory);
         while (_index[at] && _entries[_index[at] - 1].memory != memory) at = next(at);
         return at;
     }
 
-    State &find(Memory *memory) {
+    State &find(Memory *__unsafe_unretained memory) {
         if (_index.size() < 2 * (_entries.size() + 1)) {
             _index.assign(std::max<size_t>(64, 2 * _index.size()), 0);
             for (uint32_t i = 0; i < _entries.size(); i++) {
@@ -157,7 +157,7 @@ public:
     // Records potential bindless/indirect writes (useHeap:, useResidencySet:, useResource:Write, ArgumentBuffer bind)
     // so end-of-CB cache flushes are never skipped even when direct resource hazard tables see no explicit writes.
     void markIndirectWrites(Units units) { _dirtyWrites |= units; }
-    bool accessed(const Memory *memory) const { return _table.contains(memory); }
+    bool accessed(const Memory *__unsafe_unretained memory) const { return _table.contains(memory); }
     Units dirtyWrites() const { return _dirtyWrites; }
 
     void clear() {
