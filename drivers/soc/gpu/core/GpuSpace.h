@@ -95,7 +95,9 @@ private:
     enum : size_t {MaxChunks=256};
     struct Chunk {GpuMemory memory;};
     struct TableSpan {uint64_t physical;unsigned char *cpu;size_t bytes;};
-    GpuMutex lock_,grow_,tlbi_lock_;
+    /* lock_ protects page tables/free_pages_/stale_; range_lock_ protects ranges_[]/hints/taken_
+     * (never nested with lock_ so readable() never stalls behind ArmSmmu4KPagedMap/Unmap). */
+    GpuMutex lock_,range_lock_,grow_,tlbi_lock_;
     GpuSpaceConfig config_{};
     ArmSmmu4KPagedSpace space_{};
     GpuRange **ranges_=nullptr;                        /* by address */
@@ -118,7 +120,7 @@ private:
     IOReturn grow(size_t pages);
     IOReturn addChunk(size_t bytes);
     IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess,GpuMapStats *stats=nullptr);
-    void invalidate(const GpuRange *,bool full_asid=false);
+    void invalidate(const GpuRange *,bool full_asid=false,uint32_t tlb_stride=0);
     void fail();
     static int tableAllocate(void *,uint64_t *,volatile uint64_t **);
     static void tableRelease(void *,uint64_t,volatile uint64_t *);

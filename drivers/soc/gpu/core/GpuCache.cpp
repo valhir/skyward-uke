@@ -205,6 +205,31 @@ IOReturn GpuCacheReassertWriteCombined(const GpuSpan *spans,size_t count,uint32_
     const size_t cpu_page=GpuCpuPageBytes();
     if(cpu_page!=4096u && cpu_page!=16384u)return kIOReturnUnsupported;
     if(!gpuSpansValidManaged(spans,count))return kIOReturnBadArgument;
+    /* Batch drifted WC page clean-invalidates in 64-page chunks with a single
+     * disable_preemption() and trailing dsb sy per chunk instead of per-page barriers. */
+    constexpr size_t kBatchPages=64u;
+    uintptr_t batch[kBatchPages];
+    size_t batch_n=0u;
+    auto flushBatch=[&]() {
+        if(!batch_n)return;
+        disable_preemption();
+#if defined(ADRENO830_HOST_TEST) || defined(MUYU_GPU_CORE_HOST_TEST)
+        for(size_t k=0;k<batch_n;++k)gpuHostCacheLineOp(batch[k],cpu_page,GpuCacheCleanInvalidate);
+#else
+        uint64_t ctr=0;
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        const size_t line=size_t(4)<<((ctr>>16)&15);
+        __asm__ volatile("dsb sy" ::: "memory");
+        for(size_t k=0;k<batch_n;++k) {
+            const uintptr_t stop=batch[k]+cpu_page;
+            for(uintptr_t va=batch[k];va<stop;va+=line)
+                __asm__ volatile("dc civac, %0" :: "r"(va) : "memory");
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        enable_preemption();
+        batch_n=0u;
+    };
     forEachUniqueCpuPage(spans,count,spans_unique_cpu_pages,[&](ppnum_t pn) {
         if((pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {
             pmap_set_cache_attributes(pn,VM_WIMG_WCOMB);
@@ -212,14 +237,14 @@ IOReturn GpuCacheReassertWriteCombined(const GpuSpan *spans,size_t count,uint32_
             if(pmap_valid_address(pa)) {
                 const vm_offset_t alias=phystokv(pa);
                 if(alias) {
-                    disable_preemption();
-                    gpuCacheMaintainSpanRange(uintptr_t(alias),cpu_page,GpuCacheCleanInvalidate);
-                    enable_preemption();
+                    batch[batch_n++]=uintptr_t(alias);
+                    if(batch_n==kBatchPages)flushBatch();
                 }
             }
             ++*reset;
         }
     });
+    flushBatch();
     return kIOReturnSuccess;
 }
 

@@ -31,7 +31,8 @@ vm_map_t kernel_map = 1u;
 extern "C" size_t vm_map_page_size(vm_map_t) { return size_t(page_size); }
 
 static uint32_t gPreemptDepth = 0;
-extern "C" void disable_preemption(void) { ++gPreemptDepth; }
+static uint32_t gPreemptCalls = 0;
+extern "C" void disable_preemption(void) { ++gPreemptDepth; ++gPreemptCalls; }
 extern "C" void enable_preemption(void) { assert(gPreemptDepth > 0); --gPreemptDepth; }
 
 static std::unordered_map<uint32_t, unsigned int> gPmapAttrs;
@@ -156,6 +157,7 @@ static void resetCounters()
     gTotalPmapGetCalls = 0;
     gTotalDcCivacCalls = 0;
     gTotalDcCleanCalls = 0;
+    gPreemptCalls = 0;
     gCivacAddrs.clear();
 }
 
@@ -278,6 +280,40 @@ static void testGpuMemoryWireZeroChurn()
     bo_partial.unwire();
     CHECK(gTotalPmapSetCalls == 2u + 64u); /* restored default for all 64 WC pages before unwire */
     bo_partial.release();
+
+    /* unwire(false) (Volatile purge) skips GpuCacheRestoreDefault(), avoiding redundant TLBI storm! */
+    gInitDescWc = true;
+    GpuMemory bo_vol;
+    CHECK(bo_vol.create(kBytes, 40u, false) == kIOReturnSuccess);
+    auto *vdesc = static_cast<ScatteredMemDesc *>(bo_vol.descriptor());
+    gPmapAttrs[uint32_t(vdesc->page_pas[3] / 16384u)] = VM_WIMG_DEFAULT;
+    resetCounters();
+    CHECK(bo_vol.wire() == kIOReturnSuccess);
+    CHECK(gTotalPmapSetCalls == 1u && gTotalDcCivacCalls == 1u);
+    bo_vol.unwire(false);
+    CHECK(gTotalPmapSetCalls == 1u); /* zero restore calls on Volatile unwire! */
+    bo_vol.release();
+}
+
+/* ---- Test 4: 64-page batching in GpuCacheReassertWriteCombined (B3-KMD) ---- */
+static void testBatchedReassert64Pages()
+{
+    constexpr size_t kPages = 130; /* 64 + 64 + 2 = 3 preemption batches instead of 130 */
+    std::vector<GpuSpan> spans(kPages);
+    const uint64_t base = 0x180000000ull;
+    gPmapAttrs.clear();
+    for (size_t i = 0; i < kPages; ++i) {
+        const uint64_t pa = base + i * 0x8000ull;
+        spans[i] = {i * 16384ull, pa, 16384ull};
+        gPmapAttrs[uint32_t(pa / 16384u)] = VM_WIMG_DEFAULT;
+    }
+    resetCounters();
+    uint32_t reset = 0;
+    CHECK(GpuCacheReassertWriteCombined(spans.data(), spans.size(), &reset, true) == kIOReturnSuccess);
+    CHECK(reset == kPages);
+    CHECK(gTotalDcCivacCalls == kPages);
+    CHECK(gPreemptCalls == 3u); /* 64 + 64 + 2 batches! */
+    CHECK(gPreemptDepth == 0u);
 }
 
 int main()
@@ -285,6 +321,7 @@ int main()
     testUniquePathAndSelectiveCivac();
     testGeneralDedupPath();
     testGpuMemoryWireZeroChurn();
-    printf("z45_gpu_cache_host: PASS (all 3 groups)\n");
+    testBatchedReassert64Pages();
+    printf("z45_gpu_cache_host: PASS (all 4 groups)\n");
     return 0;
 }

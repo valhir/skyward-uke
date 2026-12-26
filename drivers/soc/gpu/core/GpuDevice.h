@@ -74,6 +74,8 @@ struct GpuSurface {
     GpuSurface *next_asked=nullptr;
     GpuMoment written;                                 /* the newest write in the line, by any process */
     GpuSurface *next=nullptr;
+    GpuSurface *hash_surface_next=nullptr;             /* intrusive chain in GpuDevice::surface_buckets_ */
+    GpuSurface *hash_watch_next=nullptr;               /* intrusive chain in GpuDevice::watch_buckets_ */
 };
 struct GpuHandleEntry {
     enum Kind : uint8_t {None,Buffer,Surface,Queue,Event} kind=None;
@@ -282,6 +284,7 @@ public:
 private:
     enum : uint32_t {MaxHandles=65536,MaxIbDwords=0xfffff};   /* CP_INDIRECT_BUFFER's IB_SIZE, bits 0..19 (adreno_pm4.xml) */
     enum : unsigned {NumWorkers=4};                           /* concurrent surface pinning workers */
+    enum : size_t {SurfaceBuckets=256};                       /* fixed power-of-2 hash table (trivially destructible) */
     static constexpr uint64_t RenderAddresses=UINT64_C(64)<<30;   /* of the space's 512 GiB, what only the render server may take */
     struct WorkerSlot {GpuDevice *device;unsigned index;};
     GpuDeviceConfig config_{};
@@ -294,6 +297,8 @@ private:
     uint32_t worker_busy_=0;
     GpuConnection *connections_=nullptr;
     GpuSurface *surfaces_=nullptr;
+    GpuSurface *surface_buckets_[SurfaceBuckets]={};
+    GpuSurface *watch_buckets_[SurfaceBuckets]={};
     GpuSurface *asked_=nullptr,**asked_last_=&asked_;  /* in the order they were asked for */
     GpuTimes submits_,arrivals_;                       /* of a submission's call; from asking for a surface's pages until they are the GPU's */
     struct GpuPinCounters {
@@ -337,8 +342,13 @@ private:
     uint64_t doneUpTo(const GpuConnection *c) const {return c->first?c->first->serial-1:c->submitted;}
     GpuBuffer *newBuffer(GpuConnection *);
     IOReturn back(GpuBuffer *);                        /* wires and maps; the bytes are charged */
-    void unback(GpuBuffer *);
+    void unback(GpuBuffer *,bool restore_cache=true);
     void destroy(GpuBuffer *);
+    static size_t surfaceBucket(const void *p);
+    GpuSurface *findSurfaceLocked(const void *surface) const;
+    GpuSurface *findSurfaceOrWatchLocked(const void *key) const;
+    void insertSurfaceLocked(GpuSurface *);
+    void unlinkSurfaceLocked(GpuSurface *,GpuSurface **at);
     IOReturn importSurface(GpuConnection *,void *task,uint32_t id,GpuBoCreated *);
     void askLocked(GpuSurface *,bool render_server,bool urgent=false);
     void wakeWorkerLocked();

@@ -276,7 +276,16 @@ void testArmSmmu4KPaged16KSplit()
     /* Overlap refusal before any write. */
     assert(ArmSmmu4KPagedNeed(&space, iova + 4096, 4096, &need) == ArmSmmu4KOverlap);
 
-    /* Unmap and retire emptied L2+L3 tables -> ASID + walk plan, then release back to pool. */
+    /* B16: Unmap with capacity == 0 skips the 512-entry table_empty() scan! */
+    const uint64_t reads_before = space.counters.descriptor_reads;
+    ArmSmmu4KPagedPlan uplan0{};
+    assert(ArmSmmu4KPagedUnmap(&space, iova, bytes, &attrs, nullptr, 0, &uplan0) == ArmSmmu4KSuccess);
+    const uint64_t reads_cap0 = space.counters.descriptor_reads - reads_before;
+    assert(reads_cap0 < 64u); /* check_walk reads 2 + 12 = 14 descriptors; ZERO 512-entry table_empty() scan! */
+    assert(uplan0.kind == ArmSmmu4KPagedTlbPages && uplan0.tlb_stride == 4096u);
+
+    /* Re-map, then unmap with capacity=8 to retire emptied L2+L3 tables -> ASID + walk plan. */
+    assert(ArmSmmu4KPagedMap(&space, &res, iova, bytes, &runs, &attrs, &plan) == ArmSmmu4KSuccess);
     uint64_t retired[8] = {};
     ArmSmmu4KPagedPlan uplan{};
     assert(ArmSmmu4KPagedUnmap(&space, iova, bytes, &attrs, retired, 8, &uplan) == ArmSmmu4KSuccess);

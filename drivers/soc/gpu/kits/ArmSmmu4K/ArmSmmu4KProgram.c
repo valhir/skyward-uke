@@ -207,7 +207,7 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPagesWithStride(const ArmSmmu4KIo *io,uin
     *r=(ArmSmmu4KProgramResult){0};r->must_retain_tables=1;
     if(!io || !io->write32 || !io->write64 || !io->read32 || !io->barrier || !budget || budget>1048576 || !context_offset ||
         context_offset>io->register_bytes || io->register_bytes-context_offset<0x7f8 || !count || !ranges || asid>0xffff ||
-        (stride_bytes!=4096 && stride_bytes!=ArmSmmu4KContiguousBytes))
+        (stride_bytes!=4096u && stride_bytes!=ArmSmmu4KContiguousBytes && stride_bytes!=0x200000u))
         return ArmSmmu4KArgument;
     const uint64_t stride=(uint64_t)stride_bytes;
     const uint64_t mask=stride-1;

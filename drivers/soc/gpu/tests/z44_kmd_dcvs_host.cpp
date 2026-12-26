@@ -21,6 +21,7 @@
 #include "MuyuGpuTurnipBridge.h"
 #include "NativeAdrenoGlBroker.h"
 #include "NativeAdrenoRing.h"
+#include "../../../common/power/MuyuBusArbiter.h"
 
 /* Real diagnostic symbols referenced by NativeAdrenoRing.cpp. */
 extern "C" {
@@ -620,6 +621,55 @@ static void testGpuDeviceDescribeAndRingLogGate()
     CHECK(strstr(desc, "submissions:") != nullptr);
 }
 
+/* ---- 10. Wave Z53 B15: mid-window frame_ upscale, nextWindowSleepNs, AB!=0, 0ms bus up-hyst ---- */
+static void testZ53DcvsAndBusArbiter()
+{
+    MuyuGpuTurnipDcvs dcvs;
+    MuyuGpuTurnipDcvsConfig cfg{};
+    cfg.floorLevel = 1u;
+    cfg.topLevel = 11u;
+    cfg.windowMs = 16u;
+    cfg.idleMs = 64u;
+    uint64_t t = 1000000000ull;
+    dcvs.init(cfg, 1u, t);
+
+    /* Mid-window noteFrame() at t+5ms must immediately ramp governorKhz/wantLevel WITHOUT waiting 16ms! */
+    const uint64_t period = 8333333ull;
+    dcvs.noteSubmit(t);
+    CHECK(dcvs.noteFrame(t, t + 9000000ull, t + period, period));
+    CHECK(dcvs.governor().khz() >= 300000u);
+    const auto midDec = dcvs.step(t + 5000000ull, 5000000ull, 4000000ull, true);
+    CHECK(!midDec.windowClosed);
+    CHECK(midDec.voteChanged && midDec.wantLevel >= 2u);
+    /* Non-window active vote MUST NOT emit AB=0 (must pass kMuyuGpuBusyNoAb -> 0xFFFF0000|bw)! */
+    CHECK(midDec.busyPermille == kMuyuGpuBusyNoAb);
+    const uint32_t bwWord = muyuGpuHfiBwWord(6u, true, midDec.busyPermille,
+                                             MuyuGpuTurnipDcvs::kBwKbps, MuyuGpuTurnipDcvs::kBwLevels);
+    CHECK(bwWord == (kMuyuGpuHfiBwNoAb | 6u));
+    /* Remaining sleep deadline is lastWindowNs_ + 16ms -> 11ms, NOT a fresh 16ms! */
+    CHECK(dcvs.nextWindowSleepNs(t + 5000000ull) == 11000000ull);
+
+    /* MuyuBusArbiter: MUYU_BUS_HYST_UP_MS == 0 ramps up on FIRST call; DOWN still waits 64ms. */
+    CHECK(MUYU_BUS_HYST_UP_MS == 0u);
+    CHECK(MUYU_BUS_HYST_DOWN_MS == 64u);
+    struct muyu_bus_hysteresis hyst = MUYU_BUS_HYST_INIT;
+    struct muyu_bus_decision dec = MUYU_BUS_DECISION_INIT;
+    dec.ddr_idx = 0u; dec.llcc_idx = 1u;
+    CHECK(muyu_bus_hyst_update(&hyst, &dec, 1000ull));
+    CHECK(hyst.cur_ddr_idx == 0u && hyst.cur_llcc_idx == 1u);
+    /* Immediate ramp up on first call (0 ms up-hysteresis). */
+    dec.ddr_idx = 7u; dec.llcc_idx = 5u;
+    CHECK(muyu_bus_hyst_update(&hyst, &dec, 1001ull));
+    CHECK(hyst.cur_ddr_idx == 7u && hyst.cur_llcc_idx == 5u && !hyst.up_pending);
+    /* Down ramp still held for 64 ms. */
+    dec.ddr_idx = 0u; dec.llcc_idx = 1u;
+    CHECK(!muyu_bus_hyst_update(&hyst, &dec, 1010ull));
+    CHECK(!muyu_bus_hyst_update(&hyst, &dec, 1073ull));
+    CHECK(hyst.cur_ddr_idx == 7u && hyst.cur_llcc_idx == 5u);
+    CHECK(muyu_bus_hyst_update(&hyst, &dec, 1074ull));
+    CHECK(hyst.cur_ddr_idx == 0u && hyst.cur_llcc_idx == 1u);
+}
+
 int main()
 {
     testIfpcDefaultsAndCollapsePolicy();
@@ -630,9 +680,10 @@ int main()
     testContiguousBit52();
     testGpuSpaceInvalidateOffLock();
     testGpuDeviceDescribeAndRingLogGate();
+    testZ53DcvsAndBusArbiter();
     /* Compile-time sanity check on GL broker open types referenced in NativeAdrenoPublish.cpp. */
     CHECK(uint32_t(NativeAdrenoGlSurfaceOpenType0) != uint32_t(GpuOpenType));
     CHECK(uint32_t(NativeAdrenoGlSurfaceOpenType2) != uint32_t(GpuOpenType));
-    printf("z44_kmd_dcvs_host: PASS (all 9 groups)\n");
+    printf("z44_kmd_dcvs_host: PASS (all 10 groups)\n");
     return 0;
 }

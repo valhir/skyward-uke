@@ -14,6 +14,8 @@
 #include <thread>
 #include <vector>
 
+extern "C" volatile uint32_t native_adreno_diag;
+
 static int gFails = 0;
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -136,23 +138,26 @@ int main() {
             FakeGpuRegs::read, FakeGpuRegs::write, &regs, buf, sizeof buf, &written);
         CHECK(rc == kIOReturnSuccess);
         CHECK(NATIVE_ADRENO_A735_IFPC_PWRUP_COUNT == 55u);
-        CHECK(NATIVE_ADRENO_A740_PWRUP_COUNT == 19u);
-        CHECK(written == 16u + (55u + 19u) * 8u + 2u * 12u);
-        CHECK(written == 632u);
+        CHECK(NATIVE_ADRENO_A740_PWRUP_COUNT == 17u);
+        CHECK(written == 16u + (55u + 17u) * 8u + 2u * 12u);
+        CHECK(written == 616u);
 
-        // Lock words 0, then counts: ifpc=55, preemption=19, dynamic=2 (le16).
+        // Lock words 0, then counts: ifpc=55, preemption=17, dynamic=2 (le16).
         CHECK(rd32(buf, 0) == 0u && rd32(buf, 4) == 0u && rd32(buf, 8) == 0u);
         CHECK(buf[12] == 55u);
-        CHECK(buf[13] == 19u);
+        CHECK(buf[13] == 17u);
         CHECK(buf[14] == 2u && buf[15] == 0u);
 
-        // Verify UCHE_CMDQ_CONFIG (0x0e3c) and RBBM_NC_MODE_CNTL (0x0534) are present in gx-off restore list.
-        bool sawCmdq = false, sawRbbmNc = false;
+        // Verify UCHE_CMDQ_CONFIG (0x0e3c) and RBBM_NC_MODE_CNTL (0x0534) are present,
+        // and uninitialized 0xb602 / pipe-specific 0x8602 are absent from static list (B4).
+        bool sawCmdq = false, sawRbbmNc = false, sawB602 = false, saw8602 = false;
         for (size_t i = 0; i < NATIVE_ADRENO_A740_PWRUP_COUNT; ++i) {
             if (NativeAdrenoA740PwrupRegs[i] == 0x00000e3cu) sawCmdq = true;
             if (NativeAdrenoA740PwrupRegs[i] == 0x00000534u) sawRbbmNc = true;
+            if (NativeAdrenoA740PwrupRegs[i] == 0x0000b602u) sawB602 = true;
+            if (NativeAdrenoA740PwrupRegs[i] == 0x00008602u) saw8602 = true;
         }
-        CHECK(sawCmdq && sawRbbmNc);
+        CHECK(sawCmdq && sawRbbmNc && !sawB602 && !saw8602);
 
         // Verify all 55 IFPC pairs, then 19 preemption pairs, then 2 dynamic triplets.
         size_t off = 16u;
@@ -177,12 +182,41 @@ int main() {
         off += 24;
         CHECK(off == written);
 
-        // Exact aperture sequence: BR -> BV -> PIPE_NONE.
+        // Exact aperture sequence: BR -> BV -> PIPE_NONE, with posting read of 0x0a00 after each write.
         CHECK(regs.aperture == 0u);
         CHECK(regs.aperture_writes.size() == 3u);
         CHECK(regs.aperture_writes[0] == NativeAdrenoA7xxPipeBr);
         CHECK(regs.aperture_writes[1] == NativeAdrenoA7xxPipeBv);
         CHECK(regs.aperture_writes[2] == 0u);
+        unsigned aperturePostingReads = 0;
+        for (uint32_t r : regs.reads) {
+            if (r == NativeAdrenoA7xxApertureCntlHost) ++aperturePostingReads;
+        }
+        CHECK(aperturePostingReads == 3u);
+    }
+
+    // 2b. buildA7xxPreempt (preempt=1, ifpc=0) packs 0 IFPC, 17 static preempt, and 2 BR/BV dynamic triplets.
+    {
+        FakeGpuRegs regs;
+        regs.br_gras = 3u << 5;
+        regs.bv_gras = 3u << 5;
+        uint8_t buf[512] = {};
+        size_t written = 0;
+        const IOReturn rc = NativeAdrenoPwrupList::buildA7xxPreempt(
+            FakeGpuRegs::read, FakeGpuRegs::write, &regs, buf, sizeof buf, &written);
+        CHECK(rc == kIOReturnSuccess);
+        CHECK(written == 16u + 17u * 8u + 2u * 12u);
+        CHECK(written == 176u);
+        CHECK(buf[12] == 0u && buf[13] == 17u && buf[14] == 2u && buf[15] == 0u);
+        const size_t dynOff = 16u + 17u * 8u;
+        CHECK(rd32(buf, dynOff + 0) == NativeAdrenoA7xxPipeBr);
+        CHECK(rd32(buf, dynOff + 4) == NativeAdrenoA7xxGrasNcModeCntl);
+        CHECK(rd32(buf, dynOff + 8) == (3u << 5));
+        CHECK(rd32(buf, dynOff + 12) == NativeAdrenoA7xxPipeBv);
+        CHECK(rd32(buf, dynOff + 16) == NativeAdrenoA7xxGrasNcModeCntl);
+        CHECK(rd32(buf, dynOff + 20) == (3u << 5));
+        CHECK(regs.aperture == 0u);
+        CHECK(regs.aperture_writes.size() == 3u);
     }
 
     // 3. Capacity check + error aperture restoration.
@@ -601,6 +635,58 @@ int main() {
         CHECK(!latch.masked && latch.count == 0u && latch.seenMask == 0u && latch.lastStatus == 0u);
         CHECK(latch.record(1u << 9, &newMask) == true);
         CHECK(latch.count == 1u && !latch.masked && newMask == 0u);
+    }
+
+    // 9. B16: NativeAdrenoPreempt openEvent()/closeEvent() gated behind native_adreno_diag.
+    {
+        struct DiagIo {
+            uint32_t cntl = 1u;
+            unsigned diag_reads = 0;
+            static int wr(void *c, uint32_t reg, uint32_t v) {
+                if (reg == 0x08a0u) static_cast<DiagIo *>(c)->cntl = v;
+                return 0;
+            }
+            static int rd(void *c, uint32_t reg, uint32_t *v) {
+                auto *s = static_cast<DiagIo *>(c);
+                if (reg == 0x0210u || reg == 0x0201u || reg == 0x0821u || reg == 0x0806u || reg == 0x0807u)
+                    ++s->diag_reads;
+                *v = (reg == 0x08a0u) ? s->cntl : 0u;
+                return 0;
+            }
+            static int bar(void *) { return 0; }
+        } dio{};
+        uint8_t rec0[64] = {}, rec1[64] = {}, smmu0[64] = {}, smmu1[64] = {};
+        NativeAdrenoPreemptIo pio{&dio, DiagIo::wr, DiagIo::rd, DiagIo::bar, nullptr, nullptr, nullptr};
+        NativeAdrenoPreemptRings prings{{0x10000000ull, 0x10600000ull}, {0x20000000ull, 0x20001000ull},
+                                        {rec0, rec1}, {smmu0, smmu1}};
+        NativeAdrenoPreempt preempt;
+        CHECK(preempt.attach(&pio, prings, 0u, nullptr, nullptr) == kIOReturnSuccess);
+
+        // native_adreno_diag == 0: trigger + complete skips switch log & all diag GX MMIO reads!
+        __atomic_store_n(&native_adreno_diag, 0u, __ATOMIC_RELEASE);
+        const uint32_t swBefore = native_adreno_switch_count;
+        CHECK(preempt.trigger(1u, true));
+        dio.cntl = 0u;
+        CHECK(preempt.complete());
+        CHECK(native_adreno_switch_count == swBefore);
+        CHECK(dio.diag_reads == 0u);
+
+        // noteTimeout() still increments stats_.faulted when native_adreno_diag == 0!
+        CHECK(preempt.trigger(0u, true));
+        const uint32_t fBefore = preempt.stats().faulted;
+        preempt.noteTimeout(nullptr);
+        CHECK(preempt.stats().faulted == fBefore + 1u);
+        dio.cntl = 0u;
+        CHECK(preempt.complete());
+
+        // native_adreno_diag == 1: records switch log row & reads diag registers.
+        __atomic_store_n(&native_adreno_diag, 1u, __ATOMIC_RELEASE);
+        CHECK(preempt.trigger(1u, true));
+        dio.cntl = 0u;
+        CHECK(preempt.complete());
+        CHECK(native_adreno_switch_count == swBefore + 1u);
+        CHECK(dio.diag_reads > 0u);
+        CHECK(preempt.detach() == kIOReturnSuccess);
     }
 
     if (gFails) {

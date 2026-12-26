@@ -223,6 +223,79 @@ inline bool initAndActivate(unsigned mode, const Ops *ops, void *cookie, Telemet
     return out->scid9Ok;
 }
 
+// Post-s2idle (llcc-off) read-first verification + safe idempotent v50 reactivation.
+// Exact SM8635 LLCC slice retention across llcc-off s2idle: 待对照 muyu 实时 FDT/厂商模块核实.
+// If SCID 9 & SCID 11 (and SCID 1 + attrs/WRSC in mode 3) are already active & intact,
+// performs zero MMIO writes and returns true (*reactivated = false). Otherwise re-runs
+// verified initAndActivate() using only the proven v50 registers (*reactivated = true).
+inline bool reverifyAndReactivate(unsigned mode, const Ops *ops, void *cookie,
+                                  Telemetry *out, bool *reactivated) {
+    if (reactivated) *reactivated = false;
+    if (!out) return false;
+    if (mode == 0u || mode == 2u) {
+        *out = Telemetry{};
+        out->mode = mode;
+        return true;
+    }
+    if (!ops || !ops->readBank0 || !ops->readBcast || !ops->writeBcast || !ops->barrier || !ops->delayUs)
+        return false;
+
+    Telemetry probe{};
+    probe.mode = mode;
+    if (ops->readBank0(cookie, kOffCommonHwInfo, &probe.hwInfo) != 0 ||
+        ops->readBank0(cookie, kOffCommonStatus0, &probe.status0) != 0 ||
+        ops->readBcast(cookie, kOffDisCap, &probe.disCap) != 0 ||
+        ops->readBcast(cookie, kOffWrScidEn, &probe.wrBefore) != 0 ||
+        ops->readBcast(cookie, kOffWrScidCacheEn, &probe.wrCacheBefore) != 0) {
+        return false;
+    }
+    probe.numBanks = (probe.status0 >> 28) & 0xfu;
+    for (uint32_t i = 0; i < kSliceCount; ++i) {
+        const uint32_t s = kSlices[i].scid;
+        if (ops->readBcast(cookie, (s << 12) + kActStatusOff, &probe.scidBefore[i]) != 0) return false;
+        probe.scidAfter[i] = probe.scidBefore[i];
+    }
+    const auto isActive = [](uint32_t st) {
+        return (st & kStatusActive) != 0u && (st & kStatusIdle) == 0u;
+    };
+    bool intact = isActive(probe.scidBefore[1]) && isActive(probe.scidBefore[2]);
+    if (mode == 3u) {
+        intact = intact && (probe.numBanks >= 1u && probe.numBanks <= 4u) && isActive(probe.scidBefore[0]);
+        for (uint32_t i = 0; intact && i < kSliceCount; ++i) {
+            const SliceCfg &c = kSlices[i];
+            uint32_t rb0 = 0, rb1 = 0, rb2 = 0;
+            if (ops->readBcast(cookie, kOffAttr0Base + 8u * c.scid, &rb0) != 0 ||
+                ops->readBcast(cookie, kOffAttr1Base + 8u * c.scid, &rb1) != 0 ||
+                ops->readBcast(cookie, kOffAttr2Base + 4u * c.scid, &rb2) != 0) {
+                return false;
+            }
+            if (rb0 != c.resWays || rb1 != computeAttr1(c, probe.numBanks) || rb2 != c.bonusWays)
+                intact = false;
+            if (c.scid == 12u) {
+                probe.scid12Attr[0] = rb0;
+                probe.scid12Attr[1] = rb1;
+                probe.scid12Attr[2] = rb2;
+            }
+            const uint32_t bit = 1u << c.scid;
+            if (((probe.wrBefore & bit) != 0u) != (c.wrScid != 0u)) intact = false;
+            if (((probe.wrCacheBefore & bit) != 0u) != (c.wrCache != 0u)) intact = false;
+        }
+    }
+    if (intact) {
+        probe.wrAfter = probe.wrBefore;
+        probe.wrCacheAfter = probe.wrCacheBefore;
+        probe.attrReadbackOk = (mode == 3u);
+        probe.wrReadbackOk = (mode == 3u);
+        probe.scid1Ok = isActive(probe.scidBefore[0]);
+        probe.scid9Ok = true;
+        probe.scid11Ok = true;
+        *out = probe;
+        return true;
+    }
+    if (reactivated) *reactivated = true;
+    return initAndActivate(mode, ops, cookie, out);
+}
+
 inline bool applyGbifScache(const Ops *ops, void *cookie, Telemetry *out) {
     if (!ops || !ops->writeGpu || !ops->readGpu || !ops->barrier || !out) return false;
     if (ops->writeGpu(cookie, kGbifScacheCntl1Reg, kGbifScacheCntl1Gpu) != 0 ||

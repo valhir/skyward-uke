@@ -696,10 +696,14 @@ static void testTlbBatchLimitStrideAndBenchmark() {
   ArmSmmu4KRange rOver{0x100000, 0, 2049ull * kPage, 0, 0, 0};
   CHECK(ArmSmmu4KSyncContextTlbPages(&io, kCbOff, 7, &rOver, 1, 64, &pr) == ArmSmmu4KArgument);
 
-  // Stride 65536 (opt-in contiguous) reduces TLBIVAL writes by 16x; invalid strides rejected.
+  // Stride 65536 (opt-in contiguous) reduces TLBIVAL writes by 16x; 2 MiB stride reduces by 512x; invalid strides rejected.
   mio.resetCounts();
   CHECK(ArmSmmu4KSyncContextTlbPagesWithStride(&io, kCbOff, 7, &r8m, 1, ArmSmmu4KContiguousBytes, 64, &pr) == ArmSmmu4KSuccess);
   CHECK(mio.tlbi_val == 128 && mio.tlb_sync == 1);
+  ArmSmmu4KRange r8m2m{0x200000, 0, 4ull * 0x200000u, 0, 0, 0};
+  mio.resetCounts();
+  CHECK(ArmSmmu4KSyncContextTlbPagesWithStride(&io, kCbOff, 7, &r8m2m, 1, 0x200000u, 64, &pr) == ArmSmmu4KSuccess);
+  CHECK(mio.tlbi_val == 4 && mio.tlbi_asid == 0 && mio.tlb_sync == 1);
   CHECK(ArmSmmu4KSyncContextTlbPagesWithStride(&io, kCbOff, 7, &r8m, 1, 16384, 64, &pr) == ArmSmmu4KArgument);
   ArmSmmu4KRange rUnaligned64k{0x104000, 0, 0x10000, 0, 0, 0};
   CHECK(ArmSmmu4KSyncContextTlbPagesWithStride(&io, kCbOff, 7, &rUnaligned64k, 1, ArmSmmu4KContiguousBytes, 64, &pr) == ArmSmmu4KArgument);

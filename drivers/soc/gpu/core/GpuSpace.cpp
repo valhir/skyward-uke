@@ -5,7 +5,6 @@
 
 namespace {
 enum : uint64_t {PoolAlign=0x10000,BlockAlign=ARM_SMMU_4K_BLOCK_SIZE,Line=UINT64_C(1)<<32};
-enum : size_t {TlbPageThreshold=16};                   /* <= 64 KiB uses per-page TLBIVAL; larger ranges use 1x TLBIASID */
 enum : unsigned {SyncBudget=262144};                   /* TLBSTATUS reads before the SMMU is given up */
 constexpr uint64_t alignUp(uint64_t v,uint64_t a) {return (v+a-1)&~(a-1);}
 
@@ -179,7 +178,7 @@ IOReturn GpuSpace::prepare(const GpuSpaceConfig &config,uint64_t *root)
 {
     if(chunks_)return kIOReturnBusy;
     if(!root)return kIOReturnBadArgument;
-    if(!lock_.init() || !grow_.init() || !tlbi_lock_.init() || !(chunks_=new Chunk[MaxChunks]{}))return kIOReturnNoMemory;
+    if(!lock_.init() || !range_lock_.init() || !grow_.init() || !tlbi_lock_.init() || !(chunks_=new Chunk[MaxChunks]{}))return kIOReturnNoMemory;
     config_=config;hint_=config.pool_start;block_hint_=alignUp(config.pool_start,BlockAlign);
     __atomic_store_n(&walk_coherent_,config.walk_coherent,__ATOMIC_RELEASE);
     IOReturn status=grow(1);
@@ -229,7 +228,7 @@ IOReturn GpuSpace::insert(GpuRange *range,size_t at)
 IOReturn GpuSpace::reserve(GpuRange *range,uint64_t bytes,uint64_t kept)
 {
     if(range->bytes || !bytes || bytes%GpuPageSize || bytes>GpuMemoryMaxBytes)return kIOReturnBadArgument;
-    GpuHeld held(lock_);
+    GpuHeld held(range_lock_);
     if(taken_+bytes+kept>config_.pool_end-config_.pool_start)return kIOReturnNoResources;
     const bool want_block=bytes>=BlockAlign;
     const uint64_t align=want_block?BlockAlign:PoolAlign;
@@ -268,7 +267,7 @@ IOReturn GpuSpace::reserveAt(GpuRange *range,uint64_t iova,uint64_t bytes)
 {
     if(range->bytes || !bytes || (iova|bytes)%GpuPageSize || bytes>config_.bytes || iova>config_.bytes-bytes)
         return kIOReturnBadArgument;
-    GpuHeld held(lock_);
+    GpuHeld held(range_lock_);
     const size_t at=after(iova);
     if(at<count_ && ranges_[at]->iova<iova+bytes)return kIOReturnBusy;
     const IOReturn status=insert(range,at);
@@ -279,7 +278,7 @@ void GpuSpace::release(GpuRange *range)
 {
     if(!range->bytes)return;
     unmap(range);
-    GpuHeld held(lock_);
+    GpuHeld held(range_lock_);
     const size_t at=after(range->iova);
     memmove(ranges_+at,ranges_+at+1,(count_-at-1)*sizeof *ranges_);
     --count_;taken_-=range->bytes;
@@ -375,7 +374,7 @@ IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAcc
                 if(stats)stats->map_abs+=(now?now():0ull)-m0;
                 if(status) {fail();return kIOReturnIOError;}
                 if(stats)stats->blocks_2m=space_.counters.blocks-blocks_before;
-                range->mapped=true;
+                __atomic_store_n(&range->mapped,true,__ATOMIC_RELEASE);
                 return kIOReturnSuccess;
             }
             if(stats)stats->map_abs+=(now?now():0ull)-m0;
@@ -386,16 +385,22 @@ IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAcc
         if(status)return status;
     }
 }
-/* range null or full_asid: everything of the context. Called WITHOUT lock_ (serialized by tlbi_lock_). */
-void GpuSpace::invalidate(const GpuRange *range,bool full_asid)
+/* range null or full_asid: everything of the context. Called WITHOUT lock_ (serialized by tlbi_lock_).
+ * Uses strided TLBIVAL (2 MiB L2 blocks, 64 KiB Contiguous L3 groups, or 4 KiB leaves up to
+ * ArmSmmu4KTlbPageLimit steps) instead of nuking the entire shared ASID=2 TLB via TLBIASID.
+ * Note: SM8635 SMMUv2 hardware bit-52 64 KiB TLB coalescing 待对照 muyu 实时 FDT/厂商模块核实. */
+void GpuSpace::invalidate(const GpuRange *range,bool full_asid,uint32_t tlb_stride)
 {
     GpuHeld tlbi(tlbi_lock_);
     if(dead())return;
     ArmSmmu4KProgramResult res{};
     ArmSmmu4KStatus status;
-    if(!full_asid && range && range->bytes<=size_t(TlbPageThreshold)*GpuPageSize) {
+    const uint32_t stride=tlb_stride?tlb_stride:uint32_t(GpuPageSize);
+    if(!full_asid && range && range->bytes &&
+        ((range->iova|range->bytes)&(uint64_t(stride)-1u))==0u &&
+        (range->bytes/uint64_t(stride))<=ArmSmmu4KTlbPageLimit) {
         const ArmSmmu4KRange r={range->iova,0,range->bytes,ArmSmmu4KRead,0,2};
-        status=ArmSmmu4KSyncContextTlbPages(ops_.io,context_offset_,asid_,&r,1,SyncBudget,&res);
+        status=ArmSmmu4KSyncContextTlbPagesWithStride(ops_.io,context_offset_,asid_,&r,1,stride,SyncBudget,&res);
     } else {
         status=ArmSmmu4KSyncContextTlb(ops_.io,context_offset_,asid_,0,SyncBudget,&res);
     }
@@ -403,25 +408,27 @@ void GpuSpace::invalidate(const GpuRange *range,bool full_asid)
 }
 void GpuSpace::unmap(GpuRange *range)
 {
-    if(!range->mapped)return;
+    if(!__atomic_load_n(&range->mapped,__ATOMIC_ACQUIRE))return;
     GpuRange copy{};
     bool full_asid=false;
+    uint32_t tlb_stride=0;
     bool flushed=false;
     {
         GpuHeld held(lock_);
         if(!range->mapped)return;
-        range->mapped=false;
+        __atomic_store_n(&range->mapped,false,__ATOMIC_RELEASE);
         if(dead())return;
         copy=*range;
         ArmSmmu4KPagedPlan plan;
         if(ArmSmmu4KPagedUnmap(&space_,copy.iova,copy.bytes,&copy.attrs,nullptr,0,&plan)) {fail();return;}
         full_asid=(plan.kind==ArmSmmu4KPagedTlbAsid);
-        if(power_.begin && !power_.begin(power_.context)) stale_=true;
+        tlb_stride=plan.tlb_stride;
+        if(power_.begin && !power_.begin(power_.context)) __atomic_store_n(&stale_,true,__ATOMIC_RELEASE);
         else flushed=true;
     }
     /* Run synchronous SMMU TLBI after releasing GpuSpace::lock_ so concurrent submit()/readable() never stall. */
     if(flushed) {
-        invalidate(&copy,full_asid);
+        invalidate(&copy,full_asid,tlb_stride);
         if(power_.end)power_.end(power_.context);
         return;
     }
@@ -430,11 +437,11 @@ void GpuSpace::unmap(GpuRange *range)
         {
             GpuHeld held(lock_);
             if(dead())return;
-            if(power_.begin && !power_.begin(power_.context)) stale_=true;
+            if(power_.begin && !power_.begin(power_.context)) __atomic_store_n(&stale_,true,__ATOMIC_RELEASE);
             else retry=true;
         }
         if(retry) {
-            invalidate(&copy,full_asid);
+            invalidate(&copy,full_asid,tlb_stride);
             if(power_.end)power_.end(power_.context);
             return;
         }
@@ -442,25 +449,27 @@ void GpuSpace::unmap(GpuRange *range)
 }
 void GpuSpace::settle()
 {
+    if(!__atomic_load_n(&stale_,__ATOMIC_ACQUIRE) || dead())return;
     {
         GpuHeld held(lock_);
         if(!stale_ || dead())return;
-        stale_=false;
+        __atomic_store_n(&stale_,false,__ATOMIC_RELEASE);
     }
     invalidate(nullptr,true);
 }
 
 bool GpuSpace::readable(uint32_t owner,uint64_t iova,uint64_t bytes)
 {
-    GpuHeld held(lock_);
+    GpuHeld held(range_lock_);
     const size_t at=after(iova);
     if(at==count_)return false;
     const GpuRange &r=*ranges_[at];
-    return r.mapped && r.owner==owner && iova>=r.iova && bytes<=r.bytes && iova-r.iova<=r.bytes-bytes;
+    return __atomic_load_n(&r.mapped,__ATOMIC_ACQUIRE) && r.owner==owner &&
+        iova>=r.iova && bytes<=r.bytes && iova-r.iova<=r.bytes-bytes;
 }
 uint32_t GpuSpace::ownerAt(uint64_t iova)
 {
-    GpuHeld held(lock_);
+    GpuHeld held(range_lock_);
     const size_t at=after(iova);
     return at<count_ && ranges_[at]->iova<=iova?ranges_[at]->owner:0;
 }

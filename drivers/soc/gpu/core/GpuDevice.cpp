@@ -455,11 +455,12 @@ void GpuDevice::drive()
     if(!scheduler_.pending() && !scheduler_.needsTurn())return;
     const GpuServices &services=config_.services;
     if(services.acquire(services.context))return;      /* whatever ends that calls retired() */
+    /* Flush any deferred post-suspend SMMU TLBI outside GpuDevice::lock_ so submit()/retired()/wait() never stall. */
+    config_.space->settle();
     IOReturn status;
     bool placed;
     {
         GpuHeld held(lock_);
-        config_.space->settle();
         status=scheduler_.place(&placed);
     }
     services.release(services.context);

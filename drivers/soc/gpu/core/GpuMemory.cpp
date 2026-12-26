@@ -213,12 +213,14 @@ IOReturn GpuMemory::wire(GpuWireTiming *timing)
     return kIOReturnSuccess;
 }
 
-void GpuMemory::unwire()
+void GpuMemory::unwire(bool restore_cache)
 {
     if(!wired_)return;
     wired_=false;
-    if(wc_reasserted_ && spans_ && span_count_) {
+    if(restore_cache && wc_reasserted_ && spans_ && span_count_) {
         (void)GpuCacheRestoreDefault(spans_,span_count_,spans_unique_cpu_pages_);
+        wc_reasserted_=false;
+    } else if(!restore_cache) {
         wc_reasserted_=false;
     }
     forgetSpans();
