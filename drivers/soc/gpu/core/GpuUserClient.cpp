@@ -109,20 +109,31 @@ public:
         gWindows.add(&record_,owner);
         IOLockUnlock(gWindowsLock);
     }
-    IOReturn clientClose() APPLE_KEXT_OVERRIDE
+    void detachWindow()
     {
+        IOLock *lock=__atomic_load_n(&gWindowsLock,__ATOMIC_ACQUIRE);
+        if(!lock)return;
         OSObject *dropped[2]={nullptr,nullptr};
-        IOLockLock(gWindowsLock);
+        IOLockLock(lock);
         gWindows.remove(&record_,dropped);
-        IOLockUnlock(gWindowsLock);
+        IOLockUnlock(lock);
         OSSafeReleaseNULL(dropped[0]);
         OSSafeReleaseNULL(dropped[1]);
+    }
+    IOReturn clientClose() APPLE_KEXT_OVERRIDE
+    {
+        detachWindow();
         terminate();
         return kIOReturnSuccess;
     }
+    void free() APPLE_KEXT_OVERRIDE
+    {
+        detachWindow();
+        IOUserClient::free();
+    }
     IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *a,IOExternalMethodDispatch *,OSObject *,void *) APPLE_KEXT_OVERRIDE
     {
-        if(!a || a->scalarInputCount!=2 || a->structureInputDescriptor || a->structureOutputDescriptor)return kIOReturnBadArgument;
+        if(!a || a->scalarInputCount!=2 || !a->scalarInput || a->structureInputDescriptor || a->structureOutputDescriptor)return kIOReturnBadArgument;
         const uint64_t *in=a->scalarInput;
         switch(selector) {
         case SetId:

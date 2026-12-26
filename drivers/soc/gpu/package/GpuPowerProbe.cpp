@@ -2352,7 +2352,8 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
 }
 extern "C" {
 extern uint64_t gPhysSize;
-__attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
+// Exported by ARMPlatformStandIn (drivers/common/smmu/Sm8750SmmuLock.cpp) and imported via MuyuGpu.json.
+extern volatile uint32_t sm8750_gcc_vote_owner;
 bool muyu_gpu_turnip_cx_on(void *);
 }
 void armGmuBusyCounter();
@@ -3381,7 +3382,7 @@ void gmuPrerequisites(const gpb_result &r) {
         //   and the hub/gmu CFG low bits after the switch (505 = GPLL0/3, 303 = PLL1/2)
         native_gpu_power_stage = 0x61;
         gpb_gmu_clock_on &o = native_gpu_gmu_clock_on;
-        gpb_gmu_clocks_on(&io, &scratch, &k, &o);
+        gpb_gmu_clocks_on_locked(&io, &scratch, &k, &o, &sm8750_gcc_vote_owner, GPB_GCC_VOTE_OWNER_GPU);
         snprintf(row, sizeof row, "C s%u f%u l%u u%u/%u p%08x o%x h%03x g%03x", o.step, o.failed, o.lock_polls, o.hub_polls,
                  o.gmu_polls, o.pll1_mode, o.pll1_opmode, o.hub_cfg & 0x7ff, o.gmu_cfg & 0x7ff);
         setRow(5, row);
@@ -4028,7 +4029,7 @@ int pmRestoreCxAndClocks(void *) {
     gpb_gmu_clocks k{};
     gpb_read_gmu_clocks(&io, &scratch, &k);
     gpb_gmu_clock_on o{};
-    gpb_gmu_clocks_on(&io, &scratch, &k, &o);
+    gpb_gmu_clocks_on_locked(&io, &scratch, &k, &o, &sm8750_gcc_vote_owner, GPB_GCC_VOTE_OWNER_GPU);
     if (o.step != 7u || o.failed != 0) {
         IOLog("MuyuGpu: pm clock restore failed step=%u fail=%d cx=%#x cxgmu=%#x smmu=%#x pll1=%#x/%#x hub=%#x gmu=%#x\n",
               o.step, o.failed, scratch.cx_gdscr, o.cx_gmu, o.cc_smmu,

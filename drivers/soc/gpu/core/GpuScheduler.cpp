@@ -239,7 +239,9 @@ bool GpuScheduler::tick()
         for(unsigned l=0;l<count;++l) {
             RingLane &lane=lanes_[l];
             const GpuJob *const job=lane.running.first;
-            alone&=(l==active)?(job && job->seq==lane.ticked):!job;
+            alone&=(l==active)
+                ?(job && job->seq==lane.ticked)
+                :(!job && !__atomic_load_n(&lane.probe_seq,__ATOMIC_ACQUIRE));
             lane.ticked=job?job->seq:0u;
         }
         if(!alone)return true;
@@ -261,6 +263,7 @@ bool GpuScheduler::tick()
         GpuHeld held(completion_);
         __atomic_store_n(&lanes_[probe_lane].probe_seq,seq,__ATOMIC_RELEASE);
     }
+    complete();
     if(preempt_.turn) {
         const IOReturn pst=preempt_.turn(preempt_.context,laneBusy(High),laneBusy(Low));
         if(pst)return false;

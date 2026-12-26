@@ -291,13 +291,15 @@ static inline void gpb_read_gmu_clocks(const struct gpb_io *io, struct gpb_resul
 // Serializes read-modify-writes on GCC_APCS_CLOCK_BRANCH_ENA_VOTE (0x52000 / GPB_GCC_PLL_VOTE)
 // against concurrent peripheral voters (e.g. PCIe/WiFi). Bounded wait guarantees a stuck holder
 // cannot wedge GPU power-on/suspend; follows erhai Sm8750GpuPower.c atomic owner protocol.
-static inline int gpb_gcc_vote_update_locked(const struct gpb_io *io,
-                                             volatile uint32_t *lock_word,
-                                             uint32_t owner_tag,
-                                             uint32_t clear_mask,
-                                             uint32_t set_mask,
-                                             uint32_t *after_out) {
+static inline int gpb_gcc_vote_update_locked_ex(const struct gpb_io *io,
+                                                volatile uint32_t *lock_word,
+                                                uint32_t owner_tag,
+                                                uint32_t clear_mask,
+                                                uint32_t set_mask,
+                                                uint32_t *after_out,
+                                                int *changed_out) {
     int locked = 0;
+    if (changed_out) *changed_out = 0;
     if (lock_word) {
         for (unsigned step = 0; step < GPB_GCC_VOTE_LOCK_STEPS && !locked; ++step) {
             uint32_t expected = 0u;
@@ -310,7 +312,10 @@ static inline int gpb_gcc_vote_update_locked(const struct gpb_io *io,
     int rc = io->read32(io->cookie, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &v);
     if (!rc) {
         const uint32_t next = (v & ~clear_mask) | set_mask;
-        if (next != v) rc = io->write32(io->cookie, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, next);
+        if (next != v) {
+            rc = io->write32(io->cookie, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, next);
+            if (!rc && changed_out) *changed_out = 1;
+        }
         if (!rc && after_out) *after_out = next;
     }
     if (locked) {
@@ -318,6 +323,15 @@ static inline int gpb_gcc_vote_update_locked(const struct gpb_io *io,
         __atomic_compare_exchange_n(lock_word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     }
     return rc;
+}
+
+static inline int gpb_gcc_vote_update_locked(const struct gpb_io *io,
+                                             volatile uint32_t *lock_word,
+                                             uint32_t owner_tag,
+                                             uint32_t clear_mask,
+                                             uint32_t set_mask,
+                                             uint32_t *after_out) {
+    return gpb_gcc_vote_update_locked_ex(io, lock_word, owner_tag, clear_mask, set_mask, after_out, 0);
 }
 
 struct gpb_gmu_clock_on {
@@ -371,18 +385,20 @@ static inline int gpb_set_bit0(const struct gpb_io *io, struct gpb_result *r, un
     if (gpb_rd(io, r, w, off, &v)) return -1;
     return (v & GPB_CBCR_ENABLE) ? 0 : io->write32(io->cookie, w, off, v | GPB_CBCR_ENABLE);
 }
-static inline void gpb_gmu_clocks_on(const struct gpb_io *io, struct gpb_result *r, const struct gpb_gmu_clocks *k,
-                                     struct gpb_gmu_clock_on *o) {
+static inline void gpb_gmu_clocks_on_locked(const struct gpb_io *io, struct gpb_result *r,
+                                            const struct gpb_gmu_clocks *k, struct gpb_gmu_clock_on *o,
+                                            volatile uint32_t *gcc_lock, uint32_t gcc_owner_tag) {
     __builtin_memset(o, 0, sizeof *o);
     int e = 0;
     uint32_t v = 0;
+    int vote_changed = 0;
     o->step = 1;
     if (!k->done || !gpb_gdsc_on(r->cx_gdscr)) {o->failed = 1; return;}
-    if (gpb_rd(io, r, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &v)) goto io;
-    if ((v & GPB_GPLL0_VOTES) != GPB_GPLL0_VOTES) {
-        if (io->write32(io->cookie, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, v | GPB_GPLL0_VOTES)) goto io;
-        if (io->delay_us) io->delay_us(io->cookie, 10);
+    if (gpb_gcc_vote_update_locked_ex(io, gcc_lock, gcc_owner_tag, 0u, GPB_GPLL0_VOTES, &v, &vote_changed)) {
+        r->io_error = 1;
+        goto io;
     }
+    if (vote_changed && io->delay_us) io->delay_us(io->cookie, 10);
     o->step = 2;
     // A running PLL is left alone; a stopped one gets the probe's configuration.
     if (!gpb_pll_running(k->pll1_mode, k->pll1_opmode)) {
@@ -433,6 +449,11 @@ io:
 out:
     gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &o->pll1_mode);
     gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_OPMODE, &o->pll1_opmode);
+}
+
+static inline void gpb_gmu_clocks_on(const struct gpb_io *io, struct gpb_result *r, const struct gpb_gmu_clocks *k,
+                                     struct gpb_gmu_clock_on *o) {
+    gpb_gmu_clocks_on_locked(io, r, k, o, 0, 0u);
 }
 
 // Formats the four status rows (47 characters each, space padded by the caller). Row text is the photo evidence.

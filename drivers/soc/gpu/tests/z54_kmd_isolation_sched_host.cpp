@@ -632,7 +632,8 @@ static void testDeferredExitAndTickNopProbe()
     env.device.retired();
     CHECK(p_ws->slots[q_ws.value_slot] == vw2);
 
-    /* Part B: Healthy long job ALONE on Low -> tick() x 2 injects a 2-dword CP_NOP probe onto High! */
+    /* Part B: Healthy long job ALONE on Low -> tick() x 2 injects ONE 2-dword CP_NOP probe onto High,
+     * and subsequent ticks while probe_seq != 0 MUST NOT re-submit or overwrite probe_seq! */
     auto *p_long = new GpuPage{};
     GpuConnection *long_app = env.device.open(p_long, p_long, 102, "LongCompute", false);
     GpuBoCreated ib_long{};
@@ -645,18 +646,117 @@ static void testDeferredExitAndTickNopProbe()
     CHECK(env.device.submit(long_app, &long_job, sizeof(long_job), &vl) == kIOReturnSuccess);
     if (env.rings.inFlight()) env.device.preemptCompleted();
     CHECK(env.rings.current() == MuyuGpuTurnipRings::Low);
+    env.hw.auto_finish_switch = false; /* hold shader on Low while probe is pending on High */
     const uint32_t r0_before_probe = env.r0.submissions();
     env.device.tick(); drainHostCalls(); /* stamps ticked */
     CHECK(env.r0.submissions() == r0_before_probe);
     env.device.tick(); drainHostCalls(); /* alone -> submits CP_NOP probe on High! */
     CHECK(env.r0.submissions() == r0_before_probe + 1u);
+    const uint32_t first_probe_seq = env.r0.lastSubmitted();
     CHECK(env.ring_failed_count == 1u); /* still healthy, no ring failure */
-    /* Finish NOP on High and long_job on Low. */
+    /* Multi-second shader (3 more ticks) while first probe_seq is still unretired: MUST NOT re-submit! */
+    for (int extra = 0; extra < 3; ++extra) {
+        env.device.tick();
+        drainHostCalls();
+    }
+    CHECK(env.r0.submissions() == r0_before_probe + 1u);
+    CHECK(env.r0.lastSubmitted() == first_probe_seq);
+    CHECK(env.ring_failed_count == 1u);
+    /* Once the probe fence retires on High, probe_seq clears to 0 and a subsequent tick may probe again. */
+    env.hw.auto_finish_switch = true;
+    env.hw.advanceFence(0, first_probe_seq);
+    env.device.completed();
+    env.device.retired();
+    if (env.rings.inFlight()) env.device.preemptCompleted();
+    env.device.tick(); drainHostCalls();
+    CHECK(env.r0.submissions() == r0_before_probe + 2u);
+    /* Finish 2nd NOP on High and long_job on Low. */
     env.hw.advanceFence(0, env.r0.lastSubmitted());
     env.hw.advanceFence(1, env.r1.lastSubmitted());
     env.device.completed();
     env.device.retired();
     CHECK(p_long->slots[q_long.value_slot] == vl);
+
+    /* Part C: Fast probe completion race — if CP_NOP fence retires immediately before preempt_.turn(),
+     * tick() must call complete() first so turn() observes high_busy == false (never stale true). */
+    {
+        struct FastProbeCtx {
+            alignas(4096) uint32_t ring_buf[2][4096] = {};
+            alignas(4096) uint32_t memptrs[2][1024] = {};
+            bool immediate_probe_retire = false;
+            unsigned turn_calls = 0;
+            bool last_turn_high = true;
+            bool last_turn_low = false;
+
+            static int wr32(void *, uint32_t, uint32_t) { return 0; }
+            static int rd32(void *, uint32_t, uint32_t *v) { *v = 0; return 0; }
+            static int bar(void *) { return 0; }
+            static int cacheClean(void *c, const volatile uint32_t *, size_t)
+            {
+                auto *ctx = static_cast<FastProbeCtx *>(c);
+                if (ctx->immediate_probe_retire) {
+                    /* Advance High ring fence past any probe seq immediately upon submitFramed(). */
+                    __atomic_store_n(&ctx->memptrs[0][GPU_MEMPTRS_FENCE_OFF / 4], 100u, __ATOMIC_RELEASE);
+                }
+                return 0;
+            }
+            static int cacheAcq(void *, volatile uint32_t *, size_t) { return 0; }
+            static IOReturn onTurn(void *c, bool high_busy, bool low_busy)
+            {
+                auto *ctx = static_cast<FastProbeCtx *>(c);
+                ++ctx->turn_calls;
+                ctx->last_turn_high = high_busy;
+                ctx->last_turn_low = low_busy;
+                return kIOReturnSuccess;
+            }
+            static bool onComplete(void *, bool, bool) { return false; }
+            static unsigned onCurrentLane(void *) { return GpuScheduler::Low; }
+        } fctx;
+        NativeAdrenoRing r_hi, r_lo;
+        NativeAdrenoRingIo rio{&fctx, FastProbeCtx::wr32, FastProbeCtx::rd32, FastProbeCtx::bar, nullptr, nullptr};
+        NativeAdrenoRingCache rcache_hi{&fctx, FastProbeCtx::cacheClean, FastProbeCtx::cacheAcq};
+        NativeAdrenoRingCache rcache_lo{nullptr, FakeDualHw::cacheOp, FakeDualHw::cacheAcq};
+        CHECK(r_hi.attach(&rio, &rcache_hi, fctx.ring_buf[0], sizeof(fctx.ring_buf[0]), 0x200000ull,
+                          fctx.memptrs[0], sizeof(fctx.memptrs[0]), 0x300000ull) == kIOReturnSuccess);
+        CHECK(r_lo.attachSecondary(&rio, &rcache_lo, fctx.ring_buf[1], sizeof(fctx.ring_buf[1]), 0x30000000ull,
+                                   fctx.memptrs[1], sizeof(fctx.memptrs[1]), 0x30008000ull) == kIOReturnSuccess);
+        GpuScheduler sched;
+        GpuPreemptOps pops{&fctx, FastProbeCtx::onTurn, FastProbeCtx::onComplete, FastProbeCtx::onCurrentLane};
+        CHECK(sched.init(&r_hi, &r_lo, &pops));
+
+        GpuTimeline *tl = new GpuTimeline();
+        void *job_mem = calloc(1, GpuJob::bytes(1, 0, 0, 0));
+        CHECK(job_mem);
+        GpuJob *job = new (job_mem) GpuJob();
+        job->ibs = 1;
+        job->queue = tl;
+        job->value = 1;
+        job->rank = GpuJob::Rest;
+        job->ib()[0] = {0x40000000ull, 4u, 0u};
+        sched.add(job);
+        bool placed = false;
+        CHECK(sched.place(&placed) == kIOReturnSuccess && placed);
+        CHECK(sched.laneBusy(GpuScheduler::Low) && !sched.laneBusy(GpuScheduler::High));
+
+        /* Tick 1 stamps Low job's seq; Tick 2 submits CP_NOP on High which retires immediately. */
+        CHECK(sched.tick());
+        fctx.turn_calls = 0;
+        fctx.immediate_probe_retire = true;
+        CHECK(sched.tick());
+        CHECK(fctx.turn_calls == 1u);
+        CHECK(fctx.last_turn_high == false); /* complete() cleared probe_seq before turn()! */
+        CHECK(fctx.last_turn_low == true);
+        CHECK(!sched.laneBusy(GpuScheduler::High));
+
+        /* Clean up direct scheduler test job. */
+        __atomic_store_n(&fctx.memptrs[1][GPU_MEMPTRS_FENCE_OFF / 4], job->seq, __ATOMIC_RELEASE);
+        CHECK(sched.complete());
+        GpuJob *done = sched.takeDone();
+        CHECK(done == job);
+        done->~GpuJob();
+        free(done);
+        tl->release();
+    }
 
     env.device.close(long_app); env.device.forget(long_app);
     env.device.close(ws); env.device.forget(ws);
@@ -1022,9 +1122,35 @@ static void testGpuWindowsAndSelectors()
     img = {42u, 0u, 800u, 600u, 0u, 0u};
     CHECK(store.setWindowImage(taskA, &img, nullptr, &disp) == kIOReturnNotReady);
 
+    /* Double remove (clientClose() followed by defensive free()) is idempotent and leaves sibling intact. */
+    GpuWindowRecord<uintptr_t, DummySurf> rec2{}, never_added{};
+    store.add(&rec2, taskB);
+    store.setId(&rec2, 99u, 2u);
+    store.setShape(&rec2, 320, 240, dropped);
+    img = {42u, 0u, 1024u, 768u, 1001u, 0u};
+    CHECK(store.setWindowImage(taskA, &img, &s1, &disp) == kIOReturnSuccess && disp == nullptr);
+    img = {42u, 1u, 1024u, 768u, 1002u, 0u};
+    CHECK(store.setWindowImage(taskA, &img, &s2, &disp) == kIOReturnSuccess && disp == nullptr);
+
+    /* Remove never-added record (failed initWithTask/start -> free()) is a clean no-op. */
+    store.remove(&never_added, dropped);
+    CHECK(dropped[0] == nullptr && dropped[1] == nullptr);
+
+    /* First remove (clientClose() or abrupt free()) unlinks rec and yields both held images once. */
     store.remove(&rec, dropped);
+    CHECK(dropped[0] == &s1 && dropped[1] == &s2);
+    /* Second remove (free() after clientClose()) is idempotent and yields nullptrs. */
+    store.remove(&rec, dropped);
+    CHECK(dropped[0] == nullptr && dropped[1] == nullptr);
     q = {42u, 0, 0, 0};
     CHECK(store.findWindow(taskA, &q) == kIOReturnNotFound);
+    /* Sibling rec2 remains intact and discoverable until removed. */
+    GpuWindow q2{99u, 0, 0, 0};
+    CHECK(store.findWindow(taskB, &q2) == kIOReturnSuccess && q2.width == 320u && q2.height == 240u);
+    store.remove(&rec2, dropped);
+    CHECK(dropped[0] == nullptr && dropped[1] == nullptr);
+    q2 = {99u, 0, 0, 0};
+    CHECK(store.findWindow(taskB, &q2) == kIOReturnNotFound);
     printf("  [7/8] GpuWindows (0x20) & frozen selectors 16/17 (10/14/15 preserved) PASS\n");
 }
 
@@ -1125,6 +1251,60 @@ static void testCoreCountMaxMhzLpmVoteAndGccLock()
     CHECK(gpb_gcc_vote_update_locked(&io, &sim.lock_word, GPB_GCC_VOTE_OWNER_GPU, 0u, GPB_GPLL0_VOTES, &after) == 0);
     CHECK((after & GPB_GPLL0_VOTES) == GPB_GPLL0_VOTES && (after & 0x5u) == 0x5u);
     CHECK(sim.lock_word == 0xDEADBEEFu); /* did not clear foreign stuck owner */
+
+    /* Cold-boot gpb_gmu_clocks_on_locked serializes GPB_GCC_PLL_VOTE RMW under gcc_lock. */
+    struct ColdBootClkSim {
+        uint32_t gcc_vote = 0x00000015u; /* peripheral bits set, GPU bits 15/16 clear */
+        volatile uint32_t lock_word = 0u;
+        unsigned gcc_vote_writes = 0;
+        unsigned saw_locked_owner = 0;
+        unsigned delay10_calls = 0;
+        static int rd(void *c, unsigned w, uint32_t off, uint32_t *out)
+        {
+            auto *s = static_cast<ColdBootClkSim *>(c);
+            if (w == GPB_WIN_GCC_VOTE && off == GPB_GCC_PLL_VOTE) {
+                if (__atomic_load_n(&s->lock_word, __ATOMIC_ACQUIRE) == GPB_GCC_VOTE_OWNER_GPU) ++s->saw_locked_owner;
+                *out = s->gcc_vote;
+            } else if (w == GPB_WIN_GPUCC && (off == GPB_CC_CX_GMU_CLK || off == GPB_CC_SMMU_VOTE_CLK)) {
+                *out = GPB_CBCR_ENABLE; /* CLK_OFF == 0 */
+            } else {
+                *out = 0u;
+            }
+            return 0;
+        }
+        static int wr(void *c, unsigned w, uint32_t off, uint32_t val)
+        {
+            auto *s = static_cast<ColdBootClkSim *>(c);
+            if (w == GPB_WIN_GCC_VOTE && off == GPB_GCC_PLL_VOTE) {
+                CHECK(__atomic_load_n(&s->lock_word, __ATOMIC_ACQUIRE) == GPB_GCC_VOTE_OWNER_GPU);
+                s->gcc_vote = val;
+                ++s->gcc_vote_writes;
+            }
+            return 0;
+        }
+        static void delay(void *c, unsigned us)
+        {
+            if (us == 10u) ++static_cast<ColdBootClkSim *>(c)->delay10_calls;
+        }
+    } cbs;
+    gpb_io cb_io{&cbs, ColdBootClkSim::rd, ColdBootClkSim::wr, ColdBootClkSim::delay};
+    gpb_result cb_r{};
+    cb_r.cx_gdscr = GPB_GDSC_PWR_ON;
+    gpb_gmu_clocks cb_k{};
+    cb_k.done = 1;
+    cb_k.pll1_mode = GPB_PLL_OUTCTRL;
+    cb_k.pll1_opmode = GPB_PLL_RUN;
+    gpb_gmu_clock_on cb_o{};
+    gpb_gmu_clocks_on_locked(&cb_io, &cb_r, &cb_k, &cb_o, &cbs.lock_word, GPB_GCC_VOTE_OWNER_GPU);
+    CHECK(cb_o.failed == 0 && cb_o.step == 7u);
+    CHECK(cbs.saw_locked_owner == 1u && cbs.gcc_vote_writes == 1u && cbs.delay10_calls == 1u);
+    CHECK(cbs.gcc_vote == (0x00000015u | GPB_GPLL0_VOTES));
+    CHECK(cbs.lock_word == 0u);
+    /* Second call sees GPB_GPLL0_VOTES already set under lock -> no write, no 10 us delay. */
+    gpb_gmu_clocks_on_locked(&cb_io, &cb_r, &cb_k, &cb_o, &cbs.lock_word, GPB_GCC_VOTE_OWNER_GPU);
+    CHECK(cb_o.failed == 0 && cb_o.step == 7u);
+    CHECK(cbs.saw_locked_owner == 2u && cbs.gcc_vote_writes == 1u && cbs.delay10_calls == 1u);
+    CHECK(cbs.lock_word == 0u);
 
     printf("  [8/8] A735 core-count/max_mhz/LPM cap, refused-vote suppression & GCC PLL lock PASS\n");
 }
