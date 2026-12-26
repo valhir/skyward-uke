@@ -265,7 +265,7 @@ test_overflow_and_error_safety(void)
 }
 
 static void
-test_hysteresis_8ms_up_64ms_down(void)
+test_hysteresis_0ms_up_64ms_down(void)
 {
 	struct muyu_bus_arbiter arb = MUYU_BUS_ARBITER_INIT;
 	struct muyu_bus_hysteresis hyst = MUYU_BUS_HYST_INIT;
@@ -286,14 +286,13 @@ test_hysteresis_8ms_up_64ms_down(void)
 	assert(muyu_bus_vote(&arb, MUYU_BUS_CLIENT_CPU, &cpu_hi, &dec) == MUYU_BUS_OK);
 	assert(muyu_bus_tier_for_ddr_mhz(dec.ddr_mhz) == 2u);
 
-	/* Ramp-up holds until >= 8 ms elapsed. */
-	assert(!muyu_bus_hyst_update(&hyst, &dec, 1010u));
-	assert(hyst.up_pending && hyst.cur_ddr_idx == 0u);
-	assert(!muyu_bus_hyst_update(&hyst, &dec, 1017u));
-	assert(hyst.up_pending && hyst.cur_ddr_idx == 0u);
-	assert(muyu_bus_hyst_update(&hyst, &dec, 1018u));
+	/* Z53: MUYU_BUS_HYST_UP_MS == 0 ramps up immediately on the first call (zero frame stall). */
+	assert(MUYU_BUS_HYST_UP_MS == 0u);
+	assert(muyu_bus_hyst_update(&hyst, &dec, 1010u));
 	assert(!hyst.up_pending && hyst.cur_ddr_idx == dec.ddr_idx && hyst.cur_llcc_idx == dec.llcc_idx);
 	assert(muyu_bus_tier_for_ddr_mhz(muyu_bus_ddr_table_mhz()[hyst.cur_ddr_idx]) == 2u);
+	/* Steady state at tier 2 returns false (no redundant commit). */
+	assert(!muyu_bus_hyst_update(&hyst, &dec, 1018u));
 
 	/* Drop back to display-only (547 MHz -> Idle tier 0): holds until >= 64 ms elapsed. */
 	assert(muyu_bus_release(&arb, MUYU_BUS_CLIENT_CPU, &dec) == MUYU_BUS_OK);
@@ -360,7 +359,7 @@ main(void)
 	test_sm8635_opp_snapping();
 	test_multi_client_aggregation_and_release();
 	test_overflow_and_error_safety();
-	test_hysteresis_8ms_up_64ms_down();
+	test_hysteresis_0ms_up_64ms_down();
 	test_mm0_bcm_encoding_and_disp_peak();
 	printf("test_muyubus_arbiter: all tests passed\n");
 	return 0;

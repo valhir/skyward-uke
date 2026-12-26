@@ -489,6 +489,40 @@ class ProjectLinksTests(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertEqual(chflags_log.read_text(), "")
 
+    def test_wire_display_override_idempotent(self) -> None:
+        override_src = REPO_ROOT / "drivers/soc/display/NativeGopDisplay/overrides/DisplayVendorID-610/DisplayProductID-8635"
+        self.assertTrue(override_src.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            sys_root = root / "sys"
+            data_root = root / "data"
+            staged = sys_root / "Library/Application Support/Muyu/share/Displays/DisplayVendorID-610/DisplayProductID-8635"
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(override_src.read_bytes())
+            log = root / "calls.log"
+            log.write_text("")
+            lctl = _make_fake_launchctl(root, log)
+            empty_jobs = root / "empty-jobs"
+            empty_jobs.write_text("")
+            env = {
+                "MUYU_SYS_ROOT": str(sys_root),
+                "MUYU_DATA_ROOT": str(data_root),
+                "MUYU_DEFAULTS": "/usr/bin/true",
+                "MUYU_DSCL": "/usr/bin/true",
+                "MUYU_CHFLAGS": "/usr/bin/true",
+            }
+            res = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            dst = data_root / "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-8635"
+            self.assertTrue(dst.is_file())
+            self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o644)
+            self.assertEqual(dst.read_bytes(), override_src.read_bytes())
+            # Second run is idempotent (no re-install message).
+            res2 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertNotIn("installed", res2.stderr)
+
     def test_no_trailing_newline_is_not_dropped(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

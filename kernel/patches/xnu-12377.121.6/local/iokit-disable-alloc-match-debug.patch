@@ -12,10 +12,32 @@ compiles 14 diagnostic blocks into IOService.cpp.
 
 Set -DIOMATCHDEBUG=0 -DIOALLOCDEBUG=0 while keeping the macro names defined
 so #ifdef IOALLOCDEBUG header guards remain intact and debug_iomalloc_size
-stays linked cleanly.
+stays linked cleanly. Also guard the unguarded debugFlags verbose match log
+block in IOService::probeCandidates() with #if IOMATCHDEBUG so compilation
+succeeds cleanly with -DIOMATCHDEBUG=0.
 
 SPDX-License-Identifier: APSL-2.0
 
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 1111111..2222222 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -4157,6 +4157,7 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 		familyMatches = NULL;
+ 	}
+ 
++#if IOMATCHDEBUG
+ 	if ((debugFlags & kIOLogMatch) && iokit_print_verbose_match_logs && startDict != NULL) {
+ 		IOLog("%s(0x%qx): %u categories\n", getName(), getRegistryEntryID(), startList->getCount());
+ 		startDict->iterateObjects(^(const OSSymbol *key, OSObject *value) {
+@@ -4176,6 +4177,7 @@ IOService::probeCandidates( OSOrderedSet * matches )
+ 			return false;
+ 		});
+ 	}
++#endif
+ 
+ 	// start the best (until success) of each category
+ 
 diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
 index 4b8c4e4..b9f2c10 100644
 --- a/iokit/conf/Makefile.template

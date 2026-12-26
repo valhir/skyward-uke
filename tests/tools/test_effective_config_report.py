@@ -67,11 +67,23 @@ class EffectiveConfigReportTest(unittest.TestCase):
         )
         self.assertEqual(
             rep["boot_args_diff"]["removed"],
-            {"-v": "", "ca-metal-stats": "1", "piano-dpu-cadence": "5", "vm_compression_limit": "1572864"},
+            {
+                "-v": "",
+                "ca-metal-stats": "1",
+                "native-gop-display-status": "1",
+                "piano-dpu-cadence": "5",
+                "piano-nvram-log": "1",
+                "sheng-gpu-timeline": "1",
+                "vm_compression_limit": "1572864",
+            },
         )
         self.assertEqual(
             rep["boot_args_diff"]["changed"],
             {
+                "k27-deny-exec": {
+                    "base": "/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices",
+                    "target": "/usr/libexec/mobileactivationd,/usr/libexec/watchdogd",
+                },
                 "sm8750-bt-delay": {"base": "20", "target": "5"},
                 "vm_compressor": {"base": "2", "target": "4"},
                 "piano-video-vp9": {"base": "0", "target": "1"},

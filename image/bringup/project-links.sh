@@ -95,6 +95,8 @@ SPOTLIGHT_OFF_SYS_PLIST="${MUYU_SPOTLIGHT_OFF_SYS_PLIST:-${SYS_ROOT}/System/Libr
 SPOTLIGHT_OFF_OVERLAY_PLIST="${MUYU_SPOTLIGHT_OFF_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.unixnu.spotlight-off.plist}"
 SPOTLIGHT_OFF_DATA_PLIST="${MUYU_SPOTLIGHT_OFF_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.unixnu.spotlight-off.plist}"
 SPOTLIGHT_ENABLE_MARKER="${MUYU_SPOTLIGHT_ENABLE_MARKER:-${STATE_DIR}/.unixnu-spotlight-enable}"
+DISPLAY_OVERRIDE_SRC="${MUYU_DISPLAY_OVERRIDE_SRC:-${SYS_ROOT}/Library/Application Support/Muyu/share/Displays/DisplayVendorID-610/DisplayProductID-8635}"
+DISPLAY_OVERRIDE_DST="${MUYU_DISPLAY_OVERRIDE_DST:-${DATA_ROOT}/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-8635}"
 LAUNCHD_DB_DIR="${MUYU_LAUNCHD_DB_DIR:-${DATA_ROOT}/private/var/db/com.apple.xpc.launchd}"
 PLISTBUDDY="${MUYU_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
 CHFLAGS="${MUYU_CHFLAGS:-/usr/bin/chflags}"
@@ -566,6 +568,41 @@ wire_spotlight_off() {
     fi
 }
 
+# Step E2: Idempotent HiDPI DisplayProductID-8635 override staging into Data
+# (/Library/Displays stays writable in Data and is disallowed from .project-mounts).
+wire_display_override() {
+    if [ ! -f "$DISPLAY_OVERRIDE_SRC" ]; then
+        return 0
+    fi
+
+    ov_dir="$(dirname "$DISPLAY_OVERRIDE_DST")"
+    if ! mkdir -p "$ov_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$ov_dir" >&2
+        return 0
+    fi
+
+    if [ -f "$DISPLAY_OVERRIDE_DST" ] && [ ! -L "$DISPLAY_OVERRIDE_DST" ] && \
+        cmp -s "$DISPLAY_OVERRIDE_SRC" "$DISPLAY_OVERRIDE_DST"; then
+        return 0
+    fi
+
+    ov_tmp="${DISPLAY_OVERRIDE_DST}.tmp.$$"
+    if cp "$DISPLAY_OVERRIDE_SRC" "$ov_tmp" 2>/dev/null && chmod 0644 "$ov_tmp" 2>/dev/null; then
+        if [ "$(id -u)" -eq 0 ]; then
+            chown 0:0 "$ov_tmp" 2>/dev/null || true
+        fi
+        if mv -f "$ov_tmp" "$DISPLAY_OVERRIDE_DST" 2>/dev/null; then
+            printf 'muyu-project-links: installed %s\n' "$DISPLAY_OVERRIDE_DST" >&2
+        else
+            rm -f "$ov_tmp" 2>/dev/null || true
+            printf 'muyu-project-links: failed to install %s\n' "$DISPLAY_OVERRIDE_DST" >&2
+        fi
+    else
+        rm -f "$ov_tmp" 2>/dev/null || true
+        printf 'muyu-project-links: failed to stage %s\n' "$DISPLAY_OVERRIDE_DST" >&2
+    fi
+}
+
 # Step F: Idempotent erhai runtime defaults (BlueTool skip flag, SetupAssistant uchg,
 # SecureToken tag cleanup for UID 501, Bluetooth GATT MTU, Screen Sharing, AirDrop).
 apply_erhai_runtime_defaults() {
@@ -674,6 +711,7 @@ bootstrap_ssh
 install_lab_ssh_keys
 wire_boot_healthy
 wire_spotlight_off
+wire_display_override
 apply_erhai_runtime_defaults
 
 if [ ! -f "$SRC" ]; then
