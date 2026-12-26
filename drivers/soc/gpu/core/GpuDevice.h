@@ -109,6 +109,7 @@ struct GpuConnection {
     GpuBuffer *idle=nullptr,**idle_last=&idle;         /* closed, or to be made purgeable, once the GPU is done with them */
     uint64_t bytes=0;                                  /* of wired buffers */
     GpuConnection *next=nullptr;
+    bool revoked() const {return hangs>=MaxHangs && !render_server;}
 };
 
 /* How long something took, for describe(). */
@@ -237,7 +238,15 @@ public:
     /* After close, once no call uses the connection. */
     void forget(GpuConnection *);
 
-    void info(const GpuConnection *c,GpuInfo *out) const {*out=config_.info;out->budget_bytes-=keptFrom(c->render_server);}
+    /* A program hears of what the render server's reserve, and as much again for the windows and the other programs, leave. */
+    void info(const GpuConnection *c,GpuInfo *out) const
+    {
+        *out=config_.info;
+        if(!c->render_server) {
+            const uint64_t reserve=2*config_.render_reserve;
+            out->budget_bytes=out->budget_bytes>reserve?out->budget_bytes-reserve:0;
+        }
+    }
     IOReturn createBo(GpuConnection *,void *task,const GpuBoCreate &,GpuBoCreated *);
     IOReturn setBoState(GpuConnection *,const GpuBoState &,uint32_t *before);
     IOReturn createQueue(GpuConnection *,GpuQueueCreated *);
@@ -265,7 +274,14 @@ public:
 
     /* A recovery, in this order; the GPU stops between halt and rewind. */
     void halt(bool halted);                            /* false: retired() then puts the jobs back on the ring */
-    uint32_t rewind(bool blame,uint32_t *replayed);
+    uint32_t rewind(bool blame,GpuScheduler::Replay *replay);
+    uint32_t rewind(bool blame,uint32_t *replayed)
+    {
+        GpuScheduler::Replay r{};
+        const uint32_t n=rewind(blame,&r);
+        if(replayed)*replayed=r.others+r.siblings;
+        return n;
+    }
     void lose();
     bool lost() const {return __atomic_load_n(&lost_,__ATOMIC_ACQUIRE);}
     bool running() const {return started_ && scheduler_.running();}
@@ -316,7 +332,7 @@ private:
     } pin_stats_{};
     GpuSeenSurfaceIds seen_surface_ids_{};             /* bounded 512-ID seen set, under lock_ */
     uint32_t longest_[3]={};                           /* the longest submission's parts, us: its place in the line, the marks, the ring */
-    uint32_t next_id_=1,ticks_=0,faults_=0;
+    uint32_t next_id_=1,ticks_=0,probed_=0,faults_=0;
     uint64_t wired_=0,surface_bytes_=0;                /* all pages the GPU holds, and the surfaces' part */
     uint64_t surface_use_seq_=0;                       /* monotonic LRU sequence stamped on surface use */
     uint64_t clock_zero_=0,clock_at_=0;                /* GpuPage::clock_zero, and when it was found */
@@ -330,7 +346,7 @@ private:
     /* Suffix Locked: under lock_. */
     void dropLocked(GpuConnection *);
     void bury();
-    uint64_t keptFrom(bool render_server) const {return render_server?0:config_.render_reserve;}
+    uint64_t keptLocked() const;                       /* what of its reserve the render server has yet to take */
     IOReturn charge(uint64_t bytes,bool render_server);
     void refund(uint64_t bytes);
     GpuHandleEntry *entryLocked(GpuConnection *,uint64_t handle,unsigned kinds);
@@ -352,7 +368,7 @@ private:
     IOReturn importSurface(GpuConnection *,void *task,uint32_t id,GpuBoCreated *);
     void askLocked(GpuSurface *,bool render_server,bool urgent=false);
     void wakeWorkerLocked();
-    uint64_t softSurfaceCap() const;
+    uint64_t softSurfaceCapLocked() const;
     uint64_t orphanSurfaceCap() const;
     bool underPressureLocked() const;
     bool hasOpenConnectionLocked() const;
@@ -365,12 +381,13 @@ private:
     /* The line: jobs that come to run whatever any program does from now on, in the order in which that became certain. Only what is in it
      * holds others up. Both return the jobs to be marked. */
     GpuJob *lineUpLocked(GpuJobList &);
-    GpuJob *skipLocked(GpuConnection *);
+    GpuJob *skipLocked(GpuConnection *,const GpuTimeline *queue);
     void mark(GpuJob *);
     void prepareSurfaceCache(GpuJob *);
     bool letGoLocked(GpuJob *);
     bool retireLocked(GpuJob *);
     void drive();
+    void probe();
     void work(unsigned slot);
     bool giveBack(bool reclaim=false);
     void sweep(bool reclaim=false);
@@ -397,7 +414,7 @@ template<class Ready> IOReturn GpuDevice::sleep(uint32_t *waiting,const bool *cl
         const uint64_t now=a830Now();
         const uint64_t slice=!polled && !scheduler_.running()?UINT64_MAX:
             now+a830NsToAbs(uint64_t(polled?GPU_FENCE_POLL_SLICE_US:GPU_FENCE_WAIT_SLICE_US)*1000);
-        int result=a830AssertWait(waiting,slice<deadline?slice:deadline,closed!=nullptr);
+        int result=a830AssertWait(waiting,slice<deadline?slice:deadline,closed!=nullptr,deadline<slice && !closed);
         scheduler_.complete();
         const bool left=closed && __atomic_load_n(closed,__ATOMIC_ACQUIRE),done=ready();
         if(left || done || lost() || now>=deadline) {

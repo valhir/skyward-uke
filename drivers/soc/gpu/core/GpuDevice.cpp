@@ -41,7 +41,7 @@ void GpuDevice::close(GpuConnection *c)
     {
         GpuHeld held(lock_);
         __atomic_store_n(&c->closed,true,__ATOMIC_RELEASE);
-        marked=skipLocked(c);
+        marked=skipLocked(c,nullptr);
         for(size_t i=0;i<c->capacity;++i)if(c->handles[i].kind)dropHandleLocked(c,c->handles[i]);
         c->slots.wake();
     }
@@ -275,7 +275,7 @@ void GpuDevice::deleteJob(GpuJob *job) {IOFree(job,GpuJob::bytes(job->ibs,job->s
 IOReturn GpuDevice::resolveLocked(GpuConnection *c,GpuJob *job,const GpuSubmit &request,const uint8_t *at)
 {
     if(lost_)return kIOReturnNotResponding;
-    if(c->hangs>=GpuConnection::MaxHangs && !c->render_server)return kIOReturnNotPermitted;
+    if(c->revoked())return kIOReturnNotPermitted;
     if(c->unfinished==GpuConnection::MaxJobs)return kIOReturnNoResources;
     const GpuHandleEntry *queue=entryLocked(c,request.queue,1u<<GpuHandleEntry::Queue);
     if(c->closed || !queue)return kIOReturnBadArgument;
@@ -349,15 +349,16 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
     }
     return marked;
 }
-/* What the connection submitted and the ring does not have runs nothing, waits for nothing and still signals. */
-GpuJob *GpuDevice::skipLocked(GpuConnection *c)
+/* What the connection submitted, on this queue or any, and no ring has runs nothing and still signals (while keeping surface write ordering
+ * via GpuJob::waitCount()); jobs already on rings are also marked skipped under completion_ for deferred alone-on-ring exit recovery. */
+GpuJob *GpuDevice::skipLocked(GpuConnection *c,const GpuTimeline *queue)
 {
-    scheduler_.eachPending([c](GpuJob *job) {if(job->owner==c)job->skipped=true;});
     GpuJobList released;
-    for(GpuJob *job=c->first;job;job=job->later)if(job->held_by) {
-        job->skipped=true;
-        released.add(job->held_by->held);
+    {
+        GpuHeld completion(scheduler_.completion());
+        for(GpuJob *job=c->first;job;job=job->later)job->skipped|=!queue || job->queue==queue;
     }
+    for(GpuJob *job=c->first;job;job=job->later)if(job->skipped && job->held_by)released.add(job->held_by->held);
     return lineUpLocked(released);
 }
 /* When IOSurfaces are mapped non-coherent (muyu-gpu-surface-coherent=0) and their CPU pages are cacheable,
@@ -521,23 +522,33 @@ void GpuDevice::halt(bool halted)
     GpuHeld held(lock_);
     scheduler_.halt(halted);
 }
-uint32_t GpuDevice::rewind(bool blame,uint32_t *replayed)
+uint32_t GpuDevice::rewind(bool blame,GpuScheduler::Replay *replay)
 {
-    *replayed=0;
+    GpuScheduler::Replay local{};
+    GpuScheduler::Replay &counts=replay?*replay:local;
+    counts={};
     if(!started_)return 0;
     GpuJob *marked;
     {
         GpuHeld held(lock_);
-        const GpuJob *culprit=scheduler_.rewind(blame,replayed);
+        const GpuJob *culprit=scheduler_.rewind(blame,counts);
         if(!culprit)return 0;
-        /* Its other jobs may be as bad, and everybody would wait for each of them. */
         GpuConnection *c=culprit->owner;
-        marked=skipLocked(c);
         const uint64_t now=a830Now();
         if(a830AbsToNs(now-c->hung_at)>GpuConnection::HangMemory)c->hangs=0;
         c->hung_at=now;++c->hangs;
-        char line[96];
-        snprintf(line,sizeof line,"recovery: skipped the jobs of %s[%d], %u of others run again",c->name,c->pid,*replayed);
+        /* The rest of its queue may be as bad, and everybody would wait for each of them. The program's other queues go on unless
+         * the connection closed or reached MaxHangs (revoked): a browser draws a page's WebGL on one queue and its UI on another. */
+        const bool all=c->closed || c->revoked();
+        marked=skipLocked(c,all?nullptr:culprit->queue);
+        if(all)counts.siblings=0;
+        char line[128];
+        if(all)
+            snprintf(line,sizeof line,"recovery: skipped all jobs of %s[%d] (hangs=%u), %u of others run again",
+                     c->name,c->pid,c->hangs,counts.others);
+        else
+            snprintf(line,sizeof line,"recovery: skipped a queue of %s[%d] (hangs=%u), %u others and %u sibling run again",
+                     c->name,c->pid,c->hangs,counts.others,counts.siblings);
         config_.services.log(line);
     }
     mark(marked);

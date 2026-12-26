@@ -1942,17 +1942,12 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
         arguments->structureOutput,arguments->structureOutputSize);
 }
 /* Seatbelt's arm64 IOAccelerator/AGXDeviceUserClient message filter (com.apple.WebKit.GPUProcess.sb)
- * silently allows selectors {0, 2, 5, 6, 7, 8, 9, 10, 14, 15, ...} while selectors {1, 3, 4} fall
+ * silently allows selectors {0, 2, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, ...} while selectors {1, 3, 4} fall
  * through to (allow (with report) (with telemetry)), spamming dmesg on every BO/IOSurface creation.
- * Accept silent-allowlisted aliases 10/14/15 alongside legacy 1/3/4 for full backward compatibility. */
+ * Accept silent-allowlisted aliases 10/14/15 alongside legacy 1/3/4, and keep 16/17 for GpuWindows. */
 static inline uint32_t normalizeTurnipSelector(uint32_t selector)
 {
-    switch(selector) {
-    case 10u: return GpuMethodBoCreate;
-    case 14u: return GpuMethodQueueCreate;
-    case 15u: return GpuMethodEventCreate;
-    default: return selector;
-    }
+    return gpuNormalizeTurnipSelector(selector);
 }
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
     IOExternalMethodDispatch *,OSObject *target,void *reference)
@@ -2238,10 +2233,6 @@ static IOLock *ensureGlSurfaceLock()
     IOLockFree(fresh);
     return expected;
 }
-static bool isGlSurfaceOpenType(task_t owningTask,UInt32 type)
-{
-    return owningTask!=kernel_task && (type==NativeAdrenoGlSurfaceOpenType0 || type==NativeAdrenoGlSurfaceOpenType2);
-}
 extern "C" IOService *native_adreno_create_published_service(void)
 {
     (void)ensureGlSurfaceLock();
@@ -2253,7 +2244,27 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     if(handler)*handler=nullptr;
     if(!handler)return kIOReturnNotReady;
     if(GpuPublished()!=nullptr) {
-        const bool glBroker=isGlSurfaceOpenType(owningTask,type);
+        if(type==GpuWindowOpenType && owningTask!=kernel_task) {
+            IOUserClient *win=nullptr;
+            const IOReturn wst=GpuNewWindowClient(provider,owningTask,securityID,properties,&win);
+            if(wst)return wst;
+            const uint32_t macf=uint32_t(mac_iokit_check_open(kauth_cred_get(),win,type));
+            uint32_t resolver=0xfeedfeed;
+            if(gIOUCFilterCallbacks && gIOUCFilterCallbacks->io_filter_resolver) {
+                io_filter_policy_t policy=0;
+                const IOReturn resolved=gIOUCFilterCallbacks->io_filter_resolver(owningTask,win,type,&policy);
+                resolver=uint32_t(resolved);
+                if(resolved==kIOReturnSuccess && policy && gIOUCFilterCallbacks->io_filter_release)
+                    gIOUCFilterCallbacks->io_filter_release(policy);
+            }
+            if(macf || resolver!=uint32_t(kIOReturnSuccess)) {
+                win->setProperty("NativeSandboxGrant",kOSBooleanTrue);
+                __atomic_fetch_add(&native_adreno_metal_diag.grants,1,__ATOMIC_RELAXED);
+            }
+            *handler=win;
+            return kIOReturnSuccess;
+        }
+        const bool glBroker=(owningTask!=kernel_task && type==NativeAdrenoGlSurfaceOpenType0);
         if(type!=GpuOpenType && !glBroker)return kIOReturnUnsupported;
         if(glBroker && !ensureGlSurfaceLock())return kIOReturnNoMemory;
         auto *connection=new AGXDeviceUserClient;

@@ -43,6 +43,8 @@ static struct sysctl_oid gMuyuGpuMailboxOid;
 static struct sysctl_oid gMuyuGpuMailboxCallsOid;
 static struct sysctl_oid gMuyuGpuMailboxMaxLatOid;
 static struct sysctl_oid gMuyuGpuTurboBusyOid;
+static struct sysctl_oid gMuyuGpuMaxMhzOid;
+static volatile uint32_t gMuyuGpuMaxMhz = 0u;
 static struct sysctl_oid gMuyuGpuIdleModeOid;
 static struct sysctl_oid gMuyuGpuIdleDdrOid;
 static struct sysctl_oid gMuyuGpuLlccModeOid;
@@ -194,10 +196,14 @@ void progressLoggerThread(void *, wait_result_t)
     IOLock *lock = IOLockAlloc();
     __atomic_store_n(&gBridgeLock, lock, __ATOMIC_RELEASE);
     const uint64_t startMs = uptimeMs();
+    const unsigned bootPowerCap = bootArg("sheng-gpu-power-cap", 0u);
+    const unsigned lpmCapLevel = bootArg("muyu-gpu-lpm-cap", kMuyuGpuLpmDefaultCapLevel);
+    unsigned prevPowerSlotCap = 0xffffffffu;
     bool probed = false;
     for (uint64_t ticks = 0;; ++ticks) {
         const uint64_t elapsedMs = uptimeMs() - startMs;
         uint32_t parked = 0;
+        bool lpmActive = false;
         if (auto *thermal = thermalService()) {
             uint64_t submits = muyu_gpu_turnip_enabled()
                 ? muyu_gpu_turnip_submits()
@@ -211,13 +217,24 @@ void progressLoggerThread(void *, wait_result_t)
                 // A hot transition pushed during this call must win over a stale poll.
                 __atomic_compare_exchange_n(&muyu_gpu_thermal_cap_level, &previous, cap, false,
                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            if (OSObject *pmObj = thermal->copyProperty("PowerMode")) {
+                if (auto *pmNum = OSDynamicCast(OSNumber, pmObj))
+                    lpmActive = (pmNum->unsigned32BitValue() == 1u);
+                pmObj->release();
+            }
+        }
+        const unsigned powerSlotCap = muyuGpuLpmPowerModeCap(lpmActive, lpmCapLevel, bootPowerCap);
+        if (powerSlotCap != prevPowerSlotCap) {
+            prevPowerSlotCap = powerSlotCap;
+            muyu_gpu_set_ceiling_slot(1u, powerSlotCap);
         }
         const unsigned current = __atomic_load_n(&muyu_gpu_thermal_cap_level, __ATOMIC_ACQUIRE);
         if (muyu_gpu_turnip_enabled())
             muyu_gpu_turnip_set_ceiling_slot(0, current);
         else
             muyu_gpu_limit_fixed_performance(current);
-        if (muyu_gpu_frame_dcvs()) {
+        /* Skip unused 100 ms legacy work-interval deadline poll in Turnip mode (Turnip uses GpuFrame). */
+        if (!muyu_gpu_turnip_enabled() && muyu_gpu_frame_dcvs()) {
             if (auto *thermal = thermalService()) {
                 MuyuFrameDeadlineSnapshot dlSnap{};
                 if (thermal->callPlatformFunction("muyu-thermal-deadline-snapshot", false, &dlSnap, nullptr, nullptr, nullptr)
@@ -399,6 +416,30 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuTurboBusyOid.oid_descr = "GPU DCVS busy% threshold to enter L10/L11 turbo (30..95, default 30)";
         gMuyuGpuTurboBusyOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuTurboBusyOid);
+
+        bzero(&gMuyuGpuMaxMhzOid, sizeof gMuyuGpuMaxMhzOid);
+        gMuyuGpuMaxMhzOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuMaxMhzOid.oid_number = OID_AUTO;
+        gMuyuGpuMaxMhzOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuMaxMhzOid.oid_name = "muyu_gpu_max_mhz";
+        gMuyuGpuMaxMhzOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+                return EPERM;
+            int value = int(__atomic_load_n(&gMuyuGpuMaxMhz, __ATOMIC_ACQUIRE));
+            const int err = sysctl_handle_int(oid, &value, 0, req);
+            if (err || !req->newptr)
+                return err;
+            if (value < 0)
+                return EINVAL;
+            const uint32_t mhz = uint32_t(value);
+            __atomic_store_n(&gMuyuGpuMaxMhz, mhz, __ATOMIC_RELEASE);
+            muyu_gpu_set_ceiling_slot(2u, muyuGpuMaxMhzToLevel(mhz));
+            return 0;
+        };
+        gMuyuGpuMaxMhzOid.oid_fmt = "I";
+        gMuyuGpuMaxMhzOid.oid_descr = "User GPU frequency ceiling in MHz (0=uncapped, >0=max OPP MHz on slot 2)";
+        gMuyuGpuMaxMhzOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuMaxMhzOid);
 
         bzero(&gMuyuGpuIdleModeOid, sizeof gMuyuGpuIdleModeOid);
         gMuyuGpuIdleModeOid.oid_parent = &sysctl__machdep_children;
@@ -850,11 +891,13 @@ void MuyuGpu::stop(IOService *provider)
         sysctl_unregister_oid(&gMuyuGpuRingBudgetSliceOid);
         sysctl_unregister_oid(&gMuyuGpuRingBudgetOid);
         sysctl_unregister_oid(&gMuyuGpuTurnipPinStatsOid);
+        sysctl_unregister_oid(&gMuyuGpuLastCpFaultOid);
         sysctl_unregister_oid(&gMuyuGpuTurnipPreemptStatsOid);
         sysctl_unregister_oid(&gMuyuGpuTurnipDescribeOid);
         sysctl_unregister_oid(&gMuyuGpuTurnipFrameDcvsHitsOid);
         sysctl_unregister_oid(&gMuyuGpuFrameDcvsHitsOid);
         sysctl_unregister_oid(&gMuyuGpuFrameDcvsOid);
+        sysctl_unregister_oid(&gMuyuGpuMaxMhzOid);
         sysctl_unregister_oid(&gMuyuGpuTurboBusyOid);
         sysctl_unregister_oid(&gMuyuGpuMailboxMaxLatOid);
         sysctl_unregister_oid(&gMuyuGpuMailboxCallsOid);
@@ -1037,6 +1080,7 @@ bool AGXAccelerator::start(IOService *provider)
     if (glEnabled)
         setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
     setProperty("model", "Adreno 735");
+    setProperty("gpu-core-count", 3u, 32u); /* SM8635 Adreno 735 has 3 shader cores (never 6) */
     // Only WindowServer uses XNU's NativeSandboxGrantProcess override; normal Metal clients use standard AGX
     // Seatbelt admission combined with NativeAdrenoPublish's open type filter (0x4147 / 0x4148 / 0x4133).
     setProperty("NativeSandboxGrantProcess", "WindowServer");

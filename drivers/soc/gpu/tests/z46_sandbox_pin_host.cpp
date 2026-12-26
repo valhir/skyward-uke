@@ -412,13 +412,21 @@ static void testTurnipSilentSelectors()
     };
 
     for (uint32_t m = 0; m < GpuMethodCount; ++m) {
+        /* Gap selectors 10..15 have no normalized GpuMethod entry (10/14/15 are wire aliases). */
+        if (m > GpuMethodClose && m < GpuMethodWindow) continue;
         const uint32_t wire = wireTurnipSelectorHost(GpuMethod(m));
         CHECK(inAllowlist(wire));
         CHECK(normalizeTurnipSelectorHost(wire) == m);
         /* Legacy selector must also remain accepted unchanged! */
         CHECK(normalizeTurnipSelectorHost(m) == m);
     }
-    /* Unknown selector passes through unchanged (>= GpuMethodCount -> kIOReturnUnsupported). */
+    /* Wire aliases 10/14/15 stay mapped to BoCreate/QueueCreate/EventCreate; 16/17 map to Window/WindowImage. */
+    CHECK(normalizeTurnipSelectorHost(10u) == GpuMethodBoCreate);
+    CHECK(normalizeTurnipSelectorHost(14u) == GpuMethodQueueCreate);
+    CHECK(normalizeTurnipSelectorHost(15u) == GpuMethodEventCreate);
+    CHECK(normalizeTurnipSelectorHost(16u) == GpuMethodWindow);
+    CHECK(normalizeTurnipSelectorHost(17u) == GpuMethodWindowImage);
+    /* Gap / unknown selectors pass through unchanged (gap 11..13 -> kIOReturnBadArgument, >= Count -> Unsupported). */
     CHECK(normalizeTurnipSelectorHost(11u) == 11u);
     CHECK(normalizeTurnipSelectorHost(99u) == 99u);
 }

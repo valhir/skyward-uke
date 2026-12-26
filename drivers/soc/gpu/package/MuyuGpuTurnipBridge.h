@@ -86,6 +86,126 @@ inline bool muyuGpuTurnipShouldAllowCollapse(const MuyuGpuTurnipDcvsDecision &de
     return !dec.inputWake && dec.idle && !in_flight && dec.wantSlumber;
 }
 
+/* Power-state register-read guards (12d6a760): prevent synchronous external aborts on collapsed CX/GX. */
+inline bool muyuGpuTurnipCanReadCb0(bool suspended,bool cx_on)
+{
+    return !suspended && cx_on;
+}
+inline bool muyuGpuTurnipCanReadGx(bool suspended,bool cx_on,bool gx_on)
+{
+    return !suspended && cx_on && gx_on;
+}
+
+/* Pure host-testable shaded-progress Turnip hang watchdog (a0d964f3 + 5ca2df50).
+ * Replaces pure-fence 2 s killing of legitimate compute shaders by tracking CP_RB_RPTR, IB1,
+ * BV progress, and RBBM_STATUS GPU_BUSY_IGN_AHB_CP (bit 22) shading activity. */
+struct MuyuGpuTurnipWatchdogSample {
+    bool running=false;
+    bool preempt_active=false;
+    bool gx_on=true;
+    uint32_t fence=0;
+    uint64_t retired=0;
+    uint32_t rptr=0;
+    uint64_t ib1_base=0;
+    uint32_t ib1_rem=0;
+    uint32_t bv_rptr=0;
+    uint32_t bv_ib1_rem=0;
+    uint32_t rbbm_status=0;
+};
+
+struct MuyuGpuTurnipWatchdogDecision {
+    bool hang=false;
+    bool blame=false;
+    bool shading=false;
+    uint64_t stalled_ms=0;
+};
+
+class MuyuGpuTurnipWatchdog final {
+public:
+    static constexpr uint32_t kGpuBusyIgnAhbCp=1u<<22;
+    static constexpr uint64_t kDefaultSingleRingShaderNs=UINT64_C(10000000000); /* 10 s when preempt=0 */
+
+    void reset()
+    {
+        armed_=false;
+        fence_=0;
+        retired_=0;
+        rptr_=0;
+        ib1_base_=0;
+        ib1_rem_=0;
+        bv_rptr_=0;
+        bv_ib1_rem_=0;
+        busy_since_ns_=0;
+        progress_since_ns_=0;
+    }
+
+    MuyuGpuTurnipWatchdogDecision step(uint64_t now_ns,const MuyuGpuTurnipWatchdogSample &s,
+                                       uint64_t stuck_ns,
+                                       uint64_t single_ring_shader_ns=kDefaultSingleRingShaderNs)
+    {
+        MuyuGpuTurnipWatchdogDecision out{};
+        if(!s.running) {
+            reset();
+            return out;
+        }
+        const bool shading=s.gx_on && ((s.rbbm_status & kGpuBusyIgnAhbCp)!=0u);
+        out.shading=shading;
+        const bool cp_moved=s.gx_on && (s.rptr!=rptr_ || s.ib1_base!=ib1_base_ || s.ib1_rem!=ib1_rem_ ||
+                                        s.bv_rptr!=bv_rptr_ || s.bv_ib1_rem!=bv_ib1_rem_);
+        if(!armed_ || s.fence!=fence_ || s.retired!=retired_ || cp_moved) {
+            armed_=true;
+            fence_=s.fence;
+            retired_=s.retired;
+            if(s.gx_on) {
+                rptr_=s.rptr;
+                ib1_base_=s.ib1_base;
+                ib1_rem_=s.ib1_rem;
+                bv_rptr_=s.bv_rptr;
+                bv_ib1_rem_=s.bv_ib1_rem;
+            }
+            busy_since_ns_=now_ns;
+            progress_since_ns_=now_ns;
+            return out;
+        }
+        if(shading) {
+            busy_since_ns_=now_ns;
+            /* With dual-ring preemption active, GpuScheduler::tick() injects a 1 s CP_NOP probe on
+             * the idle lane and MuyuGpuTurnipRings::SwitchTimeoutUs (5 s) catches hung shaders while
+             * letting legitimate multi-workgroup compute shaders run indefinitely. */
+            if(s.preempt_active)return out;
+            const uint64_t limit=single_ring_shader_ns>stuck_ns?single_ring_shader_ns:stuck_ns;
+            if(now_ns>=progress_since_ns_ && (now_ns-progress_since_ns_)>=limit) {
+                out.hang=true;
+                out.blame=true;
+                out.stalled_ms=(now_ns-progress_since_ns_)/1000000ull;
+                reset();
+            }
+            return out;
+        }
+        if(now_ns>=busy_since_ns_ && (now_ns-busy_since_ns_)>=stuck_ns) {
+            out.hang=true;
+            /* Non-shading stall: do not immediately kill the job on first occurrence (a0d964f3);
+             * GpuScheduler::rewind(false) sets stood=true and blames only if it stands there twice. */
+            out.blame=false;
+            out.stalled_ms=(now_ns-busy_since_ns_)/1000000ull;
+            reset();
+        }
+        return out;
+    }
+
+private:
+    bool armed_=false;
+    uint32_t fence_=0;
+    uint64_t retired_=0;
+    uint32_t rptr_=0;
+    uint64_t ib1_base_=0;
+    uint32_t ib1_rem_=0;
+    uint32_t bv_rptr_=0;
+    uint32_t bv_ib1_rem_=0;
+    uint64_t busy_since_ns_=0;
+    uint64_t progress_since_ns_=0;
+};
+
 /* Lock-free atomic power/IFPC gate matching erhai A830PowerState::acquire().
  * Fast path (gx_state_ == GxUp) never acquires any mutex or calls hold_gx(). */
 class MuyuGpuTurnipPowerGate {
@@ -220,6 +340,10 @@ struct MuyuGpuTurnipHwOps {
     NativeAdrenoRing *ring1=nullptr;
     NativeAdrenoPreemptIo preempt_io{};
     uint64_t (*now_us)(void *cookie)=nullptr;
+    bool (*cx_on)(void *cookie)=nullptr;
+    bool (*gx_on)(void *cookie)=nullptr;
+    bool (*read_rbbm_status)(void *cookie,uint32_t *out)=nullptr;
+    bool (*hfi_poisoned)(void *cookie)=nullptr;
 };
 
 extern "C" {

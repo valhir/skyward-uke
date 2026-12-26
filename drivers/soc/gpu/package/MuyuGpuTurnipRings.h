@@ -29,6 +29,7 @@ struct MuyuGpuTurnipRingsConfig {
     void (*schedule_poll)(void *cookie, uint64_t delay_ns) = nullptr;
     void *poll_cookie = nullptr;
     void (*cancel_poll)(void *cookie) = nullptr;
+    uint32_t switch_timeout_us = 0u;                   /* 0 -> SwitchTimeoutUs (5 s when shading) */
 };
 
 struct MuyuGpuTurnipRingsStats {
@@ -59,12 +60,15 @@ struct MuyuGpuTurnipRingsSnapshot {
 class MuyuGpuTurnipRings final {
 public:
     enum : unsigned { High = 0, Low = 1, Count = 2 };
+    static constexpr uint32_t kRbbmStatusReg = 0x0210u;
+    static constexpr uint32_t kRbbmStatusGpuBusyIgnAhbCp = 1u << 22; /* shaders/rasterizer/caches busy behind CP */
     static constexpr uint64_t PatienceNs = UINT64_C(100000000); /* 100 ms anti-starvation patience for Low */
     static constexpr uint64_t TurnNs = UINT64_C(2000000);       /* 2 ms protected Low slice on contested turn */
     static constexpr uint32_t NudgeFirstUs = 1000u;             /* 1 ms before first A7XX idle-stuck nudge */
     static constexpr uint32_t NudgeStepUs = 2000u;              /* escalating nudge step */
     static constexpr uint32_t MaxNudges = 4u;
-    static constexpr uint32_t SwitchTimeoutUs = 100000u;        /* 100 ms hard switch timeout -> recovery */
+    static constexpr uint32_t IdleSwitchTimeoutUs = 100000u;    /* 100 ms timeout when NOT shading (idle-stuck SQE) */
+    static constexpr uint32_t SwitchTimeoutUs = 5000000u;       /* 5 s shaded switch timeout (5ca2df50: long workgroups) */
 
     MuyuGpuTurnipRings() = default;
     MuyuGpuTurnipRings(const MuyuGpuTurnipRings &) = delete;
@@ -107,6 +111,7 @@ public:
         nudges_ = 0;
         switch_contested_ = false;
         switch_timed_out_ = false;
+        last_timeout_shading_ = false;
         stats_ = {};
         publishStats();
         __atomic_store_n(&active_, true, __ATOMIC_RELEASE);
@@ -123,13 +128,16 @@ public:
             if (preempt_.complete()) {
                 arrived(now, high_busy, low_busy);
             } else {
-                if (preempt_.timedOut(SwitchTimeoutUs)) {
+                const bool shading = gpuShading();
+                const uint32_t timeout_us = shading ? effectiveSwitchTimeoutUs() : IdleSwitchTimeoutUs;
+                if (preempt_.timedOut(timeout_us)) {
                     if (!switch_timed_out_) {
                         uint32_t progress[6] = {};
                         (void)cfg_.ring[High]->progressState(progress);
                         preempt_.noteTimeout(progress);
                         ++stats_.timeouts;
                         switch_timed_out_ = true;
+                        last_timeout_shading_ = shading;
                         publishStats();
                     }
                     return kIOReturnTimeout;
@@ -237,6 +245,7 @@ public:
         nudges_ = 0;
         switch_contested_ = false;
         switch_timed_out_ = false;
+        last_timeout_shading_ = false;
         publishStats();
         return kIOReturnSuccess;
     }
@@ -371,6 +380,11 @@ public:
 
     bool active() const { return __atomic_load_n(&active_, __ATOMIC_ACQUIRE); }
     bool inFlight() const { return active() && __atomic_load_n(&in_flight_, __ATOMIC_ACQUIRE) != 0u; }
+    bool lastTimeoutShading() const { return last_timeout_shading_; }
+    uint32_t effectiveSwitchTimeoutUs() const
+    {
+        return cfg_.switch_timeout_us ? cfg_.switch_timeout_us : SwitchTimeoutUs;
+    }
     unsigned current() const { return current_; }
     unsigned currentAtomic() const { return __atomic_load_n(&current_atomic_, __ATOMIC_ACQUIRE); }
     void faultSnapshot(uint32_t *ring_out, uint32_t *in_flight_out,
@@ -445,6 +459,7 @@ private:
     uint32_t nudges_ = 0;
     bool switch_contested_ = false;
     bool switch_timed_out_ = false;
+    bool last_timeout_shading_ = false;
     bool active_ = false;
     volatile uint32_t stats_seq_ = 0u;
     volatile uint32_t current_atomic_ = High;
@@ -481,6 +496,16 @@ private:
         return cfg_.now_us ? (cfg_.now_us(cfg_.clock_cookie) * 1000ull) : a830AbsToNs(a830Now());
     }
 
+    bool gpuShading() const
+    {
+        if (!cfg_.io.read32)
+            return false;
+        uint32_t status = 0u;
+        if (cfg_.io.read32(cfg_.io.cookie, kRbbmStatusReg, &status) != 0)
+            return false;
+        return (status & kRbbmStatusGpuBusyIgnAhbCp) != 0u;
+    }
+
     IOReturn triggerSwitch(unsigned target, bool contested)
     {
         NativeAdrenoRing *const incoming = cfg_.ring[target];
@@ -498,6 +523,7 @@ private:
         nudges_ = 0;
         switch_contested_ = (target == Low) && contested;
         switch_timed_out_ = false;
+        last_timeout_shading_ = false;
         ++stats_.switches;
         publishStats();
         /* Arm a 1 ms poll immediately so A7XX idle-stuck switches nudge at 1 ms instead of
@@ -514,6 +540,7 @@ private:
         cfg_.ring[Low]->setCurrent(current_ == Low);
         nudges_ = 0;
         switch_timed_out_ = false;
+        last_timeout_shading_ = false;
         ++stats_.completed;
         NativeAdrenoRing *const loaded = cfg_.ring[current_];
         const bool restored = loaded->restorePending();

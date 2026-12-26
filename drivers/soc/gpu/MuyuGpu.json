@@ -31,7 +31,8 @@
       "IOProviderClass": "NativeAdrenoGpuPublished",
       "IOMatchCategory": "IOAccelerator",
       "MetalPluginName": "NativeAdrenoMetalV2",
-      "MetalPluginClassName": "NativeAdrenoMetalDevice"
+      "MetalPluginClassName": "NativeAdrenoMetalDevice",
+      "gpu-core-count": 3
     }
   },
   "vtable": [

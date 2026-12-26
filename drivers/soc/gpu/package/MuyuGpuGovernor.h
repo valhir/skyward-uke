@@ -181,6 +181,10 @@ public:
         windowBusyNs_=0;
         lastBusyPermille_=0;
         haveWindowBusy_=false;
+        windowCount_=0;
+        refusedLevel_=0;
+        refusedWindow_=0;
+        refusedCount_=0;
         __atomic_store_n(&submits_,0u,__ATOMIC_RELEASE);
         seenSubmits_=0;
         __atomic_store_n(&inputs_,0u,__ATOMIC_RELEASE);
@@ -224,6 +228,11 @@ public:
         if(slot<kCeilingSlots)__atomic_store_n(&ceilings_[slot],maxLevel<=kLevels?maxLevel:kLevels,__ATOMIC_RELEASE);
     }
 
+    uint32_t ceilingSlot(unsigned slot) const
+    {
+        return slot<kCeilingSlots?__atomic_load_n(&ceilings_[slot],__ATOMIC_ACQUIRE):0u;
+    }
+
     /* Frame feedback from GpuFrame (muyu-gpu-frame): times in ns.
      * Returns true when an upscale was requested or the frame missed its deadline (caller wakes service thread). */
     bool noteFrame(uint64_t sinceNs,uint64_t doneNs,uint64_t dueNs,uint64_t periodNs)
@@ -244,6 +253,8 @@ public:
     }
 
     uint64_t frameHits() const {return __atomic_load_n(&frameHits_,__ATOMIC_ACQUIRE);}
+    uint64_t windowCount() const {return windowCount_;}
+    uint32_t refusedCount() const {return refusedCount_;}
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
     uint8_t level() const {return curLevel_;}
     const MuyuGpuGovernor &governor() const {return governor_;}
@@ -272,7 +283,15 @@ public:
 
     void commitVote(uint8_t level,uint64_t nowNs,bool ok)
     {
-        if(!ok || level<1 || level>kLevels)return;
+        if(level<1 || level>kLevels)return;
+        if(!ok) {
+            /* Suppress retrying the same refused OPP until the next measurement window closes. */
+            refusedLevel_=level;
+            refusedWindow_=windowCount_;
+            ++refusedCount_;
+            return;
+        }
+        refusedLevel_=0;
         if(level!=curLevel_) {
             curLevel_=level;
             __atomic_store_n(&publishedLevel_,level,__ATOMIC_RELEASE);
@@ -318,6 +337,7 @@ public:
             const uint32_t avgKhz=uint32_t(khzNs_/windowSpanNs_);
             out.windowClosed=true;
             out.busyPermille=permille;
+            ++windowCount_;
             windowSpanNs_=0;
             windowBusyNs_=0;
             khzNs_=0;
@@ -361,7 +381,8 @@ public:
         if(want<1u)want=1u;
 
         out.wantLevel=want;
-        out.voteChanged=(want!=curLevel_);
+        const bool suppressed=(want==refusedLevel_ && windowCount_==refusedWindow_);
+        out.voteChanged=(want!=curLevel_) && !suppressed;
         if(config_.slumberMs && nowIdle && !inFlight && nowNs>=touchUntilNs_ &&
            nowNs>=idleSinceNs_ && (nowNs-idleSinceNs_)>=uint64_t(config_.slumberMs)*1000000ull) {
             out.wantSlumber=true;
@@ -386,10 +407,42 @@ private:
     uint64_t windowBusyNs_=0;
     uint32_t lastBusyPermille_=0;
     bool haveWindowBusy_=false;
+    uint64_t windowCount_=0;
+    uint8_t refusedLevel_=0;
+    uint64_t refusedWindow_=0;
+    uint32_t refusedCount_=0;
     uint32_t submits_=0,seenSubmits_=0;
     uint32_t inputs_=0,seenInputs_=0;
     uint64_t frameHits_=0;
     bool idle_=false;
 };
+
+/* Maps machdep.muyu_gpu_max_mhz (0 = uncapped, >0 = max MHz ceiling) to SM8635 Adreno 735 OPP level 0..11.
+ * Returns the highest level whose frequency is <= mhz (clamped to L1 = 255 MHz for 1..254 MHz). */
+inline unsigned muyuGpuMaxMhzToLevel(uint32_t mhz)
+{
+    if(!mhz)return 0u;
+    const uint32_t khz=mhz>4000u?4000000u:(mhz*1000u);
+    unsigned best=1u;
+    for(unsigned l=1u;l<=MuyuGpuTurnipDcvs::kLevels;++l) {
+        if(MuyuGpuTurnipDcvs::kOppKhz[l]<=khz)best=l;
+    }
+    return best;
+}
+
+/* Sensible Low Power Mode GPU ceiling on SM8635 Adreno 735 (L3 = 500 MHz, 6.67 GB/s/ch, vs L7 = 835 MHz).
+ * Combines with optional boot-arg sheng-gpu-power-cap by taking the stricter non-zero cap on slot 1. */
+static constexpr unsigned kMuyuGpuLpmDefaultCapLevel=3u;
+
+inline unsigned muyuGpuLpmPowerModeCap(bool lpmActive,unsigned lpmCapLevel,unsigned bootPowerCapLevel)
+{
+    unsigned cap=(bootPowerCapLevel<=MuyuGpuTurnipDcvs::kLevels)?bootPowerCapLevel:MuyuGpuTurnipDcvs::kLevels;
+    if(lpmActive) {
+        const unsigned lpm=(lpmCapLevel>=1u && lpmCapLevel<=MuyuGpuTurnipDcvs::kLevels)
+            ? lpmCapLevel : kMuyuGpuLpmDefaultCapLevel;
+        if(!cap || lpm<cap)cap=lpm;
+    }
+    return cap;
+}
 
 #endif

@@ -330,7 +330,7 @@ static void testResidencyBudgetAndReserve()
     gHostCpuPage = 16384;
     TestEnv env;
     const uint64_t budget = 128ull << 20;
-    const uint64_t reserve = 64ull << 20;
+    const uint64_t reserve = 32ull << 20;
     env.init(budget, reserve, false);
 
     auto *app_page = new GpuPage{};
@@ -342,6 +342,7 @@ static void testResidencyBudgetAndReserve()
     GpuInfo app_info{}, ws_info{};
     env.device.info(app, &app_info);
     env.device.info(ws, &ws_info);
+    /* 6b597dda: non-render-server apps hear budget - 2*render_reserve; render_server hears full budget. */
     assert(app_info.budget_bytes == 64ull << 20);
     assert(ws_info.budget_bytes == 128ull << 20);
 
@@ -355,16 +356,20 @@ static void testResidencyBudgetAndReserve()
     drainHostCalls();
     assert(env.device.wiredBytes() == 0);
 
-    /* Non-WS app can allocate 64 MiB, then 16 KiB more must fail with kIOReturnNoResources. */
-    GpuBoCreate big_req{0, 64ull << 20, GpuBoNew, GpuBoNoCpu};
+    /* WindowServer holds 16 MiB out of its 32 MiB reserve -> keptLocked() is 16 MiB (not double-counted!). */
+    GpuBoCreate ws_half_req{0, 16ull << 20, GpuBoNew, GpuBoNoCpu};
+    GpuBoCreated ws_half{};
+    assert(env.device.createBo(ws, reinterpret_cast<void *>(2), ws_half_req, &ws_half) == kIOReturnSuccess);
+    /* Non-WS app can still allocate the full 96 MiB (128 - 32), then 16 KiB more must fail. */
+    GpuBoCreate big_req{0, 96ull << 20, GpuBoNew, GpuBoNoCpu};
     GpuBoCreated big{};
     assert(env.device.createBo(app, reinterpret_cast<void *>(1), big_req, &big) == kIOReturnSuccess);
     GpuBoCreated over{};
     assert(env.device.createBo(app, reinterpret_cast<void *>(1), req, &over) == kIOReturnNoResources);
 
-    /* WindowServer CAN allocate into the 64 MiB render_reserve! */
+    /* WindowServer CAN allocate the remaining 16 MiB of its 32 MiB render_reserve! */
     GpuBoCreated ws_bo{};
-    assert(env.device.createBo(ws, reinterpret_cast<void *>(2), big_req, &ws_bo) == kIOReturnSuccess);
+    assert(env.device.createBo(ws, reinterpret_cast<void *>(2), ws_half_req, &ws_bo) == kIOReturnSuccess);
     assert(env.device.wiredBytes() == 128ull << 20);
 
     /* Unbacked (memoryless) BO charges 0 bytes even when budget is full! */
@@ -373,18 +378,22 @@ static void testResidencyBudgetAndReserve()
     assert(env.device.createBo(app, reinterpret_cast<void *>(1), lazy_req, &lazy) == kIOReturnSuccess);
     assert(lazy.bytes == 32768);
 
-    /* Free app's 64 MiB; while ws still holds 64 MiB (wired + reserve == budget), app still cannot back lazy! */
-    assert(env.device.closeHandle(app, big.handle) == kIOReturnSuccess);
-    drainHostCalls();
+    /* Budget is full (app 96 MiB + ws 32 MiB == 128 MiB): backing lazy must fail with kIOReturnNoResources. */
     uint32_t prev = 99;
     GpuBoState keep{lazy.handle, GpuBoKeep, 0};
     assert(env.device.setBoState(app, keep, &prev) == kIOReturnNoResources);
 
-    /* Once ws releases its 64 MiB BO, app can back the lazy BO via setBoState(GpuBoKeep). */
-    assert(env.device.closeHandle(ws, ws_bo.handle) == kIOReturnSuccess);
+    /* Free app's 96 MiB; ws still holds its full 32 MiB reserve (keptLocked() == 0, no double-count!),
+     * so app CAN back the lazy BO immediately without waiting for ws to release! */
+    assert(env.device.closeHandle(app, big.handle) == kIOReturnSuccess);
     drainHostCalls();
     assert(env.device.setBoState(app, keep, &prev) == kIOReturnSuccess);
     assert(prev == GpuBoEmpty);
+    assert(env.device.wiredBytes() == (32ull << 20) + 32768);
+
+    assert(env.device.closeHandle(ws, ws_half.handle) == kIOReturnSuccess);
+    assert(env.device.closeHandle(ws, ws_bo.handle) == kIOReturnSuccess);
+    drainHostCalls();
     assert(env.device.wiredBytes() == 32768);
 
     env.device.close(app);

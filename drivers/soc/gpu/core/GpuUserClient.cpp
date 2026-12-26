@@ -20,6 +20,7 @@ IOService *native_adreno_create_published_service(void);
 }
 /* IOSurface.kext's exported members, called with the object first. */
 OSObject *surfaceLookUp(OSObject *root,uint32_t id,task_t) __asm("__ZN13IOSurfaceRoot13lookupSurfaceEjP4task");
+IOReturn surfacePort(OSObject *root,task_t,OSObject *surface,uint32_t *name) __asm("__ZN13IOSurfaceRoot28copyPortNameForSurfaceInTaskEP4taskP9IOSurfacePj");
 IOMemoryDescriptor *surfaceMemory(const OSObject *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
 uint64_t surfaceOffset(const OSObject *) __asm("__ZNK9IOSurface14getAllocOffsetEv");
 uint64_t surfaceBytes(const OSObject *) __asm("__ZNK9IOSurface12getAllocSizeEv");
@@ -28,6 +29,8 @@ namespace {
 GpuDevice *gDevice;
 IOService *gService;
 IOService *gSurfaceRoot;
+IOLock *gWindowsLock;
+GpuWindowStore<task_t,OSObject> gWindows;
 
 constexpr uint32_t kPciVendorQualcomm=0x5143u;
 
@@ -47,18 +50,22 @@ bool callerIsRenderServer()
     return id && !strcmp(id,"com.apple.WindowServer");
 }
 
-bool findSurface(void *task,uint32_t id,void **surface,IOMemoryDescriptor **memory,uint64_t *offset,uint64_t *bytes)
+OSObject *surfaceRoot()
 {
     IOService *root=__atomic_load_n(&gSurfaceRoot,__ATOMIC_ACQUIRE);
-    if(!root) {
-        OSDictionary *match=IOService::nameMatching("IOSurfaceRoot");
-        root=match?IOService::copyMatchingService(match):nullptr;
-        if(match)match->release();
-        if(!root || !root->metaCast("IOSurfaceRoot")) {OSSafeReleaseNULL(root);return false;}
-        IOService *none=nullptr;
-        if(!__atomic_compare_exchange_n(&gSurfaceRoot,&none,root,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {root->release();root=none;}
-    }
-    OSObject *found=surfaceLookUp(root,id,static_cast<task_t>(task));
+    if(root)return root;
+    OSDictionary *match=IOService::nameMatching("IOSurfaceRoot");
+    root=match?IOService::copyMatchingService(match):nullptr;
+    if(match)match->release();
+    if(!root || !root->metaCast("IOSurfaceRoot")) {OSSafeReleaseNULL(root);return nullptr;}
+    IOService *none=nullptr;
+    if(!__atomic_compare_exchange_n(&gSurfaceRoot,&none,root,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {root->release();root=none;}
+    return root;
+}
+
+bool findSurface(void *task,uint32_t id,void **surface,IOMemoryDescriptor **memory,uint64_t *offset,uint64_t *bytes)
+{
+    OSObject *found=GpuSurfaceLookUp(static_cast<task_t>(task),id);
     if(!found)return false;
     *memory=surfaceMemory(found);*offset=surfaceOffset(found);*bytes=surfaceBytes(found);
     if(!*memory || !*bytes) {found->release();return false;}
@@ -73,6 +80,137 @@ IOMemoryMap *mapIn(IOMemoryDescriptor *memory,void *task,bool cached,uint64_t *a
 }
 void unmap(IOMemoryMap *map) {map->release();}
 void pageDone(void *page) {static_cast<IOBufferMemoryDescriptor *>(page)->release();}
+}
+
+OSObject *GpuSurfaceLookUp(task_t task,uint32_t id)
+{
+    OSObject *root=surfaceRoot();
+    return root?surfaceLookUp(root,id,task):nullptr;
+}
+IOReturn GpuSurfacePort(task_t task,OSObject *surface,uint32_t *name)
+{
+    OSObject *root=surfaceRoot();
+    return root?surfacePort(root,task,surface,name):kIOReturnNotReady;
+}
+
+/* OpenGL window client opened by macOS IOAccelSurface (GpuWindowOpenType = 0x20). */
+class GpuWindowClient final : public IOUserClient {
+    OSDeclareFinalStructors(GpuWindowClient)
+public:
+    enum Method : uint32_t {SetId=7,SetShape=9,Control=16};
+    enum : uint32_t {ControlImagePort=0x14};
+    struct Shape {uint32_t rects;int16_t x,y,width,height;};
+
+    GpuWindowRecord<task_t,OSObject> record_{};
+
+    void open(task_t owner)
+    {
+        IOLockLock(gWindowsLock);
+        gWindows.add(&record_,owner);
+        IOLockUnlock(gWindowsLock);
+    }
+    IOReturn clientClose() APPLE_KEXT_OVERRIDE
+    {
+        OSObject *dropped[2]={nullptr,nullptr};
+        IOLockLock(gWindowsLock);
+        gWindows.remove(&record_,dropped);
+        IOLockUnlock(gWindowsLock);
+        OSSafeReleaseNULL(dropped[0]);
+        OSSafeReleaseNULL(dropped[1]);
+        terminate();
+        return kIOReturnSuccess;
+    }
+    IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *a,IOExternalMethodDispatch *,OSObject *,void *) APPLE_KEXT_OVERRIDE
+    {
+        if(!a || a->scalarInputCount!=2 || a->structureInputDescriptor || a->structureOutputDescriptor)return kIOReturnBadArgument;
+        const uint64_t *in=a->scalarInput;
+        switch(selector) {
+        case SetId:
+            IOLockLock(gWindowsLock);
+            gWindows.setId(&record_,uint32_t(in[0]),uint32_t(in[1]));
+            IOLockUnlock(gWindowsLock);
+            return kIOReturnSuccess;
+        case SetShape: {
+            Shape shape;
+            if(!a->structureInput || a->structureInputSize<sizeof shape)return kIOReturnBadArgument;
+            memcpy(&shape,a->structureInput,sizeof shape);
+            OSObject *dropped[2]={nullptr,nullptr};
+            IOLockLock(gWindowsLock);
+            gWindows.setShape(&record_,shape.width,shape.height,dropped);
+            IOLockUnlock(gWindowsLock);
+            OSSafeReleaseNULL(dropped[0]);
+            OSSafeReleaseNULL(dropped[1]);
+            return kIOReturnSuccess;
+        }
+        case Control: {
+            if(in[0]!=ControlImagePort)return kIOReturnUnsupported;
+            if(in[1]>=2 || a->scalarOutputCount!=1 || !a->scalarOutput)return kIOReturnBadArgument;
+            IOLockLock(gWindowsLock);
+            OSObject *surface=gWindows.imageSurface(&record_,uint32_t(in[1]));
+            if(surface)surface->retain();
+            IOLockUnlock(gWindowsLock);
+            if(!surface)return kIOReturnNotReady;
+            uint32_t name=0;
+            const IOReturn status=GpuSurfacePort(record_.task,surface,&name);
+            surface->release();
+            a->scalarOutput[0]=name;
+            return status;
+        }
+        default: return kIOReturnUnsupported;
+        }
+    }
+};
+OSDefineMetaClassAndFinalStructors(GpuWindowClient,IOUserClient)
+
+bool GpuWindowsStart()
+{
+    if(__atomic_load_n(&gWindowsLock,__ATOMIC_ACQUIRE))return true;
+    IOLock *fresh=IOLockAlloc();
+    if(!fresh)return false;
+    IOLock *none=nullptr;
+    if(!__atomic_compare_exchange_n(&gWindowsLock,&none,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))IOLockFree(fresh);
+    return true;
+}
+IOReturn GpuFindWindow(task_t task,GpuWindow *window)
+{
+    if(!GpuWindowsStart())return kIOReturnNotReady;
+    IOLockLock(gWindowsLock);
+    const IOReturn status=gWindows.findWindow(task,window);
+    IOLockUnlock(gWindowsLock);
+    return status;
+}
+IOReturn GpuSetWindowImage(task_t task,GpuWindowImage *image)
+{
+    if(!GpuWindowsStart())return kIOReturnNotReady;
+    if(!image || image->zero || image->index>=2u)return kIOReturnBadArgument;
+    OSObject *surface=image->surface?GpuSurfaceLookUp(task,image->surface):nullptr;
+    if(image->surface && !surface)return kIOReturnBadArgument;
+    OSObject *displaced=nullptr;
+    IOLockLock(gWindowsLock);
+    const IOReturn status=gWindows.setWindowImage(task,image,surface,&displaced);
+    IOLockUnlock(gWindowsLock);
+    OSSafeReleaseNULL(displaced);
+    return status;
+}
+IOReturn GpuNewWindowClient(IOService *provider,task_t task,void *security,OSDictionary *properties,IOUserClient **handler)
+{
+    if(!handler)return kIOReturnBadArgument;
+    *handler=nullptr;
+    if(!GpuWindowsStart())return kIOReturnNoMemory;
+    auto *client=new GpuWindowClient;
+    if(!client)return kIOReturnNoMemory;
+    if(!client->initWithTask(task,security,GpuWindowOpenType,properties) || !client->attach(provider)) {
+        client->release();
+        return kIOReturnNoResources;
+    }
+    if(!client->start(provider)) {
+        client->detach(provider);
+        client->release();
+        return kIOReturnNoResources;
+    }
+    client->open(task);
+    *handler=client;
+    return kIOReturnSuccess;
 }
 
 /* An event on its way to another task: what the send right names. */
@@ -130,10 +268,21 @@ IOReturn GpuTurnipSession::call(uint32_t method,const void *in,uint32_t in_bytes
 {
     enum : uint16_t {Arrays=UINT16_MAX};               /* a header and its arrays, which the device measures */
     static const struct {uint16_t in,out;} sizes[GpuMethodCount]={
-        {0,sizeof(GpuInfo)},{sizeof(GpuBoCreate),sizeof(GpuBoCreated)},{sizeof(GpuBoState),sizeof(GpuBoState)},{0,sizeof(GpuQueueCreated)},
-        {sizeof(GpuEventCreate),sizeof(GpuEventCreated)},{sizeof(GpuHandle),sizeof(GpuPort)},{sizeof(GpuPoint),0},
-        {Arrays,sizeof(GpuSubmitted)},{Arrays,0},{sizeof(GpuHandle),0}};
+        [GpuMethodInfo]={0,sizeof(GpuInfo)},
+        [GpuMethodBoCreate]={sizeof(GpuBoCreate),sizeof(GpuBoCreated)},
+        [GpuMethodBoState]={sizeof(GpuBoState),sizeof(GpuBoState)},
+        [GpuMethodQueueCreate]={0,sizeof(GpuQueueCreated)},
+        [GpuMethodEventCreate]={sizeof(GpuEventCreate),sizeof(GpuEventCreated)},
+        [GpuMethodEventExport]={sizeof(GpuHandle),sizeof(GpuPort)},
+        [GpuMethodEventSignal]={sizeof(GpuPoint),0},
+        [GpuMethodSubmit]={Arrays,sizeof(GpuSubmitted)},
+        [GpuMethodWait]={Arrays,0},
+        [GpuMethodClose]={sizeof(GpuHandle),0},
+        [GpuMethodWindow]={sizeof(GpuWindow),sizeof(GpuWindow)},
+        [GpuMethodWindowImage]={sizeof(GpuWindowImage),sizeof(GpuWindowImage)},
+    };
     if(method>=GpuMethodCount)return kIOReturnUnsupported;
+    if(gpuIsTurnipGapSelector(method))return kIOReturnBadArgument;
     if((sizes[method].in!=Arrays && in_bytes!=sizes[method].in) || out_bytes!=sizes[method].out)return kIOReturnBadArgument;
     const auto request=[in]<class T>(T *v) {memcpy(v,in,sizeof *v);};
     const auto reply=[out](const auto &v) {memcpy(out,&v,sizeof v);return kIOReturnSuccess;};
@@ -199,18 +348,32 @@ IOReturn GpuTurnipSession::call(uint32_t method,const void *in,uint32_t in_bytes
         return status?status:reply(submitted);
     }
     case GpuMethodWait: return gDevice->wait(connection_,in,in_bytes);
-    default: {
+    case GpuMethodClose: {
         GpuHandle object;
         request(&object);
         return gDevice->closeHandle(connection_,object.handle);
     }
+    case GpuMethodWindow: {
+        GpuWindow window;
+        request(&window);
+        status=GpuFindWindow(task_,&window);
+        return status?status:reply(window);
+    }
+    case GpuMethodWindowImage: {
+        GpuWindowImage image;
+        request(&image);
+        status=GpuSetWindowImage(task_,&image);
+        return status?status:reply(image);
+    }
+    default:
+        return kIOReturnBadArgument;
     }
 }
 
 IOReturn GpuPublish(GpuDevice *device,GpuDeviceConfig config)
 {
     IOService *service=native_adreno_create_published_service();
-    if(!service || !service->init() || !service->attach(IOService::getPlatform())) {
+    if(!GpuWindowsStart() || !service || !service->init() || !service->attach(IOService::getPlatform())) {
         OSSafeReleaseNULL(service);
         return kIOReturnNoMemory;
     }

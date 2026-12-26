@@ -751,17 +751,18 @@ static void testPrioritySchedulerDualRing()
     env.device.retired();
     CHECK(p_ws->slots[qw.value_slot] == ws_val);
 
-    /* 6. Watchdog monotonic retiredCount() when Low retires a lower seqno than High's seenFence() (#289.2). */
+    /* 6. Watchdog monotonic retiredCount() when Low retires a lower seqno than High's seenFence() (#289.2).
+     * With bcaafbf0 active, Desktop remains active while in-flight, so queue both Rest jobs while Desktop is idle
+     * (RingDepth=2) and then submit the higher-seqno Desktop job onto High. */
     gNowNs += 50000000ull; /* idle Desktop so Rest gets RingDepth=2 */
     CHECK(env.device.submit(app1, &app1_job, sizeof(app1_job), &val) == kIOReturnSuccess);
     const uint32_t low_seq1 = env.r1.lastSubmitted();
-    CHECK(env.device.submit(ws, &ws_job, sizeof(ws_job), &ws_val) == kIOReturnSuccess);
-    const uint32_t hi_seq = env.r0.lastSubmitted();
-    CHECK(hi_seq > low_seq1);
-    gNowNs += 50000000ull;
     CHECK(env.device.submit(app1, &app1_job, sizeof(app1_job), &val) == kIOReturnSuccess);
     const uint32_t low_seq2 = env.r1.lastSubmitted();
-    CHECK(low_seq2 > hi_seq);
+    CHECK(low_seq2 > low_seq1);
+    CHECK(env.device.submit(ws, &ws_job, sizeof(ws_job), &ws_val) == kIOReturnSuccess);
+    const uint32_t hi_seq = env.r0.lastSubmitted();
+    CHECK(hi_seq > low_seq2);
     const uint64_t retired_before = env.device.retiredCount();
     /* High finishes hi_seq FIRST -> seenFence becomes hi_seq, retiredCount advances +1. */
     env.hw.advanceFence(0, hi_seq);

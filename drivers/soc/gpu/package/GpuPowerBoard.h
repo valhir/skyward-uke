@@ -285,6 +285,40 @@ static inline void gpb_read_gmu_clocks(const struct gpb_io *io, struct gpb_resul
 #define GPB_RCG_ROOT_EN (1u << 1)
 #define GPB_RCG_CFG_CLEAR (0x1fu | (7u << 8) | (3u << 12) | (1u << 20))   // hid 5 bits, SRC_SEL, MODE, HW_CLK_CTRL
 #define GPB_GPLL0_VOTES ((1u << 15) | (1u << 16))
+#define GPB_GCC_VOTE_OWNER_GPU 0x41373335u  // "A735" atomic owner tag for GCC_APCS_CLOCK_BRANCH_ENA_VOTE RMW
+#define GPB_GCC_VOTE_LOCK_STEPS 5000u
+
+// Serializes read-modify-writes on GCC_APCS_CLOCK_BRANCH_ENA_VOTE (0x52000 / GPB_GCC_PLL_VOTE)
+// against concurrent peripheral voters (e.g. PCIe/WiFi). Bounded wait guarantees a stuck holder
+// cannot wedge GPU power-on/suspend; follows erhai Sm8750GpuPower.c atomic owner protocol.
+static inline int gpb_gcc_vote_update_locked(const struct gpb_io *io,
+                                             volatile uint32_t *lock_word,
+                                             uint32_t owner_tag,
+                                             uint32_t clear_mask,
+                                             uint32_t set_mask,
+                                             uint32_t *after_out) {
+    int locked = 0;
+    if (lock_word) {
+        for (unsigned step = 0; step < GPB_GCC_VOTE_LOCK_STEPS && !locked; ++step) {
+            uint32_t expected = 0u;
+            locked = __atomic_compare_exchange_n(lock_word, &expected, owner_tag, 0,
+                                                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+            if (!locked && io->delay_us) io->delay_us(io->cookie, 10);
+        }
+    }
+    uint32_t v = 0u;
+    int rc = io->read32(io->cookie, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &v);
+    if (!rc) {
+        const uint32_t next = (v & ~clear_mask) | set_mask;
+        if (next != v) rc = io->write32(io->cookie, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, next);
+        if (!rc && after_out) *after_out = next;
+    }
+    if (locked) {
+        uint32_t expected = owner_tag;
+        __atomic_compare_exchange_n(lock_word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
 
 struct gpb_gmu_clock_on {
     unsigned step;                       // last step started (1..6), 7 when all passed

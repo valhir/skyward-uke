@@ -5,7 +5,7 @@
 
 /* The GPU driver's interface to user space. Three objects: memory (Bo), a timeline (Event) and a stream of jobs (Queue, which is
  * itself a timeline). A handle names one of them within one connection. A field documented as zero is refused when it is not. */
-enum { GpuOpenType = 0x4133 };
+enum { GpuOpenType = 0x4133, GpuWindowOpenType = 0x20 }; /* 0x20: IOKit IOAccelSurface window client */
 
 enum GpuMethod {               /* input -> output */
     GpuMethodInfo,             /* none -> GpuInfo */
@@ -19,6 +19,11 @@ enum GpuMethod {               /* input -> output */
     GpuMethodWait,             /* GpuWait and its points -> none; Success, Timeout (also early, when a signal interrupts the thread), or
                                 * Aborted when the connection closes or the GPU is lost */
     GpuMethodClose,            /* GpuHandle -> none */
+    /* Wire selectors 10, 14, 15 are reserved as Seatbelt silent-allowlist aliases for BoCreate (1),
+     * QueueCreate (3), and EventCreate (4) in NativeAdrenoPublish.cpp. Gap values 10..15 are
+     * rejected inside normalized enum dispatch with kIOReturnBadArgument. */
+    GpuMethodWindow = 16,      /* GpuWindow -> GpuWindow, NotFound without one of that id */
+    GpuMethodWindowImage = 17, /* GpuWindowImage -> GpuWindowImage, NotReady when the window has another size by now */
     GpuMethodCount
 };
 enum { GpuMaxInput = 4096 };   /* what IOKit copies inline */
@@ -72,7 +77,8 @@ enum GpuBoStateValue { GpuBoKeep, GpuBoVolatile, GpuBoEmpty };   /* MTLPurgeable
 struct GpuBoState { uint64_t handle; uint32_t state, zero; };
 
 /* value_slot: the newest job done. fault_slot: the newest job skipped, because it hung or faulted the GPU, because an unfinished job of its
- * connection did, or because there was no memory for its surfaces; stored before value_slot passes it. A skipped job still signals. */
+ * queue did, because its connection hung the GPU too often, or because there was no memory for its surfaces; stored before value_slot passes
+ * it. A skipped job still signals. */
 struct GpuQueueCreated { uint64_t handle; uint32_t value_slot, fault_slot; };
 
 struct GpuEventCreate { uint64_t initial; uint32_t port, zero; };    /* port: an event exported by another task, and initial zero; or zero */
@@ -92,10 +98,18 @@ struct GpuSubmitted { uint64_t value; };             /* the queue's value once t
 enum { GpuWaitAny = 1 };
 struct GpuWait { uint64_t deadline; uint32_t count, flags; };        /* mach_absolute_time, UINT64_MAX for none; then GpuPoint[count] */
 
+/* A window OpenGL draws in, which the window server's library opens in the same task (GpuWindowOpenType = 0x20).
+ * It keeps two images as IOSurfaces, which several contexts may draw in, and forgets them when its size changes. */
+struct GpuWindow { uint32_t id, mode, width, height; };              /* in: id, and zeros */
+struct GpuWindowImage { uint32_t id, index, width, height, surface, zero; }; /* in: size from GpuMethodWindow and IOSurfaceID to set or 0;
+                                                                              * out: current IOSurfaceID or 0 */
+
 #ifdef __cplusplus
 static_assert(sizeof(GpuPage) == GpuPageBytes);
 static_assert(sizeof(GpuInfo) == 72 && sizeof(GpuBoCreate) == 24 && sizeof(GpuBoCreated) == 32 && sizeof(GpuBoState) == 16);
 static_assert(sizeof(GpuQueueCreated) == 16 && sizeof(GpuEventCreate) == 16 && sizeof(GpuEventCreated) == 16);
 static_assert(sizeof(GpuSubmit) == 16 && sizeof(GpuIb) == 16 && sizeof(GpuSurfaceUse) == 16 && sizeof(GpuWait) == 16);
+static_assert(sizeof(GpuWindow) == 16 && sizeof(GpuWindowImage) == 24);
+static_assert(GpuMethodWindow == 16 && GpuMethodWindowImage == 17 && GpuMethodCount >= 18);
 #endif
 #endif
