@@ -1654,6 +1654,237 @@ static void testZ46TurnipSuspendOobAndCxPowerHelpers() {
     puts("PASS: Z46 Turnip err=15/fs=10 repro, OOB_GPU_SET hold on !ifpc, HFI -2 rollback, IFPC release, and isCxPoweredOn");
 }
 
+static void testZ51Spi332StormGuardAndIrqResetting() {
+    // 1. Direct policy helper checks for gpuHwInit() RBBM_INT_0_MASK selection.
+    assert(hwInitRbbmIntMask(/*keepIrqMasked=*/true) == 0u);
+    assert(hwInitRbbmIntMask(/*keepIrqMasked=*/false) == kGpuRbbmInt0MaskDefault);
+
+    // Hardware-faithful model of GIC SPI 332 + gGpuIrqResetting + gPmKeepIrqMasked + gpuHwInit().
+    struct Spi332StormRig : MockRig {
+        bool gicSpi332Enabled = true;
+        bool gpuIrqResetting = false;
+        bool irqDeferredPaused = false;
+        bool pmKeepIrqMasked = false;
+        bool levelLinePending = false;
+        bool failPostRestartRestore = false;
+        bool dropGxAfterColdRestart = false;
+        uint32_t stormViolations = 0;
+        uint32_t hwInitCalls = 0;
+        uint32_t hwInitUnmaskedCalls = 0;
+        uint32_t servicedIrqs = 0;
+
+        void checkStormInvariant() {
+            // Level-IRQ storm window: GIC SPI 332 enabled while gGpuIrqResetting==1 causes
+            // gpuIrq() to return early without writing RBBM_INT_CLEAR_CMD.
+            if (gicSpi332Enabled && gpuIrqResetting) ++stormViolations;
+            if (pmKeepIrqMasked && rbbmMask != 0u) ++stormViolations;
+        }
+
+        void fireGpuIrqEvent() {
+            levelLinePending = true;
+            if (gicSpi332Enabled && rbbmMask != 0u && levelLinePending) {
+                if (gpuIrqResetting) {
+                    ++stormViolations;
+                } else {
+                    levelLinePending = false;
+                    ++servicedIrqs;
+                }
+            }
+        }
+
+        void runGpuHwInit() {
+            ++hwInitCalls;
+            const bool keepMasked = pmKeepIrqMasked;
+            if (!keepMasked) gpuIrqResetting = false;
+            const uint32_t mask = hwInitRbbmIntMask(keepMasked);
+            rbbmMask = mask;
+            if (mask == 0u) {
+                ++rbbmClears;
+                levelLinePending = false;
+            } else {
+                ++hwInitUnmaskedCalls;
+            }
+            checkStormInvariant();
+        }
+
+        static void sSetIrq332(void *c, bool en) {
+            auto *r = static_cast<Spi332StormRig *>(c);
+            if (!en) {
+                ++r->irqDisables;
+                r->log.push_back("irq_off");
+                r->irqDeferredPaused = true;
+                // Disable GIC SPI 332 strictly BEFORE setting gGpuIrqResetting = 1.
+                r->gicSpi332Enabled = false;
+                r->checkStormInvariant();
+                r->gpuIrqResetting = true;
+                r->checkStormInvariant();
+            } else {
+                ++r->irqEnables;
+                r->log.push_back("irq_on");
+                // Clear pending status and ensure RBBM_INT_0_MASK != 0 while SPI 332 is still disabled.
+                if (r->gxOn) {
+                    ++r->rbbmClears;
+                    r->levelLinePending = false;
+                    if (r->rbbmMask == 0u) r->rbbmMask = kGpuRbbmInt0MaskDefault;
+                }
+                // Clear gGpuIrqResetting strictly BEFORE re-enabling GIC SPI 332.
+                r->gpuIrqResetting = false;
+                r->irqDeferredPaused = false;
+                r->checkStormInvariant();
+                r->gicSpi332Enabled = true;
+                r->checkStormInvariant();
+            }
+        }
+
+        static int sColdRestart332(void *c) {
+            auto *r = static_cast<Spi332StormRig *>(c);
+            ++r->coldRestarts;
+            r->log.push_back("cold_restart");
+            // Mirrors pmColdRestart() RAII PmColdRestartGuard around gpuRestart() + post-restart restore.
+            r->pmKeepIrqMasked = true;
+            r->runGpuHwInit();
+            // Simulate a CP/RBBM/SMMU IRQ occurring right after gpuHwInit() during CP_ME_INIT /
+            // muyu_gpu_turnip_after_cold_restart(). Must cause ZERO storm!
+            r->fireGpuIrqEvent();
+            r->checkStormInvariant();
+            const int rc = r->failPostRestartRestore ? -1 : r->coldRestartRc;
+            if (rc == 0) {
+                r->poisoned = false;
+                if (r->dropGxAfterColdRestart) r->gxOn = false;
+            }
+            r->pmKeepIrqMasked = false;
+            r->checkStormInvariant();
+            return rc;
+        }
+
+        Ops spiOps() const {
+            Ops o = ops();
+            o.setIrqEnabled = sSetIrq332;
+            o.coldRestart = sColdRestart332;
+            return o;
+        }
+    };
+
+    Config cfg{};
+    cfg.enabled = true;
+
+    // 2. Pass path: pmSetIrqEnabled(false) -> gpuHwInit(keepIrqMasked=true) -> pmColdRestart pass -> pmSetIrqEnabled(true).
+    {
+        Spi332StormRig rig;
+        rig.wakeRc = -1;  // Force coldRestart path on resume
+        Machine m;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.spiOps(), &rig) == ErrorCode::Ok);
+        assert(!rig.gicSpi332Enabled && rig.gpuIrqResetting && rig.rbbmMask == 0u);
+        rig.fireGpuIrqEvent();
+        assert(rig.stormViolations == 0u);
+
+        bool cold = false;
+        assert(m.resume(rig.spiOps(), &rig, &cold) == ErrorCode::Ok);
+        assert(cold && m.phase() == Phase::Active);
+        assert(rig.hwInitCalls == 1u && rig.hwInitUnmaskedCalls == 0u);
+        assert(rig.stormViolations == 0u);
+        assert(rig.gicSpi332Enabled && !rig.gpuIrqResetting && !rig.irqDeferredPaused && !rig.pmKeepIrqMasked);
+        assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+        // Post-resume IRQ fires and is serviced cleanly.
+        rig.fireGpuIrqEvent();
+        assert(rig.servicedIrqs == 1u && rig.stormViolations == 0u);
+    }
+
+    // 3. Fail path (coldRestart fails after gpuHwInit, e.g. Turnip post-restart restore failure):
+    //    Phase::Failed MUST keep GIC SPI 332 disabled + RBBM_INT_0_MASK == 0 + zero storm window!
+    {
+        Spi332StormRig rig;
+        rig.wakeRc = -1;
+        rig.failPostRestartRestore = true;
+        Machine m;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.spiOps(), &rig) == ErrorCode::Ok);
+        assert(m.resume(rig.spiOps(), &rig) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(rig.hwInitCalls == 1u && rig.hwInitUnmaskedCalls == 0u);
+        assert(!rig.gicSpi332Enabled && rig.gpuIrqResetting && !rig.pmKeepIrqMasked);
+        assert(rig.rbbmMask == 0u);
+        // Even if hardware asserts an IRQ after Phase::Failed, SPI 332 and RBBM mask are both 0 -> zero storm.
+        rig.fireGpuIrqEvent();
+        assert(rig.stormViolations == 0u && rig.servicedIrqs == 0u);
+    }
+
+    // 4. Fail path (resume !gxReady after coldRestart -> Phase::Failed): SPI 332 disabled, RBBM_INT_0_MASK == 0, zero storm.
+    {
+        Spi332StormRig rig;
+        rig.wakeRc = -1;
+        rig.dropGxAfterColdRestart = true;
+        Machine m;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.spiOps(), &rig) == ErrorCode::Ok);
+        assert(m.resume(rig.spiOps(), &rig) == ErrorCode::WakeFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(!rig.gicSpi332Enabled && rig.gpuIrqResetting && !rig.pmKeepIrqMasked);
+        assert(rig.rbbmMask == 0u);
+        rig.fireGpuIrqEvent();
+        assert(rig.stormViolations == 0u);
+    }
+
+    // 5. Poisoned suspend recovery: both pass (-> Active with SPI 332 re-enabled) and fail (-> Failed with SPI 332 disabled).
+    {
+        Spi332StormRig rig;
+        rig.poisoned = true;
+        Machine m;
+        m.configure(cfg);
+        assert(m.suspend(rig.spiOps(), &rig) == ErrorCode::Poisoned);
+        assert(m.phase() == Phase::Active);
+        assert(rig.hwInitCalls == 1u && rig.hwInitUnmaskedCalls == 0u);
+        assert(rig.gicSpi332Enabled && !rig.gpuIrqResetting && rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+        assert(rig.stormViolations == 0u);
+        rig.fireGpuIrqEvent();
+        assert(rig.servicedIrqs == 1u && rig.stormViolations == 0u);
+    }
+    {
+        Spi332StormRig rig;
+        rig.poisoned = true;
+        rig.failPostRestartRestore = true;
+        Machine m;
+        m.configure(cfg);
+        assert(m.suspend(rig.spiOps(), &rig) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(!rig.gicSpi332Enabled && rig.gpuIrqResetting && rig.rbbmMask == 0u);
+        rig.fireGpuIrqEvent();
+        assert(rig.stormViolations == 0u);
+    }
+
+    // 6. HFI failure rollback: both pass (-> Active with SPI 332 re-enabled) and fail (-> Failed with SPI 332 disabled).
+    {
+        Spi332StormRig rig;
+        rig.hfiRc = -1;
+        rig.wakeRc = -1;
+        Machine m;
+        m.configure(cfg);
+        assert(m.suspend(rig.spiOps(), &rig) == ErrorCode::HfiFailed);
+        assert(m.phase() == Phase::Active);
+        assert(rig.gicSpi332Enabled && !rig.gpuIrqResetting && rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+        assert(rig.stormViolations == 0u);
+    }
+    {
+        Spi332StormRig rig;
+        rig.hfiRc = -1;
+        rig.wakeRc = -1;
+        rig.failPostRestartRestore = true;
+        Machine m;
+        m.configure(cfg);
+        assert(m.suspend(rig.spiOps(), &rig) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(!rig.gicSpi332Enabled && rig.gpuIrqResetting && rig.rbbmMask == 0u);
+        rig.fireGpuIrqEvent();
+        assert(rig.stormViolations == 0u);
+    }
+
+    puts("PASS: Z51 SPI 332 storm guard, hwInitRbbmIntMask(keepIrqMasked), and gGpuIrqResetting invariants");
+}
+
 int main() {
     testDefaultOffZeroWrites();
     testDrainTimeoutAndPoisonAbort();
@@ -1673,6 +1904,7 @@ int main() {
     testZ35bColdRestartDiagPostRecoveryAndTransientStop();
     testGpbGmuClocksOnSmmuVoteClk();
     testZ46TurnipSuspendOobAndCxPowerHelpers();
+    testZ51Spi332StormGuardAndIrqResetting();
     puts("ALL MuyuGpuSuspend host tests passed");
     return 0;
 }
