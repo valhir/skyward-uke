@@ -46,10 +46,15 @@ size_t drainBoCache(Device *d) {
     });
 }
 
-static bool allocateWhole(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out) {
+static bool allocateWhole(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out, bool zeroed) {
     const unsigned sc = cacheStorageClass(storage);
     const int bucket = sc < Cache::storageClasses ? Cache::bucketIndex(bytes) : -1;
-    const bool cacheable = bucket >= 0 && alignment <= Cache::bucketBytes(unsigned(bucket));
+    // Keep Private allocations strictly GpuBoNoCpu (never downgrade to Shared WC!).
+    // Private textures (zeroed == false) reuse GpuBoNoCpu BOs from BoCache with zero CPU memset(0).
+    // Private buffers/heaps (zeroed == true) bypass BoCache so the kernel provides clean GpuBoNoCpu pages
+    // without WC CPU mapping or 2 MiB synchronous WC memset(0).
+    const bool allowPrivateCache = storage != Storage::Private || !zeroed;
+    const bool cacheable = allowPrivateCache && bucket >= 0 && alignment <= Cache::bucketBytes(unsigned(bucket));
     const VkDeviceSize allocBytes = cacheable ? Cache::bucketBytes(unsigned(bucket)) : bytes;
     const uint8_t tag = cacheable ? Cache::encodeTag(sc, unsigned(bucket)) : 0;
 
@@ -61,7 +66,7 @@ static bool allocateWhole(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
         if (state(d).boCache.acquire(sc, bytes, monotonicNs(), done, destroy, out)) {
             const tu_device_memory *memory = tu_device_memory_from_handle(out->memory);
             void *map = memory->bo ? memory->bo->map : nullptr;
-            if (map)
+            if (zeroed && map)
                 memset(map, 0, bytes);
             out->bytes = bytes;
             out->contents = storage == Storage::Private ? nullptr : map;
@@ -69,10 +74,7 @@ static bool allocateWhole(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
         }
     }
 
-    // Cacheable Private BOs use Shared (WC) backing so acquire() can zero-init them while keeping contents == nullptr,
-    // matching allocateRange(). Uncached Private BOs (> 2 MiB) stay GpuBoNoCpu and are zeroed by the kernel.
-    const VkMemoryPropertyFlags wanted =
-        properties(cacheable && storage == Storage::Private ? Storage::Shared : storage);
+    const VkMemoryPropertyFlags wanted = properties(storage);
     const auto &types = state(d).tu->physical_device->memory;
     const uint32_t type = std::find(types.types, types.types + types.type_count, wanted) - types.types;
     if (type == types.type_count)
@@ -104,8 +106,9 @@ static void reuse(Device *d, Pool &pool) {
     }
 }
 
-static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out) {
-    Pool &pool = storage == Storage::Cached ? state(d).cached : state(d).writeCombined;
+static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out, bool zeroed) {
+    const bool useCached = storage == Storage::Cached || (storage == Storage::Private && d->limits.cachedMemory);
+    Pool &pool = useCached ? state(d).cached : state(d).writeCombined;
     std::unique_lock lock(pool.mutex);
     reuse(d, pool);
 
@@ -118,10 +121,10 @@ static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
     }
     if (!address) {
         Allocation whole;
-        const Storage blockStorage = storage == Storage::Cached ? Storage::Cached : Storage::Shared;
-        if (!allocateWhole(d, blockBytes, cacheLine, blockStorage, &whole))
+        const Storage blockStorage = useCached ? Storage::Cached : Storage::Shared;
+        if (!allocateWhole(d, blockBytes, cacheLine, blockStorage, &whole, true))
             return false;
-        block = new Block{.whole = whole, .cached = storage == Storage::Cached};
+        block = new Block{.whole = whole, .cached = useCached};
         util_vma_heap_init(&block->ranges, whole.address, blockBytes);
         pool.blocks.push_back(block);
         address = util_vma_heap_alloc(&block->ranges, taken, std::max(alignment, cacheLine));
@@ -130,16 +133,17 @@ static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
 
     const VkDeviceSize offset = address - block->whole.address;
     char *contents = static_cast<char *>(block->whole.contents) + offset;
-    memset(contents, 0, taken);
+    if (zeroed)
+        memset(contents, 0, taken);
     *out = {.memory = block->whole.memory, .offset = offset, .bytes = bytes, .address = address,
             .contents = storage == Storage::Private ? nullptr : contents, .block = block};
     return true;
 }
 
-bool allocate(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out) {
+bool allocate(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out, bool zeroed) {
     if (bytes >= largestShared || storage == Storage::Memoryless)
-        return allocateWhole(d, bytes, alignment, storage, out);
-    return allocateRange(d, bytes, alignment, storage, out);
+        return allocateWhole(d, bytes, alignment, storage, out, zeroed);
+    return allocateRange(d, bytes, alignment, storage, out, zeroed);
 }
 
 static kern_return_t import(Device *d, GpuBoSource source, uint64_t object, VkDeviceSize bytes, void *contents, Allocation *out) {

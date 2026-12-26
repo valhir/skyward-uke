@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Wave Z49b + Z50 ASan/UBSan host unit tests for A735 TILE6_3 + UBWC 4.0 + CPU upload policies:
-//   1. Texture.mm: VK_IMAGE_USAGE_HOST_TRANSFER_BIT stays ON for flat single-mip single-slice
-//      MTLStorageModeShared ShaderRead-only textures (including BGRA8/RG8 so AppKit/CA/RenderBox
-//      replaceRegion: avoids synchronous GPU submits), while staying OFF for RenderTarget,
-//      ShaderWrite (compute-written), IOSurface/Buffer, Private, MSAA, and mipmapped/arrayed/3D
-//      swapped/RG8 textures so Safari/WebGL2/Canvas2D/GPU textures retain TILE6_3 + UBWC 4.0.
-//   2. TextureFormats.h + Formats.mm contract: non-PixelFormatView R8Unorm stays single-format
-//      (keeping A735 8bpp UBWC) while PixelFormatView=1 retains the 5-format R8 family.
+// Wave Z49b + Z50 + Z53 ASan/UBSan host unit tests for A735 TILE6_3 + UBWC 4.0 + CPU upload policies:
+//   1. Texture.mm: VK_IMAGE_USAGE_HOST_TRANSFER_BIT stays ON for MTLStorageModeShared non-RenderTarget
+//      single-sample 1D/2D, 2D-Array glyph atlases, and mipmapped UI textures (including BGRA8/RG8 and
+//      ShaderWrite so AppKit/CoreText/SwiftUI replaceRegion:/getBytes: avoids blocking GPU submits),
+//      while staying OFF for RenderTarget, IOSurface/Buffer, Private, MSAA, and 3D swapped/RG8 volumes
+//      so GPU-rendered and 3D swapped textures retain TILE6_3 + UBWC 4.0.
+//   2. TextureFormats.h + Formats.mm contract: R8Unorm <-> R8Unorm_sRGB twin is restored for Metal-legal
+//      sRGB views without PixelFormatView, while PixelFormatView=1 exposes the full 5-format R8 family.
 //   3. Texture+Bytes.mm: HostCopyStrides calculation handles aligned 2D/3D/compressed fast paths
 //      and safely splits unaligned row/image strides without falling back to blocking GPU submits.
 #define TURNIP_METAL_HOST_TRANSFER_HOST_TEST 1
@@ -45,37 +45,36 @@ int main() {
          }) {
         assert(hostTransferForcesLinearOnA735(fmt));
 
-        // Flat 2D single-mip single-slice Shared ShaderRead-only -> HOST_TRANSFER ON (AppKit fast path).
+        // Flat 2D, mipmapped 2D, 2D-Array glyph atlas, and non-RT ShaderWrite Shared textures -> HOST_TRANSFER ON (B9 fix).
         assert(shouldEnableHostTransfer(fmt, /*allowGpuOptimized=*/true, /*hasExplicitLayout=*/false,
                                         /*copied=*/false, /*sharedCpuAccessible=*/true,
                                         /*mayRenderTarget=*/false, /*mayShaderWrite=*/false,
                                         /*mipLevels=*/1, /*arrayLayers=*/1, /*depth=*/1, /*samples=*/1,
                                         kHostFeat));
+        assert(shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 4, 1, 1, 1, kHostFeat));
+        assert(shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 1, 6, 1, 1, kHostFeat));
+        assert(shouldEnableHostTransfer(fmt, true, false, false, true, false, true, 1, 1, 1, 1, kHostFeat));
 
-        // GPU-rendered / GPU-written / IOSurface / Private / MSAA -> HOST_TRANSFER OFF (TILE6_3 + UBWC 4.0).
+        // GPU-rendered / IOSurface / Private / MSAA / missing feature -> HOST_TRANSFER OFF (TILE6_3 + UBWC 4.0).
         assert(!shouldEnableHostTransfer(fmt, true, true, false, true, false, false, 1, 1, 1, 1, kHostFeat));
         assert(!shouldEnableHostTransfer(fmt, true, false, true, true, false, false, 1, 1, 1, 1, kHostFeat));
         assert(!shouldEnableHostTransfer(fmt, true, false, false, false, false, false, 1, 1, 1, 1, kHostFeat));
         assert(!shouldEnableHostTransfer(fmt, true, false, false, true, true, false, 1, 1, 1, 1, kHostFeat));
-        assert(!shouldEnableHostTransfer(fmt, true, false, false, true, false, true, 1, 1, 1, 1, kHostFeat));
         assert(!shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 1, 1, 1, 4, kHostFeat));
         assert(!shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 1, 1, 1, 1, 0));
 
-        // Mipmapped, arrayed/cube, or 3D swapped/RG8 with allowGPUOptimizedContents=YES -> OFF (TILE6_3 + UBWC 4.0).
-        assert(!shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 4, 1, 1, 1, kHostFeat));
-        assert(!shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 1, 6, 1, 1, kHostFeat));
+        // 3D swapped/RG8 volume with allowGPUOptimizedContents=YES -> OFF (TILE6_3 + UBWC 4.0).
         assert(!shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 1, 1, 8, 1, kHostFeat));
 
-        // Explicit allowGPUOptimizedContents=NO still permits CPU host-image-copy on ShaderWrite/mipmapped/arrayed/3D.
+        // Explicit allowGPUOptimizedContents=NO permits CPU host-image-copy on 3D volumes too.
         assert(shouldEnableHostTransfer(fmt, /*allowGpuOptimized=*/false, false, false, true, false, true, 1, 1, 1, 1, kHostFeat));
         assert(shouldEnableHostTransfer(fmt, /*allowGpuOptimized=*/false, false, false, true, false, false, 4, 1, 1, 1, kHostFeat));
         assert(shouldEnableHostTransfer(fmt, /*allowGpuOptimized=*/false, false, false, true, false, false, 1, 6, 1, 1, kHostFeat));
         assert(shouldEnableHostTransfer(fmt, /*allowGpuOptimized=*/false, false, false, true, false, false, 1, 1, 8, 1, kHostFeat));
     }
 
-    // 2. Native WZYX non-RG8 formats keep TILE6_3 with HOST_TRANSFER_BIT -> allowed for
-    //    shared non-RT non-ShaderWrite single-sample textures (including mipmapped/2DArray glyph atlases),
-    //    while ShaderWrite with allowGPUOptimizedContents=YES omits HOST_TRANSFER_BIT to preserve UBWC 4.0.
+    // 2. Native WZYX non-RG8 formats keep TILE6_3 with HOST_TRANSFER_BIT -> allowed for all
+    //    shared non-RT single-sample textures (including mipmapped/2DArray glyph atlases and ShaderWrite).
     for (VkFormat fmt : {
              VK_FORMAT_R8G8B8A8_UNORM,
              VK_FORMAT_R8G8B8A8_SRGB,
@@ -88,8 +87,7 @@ int main() {
         assert(!hostTransferForcesLinearOnA735(fmt));
         assert(shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 1, 1, 1, 1, kHostFeat));
         assert(shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 4, 2, 1, 1, kHostFeat));
-        // Compute-written keeps UBWC 4.0 when allowGPUOptimizedContents=YES; respects explicit NO.
-        assert(!shouldEnableHostTransfer(fmt, true, false, false, true, false, true, 1, 1, 1, 1, kHostFeat));
+        assert(shouldEnableHostTransfer(fmt, true, false, false, true, false, true, 1, 1, 1, 1, kHostFeat));
         assert(shouldEnableHostTransfer(fmt, false, false, false, true, false, true, 1, 1, 1, 1, kHostFeat));
         // Still disabled for explicit layout, copied, private/memoryless, RenderTarget, MSAA, or missing feature bit.
         assert(!shouldEnableHostTransfer(fmt, true, true, false, true, false, false, 1, 1, 1, 1, kHostFeat));
@@ -100,16 +98,18 @@ int main() {
         assert(!shouldEnableHostTransfer(fmt, true, false, false, true, false, false, 1, 1, 1, 1, 0));
     }
 
-    // 3. R8Unorm / R8Unorm_sRGB single-format (no twin) when PixelFormatView=0 preserves A735 8bpp UBWC,
-    //    while PixelFormatView=1 still exposes the full 5-format R8 family.
+    // 3. R8Unorm <-> R8Unorm_sRGB twin restores Metal-legal sRGB views without PixelFormatView (B9),
+    //    while PixelFormatView=1 exposes the full 5-format R8 family.
     {
-        const auto r8NoView = format::mutableFormatList(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, false, false);
-        assert(!r8NoView.isMutable && r8NoView.count == 0);
+        const auto r8Twin = format::mutableFormatList(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SRGB, false, false);
+        assert(r8Twin.isMutable && r8Twin.count == 2);
+        assert(r8Twin.contains(VK_FORMAT_R8_UNORM) && r8Twin.contains(VK_FORMAT_R8_SRGB));
 
-        const auto r8SrgbNoView = format::mutableFormatList(VK_FORMAT_R8_SRGB, VK_FORMAT_R8_SRGB, false, false);
-        assert(!r8SrgbNoView.isMutable && r8SrgbNoView.count == 0);
+        const auto r8SrgbTwin = format::mutableFormatList(VK_FORMAT_R8_SRGB, VK_FORMAT_R8_UNORM, false, false);
+        assert(r8SrgbTwin.isMutable && r8SrgbTwin.count == 2);
+        assert(r8SrgbTwin.contains(VK_FORMAT_R8_UNORM) && r8SrgbTwin.contains(VK_FORMAT_R8_SRGB));
 
-        const auto r8View = format::mutableFormatList(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, true, false);
+        const auto r8View = format::mutableFormatList(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SRGB, true, false);
         assert(r8View.isMutable && r8View.count == 5);
         assert(r8View.contains(VK_FORMAT_R8_UNORM) && r8View.contains(VK_FORMAT_R8_SRGB) &&
                r8View.contains(VK_FORMAT_R8_SNORM) && r8View.contains(VK_FORMAT_R8_UINT) &&

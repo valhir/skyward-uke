@@ -18,15 +18,32 @@ static void *descriptor(Heap &heap, uint32_t slot) {
     return static_cast<char *>(heap.memory.contents) + size_t(slot) * shader::heapSlotBytes;
 }
 
+static void *cachedDescriptor(Heap &heap, uint32_t slot) {
+    if (heap.cached)
+        return descriptor(heap, slot);
+    return heap.shadow.data() + size_t(slot) * shader::heapSlotBytes;
+}
+
+static void publishSlot(Heap &heap, uint32_t slot) {
+    if (!heap.cached)
+        memcpy(descriptor(heap, slot), cachedDescriptor(heap, slot), shader::heapSlotBytes);
+}
+
 static bool grow(Device *d) {
     Heap &heap = state(d).heap;
     const uint32_t capacity = heap.capacity ? 2 * heap.capacity : firstCapacity;
+    heap.cached = d->limits.cachedMemory;
+    const Storage storage = heap.cached ? Storage::Cached : Storage::Shared;
     Allocation bigger;
-    if (!allocate(d, VkDeviceSize(capacity) * shader::heapSlotBytes, shader::heapSlotBytes, Storage::Shared, &bigger))
+    if (!allocate(d, VkDeviceSize(capacity) * shader::heapSlotBytes, shader::heapSlotBytes, storage, &bigger))
         return false;
     const Allocation old = heap.memory;
-    if (heap.capacity)
-        memcpy(bigger.contents, old.contents, size_t(heap.touched) * shader::heapSlotBytes);
+    if (!heap.cached)
+        heap.shadow.resize(size_t(capacity) * shader::heapSlotBytes, 0);
+    if (heap.capacity) {
+        const void *src = heap.cached ? old.contents : heap.shadow.data();
+        memcpy(bigger.contents, src, size_t(heap.touched) * shader::heapSlotBytes);
+    }
     heap.memory = bigger;
     heap.capacity = capacity;
     {
@@ -116,10 +133,11 @@ uint32_t reserveSampler(Device *d, const shader::SamplerState &wanted) {
     const uint32_t slot = reserve(d, 1);
     if (!slot)
         return 0;
-    if (!writeSampler(d, wanted, descriptor(heap, slot))) {
+    if (!writeSampler(d, wanted, cachedDescriptor(heap, slot))) {
         heap.free[1].push_back(slot);
         return 0;
     }
+    publishSlot(heap, slot);
     heap.samplers[wanted] = {.slot = slot, .uses = 1};
     heap.samplerAt[slot] = wanted;
     return slot;
@@ -139,8 +157,10 @@ void releaseSlot(Device *d, uint32_t slot) {
 }
 
 static void write(Device *d, uint32_t slot, VkDescriptorType type, const VkDescriptorDataEXT &data) {
+    Heap &heap = state(d).heap;
     const VkDescriptorGetInfoEXT get = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT, .type = type, .data = data};
-    vkGetDescriptorEXT(d->handle, &get, shader::heapSlotBytes, descriptor(state(d).heap, slot));
+    vkGetDescriptorEXT(d->handle, &get, shader::heapSlotBytes, cachedDescriptor(heap, slot));
+    publishSlot(heap, slot);
 }
 
 void copyDescriptor(Device *d, uint32_t slot, void *dst) {
@@ -150,14 +170,32 @@ void copyDescriptor(Device *d, uint32_t slot, void *dst) {
         memset(dst, 0, shader::heapSlotBytes);
         return;
     }
-    memcpy(dst, descriptor(heap, slot), shader::heapSlotBytes);
+    memcpy(dst, cachedDescriptor(heap, slot), shader::heapSlotBytes);
+}
+
+void copyDescriptors(Device *d, std::span<const uint32_t> slots, void *dst) {
+    Heap &heap = state(d).heap;
+    auto *out = static_cast<uint8_t *>(dst);
+    std::lock_guard lock(heap.mutex);
+    for (size_t i = 0; i < slots.size(); i++) {
+        const uint32_t slot = slots[i];
+        if (slot == UINT32_MAX) continue;
+        uint8_t *target = out + i * shader::heapSlotBytes;
+        if (!slot || slot >= heap.touched) memset(target, 0, shader::heapSlotBytes);
+        else memcpy(target, cachedDescriptor(heap, slot), shader::heapSlotBytes);
+    }
 }
 
 void writeTexture(Device *d, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable) {
     const VkDescriptorImageInfo read = {.imageView = sampled};
-    std::lock_guard lock(state(d).heap.mutex);
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
     write(d, slot, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {.pSampledImage = &read});
-    if (writable.empty()) memset(descriptor(state(d).heap, shader::writableSlot(slot)), 0, shader::heapSlotBytes);
+    if (writable.empty()) {
+        const uint32_t wslot = shader::writableSlot(slot);
+        memset(cachedDescriptor(heap, wslot), 0, shader::heapSlotBytes);
+        publishSlot(heap, wslot);
+    }
     for (uint32_t level = 0; level < writable.size(); level++) {
         const VkDescriptorImageInfo written = {.imageView = writable[level]};
         write(d, shader::writableSlot(slot, level), VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {.pStorageImage = &written});

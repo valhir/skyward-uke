@@ -209,6 +209,7 @@ static renderpass::MergeAttachment mergeAttachmentOf(const Attachment &a) {
         .load = renderpass::LoadOp(a.load),
         .store = renderpass::StoreOp(a.store),
         .copied = a.texture && a.texture->_copied,
+        .memoryless = a.texture && a.texture.storageMode == MTLStorageModeMemoryless,
     };
 }
 
@@ -225,13 +226,18 @@ bool RenderPass::canMergeWith(const RenderPass &next, std::span<const std::uniqu
         info.hasResolveProblem = rp.problemWithResolves() != nil;
         info.visibilityBuffer = (__bridge const void *)rp._visibility;
         info.hasIndirectWrites = cbHasIndirectWrites;
+        info.onlyLoads = rp.onlyLoads();
+        VkRect2D drawn = {};
         for (const auto &part : parts) {
             if (!part->queries.empty()) info.hasQueries = true;
             if (!part->updates.empty()) info.hasFenceUpdates = true;
             if (!part->waits.empty()) info.hasFenceWaits = true;
             if (!part->copies.empty()) info.hasCopies = true;
             if (part->hasIndirectWrites) info.hasIndirectWrites = true;
+            if (part->hasRenderTargetBarrier) info.hasRenderTargetBarrier = true;
+            drawn = join(drawn, part->drawn);
         }
+        info.drawn = {drawn.offset.x, drawn.offset.y, drawn.extent.width, drawn.extent.height};
         for (uint32_t i = 0; i < rp._colors && i < 8; i++) info.color[i] = mergeAttachmentOf(rp._color[i]);
         info.depth = mergeAttachmentOf(rp._depth);
         info.stencil = mergeAttachmentOf(rp._stencil);
@@ -279,7 +285,7 @@ void RenderPass::mergeWith(const RenderPass &next) {
     mergeOne(_stencil, next._stencil);
 }
 
-bool RenderPass::onlyLoads() {
+bool RenderPass::onlyLoads() const {
     bool only = true;
     forEachAttachment([&](const Attachment &one) {
         if (one.texture && ((one.load == MTLLoadActionClear && stores(one.store)) || resolves(one.store))) only = false;

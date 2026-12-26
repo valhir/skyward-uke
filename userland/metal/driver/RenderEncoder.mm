@@ -53,6 +53,12 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     VkQueryPool _queries;
     uint32_t _queriesUsed;
     bool _counting;
+
+    bool _directTexSampDirty;
+    bool _directBound;
+    uint8_t _boundDirectTexMask;
+    uint8_t _boundDirectSampMask;
+    uint32_t _boundDirectSlots[shader::directDescriptorCount];
 }
 
 // ---- beginning and ending
@@ -93,10 +99,13 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     const double width = _pass->width(), height = _pass->height();
     _topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     _factors.scale = 1;
+    _directTexSampDirty = true;
+    _directBound = false;
     [self setViewport:{0, 0, width, height, 0, 1}];
     [self setCullMode:MTLCullModeNone];
     [self setFrontFacingWinding:MTLWindingClockwise];
     [self setTriangleFillMode:MTLTriangleFillModeFill];
+    [self setLineWidth:1];
     [self setDepthClipMode:MTLDepthClipModeClip];
     [self setDepthBias:0 slopeScale:0 clamp:0];
     [self setDepthTestMinBound:0 maxBound:1];
@@ -147,6 +156,7 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     _upkeep->retain(next);
     _pipeline = next;
     _pipelineChanged = true;
+    _directTexSampDirty = true;
 }
 
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
@@ -228,9 +238,7 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     vkCmdSetStencilReference(_commands, VK_STENCIL_FACE_FRONT_BIT, front);
     vkCmdSetStencilReference(_commands, VK_STENCIL_FACE_BACK_BIT, back);
 }
-- (void)setLineWidth:(float)width {
-    if (width != 1) [self refuse:_cmd];
-}
+- (void)setLineWidth:(float)width { vkCmdSetLineWidth(_commands, std::clamp(width, 1.f, _device.limits->maxLineWidth)); }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)mappings {
     if (count != 1 || (mappings && (mappings->viewportArrayIndexOffset || mappings->renderTargetArrayIndexOffset))) [self refuse:_cmd];
 }
@@ -264,6 +272,8 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     - (void)set##NAME##Texture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {                                                    \
         AdrenoTexture *bound = (AdrenoTexture *)texture;                                                                              \
         _upkeep->retain(bound);                                                                                                       \
+        if constexpr (STAGE_UNIT == UnitFragment)                                                                                     \
+            if (index < shader::directTextureCount) _directTexSampDirty = true;                                                       \
         TABLE.setTexture(bound, index);                                                                                               \
     }                                                                                                                                 \
     - (void)set##NAME##Textures:(const id<MTLTexture> __unsafe_unretained [])textures withRange:(NSRange)range {                      \
@@ -273,6 +283,8 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     - (void)set##NAME##SamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {                                          \
         AdrenoSampler *bound = (AdrenoSampler *)sampler;                                                                              \
         if (bound) _upkeep->retain(bound);                                                                                            \
+        if constexpr (STAGE_UNIT == UnitFragment)                                                                                     \
+            if (index < shader::directSamplerCount) _directTexSampDirty = true;                                                       \
         TABLE.setSampler(bound ? bound->_slot : 0, index);                                                                            \
     }                                                                                                                                 \
     - (void)set##NAME##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers withRange:(NSRange)range {            \
@@ -285,6 +297,8 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
                             atIndex:(NSUInteger)index {                                                                               \
         AdrenoSampler *bound = (AdrenoSampler *)sampler;                                                                              \
         if (bound) _upkeep->retain(bound);                                                                                            \
+        if constexpr (STAGE_UNIT == UnitFragment)                                                                                     \
+            if (index < shader::directSamplerCount) _directTexSampDirty = true;                                                       \
         TABLE.setSampler(bound ? [bound slotWithLodMin:min max:max] : 0, index);                                                      \
     }                                                                                                                                 \
     - (void)set##NAME##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers                                       \
@@ -365,25 +379,38 @@ STAGE(Fragment, _fragment, UnitFragment)
     const uint64_t record = table.write(*_upkeep, stage, nullptr, 0, factors);
     vkCmdPushConstants(_commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, offset, sizeof record, &record);
     if (unit == UnitFragment && (stage.directTextures | stage.directSamplers)) {
-        const Slice direct = _upkeep->allocate(shader::directDescriptorBytes, shader::heapSlotBytes);
-        auto *slots = static_cast<uint8_t *>(direct.contents);
-        memset(slots, 0, shader::directDescriptorBytes);
+        if (_directBound && !_directTexSampDirty &&
+            _boundDirectTexMask == stage.directTextures && _boundDirectSampMask == stage.directSamplers) {
+            return;
+        }
+        uint32_t directSlots[shader::directDescriptorCount];
+        std::fill_n(directSlots, shader::directDescriptorCount, UINT32_MAX);
         for (unsigned i = 0; i < shader::directTextureCount; i++) {
             if (!(stage.directTextures >> i & 1)) continue;
             const AdrenoTexture *texture = table.texture(i);
-            adreno::copyDescriptor(_device->_gpu, texture ? texture->_slot : 0, slots + i * shader::heapSlotBytes);
+            directSlots[i] = texture ? texture->_slot : 0;
         }
         for (unsigned i = 0; i < shader::directSamplerCount; i++) {
             if (!(stage.directSamplers >> i & 1)) continue;
-            adreno::copyDescriptor(_device->_gpu, table.sampler(i),
-                                   slots + (shader::directSamplerBase + i) * shader::heapSlotBytes);
+            directSlots[shader::directSamplerBase + i] = table.sampler(i);
         }
         for (unsigned i = 0; i < shader::directConstSamplerCount; i++) {
             if (!(stage.directSamplers >> (4 + i) & 1)) continue;
-            adreno::copyDescriptor(_device->_gpu, stage.constantSamplers[i],
-                                   slots + (shader::directConstSamplerBase + i) * shader::heapSlotBytes);
+            directSlots[shader::directConstSamplerBase + i] = stage.constantSamplers[i];
         }
+        if (_directBound && _boundDirectTexMask == stage.directTextures && _boundDirectSampMask == stage.directSamplers &&
+            memcmp(directSlots, _boundDirectSlots, sizeof directSlots) == 0) {
+            _directTexSampDirty = false;
+            return;
+        }
+        const Slice direct = _upkeep->allocate(shader::directDescriptorBytes, shader::heapSlotBytes);
+        adreno::copyDescriptors(_device->_gpu, directSlots, direct.contents);
         adreno::bindDirectDescriptors(_device->_gpu, _commands, direct.address);
+        _boundDirectTexMask = stage.directTextures;
+        _boundDirectSampMask = stage.directSamplers;
+        memcpy(_boundDirectSlots, directSlots, sizeof directSlots);
+        _directTexSampDirty = false;
+        _directBound = true;
     }
 }
 
@@ -417,6 +444,7 @@ STAGE(Fragment, _fragment, UnitFragment)
         if (fitting->_pipeline != _bound) {
             vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fitting->_pipeline);
             _bound = fitting->_pipeline;
+            _directTexSampDirty = true;
         }
         [self writeArgumentsOf:_fragment
                          stage:fitting->_fragment
@@ -591,6 +619,8 @@ STAGE(Fragment, _fragment, UnitFragment)
     _fragment = fragment;
     _pipeline = pipeline;
     _pipelineChanged = true;
+    _directTexSampDirty = true;
+    _directBound = false;
 }
 
 // ---- what draws reach without being given it
@@ -637,7 +667,7 @@ STAGE(Fragment, _fragment, UnitFragment)
     _part->hasIndirectWrites = true;
     _owner->_hasIndirectWrites = true;
     _owner->_hazards.markIndirectWrites(unitsOf(stages));
-    [self useMemory:used->_memory usage:MTLResourceUsageRead stages:stages];
+    [self useMemory:used->_memory usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:stages];
 }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {
     if (!heaps) return;
@@ -650,6 +680,7 @@ STAGE(Fragment, _fragment, UnitFragment)
     [_owner useResidencySet:set];
 }
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
+    if (sets && count) _part->hasIndirectWrites = true;
     [_owner useResidencySets:sets count:count];
 }
 
@@ -669,7 +700,10 @@ STAGE(Fragment, _fragment, UnitFragment)
     barrier.add(unitsOf(after), unitsOf(before));
     // The client reads its attachments as textures now, at any place: naming the vertex functions as readers takes the pass out of tile
     // memory, where only an attachment's own pixel could be read.
-    if (scope & MTLBarrierScopeRenderTargets) barrier.add(bit(UnitAttachment), unitsOf(before) | bit(UnitVertex));
+    if (scope & MTLBarrierScopeRenderTargets) {
+        _part->hasRenderTargetBarrier = true;
+        barrier.add(bit(UnitAttachment), unitsOf(before) | bit(UnitVertex));
+    }
     record(_commands, barrier, VK_DEPENDENCY_BY_REGION_BIT);
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])resources

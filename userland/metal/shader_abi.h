@@ -33,6 +33,11 @@ struct Tessellation {
 // the function reads the attachment. The hardware blends the codes, so blending decides what becomes of the added constant.
 enum class ColorCode : uint8_t { Plain, Coded, CodedTimesAlpha, CodedWithoutConstant };
 
+// A fragment function with barycentric coordinates names its last two varyings this. The vertex function then puts a number of the vertex
+// there, twice: read from the first vertex, and at each corner the rasterizer has.
+constexpr uint32_t vertexNumbers = 1;
+constexpr unsigned vertexNumberVarying = 30;
+
 // Everything outside the function itself that its machine code depends on.
 struct CompileKey {
     Stage stage;
@@ -43,6 +48,7 @@ struct CompileKey {
     uint16_t threads[3];           // compute: the threadgroup size the pipeline requires, or zero
     uint16_t colorCodes;           // fragment: a ColorCode of two bits per colour attachment
     uint64_t codedTextures;        // fragment, compute: the textures of index 0 to 63 that TextureCodes describes
+    uint32_t varyings[32];         // vertex: CompiledStage::varyings of the fragment function (vertexNumbers for barycentrics)
 
     constexpr ColorCode colorCode(unsigned attachment) const { return ColorCode(colorCodes >> 2 * attachment & 3); }
     bool operator==(const CompileKey &) const = default;
@@ -105,6 +111,8 @@ private:
     static constexpr int below(uint64_t mask, unsigned n) { return std::popcount(n < 64 ? mask & ((uint64_t(1) << n) - 1) : mask); }
 };
 
+constexpr unsigned mostThreads = 1024;                 // of a threadgroup
+
 // Push constants: one record address per stage, so a graphics pipeline's stages never share one.
 constexpr uint32_t pushConstantBytes = 16;
 constexpr uint32_t recordAddressOffset(Stage stage) { return stage == Stage::Fragment ? 8 : 0; }
@@ -155,6 +163,7 @@ struct CompiledStage {
     uint8_t directTextures;                            // fragment: bitmask of texture(0..3) mirrored in descriptor set 1
     uint8_t directSamplers;                            // fragment: bits 0..3 sampler(0..3), bits 4..7 constantSampler[0..3] in set 1
     uint32_t vertexAttributes, floatAttributes;        // vertex: attribute indices it fetches, and those of floating point
+    uint32_t varyings[32];                             // fragment: vertexNumbers at vertexNumberVarying..+1 for barycentrics
     uint32_t codeBytes[3];                             // vertex, then tessellation control and evaluation; or the one stage
 };
 

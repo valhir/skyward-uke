@@ -21,9 +21,14 @@ struct Call {
 
 Value emitBuiltin(Translator &, const llvm::CallInst &, llvm::StringRef name);
 
+enum class ConvertRound : uint8_t { Default, Rte, Rtz, Rtp, Rtn };
+
 // from and to: 'u', 's' or 'f'. A one-bit integer is a NIR boolean.
-nir_def *convertNumber(nir_builder *, nir_def *, char from, char to, unsigned bits);
-nir_def *convertFloat(nir_builder *, nir_def *, const llvm::Type *from, const llvm::Type *to);        // bfloat is 16 bits of integer
+nir_def *convertNumber(nir_builder *, nir_def *, char from, char to, unsigned bits,
+                       bool saturate = false, ConvertRound round = ConvertRound::Default);
+nir_def *convertFloat(nir_builder *, nir_def *, const llvm::Type *from, const llvm::Type *to,
+                      ConvertRound round = ConvertRound::Default);        // bfloat is 16 bits of integer
+nir_def *quadBallot(nir_builder *, nir_def *);
 
 // texture.cpp
 Value emitTexture(const Call &);

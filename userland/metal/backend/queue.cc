@@ -85,6 +85,9 @@ static bool wait(GpuPoint point, uint32_t slot, uint64_t deadline) {
     do {
         if (kernel::slot(slot) >= point.value)
             return true;
+#if defined(__aarch64__)
+        __builtin_arm_yield();
+#endif
     } while (mach_absolute_time() < spin && !kernel::lost());
 
     struct { GpuWait wait; GpuPoint point; } request = {{.deadline = deadline, .count = 1}, point};

@@ -15,7 +15,8 @@
     MTLDispatchType _type;
 
     AdrenoComputePipeline *__unsafe_unretained _pipeline;
-    AdrenoComputePipeline *__unsafe_unretained _bound; // the pipeline for the coded textures of the last dispatch
+    AdrenoComputePipeline *__unsafe_unretained _coded; // the pipeline for the coded textures of the last dispatch
+    AdrenoComputePipeline *__unsafe_unretained _bound; // and for the size of its threadgroups
     StageArguments _arguments;
     shader::Grid _grid;                                // that the last record holds
 
@@ -124,18 +125,18 @@
 - (void)dispatch:(const adreno::Dispatch &)asked indirect:(AdrenoBuffer *)indirect __attribute__((objc_direct)) {
     if (!_pipeline) return [_owner fail:@"a dispatch without a compute pipeline"];
     Hazards &hazards = _owner->_hazards;
-    AdrenoComputePipeline *fitting = _bound;
-    if (_arguments.changed()) fitting = [_pipeline pipelineForCodedTextures:_arguments.coded(_pipeline->_kernel.arguments) in:_owner];
+    if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments.coded(_pipeline->_kernel.arguments) in:_owner];
+    if (!_coded) return;
+    const uint32_t *size = asked.threadsPerThreadgroup;
+    AdrenoComputePipeline *fitting = [_coded pipelineForThreadgroup:MTLSizeMake(size[0], size[1], size[2]) in:_owner];
     if (!fitting) return;
     const shader::Arguments &used = fitting->_kernel.arguments;
-    const uint64_t threads = uint64_t(asked.threadsPerThreadgroup[0]) * asked.threadsPerThreadgroup[1] * asked.threadsPerThreadgroup[2];
-    // One that does not fit on a core as a whole waits at its first barrier for ever.
-    if (!threads || threads > fitting.maxTotalThreadsPerThreadgroup)
-        return [_owner fail:[NSString stringWithFormat:@"a threadgroup of %llu threads, where the pipeline has at most %lu", threads,
-                                                       fitting.maxTotalThreadsPerThreadgroup]];
 
     _arguments.forEachCopy(used, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { [self refresh:texture written:written]; });
-    if (fitting != _bound) vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_COMPUTE, fitting->_pipeline);
+    if (fitting != _bound) {
+        vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_COMPUTE, fitting->_pipeline);
+        _arguments.rewrite();
+    }
     _bound = fitting;
     if (_type == MTLDispatchTypeSerial) hazards.beginScope();
     _arguments.forEachMemory(used, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
@@ -241,7 +242,7 @@
     _owner->_upkeep.retain(used, used->_retainer);
     _owner->_hasIndirectWrites = true;
     _owner->_hazards.markIndirectWrites(bit(UnitCompute));
-    [self reach:used->_memory written:false];
+    [self reach:used->_memory written:true];
 }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heaps count:(NSUInteger)count {
     if (!heaps) return;
@@ -258,9 +259,12 @@
     _owner->_hazards.beginScope();
     _owner->_hazards.wait(units, work);
 }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { [self waitFor:bit(UnitCompute) before:bit(UnitCompute)]; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    const Units before = bit(UnitCompute) | (scope & MTLBarrierScopeBuffers ? bit(UnitCommand) : 0);
+    [self waitFor:bit(UnitCompute) before:before];
+}
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count {
-    [self waitFor:bit(UnitCompute) before:bit(UnitCompute)];
+    [self waitFor:bit(UnitCompute) before:bit(UnitCommand) | bit(UnitCompute)];
 }
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before { [self waitFor:everyUnit before:bit(UnitCommand) | bit(UnitCompute)]; }
 - (void)waitForFence:(id<MTLFence>)fence { [_owner waitForFence:(AdrenoFence *)fence before:bit(UnitCommand) | bit(UnitCompute)]; }
