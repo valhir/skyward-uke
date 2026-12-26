@@ -20,6 +20,12 @@ NS_ASSUME_NONNULL_BEGIN
                           options:(MTLResourceOptions)options
                           tracked:(bool)tracked
                            device:(AdrenoDevice *)device;
++ (nullable instancetype)allocate:(NSUInteger)bytes
+                        alignment:(NSUInteger)alignment
+                          options:(MTLResourceOptions)options
+                          tracked:(bool)tracked
+                           zeroed:(bool)zeroed
+                           device:(AdrenoDevice *)device;
 + (instancetype)noneYetOn:(AdrenoDevice *)device;      // of a memoryless texture, until a pass uses it
 + (nullable instancetype)importSurface:(IOSurfaceRef)surface device:(AdrenoDevice *)device;
 // The client's own memory. Metal's documentation asks for whole pages, yet MPSGraph passes its constants wherever they are.

@@ -131,6 +131,10 @@ void startThread(const char *name, std::function<void()> run) {
                 else if (flags & DISPATCH_MEMORYPRESSURE_WARN)
                     evicted = strongSelf->_surfaceLru.trimToBytes(strongSelf->_surfaceLru.totalBytes() / 2);
             }
+            if (flags & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL))
+                adreno::drainBoCache(strongSelf->_gpu);
+            if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL)
+                adreno::drainCommandPools(strongSelf->_gpu);
         });
         dispatch_resume(_pressureSource);
     }

@@ -5,6 +5,7 @@
 #include "builtins.h"
 
 #include <cstdlib>
+#include <limits>
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 
@@ -44,18 +45,10 @@ bool fsPrefetchEnabled() {
     return !(env && env[0] == '0' && env[1] == '\0');
 }
 
-// Metal's measured interpolation of a constant infinite varying is the largest finite value of its sign, while Adreno's
-// bary.f returns a canonical NaN; a half varying rounds back to infinity at the fragment input. Finite and NaN stay.
-nir_def *mapVaryingInfinity(nir_builder *b, nir_def *x) {
-    const unsigned lanes = x->num_components;
-    auto splat = [&](uint32_t bits) {
-        const nir_const_value one = nir_const_value_for_raw_uint(bits, 32);
-        nir_const_value values[NIR_MAX_VEC_COMPONENTS];
-        for (unsigned i = 0; i < lanes; ++i) values[i] = one;
-        return nir_build_imm(b, lanes, 32, values);
-    };
-    x = nir_bcsel(b, nir_ieq(b, x, splat(0x7f800000)), splat(0x7f7fffff), x);
-    return nir_bcsel(b, nir_ieq(b, x, splat(0xff800000)), splat(0xff7fffff), x);
+// Metal interpolates an infinite varying as the largest finite number of its sign (measured on an M3 Max). bary.f makes a NaN of it.
+nir_def *finite(nir_builder *b, nir_def *x) {
+    constexpr double most = std::numeric_limits<float>::max();
+    return nir_fmax(b, nir_fmin(b, x, nir_imm_floatN_t(b, most, x->bit_size)), nir_imm_floatN_t(b, -most, x->bit_size));
 }
 
 }  // namespace
@@ -384,10 +377,45 @@ nir_def *Translator::shaderInput(unsigned location, llvm::Type *t, const Item *i
         v->data.centroid = item && item->has("centroid");
         v->data.sample = item && item->has("sample");
     }
-    nir_def *x = nir_load_var(&b, v);
-    // convertFloat owns AIR's f32 -> f16 rounding (RNE, as Metal); fit leaves it undef, which ir3 create_cov
-    // compiles as ROUND_ZERO (ir3_compiler_nir.c:399-413, instr-a3xx.h ROUND_ZERO = 0).
-    return isFloat ? convertFloat(&b, x, llvm::Type::getFloatTy(module.getContext()), t) : fit(x, t);
+    return fit(nir_load_var(&b, v), t);
+}
+
+// The rasterizer starts at any corner of a triangle, another one for each, and goes on in the vertices' order. Its weights belong to the
+// vertices from there. The corner whose number is the first vertex's says where that is.
+nir_def *Translator::vertexWeights(bool perspective) {
+    for (auto &input : entry.inputs)
+        if (input.kind() == "fragment_input" && input.value("location").value_or(0) >= int64_t(shader::vertexNumberVarying))
+            throw Refusal("A fragment function with barycentric coordinates has more than 30 inputs");
+    auto numbers = [&](unsigned varying, const glsl_type *g, glsl_interp_mode mode) {
+        stage.varyings[varying] = shader::vertexNumbers;
+        auto *v = nir_variable_create(shader, nir_var_shader_in, g, "vertex number");
+        v->data.location = VARYING_SLOT_VAR0 + varying;
+        v->data.interpolation = mode;
+        return v;
+    };
+    nir_def *first = nir_load_var(&b, numbers(shader::vertexNumberVarying, glsl_vec2_type(), INTERP_MODE_FLAT));
+    auto *corners = numbers(shader::vertexNumberVarying + 1, glsl_array_type(glsl_vec2_type(), 3, 0), INTERP_MODE_EXPLICIT);
+    corners->data.per_vertex = true;
+    nir_def *away[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        nir_def *d = nir_fabs(&b, nir_fsub(&b, nir_load_array_var_imm(&b, corners, i), first));
+        away[i] = nir_fadd(&b, nir_channel(&b, d, 0), nir_channel(&b, d, 1));
+    }
+    const auto mode = perspective ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE;
+    nir_def *ij = nir_load_barycentric_pixel(&b, 32, .interp_mode = mode), *y = nir_channel(&b, ij, 0), *z = nir_channel(&b, ij, 1);
+    nir_def *x = nir_fsub(&b, nir_fsub_imm(&b, 1.0, y), z);
+    return nir_bcsel(&b, nir_flt(&b, away[0], nir_fmin(&b, away[1], away[2])), nir_vec3(&b, x, y, z),
+                     nir_bcsel(&b, nir_flt(&b, away[1], away[2]), nir_vec3(&b, y, z, x), nir_vec3(&b, z, x, y)));
+}
+
+void Translator::numberVertex() {
+    nir_def *number;
+    if (key.tessellation.vertices) number = nir_trim_vector(&b, nir_load_tess_coord(&b), 2);
+    else {
+        nir_def *id = nir_load_vertex_id(&b);          // in halves, which a float holds
+        number = nir_u2f32(&b, nir_vec2(&b, nir_iand_imm(&b, id, 0xffff), nir_ushr_imm(&b, id, 16)));
+    }
+    for (unsigned i = 0; i < 2; ++i) outputVariable(VARYING_SLOT_VAR0 + shader::vertexNumberVarying + i, GLSL_TYPE_FLOAT, number);
 }
 
 nir_def *Translator::attachment(unsigned index, llvm::Type *t) {
@@ -423,11 +451,7 @@ Value Translator::argument(const Input &input) {
         return {shaderInput(VARYING_SLOT_VAR0 + *slot, t, &input)};
     }
     if (kind == "render_target") return {attachment(input.integer(0), t)};
-    if (kind == "barycentric_coord") {
-        nir_def *ij = input.has("no_perspective") ? nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE) : nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
-        nir_def *i = nir_channel(&b, ij, 0), *j = nir_channel(&b, ij, 1);
-        return {fit(nir_vec3(&b, nir_fsub(&b, nir_fsub_imm(&b, 1.0, i), j), i, j), t)};
-    }
+    if (kind == "barycentric_coord") return {fit(vertexWeights(!input.has("no_perspective")), t)};
     if (kind == "control_point_index_buffer" && key.tessellation.vertices)
         return {nir_pack_64_2x32(&b, recordWords(stage.arguments.factorsOffset() + offsetof(shader::TessellationFactors, controlPointIndices), 2))};
     if (kind == "stage_in" || kind == "patch_input" || kind == "patch_control_point_input")
@@ -468,7 +492,7 @@ void Translator::output(const Item &item, const Value &value, llvm::Type *t) {
     if (!x) throw Refusal("The output attribute " + kind.str() + " is not supported");
     if (kind == "vertex_output") {                     // without a location, no fragment function reads it
         if (auto slot = item.value("location").value_or(-1); slot >= 0)
-            outputVariable(VARYING_SLOT_VAR0 + slot, isFloat ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, isFloat ? mapVaryingInfinity(&b, number(x)) : index(x));
+            outputVariable(VARYING_SLOT_VAR0 + slot, isFloat ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, isFloat ? finite(&b, number(x)) : index(x));
     } else if (kind == "position") {
         auto *v = nir_variable_create(shader, nir_var_shader_out, glsl_vec4_type(), "position");
         v->data.location = VARYING_SLOT_POS;

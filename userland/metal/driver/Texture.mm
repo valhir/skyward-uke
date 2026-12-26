@@ -48,17 +48,16 @@ inline bool shouldEnableHostTransfer(VkFormat format, bool allowGpuOptimized, bo
                                      bool sharedCpuAccessible, bool mayRenderTarget, bool mayShaderWrite,
                                      uint32_t mipLevels, uint32_t arrayLayers, uint32_t depth, uint32_t samples,
                                      VkFormatFeatureFlags2 features) {
+    (void)mayShaderWrite;
+    (void)mipLevels;
+    (void)arrayLayers;
     if (hasExplicitLayout || copied || !sharedCpuAccessible || mayRenderTarget || samples != 1) return false;
     if (!(features & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT)) return false;
-    // GPU compute-written textures (MTLTextureUsageShaderWrite) benefit from TILE6_3 + UBWC 4.0
-    // on all formats when allowGPUOptimizedContents=YES.
-    if (allowGpuOptimized && mayShaderWrite) return false;
-    // For swapped/RG8 formats where HOST_TRANSFER_BIT forces TILE6_LINEAR on A735, keep it enabled
-    // on flat single-mip single-slice ShaderRead-only shared textures (AppKit/CA/RenderBox CPU
-    // replaceRegion: uploads) and omit it on mipmapped, arrayed/cube, or 3D textures so 3D/GPU
-    // sampling keeps TILE6_3 + UBWC 4.0.
-    const bool flatSingleImage = (mipLevels == 1 && arrayLayers == 1 && depth == 1);
-    if (allowGpuOptimized && hostTransferForcesLinearOnA735(format) && !flatSingleImage) return false;
+    // Keep VK_IMAGE_USAGE_HOST_TRANSFER_BIT enabled for Shared non-RenderTarget single-sample 1D/2D,
+    // 2D-Array (CoreText/SwiftUI glyph atlases), and mipmapped UI textures so replaceRegion:/getBytes:
+    // stays a zero-submit CPU host copy instead of a synchronous GPU stall. Only omit it on 3D volume
+    // swapped/RG8 textures with allowGPUOptimizedContents=YES so 3D volumes retain TILE6_3 + UBWC 4.0.
+    if (allowGpuOptimized && hostTransferForcesLinearOnA735(format) && depth > 1) return false;
     return true;
 }
 
@@ -313,6 +312,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
                            alignment:_imageSize.align
                              options:_options
                              tracked:isTracked(_options)
+                              zeroed:self.storageMode != MTLStorageModePrivate
                               device:device];
     return _memory && [self bindAtOffset:0] ? self : nil;
 }
@@ -386,6 +386,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
                            alignment:_imageSize.align
                              options:MTLResourceStorageModePrivate
                              tracked:true
+                              zeroed:false
                               device:_device];
     return _memory && [self bindAtOffset:0];
 }

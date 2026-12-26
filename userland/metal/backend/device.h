@@ -60,6 +60,8 @@ struct SamplerHash { size_t operator()(const shader::SamplerState &) const; };
 struct Heap {
     std::mutex mutex;
     Allocation memory{};
+    std::vector<uint8_t> shadow;                       // CPU-cached mirror used when !cached so copyDescriptors never reads WC memory
+    bool cached = false;
     std::atomic<uint64_t> address = 0;                 // changes only while State::submitting is held
     uint32_t capacity = 0, touched = 0;                // slots
     std::vector<uint32_t> free[2 + maxLevels];         // by how many slots there are in a row
@@ -91,6 +93,5 @@ inline State &state(Device *device) { return *static_cast<State *>(device); }
 
 bool makeHeap(Device *);
 uint64_t heapAddress(Device *);
-size_t drainBoCache(Device *);
 
 }  // namespace adreno

@@ -18,7 +18,6 @@ constexpr MTLGPUFamily families[] = {
 constexpr NSUInteger macFeatureProfile = 10001;
 
 constexpr uint32_t threadgroupMemory = 32768;          // A735's cs_shared_mem_size, freedreno_devices.py
-constexpr NSUInteger threadsPerThreadgroup = 1024;
 
 MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
     return {
@@ -28,8 +27,8 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
         .maxFragmentBuffers = 31, .maxFragmentTextures = 128, .maxFragmentSamplers = 16, .maxFragmentInlineDataSize = 4096,
         .maxComputeBuffers = 31, .maxComputeTextures = 128, .maxComputeSamplers = 16, .maxComputeInlineDataSize = 4096,
         .maxComputeLocalMemorySizes = 31,
-        .maxTotalComputeThreadsPerThreadgroup = threadsPerThreadgroup, .maxComputeThreadgroupMemory = threadgroupMemory,
-        .maxLineWidth = 1, .maxPointSize = 511,
+        .maxTotalComputeThreadsPerThreadgroup = shader::mostThreads, .maxComputeThreadgroupMemory = threadgroupMemory,
+        .maxLineWidth = 127.5, .maxPointSize = 511,
         .maxVisibilityQueryOffset = 262136,
         .minConstantBufferAlignmentBytes = 4, .minBufferNoCopyAlignmentBytes = uint32_t(vm_page_size),
         .maxTextureWidth1D = 16384, .maxTextureWidth2D = 16384, .maxTextureHeight2D = 16384,
@@ -73,7 +72,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (NSUInteger)maxArgumentBufferSamplerCount { return self.limits->maxIndirectSamplersPerDevice; }
 - (NSUInteger)maxBufferLength { return _gpu->limits.maxBufferBytes; }
 - (NSUInteger)maxThreadgroupMemoryLength { return threadgroupMemory; }
-- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(threadsPerThreadgroup, threadsPerThreadgroup, threadsPerThreadgroup); }
+- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(shader::mostThreads, shader::mostThreads, shader::mostThreads); }
 - (NSUInteger)gpuCoreCount { return 3; }               // shader processors; MPS has no device without a count
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
@@ -111,6 +110,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)isASTCPixelFormatsSupported { return YES; }
 - (BOOL)supportsASTCTextureCompression { return YES; }
 - (BOOL)supportsNativeHardwareFP16 { return YES; }
+- (BOOL)supportsShaderBarycentricCoordinates { return YES; }
 - (BOOL)supportsUnalignedVertexFetch { return YES; }
 // Displays flip only the compositor's eight bit frames, so it must not choose these formats; it draws the layers of others that do, and
 // CAMetalLayer raises an exception for them where the answer is no.

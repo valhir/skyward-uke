@@ -41,8 +41,10 @@ struct Allocation {
     uint8_t cacheTag = 0;                              // non-zero only for BoCache-eligible whole allocations
 };
 
-// Zeroed. Small requests share memory; large ones have their own. free may be called while the GPU still uses the memory.
-bool allocate(Device *, VkDeviceSize bytes, VkDeviceSize alignment, Storage, Allocation *);
+// Zeroed (unless zeroed is false for Private textures). Small requests share memory; large ones have their own.
+// free may be called while the GPU still uses the memory.
+bool allocate(Device *, VkDeviceSize bytes, VkDeviceSize alignment, Storage, Allocation *, bool zeroed = true);
+size_t drainBoCache(Device *);
 // KERN_SUCCESS, or why the kernel refused.
 kern_return_t importSurface(Device *, uint32_t surfaceID, Allocation *);
 kern_return_t importPages(Device *, void *pages, VkDeviceSize bytes, Allocation *);
@@ -63,6 +65,9 @@ uint32_t reserveSampler(Device *, const shader::SamplerState &);        // equal
 void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);
 void writeTexelBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat);      // with one level to write
 void copyDescriptor(Device *, uint32_t slot, void *dst);
+// Copies multiple heap descriptors into contiguous 64-byte slots in DST under a single heap lock, reading CPU-cached memory.
+// Entries equal to UINT32_MAX are skipped; 0 or out-of-range entries are zeroed.
+void copyDescriptors(Device *, std::span<const uint32_t> slots, void *dst);
 void releaseSlot(Device *, uint32_t slot);
 
 // ---- shaders

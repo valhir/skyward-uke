@@ -38,6 +38,7 @@ struct PassPart {
     std::vector<Query> queries;
     bool draws;
     bool hasIndirectWrites = false;
+    bool hasRenderTargetBarrier = false;
     VkRect2D drawn;                                    // the scissors of every draw together
     uint8_t usedColors;                                // the colour attachments that a draw may have written or read
     bool commandsMatter() const { return draws || !queries.empty(); }
@@ -71,12 +72,17 @@ private:
         visit(_depth);
         visit(_stencil);
     }
+    template <typename Visit> void forEachAttachment(Visit visit) const {
+        for (uint32_t i = 0; i < _colors; i++) visit(_color[i]);
+        visit(_depth);
+        visit(_stencil);
+    }
     NSString *_Nullable describe(MTLRenderPassDescriptor *descriptor);  // or why it cannot be a pass
     NSString *_Nullable problemWithResolves() const;
     bool promotesDepth16() const;                      // Adreno ignores separate stencil with DEPTH6_16
     void leaveOutUnused(uint8_t usedColors);
     VkRect2D inWholeBlocks(VkRect2D area, const adreno::Device *gpu) const;
-    bool onlyLoads();                                  // drawing nothing in this pass changes nothing
+    bool onlyLoads() const;                            // drawing nothing in this pass changes nothing
 
     Attachment _color[8] = {}, _depth = {}, _stencil = {};
     uint32_t _colors = 0, _width = 0, _height = 0, _layers = 1;

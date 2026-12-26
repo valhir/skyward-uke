@@ -41,8 +41,17 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
                  options:(MTLResourceOptions)options
                  tracked:(bool)tracked
                   device:(AdrenoDevice *)device {
+    return [self allocate:bytes alignment:alignment options:options tracked:tracked zeroed:true device:device];
+}
+
++ (instancetype)allocate:(NSUInteger)bytes
+               alignment:(NSUInteger)alignment
+                 options:(MTLResourceOptions)options
+                 tracked:(bool)tracked
+                  zeroed:(bool)zeroed
+                  device:(AdrenoDevice *)device {
     AdrenoMemory *memory = [[self alloc] initWithDevice:device tracked:tracked];
-    if (!adreno::allocate(device->_gpu, bytes, alignment, storageFor(options, device->_gpu->limits), &memory->_allocation)) {
+    if (!adreno::allocate(device->_gpu, bytes, alignment, storageFor(options, device->_gpu->limits), &memory->_allocation, zeroed)) {
         logRefusal([NSString stringWithFormat:@"%lu bytes of memory, with %llu in use", bytes, device->_allocatedBytes.load()]);
         return nil;
     }

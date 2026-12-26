@@ -77,21 +77,21 @@ static State *make(io_service_t accelerator) {
     if (!makeDevice(d) || !makeLayout(d))
         return nullptr;
     d->tu = tu_device_from_handle(d->handle);
-    const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-                                          .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
-    if (vkCreateCommandPool(d->handle, &pool, nullptr, &d->commands) != VK_SUCCESS || !makeHeap(d))
-        return nullptr;
     const GpuInfo &info = kernel::info();
-    if (info.budget_bytes >= BoCache<Allocation, VkDeviceMemory>::minBytes * 64) {
-        d->boCache.setMaxBytes(
-            std::min<uint64_t>(BoCache<Allocation, VkDeviceMemory>::defaultMaxBytes, info.budget_bytes / 64));
-    }
     d->limits = {
         .workingSetBytes = info.budget_bytes,
         .maxBufferBytes = std::min(info.max_bo_bytes, uint64_t(1) << 32),   // shaders add 32-bit offsets
         .linearTextureAlignment = 64,                  // fdl6_layout_image, explicit_layout
         .cachedMemory = bool(info.flags & GpuInfoCached),
     };
+    const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                          .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+    if (vkCreateCommandPool(d->handle, &pool, nullptr, &d->commands) != VK_SUCCESS || !makeHeap(d))
+        return nullptr;
+    if (info.budget_bytes >= BoCache<Allocation, VkDeviceMemory>::minBytes * 64) {
+        d->boCache.setMaxBytes(
+            std::min<uint64_t>(BoCache<Allocation, VkDeviceMemory>::defaultMaxBytes, info.budget_bytes / 64));
+    }
     return d;
 }
 
@@ -101,8 +101,11 @@ Device *open(io_service_t accelerator) {
 }
 
 uint64_t hostTime(const Device *, uint64_t timestamp) {
-    mach_timebase_info_data_t host;
-    mach_timebase_info(&host);
+    static const mach_timebase_info_data_t host = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return info;
+    }();
     return kernel::page()->clock_zero + GpuTicksToNs(timestamp) * host.denom / host.numer;
 }
 

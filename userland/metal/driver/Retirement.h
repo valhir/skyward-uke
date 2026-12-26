@@ -46,11 +46,15 @@ public:
     // The queue's own thread, until stop.
     void run() {
         for (uint64_t next = 1;;) {
-            _timeline.wait(next);
-            uint64_t reached;                          // before looking for work: what comes after is for the next round
             {
                 std::unique_lock lock(_lock);
                 _changed.wait(lock, [&] { return _stopping || _pushed >= next; });
+                if (_stopping) return;
+            }
+            _timeline.wait(next);
+            uint64_t reached;                          // before looking for work: what comes after is for the next round
+            {
+                std::lock_guard lock(_lock);
                 if (_stopping) return;
                 reached = std::min(_timeline.completed(), _pushed);
             }

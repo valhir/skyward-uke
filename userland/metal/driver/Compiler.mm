@@ -33,15 +33,22 @@ std::optional<shader::ColorCode> colorCode(MTLRenderPipelineColorAttachmentDescr
     return std::nullopt;
 }
 
-shader::CompileKey compileKey(shader::Stage stage, MTLRenderPipelineDescriptor *descriptor) {
-    shader::CompileKey key = {.stage = stage, .amplification = uint8_t(std::max<NSUInteger>(descriptor.maxVertexAmplificationCount, 1))};
-    if (stage == shader::Stage::Fragment) {
-        key.samples = uint8_t(descriptor.rasterSampleCount);
-        for (unsigned i = 0; i < 8; i++)
-            key.colorCodes |= unsigned(colorCode(descriptor.colorAttachments[i]).value_or(shader::ColorCode::Plain)) << 2 * i;
-        key.codedTextures = wantedCodedTextures;
-        return key;
-    }
+static shader::CompileKey stageKey(shader::Stage stage, MTLRenderPipelineDescriptor *descriptor) {
+    return {.stage = stage, .amplification = uint8_t(std::max<NSUInteger>(descriptor.maxVertexAmplificationCount, 1))};
+}
+
+shader::CompileKey fragmentKey(MTLRenderPipelineDescriptor *descriptor) {
+    auto key = stageKey(shader::Stage::Fragment, descriptor);
+    key.samples = uint8_t(descriptor.rasterSampleCount);
+    for (unsigned i = 0; i < 8; i++)
+        key.colorCodes |= unsigned(colorCode(descriptor.colorAttachments[i]).value_or(shader::ColorCode::Plain)) << 2 * i;
+    key.codedTextures = wantedCodedTextures;
+    return key;
+}
+
+shader::CompileKey vertexKey(MTLRenderPipelineDescriptor *descriptor, AdrenoFunctionVariant *fragment) {
+    auto key = stageKey(shader::Stage::Vertex, descriptor);
+    if (fragment) std::ranges::copy(fragment->_compiled.varyings, key.varyings);
     id<MTLFunction> function = descriptor.vertexFunction;
     if (function.patchType == MTLPatchTypeNone) return key;
     key.tessellation = {
@@ -104,7 +111,7 @@ id makeForCodedTextures(uint64_t textures, NS_NOESCAPE id (^make)(void)) {
                                                 options:(NSUInteger)options
                                        nextStageVariant:(MTLFunctionVariant *)next
                                           vertexKeySize:(NSUInteger *)size {
-    return copyKey(compileKey(shader::Stage::Vertex, descriptor), size);
+    return copyKey(vertexKey(descriptor, (AdrenoFunctionVariant *)next), size);
 }
 - (void)freeVertexFunctionKey:(void *)key vertexKeySize:(NSUInteger)size { free(key); }
 
@@ -112,7 +119,7 @@ id makeForCodedTextures(uint64_t textures, NS_NOESCAPE id (^make)(void)) {
                                                   options:(NSUInteger)options
                                      previousStateVariant:(MTLFunctionVariant *)previous
                                           fragmentKeySize:(NSUInteger *)size {
-    return copyKey(compileKey(shader::Stage::Fragment, descriptor), size);
+    return copyKey(fragmentKey(descriptor), size);
 }
 - (void)freeFragmentFunctionKey:(void *)key fragmentKeySize:(NSUInteger)size { free(key); }
 

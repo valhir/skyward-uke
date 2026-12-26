@@ -9,6 +9,7 @@
 
 namespace compiler {
 
+#ifndef TURNIP_METAL_BUILTINS_NIR_ONLY
 using llvm::dyn_cast, llvm::isa, llvm::StringRef;
 
 std::optional<uint64_t> Call::constant(unsigned i) const {
@@ -23,6 +24,7 @@ uint64_t Call::immediate(unsigned i) const {
 }
 
 void Call::refuse(const std::string &why) const { throw Refusal("The function " + call.getCalledOperand()->getName().str() + " " + why); }
+#endif
 
 // ---- conversions
 
@@ -40,27 +42,95 @@ struct Exact : Math {
     explicit Exact(nir_builder *b) : Math(b, nir_fp_exact) {}
 };
 
+nir_rounding_mode nirRoundingMode(ConvertRound round) {
+    switch (round) {
+    case ConvertRound::Rte: return nir_rounding_mode_rtne;
+    case ConvertRound::Rtz: return nir_rounding_mode_rtz;
+    case ConvertRound::Rtp: return nir_rounding_mode_ru;
+    case ConvertRound::Rtn: return nir_rounding_mode_rd;
+    case ConvertRound::Default: return nir_rounding_mode_undef;
+    }
+    return nir_rounding_mode_undef;
+}
+
 }  // namespace
 
-nir_def *convertNumber(nir_builder *b, nir_def *x, char from, char to, unsigned bits) {
+nir_def *convertNumber(nir_builder *b, nir_def *x, char from, char to, unsigned bits, bool saturate, ConvertRound round) {
     Exact exact(b);
     if (x->bit_size == 1 && from != 'f') {
         if (bits == 1) return x;
+        if (from == 's' && to == 'u' && saturate) return nir_imm_intN_t(b, 0, bits);
         nir_def *n = to == 'f' ? nir_b2fN(b, x, bits) : nir_b2iN(b, x, bits);
         return from == 's' ? to == 'f' ? nir_fneg(b, n) : nir_ineg(b, n) : n;
     }
     if (bits == 1) return from == 'f' ? nir_fneu_imm(b, x, 0) : nir_ine_imm(b, x, 0);
-    if (from == 'f' && to == 'f') return nir_f2fN(b, x, bits);
+    if (from == 'f' && to == 'f') {
+        if (bits == 16 && x->bit_size == 32) {
+            if (round == ConvertRound::Rtz) return nir_f2f16_rtz(b, x);
+            if (round == ConvertRound::Rte) return nir_f2f16_rtne(b, x);
+            if (round == ConvertRound::Rtp || round == ConvertRound::Rtn)
+                return nir_convert_alu_types(b, 16, x, .src_type = nir_type_float32, .dest_type = nir_type_float16,
+                                             .rounding_mode = nirRoundingMode(round), .saturate = false);
+        }
+        return nir_f2fN(b, x, bits);
+    }
     if (from == 'f') {
+        if (round == ConvertRound::Rte) x = nir_fround_even(b, x);
+        else if (round == ConvertRound::Rtp) x = nir_fceil(b, x);
+        else if (round == ConvertRound::Rtn) x = nir_ffloor(b, x);
         // Out of range takes the nearest value of the type, and NaN zero. The hardware does that for 32 bits only.
         if (bits >= 32) return to == 'u' ? nir_f2uN(b, x, bits) : nir_f2iN(b, x, bits);
         nir_def *wide = to == 'u' ? nir_umin_imm(b, nir_f2u32(b, x), (1u << bits) - 1)
                                   : nir_iclamp(b, nir_f2i32(b, x), nir_imm_int(b, -(1 << (bits - 1))), nir_imm_int(b, (1 << (bits - 1)) - 1));
         return nir_u2uN(b, wide, bits);
     }
-    if (to == 'f') return from == 'u' ? nir_u2fN(b, x, bits) : nir_i2fN(b, x, bits);
+    if (to == 'f') {
+        if (round != ConvertRound::Default && (bits == 16 || bits == 32) && x->bit_size <= 32) {
+            if (x->bit_size < 16) x = from == 'u' ? nir_u2u16(b, x) : nir_i2i16(b, x);
+            const auto srcType = nir_alu_type((from == 'u' ? nir_type_uint : nir_type_int) | x->bit_size);
+            const auto dstType = nir_alu_type(nir_type_float | bits);
+            return nir_convert_alu_types(b, bits, x, .src_type = srcType, .dest_type = dstType,
+                                         .rounding_mode = nirRoundingMode(round), .saturate = false);
+        }
+        return from == 'u' ? nir_u2fN(b, x, bits) : nir_i2fN(b, x, bits);
+    }
+    if (saturate) {
+        const unsigned fromBits = x->bit_size;
+        if (from == 'u' && to == 'u') {
+            if (bits < fromBits) x = nir_umin(b, x, nir_imm_intN_t(b, (uint64_t(1) << bits) - 1, fromBits));
+            return nir_u2uN(b, x, bits);
+        }
+        if (from == 's' && to == 's') {
+            if (bits < fromBits) {
+                const int64_t lo = -(int64_t(1) << (bits - 1));
+                const int64_t hi = (int64_t(1) << (bits - 1)) - 1;
+                x = nir_iclamp(b, x, nir_imm_intN_t(b, lo, fromBits), nir_imm_intN_t(b, hi, fromBits));
+            }
+            return nir_i2iN(b, x, bits);
+        }
+        if (from == 's' && to == 'u') {
+            x = nir_imax(b, x, nir_imm_intN_t(b, 0, fromBits));
+            if (bits < fromBits) x = nir_imin(b, x, nir_imm_intN_t(b, (uint64_t(1) << bits) - 1, fromBits));
+            return nir_u2uN(b, x, bits);
+        }
+        if (from == 'u' && to == 's') {
+            if (bits <= fromBits) x = nir_umin(b, x, nir_imm_intN_t(b, (uint64_t(1) << (bits - 1)) - 1, fromBits));
+            return nir_u2uN(b, x, bits);
+        }
+    }
     return from == 'u' ? nir_u2uN(b, x, bits) : nir_i2iN(b, x, bits);
 }
+
+// Index the full 128-bit ballot by (lane >> 5) so quad_* ops work on wave64/wave128 without lane 32..127 corruption.
+nir_def *quadBallot(nir_builder *b, nir_def *x) {
+    nir_def *laneId = nir_load_subgroup_invocation(b);
+    nir_def *quadBase = nir_iand_imm(b, laneId, ~3);
+    nir_def *words = nir_ballot(b, 4, 32, x);
+    nir_def *word = nir_vector_extract(b, words, nir_ushr_imm(b, laneId, 5));
+    return nir_iand_imm(b, nir_ushr(b, word, nir_iand_imm(b, quadBase, 31)), 15);
+}
+
+#ifndef TURNIP_METAL_BUILTINS_NIR_ONLY
 
 namespace {
 
@@ -75,28 +145,44 @@ bool isBfloat(const llvm::Type *t) { return t->getScalarType()->isBFloatTy(); }
 
 }  // namespace
 
-nir_def *convertFloat(nir_builder *b, nir_def *x, const llvm::Type *from, const llvm::Type *to) {
+nir_def *convertFloat(nir_builder *b, nir_def *x, const llvm::Type *from, const llvm::Type *to, ConvertRound round) {
     Exact exact(b);
     if (isBfloat(from)) x = bfloatToFloat(b, x);
     if (isBfloat(to)) return floatToBfloat(b, nir_f2f32(b, x));
-    return to->getScalarType()->isHalfTy() && x->bit_size == 32 ? nir_f2f16_rtne(b, x) : nir_f2fN(b, x, to->getScalarSizeInBits());
+    if (to->getScalarType()->isHalfTy() && x->bit_size == 32) {
+        if (round == ConvertRound::Rtz) return nir_f2f16_rtz(b, x);
+        if (round == ConvertRound::Rtp || round == ConvertRound::Rtn)
+            return nir_convert_alu_types(b, 16, x, .src_type = nir_type_float32, .dest_type = nir_type_float16,
+                                         .rounding_mode = nirRoundingMode(round), .saturate = false);
+        return nir_f2f16_rtne(b, x);
+    }
+    return nir_f2fN(b, x, to->getScalarSizeInBits());
 }
 
 namespace {
 
-// convert.<kind>.<type>.<kind>.<type>[.<rounding>[.sat]]
+// convert.<kind>.<type>.<kind>.<type>[.<rounding>][.sat]
 Value convert(const Call &c) {
     llvm::SmallVector<StringRef, 8> parts;
     c.name.split(parts, '.');
     if (parts.size() < 5) c.refuse();
     const auto *from = c.operand(0)->getType(), *to = c.call.getType();
     if (parts[2].contains("f8") || parts[4].contains("f8")) c.refuse();
+    bool saturate = false;
+    ConvertRound round = ConvertRound::Default;
+    for (size_t i = 5; i < parts.size(); ++i) {
+        if (parts[i] == "sat") saturate = true;
+        else if (parts[i] == "rte") round = ConvertRound::Rte;
+        else if (parts[i] == "rtz") round = ConvertRound::Rtz;
+        else if (parts[i] == "rtp") round = ConvertRound::Rtp;
+        else if (parts[i] == "rtn") round = ConvertRound::Rtn;
+    }
     nir_def *x = c.def(0);
     const char fromKind = parts[3][0], toKind = parts[1][0];
-    if (fromKind == 'f' && toKind == 'f') return {convertFloat(c.b(), x, from, to)};
+    if (fromKind == 'f' && toKind == 'f') return {convertFloat(c.b(), x, from, to, round)};
     if (isBfloat(from)) x = bfloatToFloat(c.b(), x);
-    if (isBfloat(to)) return {floatToBfloat(c.b(), convertNumber(c.b(), x, fromKind, 'f', 32))};
-    return {convertNumber(c.b(), x, fromKind, toKind, to->getScalarSizeInBits())};
+    if (isBfloat(to)) return {floatToBfloat(c.b(), convertNumber(c.b(), x, fromKind, 'f', 32, saturate, round))};
+    return {convertNumber(c.b(), x, fromKind, toKind, to->getScalarSizeInBits(), saturate, round)};
 }
 
 // ---- arithmetic
@@ -290,9 +376,7 @@ template <Arithmetic function> Value arithmetic(const Call &c) {
 
 nir_def *lane(nir_builder *b) { return nir_load_subgroup_invocation(b); }
 nir_def *isHelper(nir_builder *b) { return b->shader->info.stage == MESA_SHADER_FRAGMENT ? nir_is_helper_invocation(b, 1) : nir_imm_false(b); }
-nir_def *quadStart(nir_builder *b) { return nir_iand_imm(b, lane(b), ~3); }
 nir_def *ballot(nir_builder *b, nir_def *x) { return nir_u2u64(b, nir_channel(b, nir_ballot(b, 4, 32, x), 0)); }
-nir_def *quadBallot(nir_builder *b, nir_def *x) { return nir_iand_imm(b, nir_u2u32(b, nir_ushr(b, ballot(b, x), quadStart(b))), 15); }
 
 template <nir_op op, unsigned cluster> nir_def *reduce(nir_builder *b, nir_def **x) { return nir_reduce(b, x[0], .reduction_op = op, .cluster_size = cluster); }
 template <nir_op op> nir_def *exclusive(nir_builder *b, nir_def **x) { return nir_exclusive_scan(b, x[0], .reduction_op = op); }
@@ -624,5 +708,6 @@ Value emitBuiltin(Translator &t, const llvm::CallInst &call, StringRef name) {
     if (bare.starts_with("simd_")) t.stage.threadExecutionWidth = simdgroupThreads;
     return emit({t, call, bare});
 }
+#endif  // !TURNIP_METAL_BUILTINS_NIR_ONLY
 
 }  // namespace compiler

@@ -331,7 +331,7 @@ def build_llvm_arm64e(
         'CMAKE_OSX_ARCHITECTURES': 'arm64e',
         'CMAKE_OSX_DEPLOYMENT_TARGET': deployment_target,
         'CMAKE_OSX_SYSROOT': str(sdk),
-        'CMAKE_BUILD_TYPE': 'MinSizeRel',
+        'CMAKE_BUILD_TYPE': 'Release',
         'CMAKE_C_COMPILER': tools['clang'],
         'CMAKE_CXX_COMPILER': tools['clang++'],
         'CMAKE_ASM_COMPILER': tools['clang'],
@@ -691,7 +691,7 @@ def build_compiler_plugin(
         f'-isystem{llvm_root / "llvm/include"}',
         f'-isystem{llvm_build / "include"}',
     ]
-    cxx_flags = [*target_flags, '-std=c++20', '-O2', '-fvisibility=hidden', '-Wall', '-Werror', *turnip_flags, *includes]
+    cxx_flags = [*target_flags, '-std=c++20', '-O3', '-DNDEBUG', '-fvisibility=hidden', '-Wall', '-Werror', *turnip_flags, *includes]
 
     sources = sorted((METAL_DIR / 'compiler').glob('*.cpp'))
     pairs = [(src, objects_dir / f'{src.stem}.o') for src in sources]
@@ -744,9 +744,12 @@ def build_driver_bundle(
         '-target', f'arm64e-apple-macos{deployment_target}',
         '-isysroot', str(sdk),
         '-std=c++20',
-        '-O2',
+        '-O3',
+        '-DNDEBUG',
+        '-DNS_BLOCK_ASSERTIONS=1',
         '-fobjc-arc',
         '-fno-exceptions',
+        '-fno-rtti',
         '-fvisibility=hidden',
         '-fstack-protector-strong',
         '-Wall', '-Werror',
@@ -778,7 +781,7 @@ def build_driver_bundle(
         '-target', f'arm64e-apple-macos{deployment_target}',
         '-isysroot', sdk,
         '-Wl,-dead_strip',
-        '-Wl,-S',
+        '-Wl,-S,-x',
         '-Wl,-exported_symbol,' + PRINCIPAL_SYMBOL,
         '-F', frameworks,
         '-o', executable,

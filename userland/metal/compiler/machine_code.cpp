@@ -157,6 +157,10 @@ bool useDescriptors(nir_builder *b, nir_instr *instruction, void *data) {
                 tex->src[texSrc].src_type = nir_tex_src_texture_handle;
                 nir_src_rewrite(&tex->src[sampSrc].src, nir_bindless_resource_ir3(b, 32, nir_imm_int(b, int(*dSamp)), .desc_set = 1, .access = ACCESS_CAN_SPECULATE));
                 tex->src[sampSrc].src_type = nir_tex_src_sampler_handle;
+                // Direct set 1 indices are compile-time constants (uniform across all lanes); clear legacy non_uniform marks
+                // so ir3 emits uniform sam / SP_FS_PREFETCH instead of non-uniform texture instructions.
+                tex->texture_non_uniform = false;
+                tex->sampler_non_uniform = false;
                 ctx->usedDirectTextures |= uint8_t(1u << *dTex);
                 ctx->usedDirectSamplers |= uint8_t(1u << (*dSamp - shader::directSamplerBase));
                 return true;
@@ -182,7 +186,81 @@ bool useDescriptors(nir_builder *b, nir_instr *instruction, void *data) {
     }
 }
 
+struct Compiled {
+    tu_shader *stages[MESA_SHADER_STAGES]{};
+    bool failed = true;
+
+    Compiled() = default;
+    // Consumes the shaders. THREADS are the most that a threadgroup of variable size may have.
+    Compiled(tu_compiler &compiler, nir_shader **shaders, const tu_shader_key *keys, unsigned threads) {
+        tu_pipeline_layout layout{};
+        layout.push_constant_size = shader::pushConstantBytes;
+        VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES]{};
+        compiler.ir3->max_variable_workgroup_size = threads;
+        failed = tu_compile_nir(&compiler, shaders, keys, &layout, nullptr, false, stages, nullptr, feedback) != VK_SUCCESS;
+    }
+    void free(tu_compiler &compiler) {
+        for (auto *&s : stages) {
+            if (s) {
+                tu_shader_free(s, compiler.alloc);
+                s = nullptr;
+            }
+        }
+    }
+    // Actual register spill / private-memory instruction count (ldp_count + stp_count),
+    // avoiding false positives from static nir->scratch_size allocations.
+    static uint32_t stageSpills(const tu_shader *s) {
+        if (!s || !s->variant) return 0;
+        uint32_t spill = s->variant->info.ldp_count + s->variant->info.stp_count;
+        if (s->variant->binning)
+            spill = std::max(spill, s->variant->binning->info.ldp_count + s->variant->binning->info.stp_count);
+        return spill;
+    }
+    // The accesses to private memory of a compute function with barriers that a smaller threadgroup gives more registers.
+    uint32_t barrierSpills() const {
+        const auto *s = stages[MESA_SHADER_COMPUTE];
+        return s && s->variant && s->variant->has_barrier ? s->variant->info.ldp_count + s->variant->info.stp_count : 0;
+    }
+};
+
+bool hasWorkgroupBarrier(const nir_shader *shader) {
+    if (!shader) return false;
+    nir_foreach_function_impl(impl, shader) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const auto *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic == nir_intrinsic_barrier && nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 }  // namespace
+
+bool mightSpillInDoubleWave(const nir_shader *shader) {
+    if (!shader) return false;
+    constexpr unsigned kSmallShaderInstrLimit = 48;
+    unsigned instrs = 0;
+    nir_foreach_function_impl(impl, shader) {
+        foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+            if (node->type == nir_cf_node_loop) return true;
+        }
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type == nir_instr_type_intrinsic) {
+                    const auto *intr = nir_instr_as_intrinsic(instr);
+                    if (intr->intrinsic == nir_intrinsic_barrier && nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP)
+                        return true;
+                }
+                if (++instrs >= kSmallShaderInstrLimit) return true;
+            }
+        }
+    }
+    return false;
+}
 
 void promoteDescriptors(nir_shader *shader, const shader::CompiledStage &stage, bool isFragment, uint8_t &usedDirectTextures, uint8_t &usedDirectSamplers) {
     DescriptorContext descCtx{.stage = &stage, .isFragment = isFragment};
@@ -193,6 +271,7 @@ void promoteDescriptors(nir_shader *shader, const shader::CompiledStage &stage, 
 
 void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::CompileKey &key, unsigned maxTotalThreads, shader::CompiledStage &stage, std::vector<uint8_t> &code) {
     auto &compiler = state->compiler;
+    const unsigned most = maxTotalThreads ? maxTotalThreads : shader::mostThreads;
     nir_shader *nir[MESA_SHADER_STAGES]{};
     tu_shader_key keys[MESA_SHADER_STAGES]{};
     const unsigned requestedWidth = stage.threadExecutionWidth;
@@ -229,6 +308,8 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
     };
 
     const bool allowRollback = requestedWidth != doubleWidth;
+    bool anyMaySpill = false;
+    uint32_t requiredThreads = 0;
     for (auto *s : shaders) {
         const auto which = s->info.stage;
         nir[which] = s;
@@ -238,31 +319,61 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
             k.dynamic_renderpass = true;
             k.read_only_input_attachments = uint16_t(~BITFIELD_MASK(TU_DYN_INPUT_ATT_OFFSET + MAX_RTS));
         }
+        if (which == MESA_SHADER_COMPUTE) {
+            if (!s->info.workgroup_size_variable) {
+                requiredThreads = uint32_t(s->info.workgroup_size[0]) * s->info.workgroup_size[1] * s->info.workgroup_size[2];
+            } else if (key.threads[0]) {
+                requiredThreads = uint32_t(key.threads[0]) * key.threads[1] * key.threads[2];
+            }
+        }
         tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
-        if (allowRollback && (shaders.size() > 1 || k.real_wavesize != IR3_SINGLE_ONLY))
-            saved.clones[which] = nir_shader_clone(nullptr, s);
-        prepareStage(s, k, stage);
+        if (allowRollback && k.real_wavesize != IR3_SINGLE_ONLY && mightSpillInDoubleWave(s))
+            anyMaySpill = true;
     }
 
-    tu_pipeline_layout layout{};
-    layout.push_constant_size = shader::pushConstantBytes;
-    tu_shader *compiled[MESA_SHADER_STAGES]{};
-    VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES]{};
-    const VkResult result = tu_compile_nir(&compiler, nir, keys, &layout, nullptr, false, compiled, nullptr, feedback);
+    nir_shader *&compute = nir[MESA_SHADER_COMPUTE];
+    const bool openBarrierCompute =
+        compute && compute->info.workgroup_size_variable && !maxTotalThreads && hasWorkgroupBarrier(compute);
+    // Only clone NIR when a barrier-compute 256-thread retry or a non-trivial shader spill rollback can actually fire,
+    // eliminating unconditional 2x NIR heap cloning on simple shaders.
+    if (anyMaySpill || openBarrierCompute) {
+        for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
+            if (nir[i]) saved.clones[i] = nir_shader_clone(nullptr, nir[i]);
+        }
+    }
+    for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
+        if (nir[i]) prepareStage(nir[i], keys[i], stage);
+    }
 
-    // Clean-room zero-spill rollback: if IR3_DOUBLE_ONLY spilled to private memory (pvtmem_size > 0), retry once with
-    // IR3_SINGLE_ONLY (2x register budget per thread) and adopt it whenever spill is eliminated or cut by more than 50%.
-    auto stageSpill = [](const tu_shader *s) -> uint32_t {
-        if (!s || !s->variant) return 0;
-        uint32_t spill = s->variant->pvtmem_size;
-        if (s->variant->binning) spill = std::max(spill, s->variant->binning->pvtmem_size);
-        return spill;
-    };
-    if (result == VK_SUCCESS && allowRollback) {
+    // All waves of a threadgroup that has barriers are on the core at once: with 1024 threads each has 12 registers, with 256 the 48 that code
+    // can name. What does not fit goes to private memory, which is many times slower. So a function that leaves the limit open and does not
+    // fit gets the registers it needs, and its limit is the threads that leaves room for. The driver compiles it again for a wider dispatch.
+    unsigned activeMost = most;
+    Compiled best(compiler, nir, keys, activeMost);
+    if (openBarrierCompute && saved.clones[MESA_SHADER_COMPUTE] && (best.failed || best.barrierSpills() > 0)) {
+        nir_shader *roomyNir[MESA_SHADER_STAGES]{};
+        tu_shader_key roomyKeys[MESA_SHADER_STAGES]{};
+        shader::CompiledStage roomyStage = initialStage;
+        roomyNir[MESA_SHADER_COMPUTE] = nir_shader_clone(nullptr, saved.clones[MESA_SHADER_COMPUTE]);
+        roomyKeys[MESA_SHADER_COMPUTE] = keys[MESA_SHADER_COMPUTE];
+        prepareStage(roomyNir[MESA_SHADER_COMPUTE], roomyKeys[MESA_SHADER_COMPUTE], roomyStage);
+        Compiled roomy(compiler, roomyNir, roomyKeys, 256);
+        if (!roomy.failed && (best.failed || roomy.barrierSpills() < best.barrierSpills())) {
+            std::swap(best, roomy);
+            activeMost = 256;
+            stage.threadExecutionWidth = roomyStage.threadExecutionWidth;
+        }
+        roomy.free(compiler);
+    }
+
+    // Clean-room zero-spill rollback: if IR3_DOUBLE_ONLY spilled to private memory (ldp_count + stp_count > 0),
+    // retry once with IR3_SINGLE_ONLY (2x register budget per thread) and adopt it whenever spill is eliminated
+    // or cut by more than 50% AND any compute workgroup requirement still fits in retryMaxWaves * subgroup_size.
+    if (!best.failed && allowRollback) {
         bool shouldRetry = false;
         uint32_t origSpill = 0;
         for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
-            const uint32_t spill = stageSpill(compiled[i]);
+            const uint32_t spill = Compiled::stageSpills(best.stages[i]);
             origSpill += spill;
             if (spill > 0 && keys[i].real_wavesize != IR3_SINGLE_ONLY && saved.clones[i]) shouldRetry = true;
         }
@@ -274,36 +385,36 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
                 if (!saved.clones[i]) continue;
                 retryNir[i] = std::exchange(saved.clones[i], nullptr);
                 retryKeys[i] = keys[i];
-                if (stageSpill(compiled[i]) > 0 && retryKeys[i].real_wavesize != IR3_SINGLE_ONLY)
+                if (Compiled::stageSpills(best.stages[i]) > 0 && retryKeys[i].real_wavesize != IR3_SINGLE_ONLY)
                     retryKeys[i].api_wavesize = retryKeys[i].real_wavesize = IR3_SINGLE_ONLY;
                 prepareStage(retryNir[i], retryKeys[i], retryStage);
             }
-            tu_shader *retryCompiled[MESA_SHADER_STAGES]{};
-            VkPipelineCreationFeedback retryFeedback[MESA_SHADER_STAGES]{};
-            const VkResult retryResult = tu_compile_nir(&compiler, retryNir, retryKeys, &layout, nullptr, false, retryCompiled, nullptr, retryFeedback);
+            Compiled retry(compiler, retryNir, retryKeys, activeMost);
             uint32_t retrySpill = 0;
-            for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) retrySpill += stageSpill(retryCompiled[i]);
-            if (retryResult == VK_SUCCESS && (retrySpill == 0 || retrySpill * 2 < origSpill)) {
-                for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
-                    if (compiled[i]) tu_shader_free(compiled[i], compiler.alloc);
-                    compiled[i] = retryCompiled[i];
-                }
+            for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) retrySpill += Compiled::stageSpills(retry.stages[i]);
+            bool computeFits = true;
+            if (!retry.failed && retry.stages[MESA_SHADER_COMPUTE] && retry.stages[MESA_SHADER_COMPUTE]->variant) {
+                const auto *v = retry.stages[MESA_SHADER_COMPUTE]->variant;
+                if (v->has_barrier && requiredThreads > 0 &&
+                    uint64_t(v->info.max_waves) * v->info.subgroup_size < requiredThreads)
+                    computeFits = false;
+            }
+            if (!retry.failed && computeFits && (retrySpill == 0 || retrySpill * 2 < origSpill)) {
+                std::swap(best, retry);
                 stage.threadExecutionWidth = retryStage.threadExecutionWidth;
                 stage.directTextures = retryStage.directTextures;
                 stage.directSamplers = retryStage.directSamplers;
-            } else {
-                for (auto *s : retryCompiled)
-                    if (s) tu_shader_free(s, compiler.alloc);
             }
+            retry.free(compiler);
         }
     }
     // Release any unconsumed NIR clones before allocating output blobs to keep peak RSS bounded inside MTLCompilerService.
     saved.release();
 
     unsigned written = 0;
-    for (auto *s : compiled) {
+    for (auto *s : best.stages) {
         if (!s) continue;
-        if (result == VK_SUCCESS) {
+        if (!best.failed) {
             blob bytes;
             blob_init(&bytes);
             tu_shader_write(s, &bytes);
@@ -311,11 +422,13 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
             code.insert(code.end(), bytes.data, bytes.data + bytes.size);
             blob_finish(&bytes);
             if (s->variant->type == MESA_SHADER_COMPUTE)
-                stage.maxTotalThreads = std::min<unsigned>(maxTotalThreads, s->variant->info.max_waves * s->variant->info.subgroup_size);
+                stage.maxTotalThreads = s->variant->has_barrier
+                    ? std::min<unsigned>(most, s->variant->info.max_waves * s->variant->info.subgroup_size)
+                    : most;
         }
-        tu_shader_free(s, compiler.alloc);
     }
-    if (result != VK_SUCCESS) throw Refusal("The GPU's compiler does not take this function");
+    best.free(compiler);
+    if (best.failed) throw Refusal("The GPU's compiler does not take this function");
 }
 
 }  // namespace compiler
