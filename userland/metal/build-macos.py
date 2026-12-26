@@ -3,9 +3,9 @@
 """Native Apple Silicon macOS build for TurnipMetal (SM8635 Adreno A735 / FD735).
 
 Builds:
-  1. Native arm64 llvm-tblgen + 8 arm64e-apple-macos26.0 static LLVM 21.1.8 libraries
+  1. Native arm64 llvm-tblgen + 12 arm64e-apple-macos26.0 static LLVM 21.1.8 libraries
      (from pins/metal-compiler.lock.toml, SHA-256 verified).
-  2. Three static Meson Turnip builds (from pins/mesa.lock.toml + 19 MIT patches)
+  2. Three static Meson Turnip builds (from pins/mesa.lock.toml + 27 MIT patches)
      targeting <A7XX>:
        - build-host-compiler -> runs native builtin-shaders -> emits builtin_shaders.h
        - build-compiler (arm64e, freedreno-kmds=wsl) -> compiler/libturnip.a
@@ -75,6 +75,10 @@ GENERATION = '<A7XX>'
 
 LLVM_LIBRARIES = (
     'BitReader',
+    'ScalarOpts',
+    'TransformUtils',
+    'Analysis',
+    'ProfileData',
     'Core',
     'Remarks',
     'BitstreamReader',
@@ -691,9 +695,13 @@ def build_compiler_plugin(
         f'-isystem{llvm_root / "llvm/include"}',
         f'-isystem{llvm_build / "include"}',
     ]
-    cxx_flags = [*target_flags, '-std=c++20', '-O3', '-DNDEBUG', '-fvisibility=hidden', '-Wall', '-Werror', *turnip_flags, *includes]
+    cxx_flags = [*target_flags, '-std=c++20', '-O3', '-DNDEBUG', '-fno-rtti', '-fvisibility=hidden', '-Wall', '-Werror', *turnip_flags, *includes]
 
     sources = sorted((METAL_DIR / 'compiler').glob('*.cpp'))
+    wanted = {src.stem + '.o' for src in sources}
+    for stale in objects_dir.glob('*.o'):
+        if stale.name not in wanted:
+            stale.unlink()
     pairs = [(src, objects_dir / f'{src.stem}.o') for src in sources]
     print(f'[compiler] compiling {len(pairs)} C++20 units for arm64e...', flush=True)
     with ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -755,7 +763,7 @@ def build_driver_bundle(
         '-Wall', '-Werror',
         '-I', str(mesa_tree / 'include'),
     ]
-    units = sorted((METAL_DIR / 'driver').glob('*.mm'))
+    units = sorted((METAL_DIR / 'driver').rglob('*.mm'))
     wanted = {u.stem + '.o' for u in units}
     for stale in objects_dir.glob('*.o'):
         if stale.name not in wanted:

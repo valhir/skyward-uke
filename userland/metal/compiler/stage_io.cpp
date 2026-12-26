@@ -8,6 +8,7 @@
 #include <limits>
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/Support/xxhash.h"
 
 #include "compiler/nir/nir_deref.h"
 
@@ -49,6 +50,13 @@ bool fsPrefetchEnabled() {
 nir_def *finite(nir_builder *b, nir_def *x) {
     constexpr double most = std::numeric_limits<float>::max();
     return nir_fmax(b, nir_fmin(b, x, nir_imm_floatN_t(b, most, x->bit_size)), nir_imm_floatN_t(b, -most, x->bit_size));
+}
+
+// Reads CompileKey::flipsPointCoord (or its pre-rename byte CompileKey::zero at the same offset before Track 3 merges shader_abi.h).
+template <typename Key>
+bool flipsPointCoord(const Key &key) {
+    if constexpr (requires { key.flipsPointCoord; }) return key.flipsPointCoord != 0;
+    else return key.zero != 0;
 }
 
 }  // namespace
@@ -330,7 +338,10 @@ nir_def *Translator::systemValue(llvm::StringRef kind) {
     } else if (entry.stage == shader::Stage::Fragment) {
         if (is("position")) return nir_load_frag_coord(&b);
         if (is("front_facing")) return nir_load_front_face(&b, 1);
-        if (is("point_coord")) return nir_load_point_coord(&b);
+        if (is("point_coord")) {
+            nir_def *at = nir_load_point_coord(&b);
+            return flipsPointCoord(key) ? nir_vec2(&b, nir_channel(&b, at, 0), nir_fsub_imm(&b, 1, nir_channel(&b, at, 1))) : at;
+        }
         if (is("sample_id")) return nir_load_sample_id(&b);
         if (is("sample_mask_in")) return nir_load_sample_mask_in(&b);
         if (is("primitive_id")) return nir_load_primitive_id(&b);
@@ -378,6 +389,17 @@ nir_def *Translator::shaderInput(unsigned location, llvm::Type *t, const Item *i
         v->data.sample = item && item->has("sample");
     }
     return fit(nir_load_var(&b, v), t);
+}
+
+// The service numbers what connects the two stages. Where it does not, the fragment function does, and the vertex function follows.
+std::optional<unsigned> Translator::varying(const Item &item) {
+    if (auto location = item.value("location")) return *location < 0 ? std::nullopt : std::optional<unsigned>(*location);
+    const bool numbers = entry.stage == shader::Stage::Fragment;
+    auto &names = numbers ? stage.varyings : stage.key.varyings;
+    const auto name = uint32_t(llvm::xxHash64(item.semantic()));
+    auto *found = llvm::find(names, name);
+    if (found == std::end(names) && numbers && (found = llvm::find(names, 0u)) != std::end(names)) *found = name;
+    return found == std::end(names) ? std::nullopt : std::optional<unsigned>(found - std::begin(names));
 }
 
 // The rasterizer starts at any corner of a triangle, another one for each, and goes on in the vertices' order. Its weights belong to the
@@ -446,8 +468,8 @@ Value Translator::argument(const Input &input) {
         return {shaderInput(VERT_ATTRIB_GENERIC0 + input.location(), t, &input)};
     }
     if (kind == "fragment_input") {
-        auto slot = input.value("location");           // the service numbers what connects the two stages
-        if (!slot || *slot < 0) throw Refusal("The fragment input " + input.name() + " has no location");
+        auto slot = varying(input);
+        if (!slot) throw Refusal("The fragment input " + input.name() + " has no location");
         return {shaderInput(VARYING_SLOT_VAR0 + *slot, t, &input)};
     }
     if (kind == "render_target") return {attachment(input.integer(0), t)};
@@ -491,8 +513,8 @@ void Translator::output(const Item &item, const Value &value, llvm::Type *t) {
     nir_def *x = value.def;
     if (!x) throw Refusal("The output attribute " + kind.str() + " is not supported");
     if (kind == "vertex_output") {                     // without a location, no fragment function reads it
-        if (auto slot = item.value("location").value_or(-1); slot >= 0)
-            outputVariable(VARYING_SLOT_VAR0 + slot, isFloat ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, isFloat ? finite(&b, number(x)) : index(x));
+        if (auto slot = varying(item))
+            outputVariable(VARYING_SLOT_VAR0 + *slot, isFloat ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, isFloat ? finite(&b, number(x)) : index(x));
     } else if (kind == "position") {
         auto *v = nir_variable_create(shader, nir_var_shader_out, glsl_vec4_type(), "position");
         v->data.location = VARYING_SLOT_POS;

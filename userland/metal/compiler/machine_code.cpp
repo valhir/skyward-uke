@@ -27,6 +27,8 @@ CodeGenerator::CodeGenerator() : state(std::make_unique<State>()) {
     if (tu_compiler_init(&state->compiler, &state->id, &state->info, &options, state->info.props.max_sets - 1, state->info.props.supports_double_threadsize, shader::ucheTrapBase,
                          vk_default_allocator()) != VK_SUCCESS)
         throw Refusal("The GPU's compiler does not start");
+    // Turnip's is Vulkan's limit, and numbers known to be that small are multiplied as 16 bits. Metal and the GPU go on beyond it.
+    std::ranges::fill(state->compiler.ir3->nir_options.max_workgroup_count, 0);
 }
 
 CodeGenerator::~CodeGenerator() { tu_compiler_finish(&state->compiler); }
@@ -221,6 +223,11 @@ struct Compiled {
         const auto *s = stages[MESA_SHADER_COMPUTE];
         return s && s->variant && s->variant->has_barrier ? s->variant->info.ldp_count + s->variant->info.stp_count : 0;
     }
+    unsigned privateAccesses() const {
+        unsigned sum = 0;
+        for (auto *s : stages) sum += stageSpills(s);
+        return sum;
+    }
 };
 
 bool hasWorkgroupBarrier(const nir_shader *shader) {
@@ -269,9 +276,9 @@ void promoteDescriptors(nir_shader *shader, const shader::CompiledStage &stage, 
     usedDirectSamplers = descCtx.usedDirectSamplers;
 }
 
-void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::CompileKey &key, unsigned maxTotalThreads, shader::CompiledStage &stage, std::vector<uint8_t> &code) {
+unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::CompileKey &key, unsigned maxTotalThreads, shader::CompiledStage &stage, std::vector<uint8_t> &code) {
     auto &compiler = state->compiler;
-    const unsigned most = maxTotalThreads ? maxTotalThreads : shader::mostThreads;
+    const unsigned most = maxTotalThreads ? std::min(maxTotalThreads, shader::mostThreads) : shader::mostThreads;
     nir_shader *nir[MESA_SHADER_STAGES]{};
     tu_shader_key keys[MESA_SHADER_STAGES]{};
     const unsigned requestedWidth = stage.threadExecutionWidth;
@@ -427,8 +434,10 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
                     : most;
         }
     }
+    const unsigned accesses = best.failed ? 0 : best.privateAccesses();
     best.free(compiler);
     if (best.failed) throw Refusal("The GPU's compiler does not take this function");
+    return accesses;
 }
 
 }  // namespace compiler

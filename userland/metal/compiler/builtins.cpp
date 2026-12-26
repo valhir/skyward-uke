@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "builtins.h"
+#include "precise.h"
 
 #include <cmath>
 #include <unordered_map>
@@ -29,18 +30,6 @@ void Call::refuse(const std::string &why) const { throw Refusal("The function " 
 // ---- conversions
 
 namespace {
-
-struct Math {
-    nir_builder *b;
-    uint32_t before;
-    Math(nir_builder *b, uint32_t added) : b(b), before(b->fp_math_ctrl) { b->fp_math_ctrl |= added; }
-    ~Math() { b->fp_math_ctrl = before; }
-};
-
-// A conversion loses what its type cannot hold, also where fast math would let a conversion back undo it.
-struct Exact : Math {
-    explicit Exact(nir_builder *b) : Math(b, nir_fp_exact) {}
-};
 
 nir_rounding_mode nirRoundingMode(ConvertRound round) {
     switch (round) {
@@ -202,19 +191,17 @@ nir_def *logarithm(nir_builder *b, nir_def *x) { return nir_fmul_imm(b, nir_flog
 nir_def *nearZero(nir_builder *b, nir_def *x, double limit, std::initializer_list<double> oddSeries, nir_def *otherwise) {
     return nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), limit), nir_fmul(b, x, polynomial(b, nir_fmul(b, x, x), oddSeries)), otherwise);
 }
-nir_def *hyperbolicSine(nir_builder *b, nir_def *x) {
-    nir_def *e = exponential(b, x);
-    return nearZero(b, x, 0.5, {1.0 / 5040, 1.0 / 120, 1.0 / 6, 1}, nir_fmul_imm(b, nir_fsub(b, e, nir_frcp(b, e)), 0.5));
+// These take the exponential of the magnitude.
+nir_def *hyperbolicSine(nir_builder *b, nir_def *x, nir_def *e) {
+    nir_def *far = nir_copysign(b, nir_fmul_imm(b, nir_fsub(b, e, nir_frcp(b, e)), 0.5), x);
+    return nearZero(b, x, 1, {1.0 / 362880, 1.0 / 5040, 1.0 / 120, 1.0 / 6, 1}, far);
 }
+nir_def *hyperbolicCosine(nir_builder *b, nir_def *e) { return nir_fmul_imm(b, nir_fadd(b, e, nir_frcp(b, e)), 0.5); }
 nir_def *hyperbolicTangent(nir_builder *b, nir_def *x) {
     const double one = x->bit_size == 16 ? 5 : 9;      // where the result rounds to it
     nir_def *bounded = nir_fclamp(b, x, like(b, x, -one), like(b, x, one)), *e = exponential(b, nir_fmul_imm(b, bounded, 2));
     nir_def *far = nir_fdiv(b, nir_fadd_imm(b, e, -1), nir_fadd_imm(b, e, 1));
     return nearZero(b, x, 0.25, {62.0 / 2835, -17.0 / 315, 2.0 / 15, -1.0 / 3, 1}, far);
-}
-nir_def *inverseHyperbolicSine(nir_builder *b, nir_def *x) {
-    nir_def *y = nir_fabs(b, x), *far = logarithm(b, nir_fadd(b, y, nir_fsqrt(b, nir_fadd_imm(b, nir_fmul(b, y, y), 1))));
-    return nearZero(b, x, 0.25, {-5.0 / 112, 3.0 / 40, -1.0 / 6, 1}, nir_copysign(b, far, x));
 }
 nir_def *inverseHyperbolicTangent(nir_builder *b, nir_def *x) {
     nir_def *far = nir_fmul_imm(b, logarithm(b, nir_fdiv(b, nir_fadd_imm(b, x, 1), nir_fsub_imm(b, 1, x))), 0.5);
@@ -229,9 +216,12 @@ nir_def *arccosine(nir_builder *b, nir_def *x) {
     nir_def *p = arccosineOfMagnitude(b, nir_fabs(b, x));
     return nir_bcsel(b, nir_flt_imm(b, x, 0), nir_fsub_imm(b, M_PI, p), p);
 }
+// Above a half by way of asin(x) = pi / 2 - 2 asin(sqrt((1 - x) / 2)). The polynomial is that of S. L. Moshier's Cephes.
 nir_def *arcsine(nir_builder *b, nir_def *x) {
-    nir_def *far = nir_copysign(b, nir_fsub_imm(b, M_PI_2, arccosineOfMagnitude(b, nir_fabs(b, x))), x);
-    return nearZero(b, x, 0.5, {63.0 / 2816, 35.0 / 1152, 5.0 / 112, 3.0 / 40, 1.0 / 6, 1}, far);
+    nir_def *y = nir_fabs(b, x), *great = nir_flt(b, like(b, x, 0.5), y), *z = nir_bcsel(b, great, nir_fmul_imm(b, nir_fsub_imm(b, 1, y), 0.5), nir_fmul(b, y, y));
+    y = nir_bcsel(b, great, nir_fsqrt(b, z), y);
+    y = nir_fadd(b, y, nir_fmul(b, nir_fmul(b, y, z), polynomial(b, z, {4.2163199048e-2, 2.4181311049e-2, 4.5470025998e-2, 7.4953002686e-2, 1.6666752422e-1})));
+    return nir_copysign(b, nir_bcsel(b, great, nir_fsub_imm(b, M_PI_2, nir_fmul_imm(b, y, 2)), y), x);
 }
 // The angle of (x, y), from the series of Abramowitz and Stegun 4.4.49 for the smaller coordinate over the larger.
 nir_def *angle(nir_builder *b, nir_def *y, nir_def *x) {
@@ -253,15 +243,48 @@ nir_def *sineOfHalfTurns(nir_builder *b, nir_def *x) {
     nir_def *t = withinTurn(b, x), *mirrored = nir_copysign(b, nir_fsub_imm(b, 1, nir_fabs(b, t)), t);
     return nir_fsin(b, nir_fmul_imm(b, nir_bcsel(b, nir_flt(b, like(b, x, 0.5), nir_fabs(b, t)), mirrored, t), M_PI));
 }
+nir_def *slope(nir_builder *b, const precise::Wave &wave) { return nir_fdiv(b, wave.sine, wave.cosine); }
 nir_def *cosineOfHalfTurns(nir_builder *b, nir_def *x) { return nir_fsin(b, nir_fmul_imm(b, nir_fsub_imm(b, 0.5, nir_fabs(b, withinTurn(b, x))), M_PI)); }
 // The magnitude's power, with the sign of an odd integral power of a negative base.
-nir_def *power(nir_builder *b, nir_def *x, nir_def *y) {
-    nir_def *magnitude = nir_fpow(b, nir_fabs(b, x), y);
+nir_def *power(nir_builder *b, nir_def *x, nir_def *y, nir_def *magnitude) {
     nir_def *whole = nir_feq(b, y, nir_ftrunc(b, y)), *half = nir_fmul_imm(b, y, 0.5), *odd = nir_iand(b, whole, nir_fneu(b, half, nir_ftrunc(b, half)));
     nir_def *negative = nir_bcsel(b, odd, nir_fneg(b, magnitude), nir_bcsel(b, whole, magnitude, like(b, x, NAN)));
     nir_def *result = nir_bcsel(b, nir_flt_imm(b, x, 0), negative, magnitude);
     return nir_bcsel(b, nir_feq_imm(b, y, 0), like(b, x, 1), result);
 }
+nir_def *integralPower(nir_builder *b, nir_def *x, nir_def *n) {
+    nir_def *y = nir_i2fN(b, n, x->bit_size);
+    return power(b, x, y, nir_fpow(b, nir_fabs(b, x), y));
+}
+nir_def *root(nir_builder *b, nir_def *x, nir_def *n) {
+    nir_def *magnitude = nir_fpow(b, nir_fabs(b, x), nir_frcp(b, nir_i2fN(b, n, x->bit_size)));
+    nir_def *negative = nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, n, 1)), nir_fneg(b, magnitude), like(b, x, NAN));
+    return nir_bcsel(b, nir_flt_imm(b, x, 0), negative, magnitude);
+}
+nir_def *hypotenuse(nir_builder *b, nir_def *x, nir_def *y) {              // scaled, so that no square overflows
+    nir_def *greater = nir_fmax(b, nir_fabs(b, x), nir_fabs(b, y)), *slope = nir_fdiv(b, nir_fmin(b, nir_fabs(b, x), nir_fabs(b, y)), greater);
+    return nir_bcsel(b, nir_feq_imm(b, greater, 0), greater, nir_fmul(b, greater, nir_fsqrt(b, nir_fadd_imm(b, nir_fmul(b, slope, slope), 1))));
+}
+nir_def *logarithmOfOneAnd(nir_builder *b, nir_def *x) {
+    nir_def *near = nir_fmul_imm(b, inverseHyperbolicTangent(b, nir_fdiv(b, x, nir_fadd_imm(b, x, 2))), 2);
+    return nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), 0.5), near, logarithm(b, nir_fadd_imm(b, x, 1)));
+}
+nir_def *inverseHyperbolicSine(nir_builder *b, nir_def *x) {
+    nir_def *y = nir_fabs(b, x), *inverse = nir_frcp(b, y);
+    nir_def *more = nir_fmul(b, y, nir_frcp(b, nir_fadd(b, inverse, nir_fsqrt(b, nir_fadd_imm(b, nir_fmul(b, inverse, inverse), 1)))));
+    return nir_copysign(b, logarithmOfOneAnd(b, nir_fadd(b, y, more)), x);
+}
+nir_def *inverseHyperbolicCosine(nir_builder *b, nir_def *x) {
+    nir_def *more = nir_fadd_imm(b, x, -1);
+    return logarithmOfOneAnd(b, nir_fadd(b, more, nir_fmul(b, nir_fsqrt(b, more), nir_fsqrt(b, nir_fadd_imm(b, x, 1)))));
+}
+nir_def *exponentialLessOne(nir_builder *b, nir_def *x) {
+    return nir_fmul(b, hyperbolicTangent(b, nir_fmul_imm(b, x, 0.5)), nir_fadd_imm(b, exponential(b, x), 1));
+}
+nir_def *exponentOf(nir_builder *b, nir_def *x) {
+    return nir_bcsel(b, nir_feq_imm(b, x, 0), like(b, x, -INFINITY), nir_i2fN(b, nir_iadd_imm(b, nir_frexp_exp(b, x), -1), x->bit_size));
+}
+nir_def *remainder(nir_builder *b, nir_def *x, nir_def *y) { return nir_fsub(b, x, nir_fmul(b, y, nir_fround_even(b, nir_fdiv(b, x, y)))); }
 nir_def *median(nir_builder *b, nir_def **x, nir_def *(*least)(nir_builder *, nir_def *, nir_def *), nir_def *(*greatest)(nir_builder *, nir_def *, nir_def *)) {
     return greatest(b, least(b, greatest(b, x[0], x[1]), x[2]), least(b, x[0], x[1]));
 }
@@ -385,6 +408,12 @@ template <nir_op op> nir_def *inclusive(nir_builder *b, nir_def **x) { return ni
 // A count that all threads agree on, as Metal asks for, is one instruction for these; nir_shuffle takes a loop.
 nir_def *down(nir_builder *b, nir_def *x, nir_def *count) { return nir_shuffle_down(b, x, nir_u2u32(b, count)); }
 nir_def *up(nir_builder *b, nir_def *x, nir_def *count) { return nir_shuffle_up(b, x, nir_u2u32(b, count)); }
+// Without a thread that far off Metal leaves the result open. MLX's reductions to an index count on one that does no harm: the thread's own.
+nir_def *downWithin(nir_builder *b, nir_def *x, nir_def *count) {
+    nir_def *there = nir_ult(b, nir_iadd(b, lane(b), nir_u2u32(b, count)), nir_load_subgroup_size(b));
+    return nir_bcsel(b, there, down(b, x, count), x);
+}
+nir_def *upWithin(nir_builder *b, nir_def *x, nir_def *count) { return nir_bcsel(b, nir_uge(b, lane(b), nir_u2u32(b, count)), up(b, x, count), x); }
 
 nir_def *fromQuadThread(nir_builder *b, nir_def *x, nir_def *index) {
     index = nir_u2u32(b, index);
@@ -422,17 +451,19 @@ nir_variable_mode memories(uint64_t flags) {
 }
 
 // The operands are flags and scope, with the memory order between them since AIR 2.9; scope 4 is the simdgroup.
+// OpenCL hands on its own flags, with global and local memory the other way round and not always constant: it gets all memories.
 Value barrier(const Call &c) {
     const bool ordered = c.count() == 3;
     const uint64_t scope = c.immediate(ordered ? 2 : 1);
     const bool simdgroup = ordered ? c.name.starts_with("simdgroup") : scope == 4;
-    auto modes = memories(c.immediate(0));
+    auto modes = memories(ordered ? c.immediate(0) : 1 | 2 | 4);
     nir_barrier(c.b(), .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, .memory_scope = !modes ? SCOPE_NONE : scope == 4 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP,
                 .memory_semantics = modes ? NIR_MEMORY_ACQ_REL : nir_memory_semantics(0), .memory_modes = modes);
     return {};
 }
 Value fence(const Call &c) {
-    if (auto modes = memories(c.immediate(0)); modes && c.immediate(1))
+    auto *flags = dyn_cast<llvm::ConstantInt>(c.operand(0));                // OpenCL's may be a variable here too
+    if (auto modes = memories(flags ? flags->getZExtValue() : 1 | 2 | 4); modes && c.immediate(1))
         nir_barrier(c.b(), .execution_scope = SCOPE_NONE, .memory_scope = c.immediate(2) == 2 ? SCOPE_DEVICE : SCOPE_WORKGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
     return {};
 }
@@ -505,11 +536,27 @@ Value functionPointer(const Call &c) {
 Value isZero(const Call &c) { return {nir_ieq_imm(c.b(), c.def(0), 0)}; }
 Value discard(const Call &c) { return nir_demote(c.b()), Value{}; }
 
+Value reverseBits(const Call &c) {
+    nir_def *x = c.def(0);
+    return {nir_ushr_imm(c.b(), reversed(c.b(), x), x->bit_size - c.call.getType()->getScalarSizeInBits())};      // LLVM swaps two flags as an i2
+}
 Value sineAndCosine(const Call &c) {
     nir_def *x = c.def(0);
     auto *t = c.call.getType();
     c.t.store(c.t.deref(c.operand(1), t), t, {nir_fcos(c.b(), x)}, 0);
     return {nir_fsin(c.b(), x)};
+}
+Value preciseSineAndCosine(const Call &c) {
+    const auto wave = precise::wave(c.b(), c.def(0));
+    auto *t = c.call.getType();
+    c.t.store(c.t.deref(c.operand(1), t), t, {wave.cosine}, 0);
+    return {wave.sine};
+}
+Value fraction(const Call &c) {                       // OpenCL's leaves the whole part in a second operand
+    auto *b = c.b();
+    nir_def *x = c.def(0);
+    if (auto *t = c.call.getType(); c.count() == 2) c.t.store(c.t.deref(c.operand(1), t), t, {nir_ffloor(b, x)}, 0);
+    return {nir_fmin(b, nir_ffract(b, x), like(b, x, x->bit_size == 16 ? 0x1.ffcp-1 : 0x1.fffffep-1))};
 }
 Value fractionAndExponent(const Call &c) {
     nir_def *x = c.def(0);
@@ -533,28 +580,45 @@ using Emit = Value (*)(const Call &);
 #define N(expression) A((Math(b, nir_fp_preserve_nan), expression))
 #define S(attribute) [](const Call &c) -> Value { return system(c, attribute); }
 
+// Those of 32-bit floats, by name without type, that differ from their fast_ form.
+const std::unordered_map<std::string_view, Emit> &preciseTable() {
+    static const std::unordered_map<std::string_view, Emit> entries = {
+        {"sqrt", A(precise::squareRoot(b, x[0]))}, {"fmod", A(precise::remainder(b, x[0], x[1]))},
+        {"exp", A(precise::exponential(b, x[0]))}, {"exp10", A(precise::powerOfTen(b, x[0]))},
+        {"sinh", A(hyperbolicSine(b, x[0], precise::exponential(b, nir_fabs(b, x[0]))))}, {"cosh", A(hyperbolicCosine(b, precise::exponential(b, nir_fabs(b, x[0]))))},
+        {"pow", A(power(b, x[0], x[1], precise::powerOfMagnitude(b, x[0], x[1])))}, {"powr", A(precise::powerOfMagnitude(b, x[0], x[1]))},
+        {"sin", A(precise::wave(b, x[0]).sine)}, {"cos", A(precise::wave(b, x[0]).cosine)}, {"tan", A(slope(b, precise::wave(b, x[0])))}, {"sincos", preciseSineAndCosine},
+        {"sinpi", A(precise::waveOfHalfTurns(b, x[0]).sine)}, {"cospi", A(precise::waveOfHalfTurns(b, x[0]).cosine)}, {"tanpi", A(slope(b, precise::waveOfHalfTurns(b, x[0])))}};
+    return entries;
+}
+
 // By name without prefix, sign (where it does not matter) and type.
 const std::unordered_map<std::string_view, Emit> &table() {
     static const std::unordered_map<std::string_view, Emit> entries = {
         // float
         {"fabs", A(nir_fabs(b, x[0]))}, {"floor", A(nir_ffloor(b, x[0]))}, {"ceil", A(nir_fceil(b, x[0]))}, {"trunc", A(nir_ftrunc(b, x[0]))},
-        {"rint", A(nir_fround_even(b, x[0]))}, {"round", A(roundAway(b, x[0]))}, {"fract", A(nir_fmin(b, nir_ffract(b, x[0]), like(b, x[0], x[0]->bit_size == 16 ? 0x1.ffcp-1 : 0x1.fffffep-1)))},
+        {"rint", A(nir_fround_even(b, x[0]))}, {"round", A(roundAway(b, x[0]))}, {"fract", fraction},
         {"sqrt", A(nir_fsqrt(b, x[0]))}, {"rsqrt", A(nir_frsq(b, x[0]))}, {"sign", A(nir_fsign(b, x[0]))}, {"saturate", N(nir_fsat(b, x[0]))},
         {"exp", A(exponential(b, x[0]))}, {"exp2", A(nir_fexp2(b, x[0]))}, {"exp10", A(nir_fexp2(b, nir_fmul_imm(b, x[0], M_LN10 / M_LN2)))},
         {"log", A(logarithm(b, x[0]))}, {"log2", A(nir_flog2(b, x[0]))}, {"log10", A(nir_fmul_imm(b, nir_flog2(b, x[0]), M_LN2 / M_LN10))},
         {"sin", A(nir_fsin(b, x[0]))}, {"cos", A(nir_fcos(b, x[0]))}, {"tan", A(nir_fdiv(b, nir_fsin(b, x[0]), nir_fcos(b, x[0])))},
         {"sinpi", A(sineOfHalfTurns(b, x[0]))}, {"cospi", A(cosineOfHalfTurns(b, x[0]))}, {"tanpi", A(nir_fdiv(b, sineOfHalfTurns(b, x[0]), cosineOfHalfTurns(b, x[0])))},
         {"asin", A(arcsine(b, x[0]))}, {"acos", A(arccosine(b, x[0]))}, {"atan", A(angle(b, x[0], like(b, x[0], 1)))}, {"atan2", A(angle(b, x[0], x[1]))},
-        {"sinh", A(hyperbolicSine(b, x[0]))}, {"cosh", A(nir_fmul_imm(b, nir_fadd(b, exponential(b, x[0]), exponential(b, nir_fneg(b, x[0]))), 0.5))},
+        {"sinh", A(hyperbolicSine(b, x[0], exponential(b, nir_fabs(b, x[0]))))}, {"cosh", A(hyperbolicCosine(b, exponential(b, nir_fabs(b, x[0]))))},
         {"tanh", A(hyperbolicTangent(b, x[0]))}, {"asinh", A(inverseHyperbolicSine(b, x[0]))},
-        {"acosh", A(logarithm(b, nir_fadd(b, x[0], nir_fsqrt(b, nir_fadd_imm(b, nir_fmul(b, x[0], x[0]), -1)))))}, {"atanh", A(inverseHyperbolicTangent(b, x[0]))},
-        {"pow", A(power(b, x[0], x[1]))}, {"powr", A(nir_fpow(b, x[0], x[1]))}, {"fmod", A(nir_fsub(b, x[0], nir_fmul(b, x[1], nir_ftrunc(b, nir_fdiv(b, x[0], x[1])))))},
+        {"acosh", A(inverseHyperbolicCosine(b, x[0]))}, {"atanh", A(inverseHyperbolicTangent(b, x[0]))},
+        {"pow", A(power(b, x[0], x[1], nir_fpow(b, nir_fabs(b, x[0]), x[1])))}, {"powr", A(nir_fpow(b, x[0], x[1]))}, {"fmod", A(nir_fsub(b, x[0], nir_fmul(b, x[1], nir_ftrunc(b, nir_fdiv(b, x[0], x[1])))))},
         {"fdim", A(nir_fmax(b, nir_fsub(b, x[0], x[1]), like(b, x[0], 0)))}, {"copysign", A(nir_copysign(b, x[0], x[1]))}, {"ldexp", A(nir_ldexp(b, x[0], x[1]))},
         {"fmin", N(nir_fmin(b, x[0], x[1]))}, {"fmax", N(nir_fmax(b, x[0], x[1]))}, {"minnum", N(nir_fmin(b, x[0], x[1]))}, {"maxnum", N(nir_fmax(b, x[0], x[1]))},
         {"fmin3", N(nir_fmin(b, nir_fmin(b, x[0], x[1]), x[2]))}, {"fmax3", N(nir_fmax(b, nir_fmax(b, x[0], x[1]), x[2]))},
         {"fmedian3", N(median(b, x, nir_fmin, nir_fmax))}, {"clamp", N(nir_fmin(b, nir_fmax(b, x[0], x[1]), x[2]))}, {"mix", A(nir_flrp(b, x[0], x[1], x[2]))},
         {"fma", A(nir_ffma_weak(b, x[0], x[1], x[2]))}, {"fmuladd", A(nir_ffma_weak(b, x[0], x[1], x[2]))}, {"dot", A(nir_fdot(b, x[0], x[1]))},
         {"sincos", sineAndCosine}, {"frexp", fractionAndExponent},
+        {"mad", A(nir_ffma_weak(b, x[0], x[1], x[2]))}, {"hypot", A(hypotenuse(b, x[0], x[1]))}, {"cbrt", A(nir_copysign(b, nir_fpow(b, nir_fabs(b, x[0]), like(b, x[0], 1.0 / 3)), x[0]))},
+        {"pown", A(integralPower(b, x[0], x[1]))}, {"rootn", A(root(b, x[0], x[1]))}, {"remainder", A(remainder(b, x[0], x[1]))},
+        {"log1p", A(logarithmOfOneAnd(b, x[0]))}, {"expm1", A(exponentialLessOne(b, x[0]))}, {"logb", A(exponentOf(b, x[0]))},
+        {"asinpi", A(nir_fmul_imm(b, arcsine(b, x[0]), M_1_PI))}, {"acospi", A(nir_fmul_imm(b, arccosine(b, x[0]), M_1_PI))},
+        {"atanpi", A(nir_fmul_imm(b, angle(b, x[0], like(b, x[0], 1)), M_1_PI))}, {"atan2pi", A(nir_fmul_imm(b, angle(b, x[0], x[1]), M_1_PI))},
         {"dfdx", A(derivative(b, x[0], horizontal))}, {"dfdy", A(derivative(b, x[0], vertical))},
         {"fwidth", A(nir_fadd(b, nir_fabs(b, derivative(b, x[0], horizontal)), nir_fabs(b, derivative(b, x[0], vertical))))},
 
@@ -576,9 +640,11 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"mad_sat.s", A(multiplyAddSaturating(b, x, true))}, {"mad_sat.u", A(multiplyAddSaturating(b, x, false))},
         {"rotate", A(shiftLeft(b, x[0], x[0], x[1]))}, {"fshl", A(shiftLeft(b, x[0], x[1], x[2]))}, {"fshr", A(shiftRight(b, x[0], x[1], x[2]))},
         {"popcount", A(nir_bit_count(b, x[0]))}, {"ctpop", A(nir_bit_count(b, x[0]))}, {"clz", A(leadingZeros(b, x[0]))}, {"ctlz", A(leadingZeros(b, x[0]))},
-        {"ctz", A(trailingZeros(b, x[0]))}, {"cttz", A(trailingZeros(b, x[0]))}, {"reverse_bits", A(reversed(b, x[0]))}, {"bitreverse", A(reversed(b, x[0]))},
+        {"ctz", A(trailingZeros(b, x[0]))}, {"cttz", A(trailingZeros(b, x[0]))}, {"reverse_bits", A(reversed(b, x[0]))}, {"bitreverse", reverseBits},
         {"bswap", A(byteSwap(b, x[0]))}, {"extract_bits.s", A(extractBits(b, x, true))}, {"extract_bits.u", A(extractBits(b, x, false))}, {"insert_bits", A(insertBits(b, x))},
         {"any", A(nir_bany(b, x[0]))}, {"all", A(nir_ball(b, x[0]))},
+        {"any_msb", A(nir_b2i32(b, nir_bany(b, nir_ilt_imm(b, x[0], 0))))}, {"all_msb", A(nir_b2i32(b, nir_ball(b, nir_ilt_imm(b, x[0], 0))))},
+        {"mul24", A(nir_imul(b, x[0], x[1]))}, {"mad24", A(nir_iadd(b, nir_imul(b, x[0], x[1]), x[2]))},
 
         // packed formats
         {"pack.unorm4x8", A(packFields(b, x[0], bytes4, false))}, {"unpack.unorm4x8", A(unpackFields(b, x[0], bytes4, false))},
@@ -598,7 +664,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"simd_ballot", A(ballot(b, x[0]))}, {"simd_active_threads_mask", A(ballot(b, nir_imm_true(b)))},
         {"simd_broadcast_first", A(nir_read_first_invocation(b, x[0]))}, {"simd_broadcast", A(nir_read_invocation(b, x[0], nir_u2u32(b, x[1])))},
         {"simd_shuffle", A(nir_shuffle(b, x[0], nir_u2u32(b, x[1])))}, {"simd_shuffle_xor", A(nir_shuffle_xor(b, x[0], nir_u2u32(b, x[1])))},
-        {"simd_shuffle_down", A(down(b, x[0], x[1]))}, {"simd_shuffle_up", A(up(b, x[0], x[1]))},
+        {"simd_shuffle_down", A(downWithin(b, x[0], x[1]))}, {"simd_shuffle_up", A(upWithin(b, x[0], x[1]))},
         {"simd_shuffle_rotate_down", A(nir_rotate(b, x[0], nir_u2u32(b, x[1])))},
         {"simd_shuffle_rotate_up", A(nir_rotate(b, x[0], nir_isub(b, nir_load_subgroup_size(b), nir_u2u32(b, x[1]))))},
         {"simd_shuffle_and_fill_down", A(shuffleAndFill(b, x, true))}, {"simd_shuffle_and_fill_up", A(shuffleAndFill(b, x, false))},
@@ -626,6 +692,12 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"quad_max", A((reduce<nir_op_fmax, 4>(b, x)))}, {"quad_max.s", A((reduce<nir_op_imax, 4>(b, x)))}, {"quad_max.u", A((reduce<nir_op_umax, 4>(b, x)))},
         {"quad_and", A((reduce<nir_op_iand, 4>(b, x)))}, {"quad_or", A((reduce<nir_op_ior, 4>(b, x)))}, {"quad_xor", A((reduce<nir_op_ixor, 4>(b, x)))},
         {"simd_is_helper_thread", A(isHelper(b))}, {"quad_is_helper_thread", A(isHelper(b))},
+
+        // matrices of a simdgroup
+        {"simdgroup_matrix_8x8_load", loadMatrix}, {"simdgroup_matrix_8x8_load_bf16", loadMatrix}, {"simdgroup_matrix_8x8_store", storeMatrix},
+        {"simdgroup_matrix_8x8_store_bf16", storeMatrix}, {"simdgroup_matrix_8x8_init_filled", filledMatrix}, {"simdgroup_matrix_8x8_init_diag", diagonalMatrix},
+        {"simdgroup_matrix_8x8_get_num_elements_per_thread", elementsPerThread}, {"simdgroup_matrix_8x8_get_element_coordinates", elementCoordinates},
+        {"simdgroup_matrix_8x8_multiply_accumulate", multiplyAccumulate},
 
         // memory
         {"wg.barrier", barrier}, {"simdgroup.barrier", barrier}, {"atomic.fence", fence},
@@ -686,10 +758,11 @@ std::string withoutTypes(StringRef name) {
 }
 
 Emit find(StringRef name) {
-    for (auto prefix : {"fast_", "native_", "half_"})
-        if (name.consume_front(prefix)) break;
+    const bool fast = llvm::any_of(std::initializer_list<StringRef>{"fast_", "native_", "half_"}, [&](StringRef prefix) { return name.consume_front(prefix); });
     auto &entries = table();
     std::string family = withoutTypes(name);
+    if (!fast && name.ends_with("f32"))
+        if (auto it = preciseTable().find(family); it != preciseTable().end()) return it->second;
     if (auto it = entries.find(family); it != entries.end()) return it->second;
     if (auto base = StringRef(family); base.consume_back(".s") || base.consume_back(".u"))
         if (auto it = entries.find(std::string_view(base)); it != entries.end()) return it->second;
@@ -705,7 +778,7 @@ Value emitBuiltin(Translator &t, const llvm::CallInst &call, StringRef name) {
     if (!bare.consume_front("air.") && !bare.consume_front("llvm.")) throw Refusal("The function " + name.str() + " is not linked in");
     auto emit = find(bare);
     if (!emit) throw Refusal("The function " + name.str() + " is not supported");
-    if (bare.starts_with("simd_")) t.stage.threadExecutionWidth = simdgroupThreads;
+    if (bare.starts_with("simd_") || bare.starts_with("simdgroup_matrix_")) t.stage.threadExecutionWidth = simdgroupThreads;
     return emit({t, call, bare});
 }
 #endif  // !TURNIP_METAL_BUILTINS_NIR_ONLY
