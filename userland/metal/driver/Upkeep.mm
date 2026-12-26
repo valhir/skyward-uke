@@ -17,30 +17,12 @@ std::vector<ArgumentBlock> &pool() {
 
 ArgumentBlock makeBlock(adreno::Device *gpu, size_t bytes) {
     ArgumentBlock block = {};
-    if (adreno::allocate(gpu, bytes, 4096, adreno::Storage::Shared, &block.memory)) {
-        const VkBufferCreateInfo info = {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = bytes,
-            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-        };
-        if (vkCreateBuffer(gpu->handle, &info, nullptr, &block.buffer) == VK_SUCCESS &&
-            vkBindBufferMemory(gpu->handle, block.buffer, block.memory.memory, block.memory.offset) == VK_SUCCESS)
-            return block;
-        if (block.buffer) {
-            vkDestroyBuffer(gpu->handle, block.buffer, nullptr);
-            block.buffer = VK_NULL_HANDLE;
-        }
-        adreno::free(gpu, block.memory);
-        block.memory = {};
-    }
-    // OOM CPU fallback: leave block.buffer == VK_NULL_HANDLE so no unbound VkBuffer is ever passed to Turnip.
-    block.memory = {.bytes = bytes, .contents = operator new(bytes)};
+    if (!adreno::allocate(gpu, bytes, 4096, adreno::Storage::Shared, &block.memory))
+        block.memory = {.bytes = bytes, .contents = operator new(bytes)};
     return block;
 }
 
 void freeBlock(adreno::Device *gpu, const ArgumentBlock &block) {
-    if (block.buffer) vkDestroyBuffer(gpu->handle, block.buffer, nullptr);
     if (block.isOfGpu()) adreno::free(gpu, block.memory);
     else operator delete(block.memory.contents);
 }
@@ -68,7 +50,7 @@ Slice Upkeep::allocate(size_t bytes, size_t alignment) {
     }
     _used = at + bytes;
     const ArgumentBlock &block = _blocks.back();
-    return {static_cast<char *>(block.memory.contents) + at, block.memory.address + at, block.buffer, at};
+    return {static_cast<char *>(block.memory.contents) + at, block.memory.address + at};
 }
 
 Slice Upkeep::copy(const void *bytes, size_t length) {

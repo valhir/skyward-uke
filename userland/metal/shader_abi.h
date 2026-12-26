@@ -18,6 +18,9 @@ constexpr uint64_t ucheTrapBase = 0x0001fffffffff000ull;
 // vertex attributes, so bit 2 is off; so is bit 5, for vertex outputs that the fragment function does not read to be left out.
 constexpr int bitcodeVersion = 32023;
 constexpr uint64_t serviceFlags = 1 << 3 | 1 << 4 | 1 << 8;
+// OpenGL's translator calls every integer output of a vertex function unsigned, which the service then finds unlike the fragment function's
+// input. With bit 5 it does not compare or number them, so the driver connects the stages, as Apple's do.
+constexpr uint64_t openGLServiceFlags = serviceFlags | 1 << 5;
 
 enum class Stage : uint8_t { Vertex, Fragment, Compute };
 
@@ -43,12 +46,13 @@ struct CompileKey {
     Stage stage;
     uint8_t samples;               // fragment: the raster sample count
     uint8_t amplification;         // vertex, fragment: the most views one vertex may go to
-    uint8_t zero;
+    uint8_t flipsPointCoord : 4;   // fragment: a point's coordinate goes up, not down
+    uint8_t zero : 4;
     Tessellation tessellation;     // vertex
     uint16_t threads[3];           // compute: the threadgroup size the pipeline requires, or zero
     uint16_t colorCodes;           // fragment: a ColorCode of two bits per colour attachment
     uint64_t codedTextures;        // fragment, compute: the textures of index 0 to 63 that TextureCodes describes
-    uint32_t varyings[32];         // vertex: CompiledStage::varyings of the fragment function (vertexNumbers for barycentrics)
+    uint32_t varyings[32];         // vertex: CompiledStage::varyings of the fragment function
 
     constexpr ColorCode colorCode(unsigned attachment) const { return ColorCode(colorCodes >> 2 * attachment & 3); }
     bool operator==(const CompileKey &) const = default;
@@ -163,7 +167,7 @@ struct CompiledStage {
     uint8_t directTextures;                            // fragment: bitmask of texture(0..3) mirrored in descriptor set 1
     uint8_t directSamplers;                            // fragment: bits 0..3 sampler(0..3), bits 4..7 constantSampler[0..3] in set 1
     uint32_t vertexAttributes, floatAttributes;        // vertex: attribute indices it fetches, and those of floating point
-    uint32_t varyings[32];                             // fragment: vertexNumbers at vertexNumberVarying..+1 for barycentrics
+    uint32_t varyings[32];                             // fragment, of OpenGL: hashes of its inputs' names, by location; and vertexNumbers
     uint32_t codeBytes[3];                             // vertex, then tessellation control and evaluation; or the one stage
 };
 

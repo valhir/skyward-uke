@@ -188,6 +188,19 @@ void RenderPass::setStoreAction(MTLStoreAction action, unsigned color) {
     if (color < 8) _color[color].store = action;
 }
 
+void RenderPass::storeAs(const RenderPass &last) {
+    const auto take = [](Attachment &one, const Attachment &from) {
+        one.store = from.store;
+        one.resolveTexture = from.resolveTexture;
+        one.resolveLevel = from.resolveLevel;
+        one.resolveSlice = from.resolveSlice;
+        one.resolveMode = from.resolveMode;
+    };
+    for (uint32_t i = 0; i < _colors; i++) take(_color[i], last._color[i]);
+    take(_depth, last._depth);
+    take(_stencil, last._stencil);
+}
+
 static_assert(int(MTLLoadActionDontCare) == int(renderpass::LoadOp::DontCare) &&
               int(MTLLoadActionLoad) == int(renderpass::LoadOp::Load) &&
               int(MTLLoadActionClear) == int(renderpass::LoadOp::Clear));
@@ -230,8 +243,8 @@ bool RenderPass::canMergeWith(const RenderPass &next, std::span<const std::uniqu
         VkRect2D drawn = {};
         for (const auto &part : parts) {
             if (!part->queries.empty()) info.hasQueries = true;
-            if (!part->updates.empty()) info.hasFenceUpdates = true;
-            if (!part->waits.empty()) info.hasFenceWaits = true;
+            if (!part->updates.empty() || !part->after.empty()) info.hasFenceUpdates = true;
+            if (!part->waits.empty() || !part->before.empty()) info.hasFenceWaits = true;
             if (!part->copies.empty()) info.hasCopies = true;
             if (part->hasIndirectWrites) info.hasIndirectWrites = true;
             if (part->hasRenderTargetBarrier) info.hasRenderTargetBarrier = true;
@@ -334,10 +347,11 @@ VkRect2D RenderPass::inWholeBlocks(VkRect2D area, const adreno::Device *gpu) con
              std::min(_height, (bottom + block.height - 1) / block.height * block.height) - y}};
 }
 
-void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *const> parts) {
-    if (NSString *problem = problemWithResolves()) return [commandBuffer fail:[@"render pass: " stringByAppendingString:problem]];
-    Hazards &hazards = commandBuffer->_hazards;
-    VkCommandBuffer commands = commandBuffer.commands;
+void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) {
+    if (recording.failure()) return;
+    if (NSString *problem = problemWithResolves()) return recording.fail([@"render pass: " stringByAppendingString:problem]);
+    Hazards &hazards = recording.hazards;
+    VkCommandBuffer commands = recording.commands();
 
     bool matters = false;
     VkRect2D drawn = {};
@@ -347,7 +361,7 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         matters |= part->commandsMatter();
         drawn = join(drawn, part->drawn);
         usedColors |= part->usedColors;
-        part->copies.refresh(commands, hazards);
+        part->copies.refresh(recording);
     }
     leaveOutUnused(usedColors);
     Copies targets;
@@ -355,7 +369,7 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         if (one.texture && one.texture->_copied) targets.add(one.texture, stores(one.store));
         if (one.resolveTexture && one.resolveTexture->_copied) targets.add(one.resolveTexture, resolves(one.store));
     });
-    targets.refresh(commands, hazards);
+    targets.refresh(recording);
 
     const bool partial = onlyLoads();
     const bool promoteDepth16 = promotesDepth16();
@@ -366,15 +380,15 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
     if (matters || !partial) {
         AdrenoTexture *shadowDepth = nil, *shadowResolve = nil;
         if (promoteDepth16) {
-            shadowDepth = shadowDepthFor(commandBuffer->_device, _depth.texture, _depth.level, _layers, _samples,
+            shadowDepth = shadowDepthFor(recording.device, _depth.texture, _depth.level, _layers, _samples,
                                          !loadShadow && !storeShadow);
-            if (!shadowDepth || ![shadowDepth findMemory]) return [commandBuffer failWithoutMemoryFor:@"a depth attachment"];
-            commandBuffer->_upkeep.retain(shadowDepth);
+            if (!shadowDepth || ![shadowDepth findMemory]) return recording.failWithoutMemoryFor(@"a depth attachment");
+            recording.upkeep.retain(shadowDepth);
             if (resolveShadow) {
-                shadowResolve = shadowDepthFor(commandBuffer->_device, _depth.resolveTexture, _depth.resolveLevel, _layers,
+                shadowResolve = shadowDepthFor(recording.device, _depth.resolveTexture, _depth.resolveLevel, _layers,
                                                VK_SAMPLE_COUNT_1_BIT, false);
-                if (!shadowResolve) return [commandBuffer failWithoutMemoryFor:@"a depth resolve attachment"];
-                commandBuffer->_upkeep.retain(shadowResolve);
+                if (!shadowResolve) return recording.failWithoutMemoryFor(@"a depth resolve attachment");
+                recording.upkeep.retain(shadowResolve);
             }
         }
 
@@ -383,30 +397,33 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
             if (&one == &_depth && promoteDepth16 && one.texture.isMemoryless) return;
             found &= !one.texture || [one.texture findMemory];
         });
-        if (!found) return [commandBuffer failWithoutMemoryFor:@"a memoryless texture"];
+        if (!found) return recording.failWithoutMemoryFor(@"a memoryless texture");
 
-        const VkRect2D area = partial && drawn.extent.width && drawn.extent.height ? inWholeBlocks(drawn, commandBuffer->_device->_gpu)
+        const VkRect2D area = partial && drawn.extent.width && drawn.extent.height ? inWholeBlocks(drawn, recording.device->_gpu)
                                                                                    : VkRect2D{{0, 0}, {_width, _height}};
         if (loadShadow) {
             hazards.beginScope();
-            for (PassPart *part : parts)
+            for (PassPart *part : parts) {
                 for (const PassPart::FenceUse &wait : part->waits) {
-                    if (wait.fence) [commandBuffer waitForFence:wait.fence before:bit(UnitTransfer)];
+                    if (wait.fence) recording.waitForFence(wait.fence, bit(UnitTransfer));
                     else hazards.wait(everyUnit, bit(UnitTransfer));
                 }
-            commandBuffer->_upkeep.retain(_depth.texture);
+                hazards.wait(part->before);
+            }
+            recording.upkeep.retain(_depth.texture);
             hazards.access(_depth.texture->_memory, bit(UnitTransfer), 0);
             hazards.access(shadowDepth->_memory, 0, bit(UnitTransfer));
-            ::record(commands, hazards.take());
+            recording.recordBarrier();
             blitDepth(commands, _depth.texture, _depth.level, _depth.slice, shadowDepth, 0, 0, _layers, area);
         }
 
         hazards.beginScope();
         for (PassPart *part : parts) {
             for (const PassPart::FenceUse &wait : part->waits) {
-                if (wait.fence) [commandBuffer waitForFence:wait.fence before:wait.units];
+                if (wait.fence) recording.waitForFence(wait.fence, wait.units);
                 else hazards.wait(everyUnit, wait.units);
             }
+            hazards.wait(part->before);
             hazards.access(part->accesses);
             for (const PassPart::Query &query : part->queries) vkCmdResetQueryPool(commands, query.pool, query.index, 1);
         }
@@ -432,16 +449,16 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         auto trackAttachment = [&](const Attachment &one) {
             if (!one.texture) return;
             // A memoryless one is of no use to anyone after its pass, and the commands do not refer to it: its memory is free for the next.
-            if (!one.texture.isMemoryless) commandBuffer->_upkeep.retain(one.texture);
+            if (!one.texture.isMemoryless) recording.upkeep.retain(one.texture);
             hazards.access(one.texture->_memory, one.load == MTLLoadActionLoad ? bit(UnitAttachment) : 0, bit(UnitAttachment));
             if (!resolves(one.store) || !one.resolveTexture) return;
-            commandBuffer->_upkeep.retain(one.resolveTexture);
+            recording.upkeep.retain(one.resolveTexture);
             hazards.access(one.resolveTexture->_memory, 0, bit(UnitAttachment));
         };
         for (uint32_t i = 0; i < _colors; i++) trackAttachment(_color[i]);
         trackAttachment(activeDepth);
         trackAttachment(_stencil);
-        ::record(commands, hazards.take());
+        recording.recordBarrier();
 
         VkRenderingAttachmentInfo colors[8];
         for (uint32_t i = 0; i < _colors; i++) colors[i] = renderingInfo(_color[i], _layers);
@@ -466,30 +483,31 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
             shadowWritten = true;
             hazards.beginScope();
             if (storeShadow) {
-                commandBuffer->_upkeep.retain(_depth.texture);
+                recording.upkeep.retain(_depth.texture);
                 hazards.access(shadowDepth->_memory, bit(UnitTransfer), 0);
                 hazards.access(_depth.texture->_memory, 0, bit(UnitTransfer));
             }
             if (resolveShadow) {
-                commandBuffer->_upkeep.retain(_depth.resolveTexture);
+                recording.upkeep.retain(_depth.resolveTexture);
                 hazards.access(shadowResolve->_memory, bit(UnitTransfer), 0);
                 hazards.access(_depth.resolveTexture->_memory, 0, bit(UnitTransfer));
             }
-            ::record(commands, hazards.take());
+            recording.recordBarrier();
             if (storeShadow) blitDepth(commands, shadowDepth, 0, 0, _depth.texture, _depth.level, _depth.slice, _layers, area);
             if (resolveShadow)
                 blitDepth(commands, shadowResolve, 0, 0, _depth.resolveTexture, _depth.resolveLevel, _depth.resolveSlice, _layers, area);
         }
 
-        targets.writeBack(commands, hazards);
-        for (PassPart *part : parts) part->copies.writeBack(commands, hazards);
+        targets.writeBack(recording);
+        for (PassPart *part : parts) part->copies.writeBack(recording);
     } else {
         hazards.beginScope();
         for (PassPart *part : parts) {
             for (const PassPart::FenceUse &wait : part->waits) {
-                if (wait.fence) [commandBuffer waitForFence:wait.fence before:wait.units];
+                if (wait.fence) recording.waitForFence(wait.fence, wait.units);
                 else hazards.wait(everyUnit, wait.units);
             }
+            hazards.wait(part->before);
             hazards.access(part->accesses);
             for (const PassPart::Query &query : part->queries) vkCmdResetQueryPool(commands, query.pool, query.index, 1);
         }
@@ -500,15 +518,15 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
     if (counted) {
         hazards.beginScope();
         hazards.access(_visibility->_memory, 0, bit(UnitTransfer));
-        ::record(commands, hazards.take());
-        commandBuffer->_upkeep.retain(_visibility);
+        recording.recordBarrier();
+        recording.upkeep.retain(_visibility);
     }
     for (PassPart *part : parts) {
         for (const PassPart::Query &query : part->queries)
-            vkCmdCopyQueryPoolResults(commands, query.pool, query.index, 1, _visibility->_buffer, query.offset, sizeof(uint64_t),
-                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            adreno::copyResult(commands, query.pool, query.index, _visibility->_address + query.offset);
         for (const PassPart::FenceUse &update : part->updates)
-            [commandBuffer updateFence:update.fence after:update.units | (shadowWritten ? bit(UnitTransfer) : 0)];
-        commandBuffer->_upkeep.absorb(std::move(part->upkeep));
+            recording.updateFence(update.fence, update.units | (shadowWritten ? bit(UnitTransfer) : 0));
+        hazards.wait(part->after);
+        recording.upkeep.absorb(std::move(part->upkeep));
     }
 }

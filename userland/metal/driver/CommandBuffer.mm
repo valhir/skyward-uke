@@ -6,114 +6,35 @@
 #import "ParallelRenderEncoder.h"
 #import "RenderEncoder.h"
 #import "RenderPass.h"
-#import "ResidencySet.h"
-
-#include <algorithm>
-#include <mach/mach_time.h>
-#include <os/lock.h>
-
-namespace {
-
-// Two GPU timestamps for each command buffer in flight.
-class Timestamps {
-public:
-    static constexpr uint32_t none = UINT32_MAX;
-
-    uint32_t take(adreno::Device *gpu) {
-        os_unfair_lock_lock(&_lock);
-        if (!_pool) {
-            const VkQueryPoolCreateInfo info = {
-                .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-                .queryType = VK_QUERY_TYPE_TIMESTAMP,
-                .queryCount = 2 * pairs,
-            };
-            if (vkCreateQueryPool(gpu->handle, &info, nullptr, &_pool) == VK_SUCCESS)
-                for (uint32_t i = 0; i < pairs; i++) _free.push_back(2 * i);
-        }
-        const uint32_t pair = _free.empty() ? none : _free.back();
-        if (pair != none) _free.pop_back();
-        os_unfair_lock_unlock(&_lock);
-        return pair;
-    }
-    void give(uint32_t pair) {
-        os_unfair_lock_lock(&_lock);
-        _free.push_back(pair);
-        os_unfair_lock_unlock(&_lock);
-    }
-    VkQueryPool pool() const { return _pool; }
-
-private:
-    static constexpr uint32_t pairs = 2048;
-    os_unfair_lock _lock = OS_UNFAIR_LOCK_INIT;
-    VkQueryPool _pool = VK_NULL_HANDLE;
-    std::vector<uint32_t> _free;
-};
-Timestamps &timestamps() {
-    static auto *all = new Timestamps;
-    return *all;
-}
-
-}  // namespace
-
-NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
-    return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey: text}];
-}
 
 @implementation AdrenoCommandBuffer {
-    uint32_t _times;                                   // the first of its two queries
+    AdrenoDevice *__unsafe_unretained _device;
+    uint64_t _value;                                   // of the queue, once this is done; zero until it is submitted
     bool _clientHandles;                               // it has scheduled handlers of the client's
 }
 
 - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained {
     if (!(self = [super initWithQueue:queue retainedReferences:retained])) return nil;
     _device = device;
-    _upkeep.begin(device);
-    _times = Timestamps::none;
+    _recording = std::make_unique<Recording>(device);
     return self;
 }
 
-- (void)dealloc {
-    if (_times != Timestamps::none) timestamps().give(_times);
-}
-
 - (id<MTLDevice>)device { return _device; }
-
-- (VkCommandBuffer)commands {
-    if (_segments.empty() || !_segments.back().signals.empty()) _segments.emplace_back();
-    VkCommandBuffer &commands = _segments.back().commands;
-    if (commands) return commands;
-    commands = adreno::begin(_device->_gpu, VK_COMMAND_BUFFER_LEVEL_PRIMARY, nullptr);
-    _upkeep.retain(commands);
-    if (_times == Timestamps::none && (_times = timestamps().take(_device->_gpu)) != Timestamps::none) {
-        vkCmdResetQueryPool(commands, timestamps().pool(), _times, 2);
-        vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestamps().pool(), _times);
-    }
-    return commands;
-}
-
-- (void)failWith:(NSError *)error {
-    logRefusal(error.localizedDescription);
-    @synchronized(self) { _failure = _failure ?: error; }
-}
-- (void)fail:(NSString *)reason { [self failWith:commandBufferError(MTLCommandBufferErrorInvalidResource, reason)]; }
-- (void)failWithoutMemoryFor:(NSString *)what {
-    const bool lost = adreno::lost(_device->_gpu);     // which gives nobody memory
-    [self failWith:commandBufferError(lost ? MTLCommandBufferErrorDeviceRemoved : MTLCommandBufferErrorOutOfMemory,
-                                      [@"out of memory for " stringByAppendingString:what])];
-}
-
-- (void)refuse:(SEL)method { [self fail:NSStringFromSelector(method)]; }
+- (void)refuse:(SEL)method { _recording->refuse(method); }
 
 // Nothing here is protected content's own, so what asks for its protection is drawn like the rest.
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setProtectionOptions:(NSUInteger)options {}
 
+// ---- MUYU intra-CB render pass merging
+
 - (void)submitPass:(std::unique_ptr<RenderPass>)pass parts:(std::vector<std::unique_ptr<PassPart>>)parts {
-    if (_failure || !pass) {
+    if (_recording->failure() || !pass) {
         _pendingPass.reset();
         return;
     }
-    const bool hasIndirect = _hasIndirectWrites || [(AdrenoQueue *)self.commandQueue hasResidencySets];
+    const bool hasIndirect = _recording->hasIndirectWrites || [(AdrenoQueue *)self.commandQueue hasResidencySets];
     if (_pendingPass && _pendingPass->pass->canMergeWith(*pass, _pendingPass->parts, parts, hasIndirect)) {
         _pendingPass->pass->mergeWith(*pass);
         for (auto &part : parts) _pendingPass->parts.push_back(std::move(part));
@@ -126,35 +47,11 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 - (void)flushPendingPass {
     if (!_pendingPass) return;
     auto pending = std::move(_pendingPass);
-    if (_failure) return;
+    if (_recording->failure()) return;
     std::vector<PassPart *> rawParts;
     rawParts.reserve(pending->parts.size());
     for (const auto &part : pending->parts) rawParts.push_back(part.get());
-    pending->pass->record(self, rawParts);
-}
-
-- (void)close {
-    [self flushPendingPass];
-    VkCommandBuffer last = VK_NULL_HANDLE;
-    for (const Segment &segment : _segments)
-        if (segment.commands) last = segment.commands;
-    if (!last && _segments.empty()) _segments.emplace_back();
-    if (_times != Timestamps::none && last)
-        vkCmdWriteTimestamp2(last, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestamps().pool(), _times + 1);
-    // Flush only the units that actually wrote in this command buffer, plus shader units whenever bindless/indirect writes may have occurred.
-    Barrier ending;
-    Units dirty = _hazards.dirtyWrites();
-    if (_hasIndirectWrites) dirty |= bit(UnitVertex) | bit(UnitFragment) | bit(UnitCompute);
-    if (dirty) ending.add(dirty, everyUnit);
-    for (const Segment &segment : _segments) {
-        if (!segment.commands) continue;
-        if (!ending.empty()) record(segment.commands, ending);
-        if (vkEndCommandBuffer(segment.commands) != VK_SUCCESS) [self failWithoutMemoryFor:@"commands"];
-    }
-    if (_upkeep.lacksMemory()) [self failWithoutMemoryFor:@"arguments"];
-    _hazards.forEach([&](AdrenoMemory *memory, bool) { if (memory->_givenUp) [self failWithoutMemoryFor:@"a resource that was purgeable"]; });
-    // From here until it is done, and no longer, or their owners would find no surface free for the next frame.
-    _hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceIncrementUseCount(memory->_surface); });
+    pending->pass->record(*_recording, rawParts);
 }
 
 // ---- handlers of the client's that run once it is scheduled
@@ -173,25 +70,19 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 
 - (bool)mayHandleHere { return !_clientHandles || _waiter == pthread_self(); }
 
+// ---- the work of the queue
+
+- (void)closeForSubmission { [self flushPendingPass]; }
+- (void)forEachRecording:(NS_NOESCAPE void (^)(Recording &))visit { visit(*_recording); }
+- (void)wasSubmittedAs:(uint64_t)value since:(uint64_t)start error:(NSError *)refusal {
+    _value = value;
+    [(AdrenoQueue *)self.commandQueue tellScheduled:self since:start error:refusal ?: _recording->failure()];
+}
 - (void)finishWithError:(NSError *)error {
     [self waitUntilScheduled];                         // whose handlers may be running elsewhere
-    uint64_t start = mach_absolute_time(), end = start, ticks[2];
-    if (_times != Timestamps::none && !error && !_failure &&
-        vkGetQueryPoolResults(_device->_gpu->handle, timestamps().pool(), _times, 2, sizeof ticks, ticks, sizeof ticks[0],
-                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-        start = adreno::hostTime(_device->_gpu, ticks[0]);
-        end = adreno::hostTime(_device->_gpu, ticks[1]);
-    }
-    // A client may keep the command buffer long after; what it used is free from here on.
-    _hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceDecrementUseCount(memory->_surface); });
     _pendingPass.reset();
-    _hasIndirectWrites = false;
-    _upkeep.release();
-    _hazards.clear();
-    _segments.clear();
-    _updatedFences.clear();
-    _residencySets.clear();
-    [(AdrenoQueue *)self.commandQueue commandBufferDidComplete:self startTime:start completionTime:end error:_failure ?: error];
+    const auto [start, end] = _recording->finish(!error);
+    [(AdrenoQueue *)self.commandQueue commandBufferDidComplete:self startTime:start completionTime:end error:_recording->failure() ?: error];
 }
 
 - (void)waitUntilCompleted {
@@ -204,32 +95,39 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     [self flushPendingPass];
-    return [[AdrenoBlitEncoder alloc] initWithCommandBuffer:self];
+    return [[AdrenoBlitEncoder alloc] initWithCommandBuffer:self samples:PassSamples()];
 }
-- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor { return self.blitCommandEncoder; }
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor {
+    [self flushPendingPass];
+    return [[AdrenoBlitEncoder alloc] initWithCommandBuffer:self samples:PassSamples(*_recording, descriptor)];
+}
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
     [self flushPendingPass];
-    return [[AdrenoComputeEncoder alloc] initWithCommandBuffer:self dispatchType:type];
+    return [[AdrenoComputeEncoder alloc] initWithCommandBuffer:self dispatchType:type samples:PassSamples()];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder { return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial]; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor {
-    return [self computeCommandEncoderWithDispatchType:descriptor ? descriptor.dispatchType : MTLDispatchTypeSerial];
+    [self flushPendingPass];
+    return [[AdrenoComputeEncoder alloc] initWithCommandBuffer:self
+                                                  dispatchType:descriptor ? descriptor.dispatchType : MTLDispatchTypeSerial
+                                                       samples:PassSamples(*_recording, descriptor)];
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
     return [[AdrenoRenderEncoder alloc] initWithCommandBuffer:self descriptor:descriptor];
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
+    [self flushPendingPass];
     return [[AdrenoParallelRenderEncoder alloc] initWithCommandBuffer:self renderPassDescriptor:descriptor];
 }
 
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
-    [self fail:@"resourceStateCommandEncoder: this GPU has no sparse textures"];
+    _recording->fail(@"resourceStateCommandEncoder: this GPU has no sparse textures");
     return nil;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
-    [self fail:@"accelerationStructureCommandEncoder: this GPU has no ray tracing"];
+    _recording->fail(@"accelerationStructureCommandEncoder: this GPU has no ray tracing");
     return nil;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:
@@ -237,21 +135,17 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     return self.accelerationStructureCommandEncoder;
 }
 
-// ---- events and fences
+// ---- events
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!event) return;
     [self flushPendingPass];
-    if (_segments.empty() || _segments.back().commands || !_segments.back().signals.empty()) _segments.emplace_back();
-    _segments.back().waits.push_back({((AdrenoEvent *)event)->_event, value});
-    _upkeep.retain((id)event);
+    _recording->waitForEvent((AdrenoEvent *)event, value);
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!event) return;
     [self flushPendingPass];
-    if (_segments.empty()) _segments.emplace_back();
-    _segments.back().signals.push_back({((AdrenoEvent *)event)->_event, value});
-    _upkeep.retain((id)event);
+    _recording->signalEvent((AdrenoEvent *)event, value);
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value agentMask:(uint64_t)agents {
     [self encodeSignalEvent:event value:value];
@@ -262,31 +156,14 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 }
 REFUSED_OBJECT(debugCommandEncoder)
 REFUSED(encodeConditionalAbortEvent:(id<MTLEvent>)event)
-REFUSED(encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout)
-
-- (void)updateFence:(AdrenoFence *)fence after:(Units)units {
-    if (!fence) return;
-    const auto known = std::ranges::find(_updatedFences, fence, &std::pair<AdrenoFence *, Units>::first);
-    if (known == _updatedFences.end()) _updatedFences.push_back({fence, units});
-    else known->second |= units;
-}
-
-- (void)waitForFence:(AdrenoFence *)fence before:(Units)units {
-    if (!fence) return;
-    for (const auto &[updated, by] : _updatedFences)
-        if (updated == fence) _hazards.wait(by, units);
+// The HUD, which gives up after a moment on a Mac. It always signals what it waits for (c9ae8d2f).
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout {
+    [self encodeWaitForEvent:event value:value];
 }
 
 // ---- what a command buffer is asked besides
 
-- (void)useResidencySet:(id<MTLResidencySet>)set {
-    if (!set) return;
-    @synchronized(self) {
-        _residencySets.push_back((AdrenoResidencySet *)set);
-        _hasIndirectWrites = true;
-    }
-    _hazards.markIndirectWrites(bit(UnitVertex) | bit(UnitFragment) | bit(UnitCompute));
-}
+- (void)useResidencySet:(id<MTLResidencySet>)set { _recording->use((AdrenoResidencySet *)set); }
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
     if (!sets) return;
     for (NSUInteger i = 0; i < count; i++) [self useResidencySet:sets[i]];

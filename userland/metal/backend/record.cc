@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "device.h"
+#include "tu_buffer.h"
 #include "tu_cmd_buffer.h"
 
 namespace adreno {
@@ -90,5 +91,62 @@ void dispatch(VkCommandBuffer commands, const Dispatch &work) {
     }
     TU_CALLX(cmd->device, tu_dispatch)(cmd, &info);
 }
+
+// ---- commands on memory by its address
+
+// A buffer that lies wherever it is wanted, for as long as a call takes.
+struct BufferAt : tu_buffer {
+    BufferAt() : tu_buffer{} { vk.base.type = VK_OBJECT_TYPE_BUFFER; }
+    BufferAt(uint64_t address, uint64_t bytes) : BufferAt() {
+        vk.device_address = address;
+        vk.size = bytes;
+    }
+    operator VkBuffer() { return tu_buffer_to_handle(this); }
+};
+
+void bindVertexBuffers(VkCommandBuffer commands, uint32_t first, std::span<const Memory> memory, const VkDeviceSize *strides) {
+    BufferAt buffers[MAX_VBS];
+    VkBuffer handles[MAX_VBS] = {};
+    const VkDeviceSize offsets[MAX_VBS] = {};
+    for (size_t i = 0; i < memory.size(); i++)
+        if (memory[i].address) handles[i] = *new (&buffers[i]) BufferAt(memory[i].address, std::min<uint64_t>(memory[i].bytes, UINT32_MAX));
+    vkCmdBindVertexBuffers2(commands, first, uint32_t(memory.size()), handles, offsets, nullptr, strides);
+}
+void bindIndices(VkCommandBuffer commands, const Memory &indices, VkIndexType type) {
+    vkCmdBindIndexBuffer(commands, BufferAt(indices.address, indices.bytes), 0, type);
+}
+void drawIndirect(VkCommandBuffer commands, uint64_t arguments) {
+    vkCmdDrawIndirect(commands, BufferAt(arguments, sizeof(VkDrawIndirectCommand)), 0, 1, 0);
+}
+void drawIndexedIndirect(VkCommandBuffer commands, uint64_t arguments) {
+    vkCmdDrawIndexedIndirect(commands, BufferAt(arguments, sizeof(VkDrawIndexedIndirectCommand)), 0, 1, 0);
+}
+void copy(VkCommandBuffer commands, uint64_t from, uint64_t to, uint64_t bytes) {
+    const VkBufferCopy region = {0, 0, bytes};
+    vkCmdCopyBuffer(commands, BufferAt(from, bytes), BufferAt(to, bytes), 1, &region);
+}
+void copy(VkCommandBuffer commands, uint64_t from, VkImage to, const VkBufferImageCopy &region) {
+    vkCmdCopyBufferToImage(commands, BufferAt(from, UINT64_MAX), to, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+}
+void copy(VkCommandBuffer commands, VkImage from, uint64_t to, const VkBufferImageCopy &region) {
+    vkCmdCopyImageToBuffer(commands, from, VK_IMAGE_LAYOUT_GENERAL, BufferAt(to, UINT64_MAX), 1, &region);
+}
+void fill(VkCommandBuffer commands, const Memory &memory, uint32_t word) {
+    vkCmdFillBuffer(commands, BufferAt(memory.address, memory.bytes), 0, memory.bytes, word);
+}
+void copyResult(VkCommandBuffer commands, VkQueryPool pool, uint32_t query, uint64_t to) {
+    vkCmdCopyQueryPoolResults(commands, pool, query, 1, BufferAt(to, sizeof(uint64_t)), 0, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+}
+
+// As tu_CmdWriteTimestamp2 does it on A7XX (CP_ALWAYS_ON_COUNTER = 0x0980; CP_BARRIER is A8XX-only).
+// A735 CP reg_to_mem behavior 待对照 muyu 实时 FDT/厂商模块核实.
+void writeTimestamp(VkCommandBuffer commands, uint64_t to, bool afterWork) {
+    tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
+    tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+    if (afterWork) tu_cs_emit_wfi(cs);
+    cs->reg_to_mem(to, CP_ALWAYS_ON_COUNTER(A7XX));
+}
+void waitForTimestamps(VkCommandBuffer commands) { tu_cs_emit_pkt7(&tu_cmd_buffer_from_handle(commands)->cs, CP_WAIT_MEM_WRITES, 0); }
 
 }  // namespace adreno

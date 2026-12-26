@@ -147,8 +147,8 @@ inline HostCopyStrides computeHostCopyStrides(size_t bytesPerRow, size_t bytesPe
     const VkBufferImageCopy part = {.imageSubresource = layers, .imageOffset = offset, .imageExtent = extent};
     const VkImage image = _image;
     const bool ok = [_device run:[&](VkCommandBuffer commands) {
-        if (toTexture) vkCmdCopyBufferToImage(commands, staging->_buffer, image, VK_IMAGE_LAYOUT_GENERAL, 1, &part);
-        else vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_GENERAL, staging->_buffer, 1, &part);
+        if (toTexture) adreno::copy(commands, staging->_address, image, part);
+        else adreno::copy(commands, image, staging->_address, part);
     } on:_memory];
     if (!toTexture && ok) {
         if (contiguous) memcpy(bytes, staging.contents, totalBytes);

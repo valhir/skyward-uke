@@ -6,7 +6,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class AdrenoCommandBuffer;
+class Recording;
 
 // What an encoder needs of a pipeline's stage: its arguments, and the samplers the function brings itself.
 struct StageInterface {
@@ -34,13 +34,15 @@ struct VertexBuffers {
     bool _scalesFactors;
     float _mostFactor;
     uint8_t _usedColors;                               // the colour attachments its fragments read or may write
+    MTL4RenderPipelineDescriptor *_Nullable _unspecialized;             // that leaves something of the attachments open
+    MTLRenderPipelineReflection *_Nullable _reflection;                 // when Metal 4 was asked for it
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device
                              descriptor:(MTLRenderPipelineDescriptor *)descriptor
                                  vertex:(AdrenoFunctionVariant *)vertex
                                fragment:(nullable AdrenoFunctionVariant *)fragment
                                   error:(NSString *_Nullable *_Nullable)error;
-- (nullable AdrenoRenderPipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(AdrenoCommandBuffer *)commands;
+- (nullable AdrenoRenderPipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(Recording &)recording;
 @end
 
 @interface AdrenoComputePipeline : _MTLComputePipelineState {
@@ -49,13 +51,14 @@ struct VertexBuffers {
     StageInterface _kernel;
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
     uint32_t _threadgroupBytes;                        // that the function declares itself
+    MTLComputePipelineReflection *_Nullable _reflection;                // when Metal 4 was asked for it
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device
                              descriptor:(MTLComputePipelineDescriptor *)descriptor
                                  kernel:(AdrenoFunctionVariant *)kernel
                                   error:(NSString *_Nullable *_Nullable)error;
-- (nullable AdrenoComputePipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(AdrenoCommandBuffer *)commands;
-- (nullable AdrenoComputePipeline *)pipelineForThreadgroup:(MTLSize)size in:(AdrenoCommandBuffer *)commands;
+- (nullable AdrenoComputePipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(Recording &)recording;
+- (nullable AdrenoComputePipeline *)pipelineForThreadgroup:(MTLSize)size in:(Recording &)recording;
 @end
 
 NS_ASSUME_NONNULL_END

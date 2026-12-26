@@ -97,9 +97,25 @@ struct Dispatch {
 };
 void dispatch(VkCommandBuffer, const Dispatch &);
 
-// Fills the texture of the CodedRows at the address ROWS from their codes, or stores its colours there as codes. The command buffer has
-// another compute pipeline and other push constants afterwards.
-enum class Conversion : uint8_t { Decode, Encode };
+// Commands on memory by its address, for which Vulkan wants a VkBuffer. VK_KHR_device_address_commands has them; Turnip has not got it yet.
+struct Memory { uint64_t address, bytes; };            // at address zero: none
+void bindVertexBuffers(VkCommandBuffer, uint32_t first, std::span<const Memory>, const VkDeviceSize *strides);
+void bindIndices(VkCommandBuffer, const Memory &, VkIndexType);
+void drawIndirect(VkCommandBuffer, uint64_t arguments);
+void drawIndexedIndirect(VkCommandBuffer, uint64_t arguments);
+void copy(VkCommandBuffer, uint64_t from, uint64_t to, uint64_t bytes);
+void copy(VkCommandBuffer, uint64_t from, VkImage to, const VkBufferImageCopy &);
+void copy(VkCommandBuffer, VkImage from, uint64_t to, const VkBufferImageCopy &);
+void fill(VkCommandBuffer, const Memory &, uint32_t word);
+void copyResult(VkCommandBuffer, VkQueryPool, uint32_t query, uint64_t to);         // 64 bits, once there is one
+// The time when the GPU gets here, or when everything before is done; see hostTime. A pass in tile memory has the time of its last tile.
+void writeTimestamp(VkCommandBuffer, uint64_t to, bool afterWork);
+void waitForTimestamps(VkCommandBuffer);               // before commands that read them
+
+// Fills the texture of the CodedRows at the address ROWS from their codes, or stores its colours there as codes; or writes the
+// nanoseconds of WIDTH timestamps, as nanoseconds() has them, from and to where CopiedRows says. The command buffer has another
+// compute pipeline and other push constants afterwards.
+enum class Conversion : uint8_t { Decode, Encode, Nanoseconds };
 bool canConvert(Device *);                             // before convert; false when there is no memory for its pipelines
 void convert(Device *, VkCommandBuffer, Conversion, uint64_t rows, uint32_t width, uint32_t height);
 
@@ -131,7 +147,17 @@ bool wait(Device *, const Queue *, uint64_t value, uint64_t deadline);  // mach_
 bool wait(Device *, const Event *, uint64_t value, uint64_t deadline);  // the same
 constexpr size_t mostWaitPoints = 255;                 // that one call to the kernel can name
 bool waitAny(Device *, std::span<const EventPoint>);   // sleeps at once, until one is reached; false when the GPU is lost
-uint64_t hostTime(const Device *, uint64_t timestamp);                  // of what vkCmdWriteTimestamp2 wrote, as mach_absolute_time
+uint64_t hostTime(const Device *, uint64_t timestamp);                  // as mach_absolute_time
+uint64_t nanoseconds(uint64_t timestamp);                               // UINT64_MAX stays UINT64_MAX; otherwise 19.2 MHz ticks -> ns
+uint64_t gpuTime(const Device *, uint64_t hostTime);                    // in nanoseconds, aligned to clock_zero
 bool lost(const Device *);
+
+// ---- windows of OpenGL, which the window server's library opens in this process: GpuWindow in gpu_abi.h (wire selectors 16u / 17u)
+
+struct Window { uint32_t id, mode, width, height; };
+bool findWindow(Device *, uint32_t id, Window *);
+// HELD becomes the image INDEX, 0 or 1, that the window has: SURFACE unless that is zero. False when the window is gone or has another
+// size than WINDOW says.
+bool windowImage(Device *, const Window &window, uint32_t index, uint32_t surfaceID, uint32_t *held);
 
 }  // namespace adreno
