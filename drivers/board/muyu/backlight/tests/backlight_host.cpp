@@ -346,6 +346,43 @@ static void testCabcEncodingAndStateMachine()
   assert(st.requested == Mode::Off && st.applied == Mode::Off && !st.dirty && st.transitions == 3u);
 }
 
+static void testZeroNitsClampsToMinLitCode()
+{
+  // macOS asks for 0 nits at the slider's bottom; clamp to kPanel[0].code (kMinCode), never 0.
+  unsigned code = 0u;
+  assert(codeForNits(kPanel, kLastLevel + 1u, 0, code) && code == kMinCode && code != 0u);
+  assert(codeForNits(kPanel, kLastLevel + 1u, 1, code) && code == kMinCode);
+  assert(codeForNits(kPanel, kLastLevel + 1u, int64_t(kPanel[0].nits), code) && code == kMinCode);
+  assert(codeForNits(kPanel, kLastLevel + 1u, INT64_MAX, code) && code == kMaxCode);
+  assert(!codeForNits(kPanel, kLastLevel + 1u, -1, code));
+  assert(!codeForNits(kPanel, 0u, 0, code));
+
+  // Feeding 0-nit slider request into PolicyState + applyLamps keeps BL_EN enabled at kMinCode;
+  // only an explicit DisplayPower=0 or Blank=1 turns off BL_EN.
+  PolicyState p{};
+  p.ready = true;
+  p.displayPower = true;
+  p.systemAwake = true;
+  p.target = kDefaultCode;
+  assert(codeForNits(kPanel, kLastLevel + 1u, 0, code));
+  assert(p.updateRequest(PolicyState::RequestKind::Target, code));
+  assert(p.wantOn() && p.wantCode() == kMinCode);
+
+  MockLampIo io;
+  LampState rb[2]{};
+  assert(applyLamps(io, p.wantCode(), p.wantOn(), kSinks, rb));
+  for (unsigned i = 0u; i < 2u; ++i) {
+    assert(rb[i].on() && rb[i].code == kMinCode && rb[i].blEn == uint8_t(kBlEnBit | kSinks));
+  }
+
+  assert(p.updateRequest(PolicyState::RequestKind::DisplayPower, 0u));
+  assert(!p.wantOn() && p.wantCode() == 0u);
+  assert(applyLamps(io, p.wantCode(), p.wantOn(), kSinks, rb));
+  for (unsigned i = 0u; i < 2u; ++i) {
+    assert(rb[i].fullyOff() && rb[i].blEn == kSinks);
+  }
+}
+
 int main()
 {
   testBoardConstantsAndCurve();
@@ -353,6 +390,7 @@ int main()
   testPolicyAndSync();
   testRequestDeduplicationAndLastWriteWins();
   testCabcEncodingAndStateMachine();
+  testZeroNitsClampsToMinLitCode();
   std::printf("backlight_host: all passed\n");
   return 0;
 }

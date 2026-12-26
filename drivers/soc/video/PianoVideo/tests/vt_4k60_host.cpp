@@ -108,6 +108,7 @@ std::vector<uint8_t> makeHevcSps(uint32_t w, uint32_t h, uint8_t level, uint8_t 
   b.put(0, 1); // conformance_window_flag
   b.ue(bitDepth - 8u);
   b.ue(bitDepth - 8u);
+  b.ue(4); // log2_max_pic_order_cnt_lsb_minus4 (H.265 7.3.2.2.1)
   // Add sps_sub_layer_ordering_info so optional reorder/dpb parsing is exercised too.
   b.put(0, 1);
   b.ue(4); // max_dec_pic_buffering_minus1 -> 5

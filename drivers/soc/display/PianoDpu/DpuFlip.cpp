@@ -1028,7 +1028,7 @@ void KernelHw::handler(void *context)
       const uint64_t seq = gVsyncSeq + 1;
       gVsyncSeq = seq;
       gVsyncTimeAbs = irqTs;
-      if (gFlipper.vblank.onVsyncIrq()) {
+      if (gFlipper.frameStarted()) {
         gFlipper.intrEn &= ~flip::kVsyncIntf1;
         wr32(h->mdss + uintptr_t(kMdp + kTopIntrEn - kMdss), gFlipper.intrEn);
         dsb();
@@ -1171,6 +1171,7 @@ void flipPanelBegin()
     IOLockLock(lock);
     const bool wasPaused = __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE);
     if (!wasPaused && gFlipper.state == flip::State::ready) {
+      gFlipper.hold();
       // Unstage DMA0/DMA1 cleanly while INTF1/2 and VSync IRQ are still active so
       // VBIF AXI halt, cold::capture(), and cold::powerOn() never see live cursor IOVAs.
       (void)gFlipper.parkCursorForSleep();

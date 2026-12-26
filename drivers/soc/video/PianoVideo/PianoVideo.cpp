@@ -2463,7 +2463,7 @@ extern "C" int piano_video_native_poll(uint32_t sid, native::Frame *frame)
       o.rawSubMems[f.index] = loan;
     }
     o.loans[f.index] = loan;
-    frame->memory = loan; frame->cpu = srcCpu + subOff; frame->length = b->size;
+    frame->memory = loan; frame->cpu = srcCpu + subOff; frame->length = f.bytes ? b->size : 0u;
     frame->iova = b->iova(); frame->token = f.token; frame->index = f.index; frame->zcSlot = -1;
   }
   const session::Psc &psc = o.tx.psc;

@@ -68,6 +68,7 @@ struct Config {
     width = avc.s.width; height = avc.s.height;
     codedWidth = avc.s.codedWidth; codedHeight = avc.s.codedHeight;
     cropLeft = avc.s.cropLeft; cropTop = avc.s.cropTop; cropRight = avc.s.cropRight; cropBottom = avc.s.cropBottom;
+    if (avc.s.color != nal::Unspecified) color = color::unpackHfiSignalColorInfo(avc.s.color);
   }
   void syncHevcInPlace() {
     kind = session::Codec::Hevc;
@@ -75,6 +76,10 @@ struct Config {
     width = hevc.s.width; height = hevc.s.height;
     codedWidth = session::alignUp(hevc.s.codedWidth, 16); codedHeight = session::alignUp(hevc.s.codedHeight, 16);
     cropLeft = hevc.s.cropLeft; cropTop = hevc.s.cropTop; cropRight = hevc.s.cropRight; cropBottom = hevc.s.cropBottom;
+    if (hevc.s.color != nal::Unspecified) color = color::unpackHfiSignalColorInfo(hevc.s.color);
+  }
+  uint32_t pixelFormat() const {
+    return color::applePixelFormat(bitDepth == 10u, color.valid && color.fullRange);
   }
   void syncAv1InPlace() {
     kind = session::Codec::Av1;
@@ -136,9 +141,9 @@ struct Config {
     return false;
   }
 
-  uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, bool prepend) const {
+  uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, bool prepend, bool restart = false) const {
     return kind == session::Codec::Avc  ? avc::normalize(p, n, out, cap, avc, prepend)
-         : kind == session::Codec::Hevc ? hevc::normalize(p, n, out, cap, hevc, prepend)
+         : kind == session::Codec::Hevc ? hevc::normalize(p, n, out, cap, hevc, prepend, restart)
          : kind == session::Codec::Av1  ? av1::normalize(p, n, out, cap, av1, prepend)
          : kind == session::Codec::Vp9  ? vp9::normalize(p, n, out, cap, vp9, prepend)
                                         : 0;

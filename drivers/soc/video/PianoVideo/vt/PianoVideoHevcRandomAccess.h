@@ -34,7 +34,7 @@ struct RandomAccessState {
     if (isSeek) ++resets;
   }
 
-  RaAction classify(const Picture &pic, bool firstFrameInSession)
+  RaAction classify(const Picture &pic, bool firstFrameInSession, bool restart = false)
   {
     if (pic.idr) {
       awaitingIrap = false;
@@ -48,12 +48,16 @@ struct RandomAccessState {
     }
 
     if (pic.cra || pic.bla) {
-      const bool needSkip = awaitingIrap || !hadReference || pic.bla;
+      // H.265 8.1.3 (HandleCraAsBlaFlag): a seek/jump marked ResetDecoderBeforeDecoding starts a new
+      // sequence at CRA as BLA_W_LP, so its following RASL pictures have no references and must be skipped.
+      const bool craAsBla = restart && pic.cra;
+      const bool needSkip = awaitingIrap || !hadReference || pic.bla || craAsBla;
       awaitingIrap = false;
       skipRasl = needSkip;
       hadReference = true;
       ++iraps;
       if (pic.cra) ++cras;
+      if (craAsBla) ++resets;
       const bool needParams = !pic.hasAllParams() || needSkip || firstFrameInSession;
       if (needParams) ++prependedParams;
       return needParams ? RaAction::PrependParamsAndDecode : RaAction::Decode;

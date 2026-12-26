@@ -632,12 +632,7 @@ IOReturn ErhaiBacklight::requestNits(int64_t value)
     return kIOReturnNotReady;
   }
   unsigned code = 0u;
-  if (value > 0) {
-    const uint32_t clamped = value > INT32_MAX ? uint32_t(INT32_MAX) : uint32_t(value);
-    code = kPanel[muyubacklight::nearestIndex(kPanel, kLastLevel + 1u, clamped, false)].code;
-  } else if (value == 0) {
-    code = 0u;
-  } else {
+  if (!muyubacklight::codeForNits(kPanel, kLastLevel + 1u, value, code)) {
     IOLockUnlock(stateLock);
     return kIOReturnBadArgument;
   }
