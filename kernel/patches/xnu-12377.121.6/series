@@ -228,3 +228,4 @@ local/iokit-disable-alloc-match-debug.patch
 local/muyu-sm8635-s2idle-spi-park-and-swallow.patch
 local/config-take-the-rest-of-the-options-a-Mac-s-kernel-has.patch
 local/arm64-suspend-CPUs-only-from-launchd-on.patch
+local/muyu-sm8635-s2idle-pon-diag-and-latch.patch

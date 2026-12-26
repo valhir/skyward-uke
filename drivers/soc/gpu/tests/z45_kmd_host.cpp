@@ -246,7 +246,7 @@ static void testPreemptDefaultAndYield()
     CHECK(!muyuGpuTurnipDefaultPreempt(true, 0u));
     CHECK(muyuGpuTurnipDefaultPreempt(true, 2u));
     CHECK(muyuGpuTurnipDefaultPreempt(true, 1u));
-    CHECK(muyuGpuTurnipDefaultGl(true) == 0u);
+    CHECK(muyuGpuTurnipDefaultGl(true) == 1u);
     CHECK(muyuGpuTurnipDefaultGl(false) == 1u);
     CHECK(!muyuGpuTurnipDefaultAbVote(false, 0u));
     CHECK(!muyuGpuTurnipDefaultAbVote(true, 0u));

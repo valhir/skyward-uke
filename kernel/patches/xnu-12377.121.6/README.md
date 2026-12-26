@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 229 项；另有 3 个独立平台补丁，共 232 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 154 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 230 项；另有 3 个独立平台补丁，共 233 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 155 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -156,3 +156,7 @@
 
 - `local/config-take-the-rest-of-the-options-a-Mac-s-kernel-has.patch`（`series` #228，`APSL-2.0`，适配自 `erhai@bb625f3c`）：在 `config/MASTER.arm64.bcm2837` 补齐 7 项缺失的 `MASTER.arm64.MacOSX` 内核配置——`config_appledouble`（修复 exFAT/FAT `setxattr()` `ENOTSUP` / Finder `-1426`）、`config_arm_pfz`（启用 commpage `OSAtomicFifoEnqueue`/`Dequeue` PFZ，4K 与 `mixed16k` 通用）、`config_sched_auto_join`、`config_proc_udata_storage`、`config_delay_idle_sleep`、`config_user_notification`、`config_voucher_deprecated`。
 - `local/arm64-suspend-CPUs-only-from-launchd-on.patch`（`series` #229，`APSL-2.0`，适配自 `erhai@c0db519e` + `afa79040`）：将 `PSCI_SET_SUSPEND_MODE(OS-initiated)` 与 `piano_cpuidle_cur` 从 0（WFI）放行至 `piano_cpuidle_max` 的时机延后至 `bsdinit_task()`（`vm_init_before_launchd()` 之后、启动 `launchd` 之前），并确保仅启 `piano-sleep=1` 时仍设置 OSI；以 `release`/`acquire` 配对发布 `piano_osi` 与 `piano_cpuidle_cur`，完整保留 SM8635 `deepest < 3` 门限、`piano-cpuidle-apc1-railpc` 限幅以及 `#227` s2idle SPI 停泊与吞中断不变量（SM8635 Gunyah PSCI 早期启动丢核概率与实机收益待对照 muyu 实时 FDT/厂商模块核实）。
+
+## Wave Z54b `s2idle` PON 诊断与锁存兜底唤醒注记（`series` #230）
+
+- `local/muyu-sm8635-s2idle-pon-diag-and-latch.patch`（`series` #230，`APSL-2.0`）：在 `piano_pdc_arm_s2idle()` 与 RTC feed/wake 回调中快照 PMK8550 PON（`PPID 0x013`）的 `SET_TYPE/POL/EN/RT_STS/LATCHED_STS` 及 SPMI PIC `ACC_ENABLE/IRQ_STATUS` 并在 `machdep.piano_sleep` 中输出 `pon(...)` 诊断；若 `RTC` 回调时发现 `RT_STS` 或 `LATCHED_STS` bit 7 置位（即使 PIC 未置位）立即清锁存并返回 `PIANO_WAKE_POWER_KEY`（SM8635 PON 中断行为待对照 muyu 实时 FDT/厂商模块核实）。

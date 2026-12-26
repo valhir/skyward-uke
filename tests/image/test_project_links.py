@@ -843,25 +843,24 @@ class ProjectLinksTests(unittest.TestCase):
         perf_args = doc["Misc"]["Profiles"]["Performance"]["BootArgs"]
         delete_args = doc["NVRAM"]["Delete"][guid]
         tokens = boot_args.split()
-        # Safety gate: piano-sleep-max=45 (not 3600) until live power-key wake is proven.
-        self.assertIn("piano-sleep-max=45", tokens)
-        self.assertNotIn("piano-sleep-max=3600", tokens)
+        # Promoted after Wave Z54b live short power-key wake proof (pon:1, r:1).
+        self.assertIn("piano-sleep-max=3600", tokens)
+        self.assertNotIn("piano-sleep-max=45", tokens)
         # Anti-regression & quiet defaults preserved.
         for forbidden in (
             "-v",
             "native-gop-display-status=1",
             "piano-nvram-log=1",
             "piano-irq-spread=1",
-            "muyu-gpu-gl=1",
             "piano-dpu-cursor=1",
         ):
             self.assertNotIn(forbidden, tokens)
-        # OpenGL A/B readiness: muyu-gpu-gl stays 0 by omission, is not stripped by
-        # NVRAM.Delete, and merged(boot-args + Performance + muyu-gpu-gl=1) stays <= 894 B.
+        # muyu-gpu-gl=1 is now the promoted default (by omission; muyu-gpu-gl=0 rolls back).
+        self.assertNotIn("muyu-gpu-gl=1", tokens)
         self.assertNotIn("boot-args:muyu-gpu-gl", delete_args)
         merged = f"{boot_args} {perf_args}"
         self.assertLessEqual(len(merged.encode("ascii")), 894)
-        self.assertLessEqual(len(f"{merged} muyu-gpu-gl=1".encode("ascii")), 894)
+        self.assertLessEqual(len(f"{merged} muyu-gpu-gl=0".encode("ascii")), 894)
 
 
 if __name__ == "__main__":

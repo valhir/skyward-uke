@@ -12,7 +12,7 @@
     - Removed -v (logs continue to pstore-console; piano-nvram-log=1 dropped to stop 10s sync UFS flushes)
     - Removed native-gop-display-status=1 and sheng-gpu-timeline=1 from daily baseline
     - Removed /usr/libexec/PerfPowerServices from k27-deny-exec (reconciles with image/disabled-jobs)
-    - Kept piano-irq-spread=0 and muyu-gpu-gl=0 (by omission)
+    - Kept piano-irq-spread=0 and aligned with promoted default muyu-gpu-gl=1 (by omission)
     - Reduced sm8750-bt-delay=20 -> 5, piano-usbhost-delay=15 -> 5
     - Removed debug overhead: ca-metal-stats=1, piano-dpu-cadence=5
     - Added native-ufs-esp=1

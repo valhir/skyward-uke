@@ -62,11 +62,12 @@ inline bool muyuGpuTurnipDefaultPreempt(bool has_override,unsigned override_val)
     return !has_override || override_val!=0u;
 }
 
-/* Omit IOGLBundleName=AppleMetalOpenGLRenderer by default in Turnip mode (matching erhai v0.15.0)
- * so CGL/Safari/WallpaperLegacyExtension do not abort in GLDDeviceRec::initWithDisplayMask. */
+/* Promoted default 1 after Wave Z54 live verification (OpenGL 2.1/4.1 + OpenCL + Safari/Wallpaper
+ * 0 crashes across pre/post-s2idle); preserve kill switch with muyu-gpu-gl=0. */
 inline unsigned muyuGpuTurnipDefaultGl(bool turnip_enabled)
 {
-    return turnip_enabled ? 0u : 1u;
+    (void)turnip_enabled;
+    return 1u;
 }
 
 /* Safe opt-in default 0: avoids poisoning gColdDevice.hfi on unsupported HFI GET_VALUE(122) probes. */
