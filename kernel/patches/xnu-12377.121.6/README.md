@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 226 项；另有 3 个独立平台补丁，共 229 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 151 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 227 项；另有 3 个独立平台补丁，共 230 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 152 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 151 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 152 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -147,3 +147,7 @@
 - `local/vfs-cache-virt-union-top.patch`（`series` #224，洁净室 `APSL-2.0`）：在 `virt_union_top()` 新增 16 槽无锁 seqlock 缓存（随挂载/卸载世代计数失效），并在 `attr_pack_common()` 与 `vn_stat_noauth()` 复用局部变量，消除热路径 `stat()`/`getattrlist()` 的 1–4 次 `VFS_ROOT()` + `vnode_put()`。
 - `local/vm-preserve-transient-shared-cache-page-faults.patch`（`series` #225，`APSL-2.0`，移植自 `GuangYiDing/UniXNU@67d81121`）：在 4 KiB 内核的 16 KiB 共享缓存滑移读回路径中重建邻页缺页边界，并保留 `VM_FAULT_BUSY`/`VM_FAULT_INTERRUPTED` 瞬态返回。
 - `local/iokit-disable-alloc-match-debug.patch`（`series` #226，洁净室 `APSL-2.0`）：将 `iokit/conf/Makefile.template` 的 `-DIOMATCHDEBUG=1 -DIOALLOCDEBUG=1` 设为 `0`，消除 IOKit 及全部 29 个 C++ kext 的 8 核全局 `debug_iomalloc_size` 原子缓存行争用。
+
+## Wave Z53b s2idle PDC/SPMI 路由与停泊从核吞中断修复注记（`series` #227）
+
+- `local/muyu-sm8635-s2idle-spi-park-and-swallow.patch`（`series` #227，洁净室 `APSL-2.0`）：在 `piano_s2idle_enter()` 停泊从核及关中断/关抢占前调用 `ArmCpu` 导出的 `armcpu_spi_park_to_boot(1)`，将全部已注册 SPI（含 `PIANO_PDC_SPMI_INTID=513` 与 `PIANO_IPCC_INTID=261`）路由至 CPU 0，并于所有正常唤醒及中止/取消退出路径在恢复中断与抢占后 1:1 配对调用 `armcpu_spi_park_to_boot(0)`（失败时拒绝启用 PDC SPI 并回退至 CPU 0 本地定时快速轮询）；收紧 `piano_swallow_pending()` 仅对 IPI（SGI `< 16` 或 ArmCpu SPI-IPI `1004..1019`）执行 `IAR1+EOIR1`，拒绝盲目 `EOIR1` 非 IPI 电平 SPI（改为经 `armcpu_spi_set_enabled(id, false)` 屏蔽并在持久挂起时避免紧循环重入 `llcc-off`）；在 `machdep.piano_sleep` 保留既有字段并新增 `pon_arm`/`rtc_arm`/`park`/`park_err`/`stray_spi` 诊断（实机休眠唤醒与 CXSD/AOSD/DDR 计数待对照 muyu 实时 FDT/厂商模块核实）。

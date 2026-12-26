@@ -225,3 +225,4 @@ local/iokit-rootdomain-lowpowermode-setting.patch
 local/vfs-cache-virt-union-top.patch
 local/vm-preserve-transient-shared-cache-page-faults.patch
 local/iokit-disable-alloc-match-debug.patch
+local/muyu-sm8635-s2idle-spi-park-and-swallow.patch

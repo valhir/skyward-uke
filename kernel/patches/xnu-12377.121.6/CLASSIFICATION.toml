@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 151
+local = 152
 platform = 3
 
 [categories]
@@ -1325,3 +1325,9 @@ classification = "generic_k27"
 summary = "[PATCH] iokit: disable IOALLOCDEBUG and IOMATCHDEBUG in Makefile.template"
 risk = "洁净室 APSL-2.0；将 iokit/conf/Makefile.template 的 -DIOMATCHDEBUG=1 -DIOALLOCDEBUG=1 改为 0（保留宏定义以兼容 #ifdef 头文件守卫），消除全部 29 个 C++ kext 及 IOKit 的 8 核全局 debug_iomalloc_size 原子缓存行争用"
 duplicate_check = "与 local/xnu-dev-no-assertions.patch 互补"
+
+[patches."local/muyu-sm8635-s2idle-spi-park-and-swallow.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: park ArmCpu SPIs to boot CPU across s2idle and harden frozen secondary IRQ swallow"
+risk = "洁净室 APSL-2.0；在 piano_s2idle_enter() 停泊从核及关中断前调用 armcpu_spi_park_to_boot(1) 将全部已注册 SPI（含 PMK8550 SPMI INTID 513 与 IPCC INTID 261）切至 CPU 0，并于所有正常唤醒及中止退出路径在恢复中断与抢占后 1:1 配对调用 armcpu_spi_park_to_boot(0)；收紧 piano_swallow_pending() 仅吞并 IPI 并通过 GICD_ICENABLER 屏蔽杂散非 IPI SPI 消除 ~98k/s llcc-off 自旋风暴；在 machdep.piano_sleep 新增 pon_arm/rtc_arm/park/park_err/stray_spi 诊断字段（实机休眠唤醒与 CXSD/AOSD/DDR 收益待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/muyu-sm8635-s2idle-pon-rtc-hardening.patch 互补"
