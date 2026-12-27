@@ -158,12 +158,24 @@ static void test_parsers_and_clamps(void)
     CHECK(muyu_rotate_effective_poll_ms(250u, 0, 0) == MUYU_ROTATE_NO_SENSOR_POLL_MS);
 }
 
+static void test_lock_combine(void)
+{
+    CHECK(strcmp(MUYU_ROTATE_PREFS_DOMAIN, "org.muyu.rotate") == 0);
+    CHECK(strcmp(MUYU_ROTATE_PREFS_LOCK_KEY, "Locked") == 0);
+    CHECK(strcmp(MUYU_ROTATE_PREFS_NOTIFY, "org.muyu.rotate.prefs") == 0);
+    CHECK(muyu_rotate_is_locked(0, 0) == 0);
+    CHECK(muyu_rotate_is_locked(1, 0) == 1);
+    CHECK(muyu_rotate_is_locked(0, 1) == 1);
+    CHECK(muyu_rotate_is_locked(1, 1) == 1);
+}
+
 int main(void)
 {
     test_orient_mapping();
     test_degree_normalization();
     test_debounce_cooldown_and_lock();
     test_parsers_and_clamps();
+    test_lock_combine();
     if (g_failures == 0) {
         printf("PASS: muyu-rotate host tests (all checks passed)\n");
         return 0;

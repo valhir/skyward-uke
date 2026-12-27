@@ -44,10 +44,32 @@ static void test_thermal_parser(void)
     assert(info.valid);
     assert(info.valid_count == 8u);
     assert(info.soc_deci_c == 523);
+    assert(info.cpu_deci_c == 510);
+    assert(info.gpu_deci_c == 440);
+    assert(info.ddr_deci_c == 405);
+    assert(info.pmic_deci_c == 370);
+    assert(info.has_gpu_cap && info.gpu_cap_level == 0u);
+    assert(info.has_stage && info.thermal_stage == 0u);
+    assert(info.has_cpu_mhz && info.cpu_live_mhz[0] == 1017u &&
+           info.cpu_live_mhz[1] == 998u && info.cpu_live_mhz[2] == 768u);
+    assert(info.has_cpu_req_mhz && info.cpu_req_mhz[0] == 1017u &&
+           info.cpu_req_mhz[1] == 998u && info.cpu_req_mhz[2] == 768u);
+    assert(info.has_cpu_busy && info.cpu_busy_pct[0] == 5u &&
+           info.cpu_busy_pct[1] == 2u && info.cpu_busy_pct[2] == 0u);
     assert(info.load_mw == 3158);
     assert(info.battery_pct == 88);
     assert(info.ac == 1);
     assert(info.profile == MUYU_PROFILE_PERFORMANCE);
+
+    /* busy_valid=0 suppresses busy_pct; pmic=N/A is cleanly ignored */
+    assert(muyu_parse_thermal("valid=4 soc=490 pmic=N/A busy_valid=0 busy_pct=99/88/77 live_MHz=1804/2400/3014", &info));
+    assert(info.pmic_deci_c < -400);
+    assert(info.has_cpu_mhz && info.cpu_live_mhz[2] == 3014u);
+    assert(!info.has_cpu_busy);
+
+    /* Reject out-of-range busy% */
+    assert(muyu_parse_thermal("valid=1 soc=450 busy_valid=1 busy_pct=10/101/0", &info));
+    assert(!info.has_cpu_busy);
 
     /* Reject sentinel/invalid temperature and ac=-1 */
     assert(muyu_parse_thermal("valid=0 soc=-2049 ac=-1 percent=50 load_mW=2000 profile=battery", &info));
@@ -167,6 +189,77 @@ static void test_formatting_and_merge(void)
     assert(strcmp(title, "-- -- --") == 0);
 }
 
+static void test_display_persist_and_extras(void)
+{
+    MuyuThermalInfo th;
+    MuyuTelemetry tel;
+    MuyuDisplayInfo disp;
+    MuyuPersistInfo persist;
+    char title[80];
+    char report[1024];
+    char pbuf[192];
+
+    assert(muyu_brightness_pct(17, 17, 2047) == 0);
+    assert(muyu_brightness_pct(2047, 17, 2047) == 100);
+    assert(muyu_brightness_pct(0, 17, 2047) == 0);
+    assert(muyu_brightness_pct(3000, 17, 2047) == 100);
+    assert(muyu_brightness_pct(1032, 17, 2047) == 50);
+    assert(muyu_brightness_pct(100, 100, 100) == -1);
+
+    assert(muyu_parse_thermal(
+        "valid=8 soc=465 cpu=450 gpu=420 ddr=395 pmic=360 gpuCap=1 stage=0 "
+        "busy_valid=1 busy_pct=12/45/88 live_MHz=1804/2400/3014 profile=balanced",
+        &th));
+    muyu_telemetry_build(&th, NULL, NULL, NULL, &tel);
+
+    memset(&disp, 0, sizeof(disp));
+    disp.valid = true;
+    disp.refresh_hz = 120u;
+    disp.has_brightness = true;
+    disp.brightness_code = 1400;
+    disp.brightness_min = 17;
+    disp.brightness_max = 2047;
+    disp.brightness_pct = muyu_brightness_pct(1400, 17, 2047);
+
+    /* Volatile RAM fallback must be flagged loudly */
+    memset(&persist, 0, sizeof(persist));
+    persist.valid = true;
+    persist.has_direct = true;
+    persist.direct = false;
+    persist.has_state = true;
+    persist.state = 4u;
+    strncpy(persist.unavailable, "no suitable Data partition", sizeof(persist.unavailable) - 1u);
+    assert(muyu_persist_is_volatile(&persist));
+    assert(muyu_format_persist_status(&persist, pbuf, sizeof(pbuf)) > 0);
+    assert(strstr(pbuf, "VOLATILE") != NULL && strstr(pbuf, "no suitable Data partition") != NULL);
+
+    muyu_telemetry_set_extras(&tel, true, 684u, &disp, &persist, true, true);
+    assert(muyu_format_menubar_title(&tel, title, sizeof(title)) > 0);
+    assert(strstr(title, "[RAM]") != NULL);
+    assert(muyu_format_telemetry_report(&tel, report, sizeof(report)) > 0);
+    assert(strstr(report, "CPU 3E/4P/1S: 1804/2400/3014 MHz (busy 12/45/88%)\n") != NULL);
+    assert(strstr(report, "GPU Adreno 735: 42.0 C (cap 684 MHz / L1)\n") != NULL);
+    assert(strstr(report, "Display: 120 Hz / Brightness 68% (1400/2047)\n") != NULL);
+    assert(strstr(report, "Persistence: VOLATILE") != NULL);
+    assert(strstr(report, "Rotation: Locked\n") != NULL);
+
+    /* Persistent direct resumed state clears [RAM] warning */
+    memset(&persist, 0, sizeof(persist));
+    persist.valid = true;
+    persist.has_direct = true;
+    persist.direct = true;
+    persist.has_state = true;
+    persist.state = 2u;
+    assert(!muyu_persist_is_volatile(&persist));
+    muyu_telemetry_set_extras(&tel, true, 0u, &disp, &persist, true, false);
+    assert(muyu_format_menubar_title(&tel, title, sizeof(title)) > 0);
+    assert(strstr(title, "[RAM]") == NULL);
+    assert(muyu_format_telemetry_report(&tel, report, sizeof(report)) > 0);
+    assert(strstr(report, "cap uncapped (1100 MHz)") != NULL);
+    assert(strstr(report, "Persistence: OK (direct, resumed)\n") != NULL);
+    assert(strstr(report, "Rotation: Auto\n") != NULL);
+}
+
 static void test_actions_and_mailbox(void)
 {
     uint8_t pair[2];
@@ -181,6 +274,8 @@ static void test_actions_and_mailbox(void)
     assert(stage0_sdam_decode_request(pair, &decoded) && decoded == STAGE0_ID_ANDROID);
     assert(muyu_mailbox_encode_request(STAGE0_ID_FASTBOOT, pair));
     assert(stage0_sdam_decode_request(pair, &decoded) && decoded == STAGE0_ID_FASTBOOT);
+    assert(muyu_mailbox_encode_request(STAGE0_ID_MENU, pair));
+    assert(stage0_sdam_decode_request(pair, &decoded) && decoded == STAGE0_ID_MENU);
 
     /* Android */
     assert(muyu_parse_action_arg("android", &act) && act == MUYU_ACTION_REBOOT_ANDROID);
@@ -201,6 +296,37 @@ static void test_actions_and_mailbox(void)
     assert(plan.sdam_pair[0] == 5u && plan.sdam_pair[1] == 0xFAu);
     assert(muyu_format_action_plan(&plan, buf, sizeof(buf)) > 0);
     assert(strstr(buf, "stage0_id=5 pair=0x05,0xfa") != NULL);
+
+    /* Boot Menu (STAGE0_ID_MENU = 4) */
+    assert(muyu_parse_action_arg("menu", &act) && act == MUYU_ACTION_REBOOT_MENU);
+    assert(muyu_build_action(act, NULL, NULL, &plan));
+    assert(plan.uses_mailbox && plan.requires_reboot && plan.requires_confirm);
+    assert(strcmp(plan.mailbox_value, "menu") == 0);
+    assert(plan.stage0_target_id == 4u && plan.sdam_pair[0] == 4u && plan.sdam_pair[1] == 0xFBu);
+    assert(plan.confirm_detail != NULL && strstr(plan.confirm_detail, "boot menu") != NULL);
+    assert(muyu_format_action_plan(&plan, buf, sizeof(buf)) > 0);
+    assert(strstr(buf, "stage0_id=4 pair=0x04,0xfb") != NULL);
+
+    /* Touch Keyboard toggle notification */
+    assert(muyu_parse_action_arg("osk", &act) && act == MUYU_ACTION_TOGGLE_OSK);
+    assert(muyu_build_action(act, NULL, NULL, &plan));
+    assert(plan.uses_notification && strcmp(plan.notification_name, "org.muyu.touchkeyboard.toggle") == 0);
+    assert(muyu_format_action_plan(&plan, buf, sizeof(buf)) > 0);
+    assert(strstr(buf, "notification: org.muyu.touchkeyboard.toggle") != NULL);
+
+    /* GPU frequency cap action */
+    uint32_t gpu_mhz = 999u;
+    char arg_buf[64];
+    assert(muyu_parse_gpu_cap_arg("gpu-cap:0", &gpu_mhz) && gpu_mhz == 0u);
+    assert(muyu_parse_gpu_cap_arg("gpu-cap:684", &gpu_mhz) && gpu_mhz == 684u);
+    assert(!muyu_parse_gpu_cap_arg("gpu-cap:777", &gpu_mhz));
+    assert(!muyu_parse_gpu_cap_arg("gpu-cap:-1", &gpu_mhz));
+    assert(muyu_build_gpu_cap_action(684u, arg_buf, sizeof(arg_buf), &plan));
+    assert(plan.requires_admin && plan.argc == 3u);
+    assert(strcmp(plan.argv[0], "/usr/sbin/sysctl") == 0);
+    assert(strcmp(plan.argv[2], "machdep.muyu_gpu_max_mhz=684") == 0);
+    assert(muyu_format_action_plan(&plan, buf, sizeof(buf)) > 0);
+    assert(strstr(buf, "machdep.muyu_gpu_max_mhz=684") != NULL);
 
     /* Sleep */
     assert(muyu_parse_action_arg("s2idle", &act) && act == MUYU_ACTION_SLEEP_NOW);
@@ -232,6 +358,7 @@ int main(void)
     test_cpuidle_parser();
     test_wifi_parser();
     test_formatting_and_merge();
+    test_display_persist_and_extras();
     test_actions_and_mailbox();
     assert(muyu_selftest(err, sizeof(err)) == 0);
     puts("test_muyu_control_core: ALL PASSED");

@@ -19,6 +19,7 @@ SCRIPT = REPO_ROOT / "image" / "bringup" / "project-links.sh"
 PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.project-links.plist"
 SPOTLIGHT_PLIST = REPO_ROOT / "image" / "bringup" / "org.unixnu.spotlight-off.plist"
 NVRAM_PERSIST_PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.nvram-persist.plist"
+STATE_WATCH_PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.state-watch.plist"
 DISABLED_JOBS = REPO_ROOT / "image" / "disabled-jobs"
 ROTATE_PLIST = REPO_ROOT / "userland" / "rotationsync" / "org.muyu.rotate.plist"
 LEGACY_REENABLE_SYSTEM_CALLS = [
@@ -1049,6 +1050,202 @@ class ProjectLinksTests(unittest.TestCase):
         self.assertEqual(
             manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.nvram-persist.plist"],
             f"/{pl_path}",
+        )
+
+    def test_wire_state_watch_installs_bootstraps_and_skips_sys_plist(self) -> None:
+        self.assertTrue(STATE_WATCH_PLIST.is_file())
+        if shutil.which("plutil"):
+            subprocess.run(["plutil", "-lint", str(STATE_WATCH_PLIST)], check=True, capture_output=True)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            sys_root = root / "_sandbox/sys"
+            data_root = root / "_sandbox/data"
+            log = root / "calls.log"
+            log.write_text("")
+            lctl_unloaded = _make_fake_launchctl(root, log)
+            empty_jobs = root / "empty-jobs"
+            empty_jobs.write_text("")
+            env = {
+                "MUYU_DEFAULTS": "/usr/bin/true",
+                "MUYU_DSCL": "/usr/bin/true",
+                "MUYU_CHFLAGS": "/usr/bin/true",
+            }
+            data_plist = data_root / "Library/LaunchDaemons/org.muyu.state-watch.plist"
+
+            # 1) Guard: absent from overlay -> no Data plist, no state-watch launchctl calls.
+            res0 = self._run(empty_jobs, state_dir, lctl_unloaded, extra_env=env)
+            self.assertEqual(res0.returncode, 0, res0.stderr)
+            self.assertFalse(data_plist.exists() or data_plist.is_symlink())
+            self.assertFalse(any("state-watch" in ln for ln in log.read_text().splitlines()))
+
+            # 2) Stage overlay plist (no system plist) -> copied 0644, enabled, and bootstrapped.
+            overlay_plist = sys_root / "Library/Application Support/Muyu/LaunchDaemons/org.muyu.state-watch.plist"
+            overlay_plist.parent.mkdir(parents=True, exist_ok=True)
+            overlay_plist.write_bytes(STATE_WATCH_PLIST.read_bytes())
+            log.write_text("")
+            res1 = self._run(empty_jobs, state_dir, lctl_unloaded, extra_env=env)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertTrue(data_plist.is_file() and not data_plist.is_symlink())
+            self.assertEqual(stat.S_IMODE(data_plist.stat().st_mode), 0o644)
+            self.assertEqual(data_plist.read_bytes(), STATE_WATCH_PLIST.read_bytes())
+            calls1 = log.read_text().splitlines()
+            self.assertIn("enable system/org.muyu.state-watch", calls1)
+            self.assertIn(f"bootstrap system {data_plist}", calls1)
+
+            # 3) Second run when already loaded & identical -> no reinstall, no bootstrap call.
+            loaded_dir = root / "loaded_bin"
+            loaded_dir.mkdir()
+            lctl_loaded = _make_fake_launchctl(
+                loaded_dir,
+                log,
+                print_states={"system/org.muyu.state-watch": "state = running"},
+            )
+            log.write_text("")
+            res2 = self._run(empty_jobs, state_dir, lctl_loaded, extra_env=env)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertNotIn("org.muyu.state-watch.plist", res2.stderr)
+            calls2 = log.read_text().splitlines()
+            self.assertIn("enable system/org.muyu.state-watch", calls2)
+            self.assertFalse(any(c.startswith("bootstrap ") for c in calls2), calls2)
+
+            # 4) Stale/symlink Data plist is replaced atomically with 0644 regular file.
+            data_plist.unlink()
+            data_plist.symlink_to("/nonexistent/state-watch.plist")
+            log.write_text("")
+            res3 = self._run(empty_jobs, state_dir, lctl_loaded, extra_env=env)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertTrue(data_plist.is_file() and not data_plist.is_symlink())
+            self.assertEqual(stat.S_IMODE(data_plist.stat().st_mode), 0o644)
+            self.assertEqual(data_plist.read_bytes(), STATE_WATCH_PLIST.read_bytes())
+
+            # 5) System/Library/LaunchDaemons plist present -> skip Data copy and launchctl calls.
+            data_plist.unlink()
+            sys_plist = sys_root / "System/Library/LaunchDaemons/org.muyu.state-watch.plist"
+            sys_plist.parent.mkdir(parents=True, exist_ok=True)
+            sys_plist.write_bytes(STATE_WATCH_PLIST.read_bytes())
+            log.write_text("")
+            res4 = self._run(empty_jobs, state_dir, lctl_unloaded, extra_env=env)
+            self.assertEqual(res4.returncode, 0, res4.stderr)
+            self.assertFalse(data_plist.exists() or data_plist.is_symlink())
+            self.assertEqual(log.read_text().splitlines(), LEGACY_REENABLE_SYSTEM_CALLS)
+
+    def test_wire_touch_keyboard_symlink_self_heal_and_broken_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            sys_root = root / "_sandbox/sys"
+            data_root = root / "_sandbox/data"
+            log = root / "calls.log"
+            log.write_text("")
+            lctl = _make_fake_launchctl(root, log)
+            empty_jobs = root / "empty-jobs"
+            empty_jobs.write_text("")
+            env = {
+                "MUYU_DEFAULTS": "/usr/bin/true",
+                "MUYU_DSCL": "/usr/bin/true",
+                "MUYU_CHFLAGS": "/usr/bin/true",
+            }
+            im_dir = data_root / "Library/Input Methods"
+            link = im_dir / "MuyuTouchKeyboard.app"
+            expected_target = "/Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app"
+
+            # 1) Guard: absent from overlay -> no symlink created.
+            res0 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res0.returncode, 0, res0.stderr)
+            self.assertFalse(link.exists() or link.is_symlink())
+
+            # 2) Broken Muyu symlink is pruned; non-Muyu broken symlink is preserved.
+            im_dir.mkdir(parents=True, exist_ok=True)
+            broken_muyu = im_dir / "OldMuyuIM.app"
+            broken_muyu.symlink_to("/Library/Application Support/Muyu/Input Methods/OldMuyuIM.app")
+            broken_other = im_dir / "ThirdPartyIM.app"
+            broken_other.symlink_to("/opt/other/ThirdPartyIM.app")
+            res1 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertFalse(broken_muyu.exists() or broken_muyu.is_symlink())
+            self.assertTrue(broken_other.is_symlink())
+
+            # 3) Stage MuyuTouchKeyboard.app in overlay -> symlink created.
+            staged_info = (
+                sys_root / "Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app/Contents/Info.plist"
+            )
+            staged_info.parent.mkdir(parents=True, exist_ok=True)
+            staged_info.write_text("<plist/>", encoding="utf-8")
+            res2 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(os.readlink(link), expected_target)
+            self.assertTrue(broken_other.is_symlink())
+
+            # 4) Second run is idempotent (valid Muyu link kept, no re-link log).
+            res3 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertNotIn("MuyuTouchKeyboard.app", res3.stderr)
+
+            # 5) Wrong target symlink is self-healed.
+            link.unlink()
+            link.symlink_to("/nonexistent/wrong.app")
+            res4 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res4.returncode, 0, res4.stderr)
+            self.assertEqual(os.readlink(link), expected_target)
+
+            # 6) Existing non-symlink directory is left untouched.
+            link.unlink()
+            link.mkdir()
+            res5 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res5.returncode, 0, res5.stderr)
+            self.assertTrue(link.is_dir() and not link.is_symlink())
+
+    def test_project_overlay_daily_driver_includes_state_watch_and_touch_keyboard(self) -> None:
+        import importlib.util
+
+        overlay_path = REPO_ROOT / "tools" / "project_overlay.py"
+        spec = importlib.util.spec_from_file_location("project_overlay_z61b", overlay_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        manifest = mod.build_daily_driver_overlay_manifest(
+            Path("/artifacts/daily-driver"),
+            pagesize=16384,
+            build_id="z61b-wire",
+        )
+        self.assertIn("state-watch", manifest["components"])
+        self.assertNotIn("Library/Input Methods", manifest["mounts"])
+        by_path = {e["path"]: e for e in manifest["entries"]}
+
+        sw_sh = "Library/Application Support/Muyu/bin/muyu-state.sh"
+        sw_pl = "Library/Application Support/Muyu/LaunchDaemons/org.muyu.state-watch.plist"
+        self.assertIn(sw_sh, by_path)
+        self.assertIn(sw_pl, by_path)
+        self.assertEqual(by_path[sw_sh]["mode"], "0755")
+        self.assertNotIn("codesign_pagesize", by_path[sw_sh])
+        self.assertEqual(by_path[sw_pl]["mode"], "0644")
+        self.assertNotIn("codesign_pagesize", by_path[sw_pl])
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.state-watch.plist"],
+            f"/{sw_pl}",
+        )
+
+        tk_root = "Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app/Contents"
+        tk_bin = f"{tk_root}/MacOS/MuyuTouchKeyboard"
+        self.assertEqual(by_path[tk_bin]["mode"], "0755")
+        self.assertEqual(by_path[tk_bin]["codesign_pagesize"], 16384)
+        for non_exec in (
+            f"{tk_root}/Info.plist",
+            f"{tk_root}/Resources/en.lproj/InfoPlist.strings",
+            f"{tk_root}/Resources/zh-Hans.lproj/InfoPlist.strings",
+            f"{tk_root}/Resources/zh-Hant.lproj/InfoPlist.strings",
+            f"{tk_root}/_CodeSignature/CodeResources",
+        ):
+            self.assertEqual(by_path[non_exec]["mode"], "0644")
+            self.assertNotIn("codesign_pagesize", by_path[non_exec])
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/Input Methods/MuyuTouchKeyboard.app"],
+            "/Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app",
         )
 
 

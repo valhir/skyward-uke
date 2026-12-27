@@ -1279,6 +1279,7 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
                 "muyu-rotate",
                 "boot-switch",
                 "nvram-persist",
+                "state-watch",
                 "PianoVideoService.bundle",
             ],
         )
@@ -1357,6 +1358,32 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
         self.assertEqual(
             manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.nvram-persist.plist"],
             "/Library/Application Support/Muyu/LaunchDaemons/org.muyu.nvram-persist.plist",
+        )
+        self.assertIn("Library/Application Support/Muyu/bin/muyu-state.sh", paths)
+        self.assertIn(
+            "Library/Application Support/Muyu/LaunchDaemons/org.muyu.state-watch.plist",
+            paths,
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.state-watch.plist"],
+            "/Library/Application Support/Muyu/LaunchDaemons/org.muyu.state-watch.plist",
+        )
+        self.assertNotIn("Library/Input Methods", manifest["mounts"])
+        self.assertIn(
+            "Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app/Contents/MacOS/MuyuTouchKeyboard",
+            paths,
+        )
+        self.assertIn(
+            "Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app/Contents/Info.plist",
+            paths,
+        )
+        self.assertIn(
+            "Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app/Contents/_CodeSignature/CodeResources",
+            paths,
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/Input Methods/MuyuTouchKeyboard.app"],
+            "/Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app",
         )
         for entry in manifest["entries"]:
             if entry["mode"] == "0755":

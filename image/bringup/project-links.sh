@@ -24,17 +24,19 @@
 #      under /Library/Application Support/Muyu, link /usr/local/bin/boot-switch
 #      and (unless /System/Library/LaunchDaemons/org.muyu.boot-healthy.plist is
 #      already mounted) install/bootstrap /Library/LaunchDaemons/org.muyu.boot-healthy.plist.
-#      Also wire /Library/LaunchDaemons/org.muyu.nvram-persist.plist when staged
-#      under /Library/Application Support/Muyu/LaunchDaemons and absent from
+#      Also wire /Library/LaunchDaemons/org.muyu.nvram-persist.plist and
+#      /Library/LaunchDaemons/org.muyu.state-watch.plist when staged under
+#      /Library/Application Support/Muyu/LaunchDaemons and absent from
 #      /System/Library/LaunchDaemons.
 #   5. Spotlight-off LaunchDaemon wiring (idempotent): when staged under
 #      /Library/Application Support/Muyu/LaunchDaemons/org.unixnu.spotlight-off.plist
 #      (and not opted back in via .unixnu-spotlight-enable), install and bootstrap
 #      /Library/LaunchDaemons/org.unixnu.spotlight-off.plist.
-#   6. Display override, muyu-rotate LaunchAgent/libexec symlinks, and Aqua
+#   6. Display override, muyu-rotate LaunchAgent/libexec symlinks,
+#      MuyuTouchKeyboard.app Input Method symlink, and Aqua
 #      org.muyu.gui-quiet.plist LaunchAgent (idempotent): wire HiDPI override,
-#      link /usr/local/libexec/muyu-rotate and /Library/LaunchAgents/org.muyu.rotate.plist
-#      when staged in the overlay, and install /Library/LaunchAgents/org.muyu.gui-quiet.plist
+#      link /usr/local/libexec/muyu-rotate, /Library/LaunchAgents/org.muyu.rotate.plist,
+#      and /Library/Input Methods/MuyuTouchKeyboard.app when staged in the overlay, and install /Library/LaunchAgents/org.muyu.gui-quiet.plist
 #      so noisy GUI agents (mediaanalysisd, photoanalysisd, ModelCatalogAgent,
 #      SoftwareUpdateNotificationManager) are disabled and booted out after gui/<uid>
 #      is live (defeating launchd overwriting disabled.501.plist at login).
@@ -108,6 +110,12 @@ BOOT_HEALTHY_DATA_PLIST="${MUYU_BOOT_HEALTHY_DATA_PLIST:-${DATA_ROOT}/Library/La
 NVRAM_PERSIST_SYS_PLIST="${MUYU_NVRAM_PERSIST_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.muyu.nvram-persist.plist}"
 NVRAM_PERSIST_OVERLAY_PLIST="${MUYU_NVRAM_PERSIST_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.muyu.nvram-persist.plist}"
 NVRAM_PERSIST_DATA_PLIST="${MUYU_NVRAM_PERSIST_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.muyu.nvram-persist.plist}"
+STATE_WATCH_SYS_PLIST="${MUYU_STATE_WATCH_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.muyu.state-watch.plist}"
+STATE_WATCH_OVERLAY_PLIST="${MUYU_STATE_WATCH_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.muyu.state-watch.plist}"
+STATE_WATCH_DATA_PLIST="${MUYU_STATE_WATCH_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.muyu.state-watch.plist}"
+TOUCH_KB_SRC="${MUYU_TOUCH_KB_SRC:-${SYS_ROOT}/Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app}"
+TOUCH_KB_LINK="${MUYU_TOUCH_KB_LINK:-${DATA_ROOT}/Library/Input Methods/MuyuTouchKeyboard.app}"
+TOUCH_KB_TARGET="${MUYU_TOUCH_KB_TARGET:-/Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app}"
 SPOTLIGHT_OFF_SYS_PLIST="${MUYU_SPOTLIGHT_OFF_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.unixnu.spotlight-off.plist}"
 SPOTLIGHT_OFF_OVERLAY_PLIST="${MUYU_SPOTLIGHT_OFF_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.unixnu.spotlight-off.plist}"
 SPOTLIGHT_OFF_DATA_PLIST="${MUYU_SPOTLIGHT_OFF_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.unixnu.spotlight-off.plist}"
@@ -595,6 +603,59 @@ wire_nvram_persist() {
     fi
 }
 
+# Step D3: Idempotent org.muyu.state-watch LaunchDaemon wiring.
+# No-op unless staged in the overlay (and absent from /System/Library/LaunchDaemons).
+wire_state_watch() {
+    # If System/Library/LaunchDaemons already provides org.muyu.state-watch.plist,
+    # launchd loads it directly at boot; avoid duplicating it in /Library/LaunchDaemons.
+    if [ -f "$STATE_WATCH_SYS_PLIST" ] || [ ! -f "$STATE_WATCH_OVERLAY_PLIST" ]; then
+        return 0
+    fi
+
+    sw_dir="$(dirname "$STATE_WATCH_DATA_PLIST")"
+    if ! mkdir -p "$sw_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$sw_dir" >&2
+        return 0
+    fi
+
+    sw_need_copy=1
+    if [ -f "$STATE_WATCH_DATA_PLIST" ] && [ ! -L "$STATE_WATCH_DATA_PLIST" ] && \
+        cmp -s "$STATE_WATCH_OVERLAY_PLIST" "$STATE_WATCH_DATA_PLIST"; then
+        sw_need_copy=0
+    fi
+    if [ "$sw_need_copy" -eq 1 ]; then
+        sw_tmp="${STATE_WATCH_DATA_PLIST}.tmp.$$"
+        if cp "$STATE_WATCH_OVERLAY_PLIST" "$sw_tmp" 2>/dev/null && \
+            chmod 0644 "$sw_tmp" 2>/dev/null; then
+            if [ "$(id -u)" -eq 0 ]; then
+                chown 0:0 "$sw_tmp" 2>/dev/null || true
+            fi
+            if mv -f "$sw_tmp" "$STATE_WATCH_DATA_PLIST" 2>/dev/null; then
+                printf 'muyu-project-links: installed %s\n' "$STATE_WATCH_DATA_PLIST" >&2
+            else
+                rm -f "$sw_tmp" 2>/dev/null || true
+                printf 'muyu-project-links: failed to install %s\n' "$STATE_WATCH_DATA_PLIST" >&2
+                return 0
+            fi
+        else
+            rm -f "$sw_tmp" 2>/dev/null || true
+            printf 'muyu-project-links: failed to stage %s\n' "$STATE_WATCH_DATA_PLIST" >&2
+            return 0
+        fi
+    fi
+
+    if [ -x "$LAUNCHCTL" ]; then
+        "$LAUNCHCTL" enable system/org.muyu.state-watch >/dev/null 2>&1 || true
+        if ! "$LAUNCHCTL" print system/org.muyu.state-watch >/dev/null 2>&1; then
+            if "$LAUNCHCTL" bootstrap system "$STATE_WATCH_DATA_PLIST" >/dev/null 2>&1; then
+                printf 'muyu-project-links: bootstrapped system/org.muyu.state-watch\n' >&2
+            else
+                printf 'muyu-project-links: launchctl bootstrap system %s failed\n' "$STATE_WATCH_DATA_PLIST" >&2
+            fi
+        fi
+    fi
+}
+
 # Step E: Idempotent org.unixnu.spotlight-off LaunchDaemon wiring.
 # No-op unless staged in the overlay and not opted back in via .unixnu-spotlight-enable.
 wire_spotlight_off() {
@@ -729,6 +790,54 @@ wire_rotate_agent() {
             fi
         else
             printf 'muyu-project-links: failed to create %s\n' "$rpl_dir" >&2
+        fi
+    fi
+}
+
+# Step E3a: Idempotent MuyuTouchKeyboard.app Input Method symlink wiring.
+# Keeps /Library/Input Methods writable in Data (outside .project-mounts).
+# Prunes only broken symlinks pointing under /Library/Application Support/Muyu/*.
+wire_touch_keyboard() {
+    im_dir="$(dirname "$TOUCH_KB_LINK")"
+    if [ -d "$im_dir" ]; then
+        for im_entry in "$im_dir"/*; do
+            [ -L "$im_entry" ] || continue
+            im_target="$(readlink "$im_entry" 2>/dev/null || true)"
+            case "$im_target" in
+                "/Library/Application Support/Muyu/"*)
+                    if [ ! -e "${SYS_ROOT}${im_target}" ]; then
+                        rm -f "$im_entry" 2>/dev/null || true
+                        printf 'muyu-project-links: pruned broken link %s -> %s\n' "$im_entry" "$im_target" >&2
+                    fi
+                    ;;
+            esac
+        done
+    fi
+
+    if [ ! -f "${TOUCH_KB_SRC}/Contents/Info.plist" ]; then
+        return 0
+    fi
+    if ! mkdir -p "$im_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$im_dir" >&2
+        return 0
+    fi
+
+    cur_target=""
+    if [ -L "$TOUCH_KB_LINK" ]; then
+        cur_target="$(readlink "$TOUCH_KB_LINK" 2>/dev/null || true)"
+    fi
+    if [ "$cur_target" != "$TOUCH_KB_TARGET" ]; then
+        if [ -e "$TOUCH_KB_LINK" ] && [ ! -L "$TOUCH_KB_LINK" ]; then
+            printf 'muyu-project-links: %s exists and is not a symlink; skipping\n' "$TOUCH_KB_LINK" >&2
+            return 0
+        fi
+        if ln -sfn "$TOUCH_KB_TARGET" "$TOUCH_KB_LINK" 2>/dev/null; then
+            if [ "$(id -u)" -eq 0 ]; then
+                chown -h 0:0 "$TOUCH_KB_LINK" 2>/dev/null || true
+            fi
+            printf 'muyu-project-links: linked %s -> %s\n' "$TOUCH_KB_LINK" "$TOUCH_KB_TARGET" >&2
+        else
+            printf 'muyu-project-links: failed to link %s -> %s\n' "$TOUCH_KB_LINK" "$TOUCH_KB_TARGET" >&2
         fi
     fi
 }
@@ -1002,9 +1111,11 @@ bootstrap_ssh
 install_lab_ssh_keys
 wire_boot_healthy
 wire_nvram_persist
+wire_state_watch
 wire_spotlight_off
 wire_display_override
 wire_rotate_agent
+wire_touch_keyboard
 wire_video_service
 wire_gui_quiet_agent
 apply_erhai_runtime_defaults

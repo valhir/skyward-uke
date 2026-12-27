@@ -23,6 +23,9 @@ BIN="$TMP/build/MuyuControl"
 "$BIN" --self-test
 "$BIN" --dry-run android | grep -q "stage0_id=1 pair=0x01,0xfe"
 "$BIN" --dry-run fastboot | grep -q "stage0_id=5 pair=0x05,0xfa"
+"$BIN" --dry-run menu | grep -q "stage0_id=4 pair=0x04,0xfb"
+"$BIN" --dry-run osk | grep -q "notification: org.muyu.touchkeyboard.toggle"
+"$BIN" --dry-run gpu-cap:684 | grep -q "machdep.muyu_gpu_max_mhz=684"
 "$BIN" --dry-run sleep | grep -q "/usr/bin/pmset sleepnow"
 "$BIN" --dry-run profile:Balanced | grep -q "profile Balanced"
 

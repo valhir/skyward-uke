@@ -28,6 +28,9 @@ extern "C" {
 #define MUYU_ROTATE_MAX_COOLDOWN_MS      10000u
 
 #define MUYU_ROTATE_DEFAULT_LOCK_FILE    "/var/run/muyu-autorotate-lock"
+#define MUYU_ROTATE_PREFS_DOMAIN         "org.muyu.rotate"
+#define MUYU_ROTATE_PREFS_LOCK_KEY       "Locked"
+#define MUYU_ROTATE_PREFS_NOTIFY         "org.muyu.rotate.prefs"
 
 /* Mirrors MuyuOrient from drivers/board/muyu/sensors/SensorsCore.h. */
 enum {
@@ -58,6 +61,11 @@ typedef struct {
     uint64_t last_change_ms;
     uint8_t  has_changed;
 } MuyuRotateState;
+
+static inline int muyu_rotate_is_locked(int lockfile_present, int pref_locked)
+{
+    return (lockfile_present || pref_locked) ? 1 : 0;
+}
 
 static inline int muyu_rotate_valid_deg(int deg)
 {

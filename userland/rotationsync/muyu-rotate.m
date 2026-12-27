@@ -9,7 +9,10 @@
 //     (MPDisplayMgr displayWithID: / setOrientation:).
 //   - Keeps kernel touch-rotation property at 0 (if present) because WindowServer
 //     binds MuyuTouch via displayUUID (IOMFBUUID) and applies CGDisplayRotation.
-//   - Configurable via CLI flags, environment variables, and LaunchAgent plist.
+//   - Configurable via CLI flags, environment variables, LaunchAgent plist, and
+//     user-domain CFPreferences (org.muyu.rotate key "Locked", notified via
+//     distributed notification "org.muyu.rotate.prefs").
+//   - SM8635 accelerometer axis polarity & mounting offset 待对照 muyu 实时 FDT/厂商模块核实.
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -40,7 +43,10 @@ static int g_have_cached_display_rot = 0;
 static uint32_t g_last_orient = 0u;
 static uint32_t g_last_orient_seq = 0u;
 static int g_last_locked = -1;
+static int g_pref_locked = 0;
+static int g_have_pref_locked = 0;
 static int g_have_last_orient = 0;
+static int g_prefs_observer_registered = 0;
 static CFRunLoopRef g_runloop = NULL;
 static CFRunLoopTimerRef g_timer = NULL;
 static IONotificationPortRef g_notify_port = NULL;
@@ -210,8 +216,74 @@ static int read_orient_state(const RuntimeConfig *cfg, uint32_t *state_out,
     return -1;
 }
 
-static int is_rotation_locked(const RuntimeConfig *cfg) {
+static int read_lockfile_present(const RuntimeConfig *cfg) {
     return (cfg && cfg->lock_file && cfg->lock_file[0] && access(cfg->lock_file, F_OK) == 0) ? 1 : 0;
+}
+
+static int read_pref_locked_uncached(void) {
+    CFStringRef domain = CFSTR(MUYU_ROTATE_PREFS_DOMAIN);
+    CFStringRef key = CFSTR(MUYU_ROTATE_PREFS_LOCK_KEY);
+    (void)CFPreferencesAppSynchronize(domain);
+    CFPropertyListRef val = CFPreferencesCopyAppValue(key, domain);
+    if (!val) return 0;
+    int locked = 0;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        locked = CFBooleanGetValue((CFBooleanRef)val) ? 1 : 0;
+    } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int64_t n = 0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &n)) {
+            locked = (n != 0) ? 1 : 0;
+        }
+    }
+    CFRelease(val);
+    return locked;
+}
+
+static int read_pref_locked(void) {
+    if (!g_have_pref_locked) {
+        g_pref_locked = read_pref_locked_uncached();
+        g_have_pref_locked = 1;
+    }
+    return g_pref_locked;
+}
+
+static int is_rotation_locked(const RuntimeConfig *cfg) {
+    return muyu_rotate_is_locked(read_lockfile_present(cfg), read_pref_locked());
+}
+
+static void on_prefs_changed(CFNotificationCenterRef center, void *observer,
+                             CFNotificationName name, const void *object,
+                             CFDictionaryRef userInfo) {
+    (void)center;
+    (void)observer;
+    (void)name;
+    (void)object;
+    (void)userInfo;
+    g_pref_locked = read_pref_locked_uncached();
+    g_have_pref_locked = 1;
+    g_have_last_orient = 0;
+    if (g_timer) {
+        CFRunLoopTimerSetNextFireDate(g_timer, CFAbsoluteTimeGetCurrent() + 0.05);
+    }
+}
+
+static void setup_prefs_observer(void) {
+    if (g_prefs_observer_registered) return;
+    CFNotificationCenterRef dc = CFNotificationCenterGetDistributedCenter();
+    if (!dc) return;
+    CFNotificationCenterAddObserver(dc, NULL, on_prefs_changed,
+                                    CFSTR(MUYU_ROTATE_PREFS_NOTIFY), NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    g_prefs_observer_registered = 1;
+}
+
+static void cleanup_prefs_observer(void) {
+    if (!g_prefs_observer_registered) return;
+    CFNotificationCenterRef dc = CFNotificationCenterGetDistributedCenter();
+    if (dc) {
+        CFNotificationCenterRemoveObserver(dc, NULL, CFSTR(MUYU_ROTATE_PREFS_NOTIFY), NULL);
+    }
+    g_prefs_observer_registered = 0;
 }
 
 static void sync_touch_only(void) {
@@ -451,9 +523,12 @@ int main(int argc, char **argv) {
         const char *src = "none";
         const int has_ori = (read_orient_state(&g_cfg, &ori, &seq, &src) == 0);
         const int mapped = has_ori ? muyu_rotate_orient_to_deg(ori, g_cfg.core.orient_map, g_cfg.core.offset_deg) : -1;
-        printf("display_rot=%u src=%s ori=%u seq=%u mapped=%d locked=%d offset=%u\n",
+        const int lf_locked = read_lockfile_present(&g_cfg);
+        const int pf_locked = read_pref_locked_uncached();
+        printf("display_rot=%u src=%s ori=%u seq=%u mapped=%d locked=%d pref_locked=%d lock_file=%d offset=%u\n",
                query_display_rotation(), src, ori, seq, mapped,
-               is_rotation_locked(&g_cfg), g_cfg.core.offset_deg);
+               muyu_rotate_is_locked(lf_locked, pf_locked), pf_locked, lf_locked,
+               g_cfg.core.offset_deg);
         cleanup_service_notifications();
         return 0;
     }
@@ -463,6 +538,7 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
 
     setup_service_notifications();
+    setup_prefs_observer();
     sync_touch_only();
     CGDisplayRegisterReconfigurationCallback(on_reconfig, NULL);
     const uint32_t init_ms = muyu_rotate_effective_poll_ms(g_cfg.core.poll_ms,
@@ -474,6 +550,7 @@ int main(int argc, char **argv) {
                                    0, 0, on_timer, NULL);
     if (!g_timer) {
         CGDisplayRemoveReconfigurationCallback(on_reconfig, NULL);
+        cleanup_prefs_observer();
         cleanup_service_notifications();
         return 1;
     }
@@ -483,6 +560,7 @@ int main(int argc, char **argv) {
     CFRelease(g_timer);
     g_timer = NULL;
     CGDisplayRemoveReconfigurationCallback(on_reconfig, NULL);
+    cleanup_prefs_observer();
     cleanup_service_notifications();
     return 0;
 }

@@ -111,6 +111,38 @@ DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
                 "mode": "0644",
                 "runtime_link": "/Library/LaunchAgents/org.muyu.osk.plist",
             },
+            {
+                "artifact": "muyu-osk/install/Library/Input Methods/MuyuTouchKeyboard.app/Contents/Info.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Input Methods/MuyuTouchKeyboard.app/Contents/Info.plist",
+                "mode": "0644",
+            },
+            {
+                "artifact": "muyu-osk/install/Library/Input Methods/MuyuTouchKeyboard.app/Contents/MacOS/MuyuTouchKeyboard",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Input Methods/MuyuTouchKeyboard.app/Contents/MacOS/MuyuTouchKeyboard",
+                "mode": "0755",
+                "runtime_link": "/Library/Input Methods/MuyuTouchKeyboard.app",
+                "runtime_link_target": f"/{DAILY_DRIVER_SUPPORT_ROOT}/Input Methods/MuyuTouchKeyboard.app",
+            },
+            {
+                "artifact": "muyu-osk/install/Library/Input Methods/MuyuTouchKeyboard.app/Contents/Resources/en.lproj/InfoPlist.strings",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Input Methods/MuyuTouchKeyboard.app/Contents/Resources/en.lproj/InfoPlist.strings",
+                "mode": "0644",
+            },
+            {
+                "artifact": "muyu-osk/install/Library/Input Methods/MuyuTouchKeyboard.app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Input Methods/MuyuTouchKeyboard.app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings",
+                "mode": "0644",
+            },
+            {
+                "artifact": "muyu-osk/install/Library/Input Methods/MuyuTouchKeyboard.app/Contents/Resources/zh-Hant.lproj/InfoPlist.strings",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Input Methods/MuyuTouchKeyboard.app/Contents/Resources/zh-Hant.lproj/InfoPlist.strings",
+                "mode": "0644",
+            },
+            {
+                "artifact": "muyu-osk/install/Library/Input Methods/MuyuTouchKeyboard.app/Contents/_CodeSignature/CodeResources",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/Input Methods/MuyuTouchKeyboard.app/Contents/_CodeSignature/CodeResources",
+                "mode": "0644",
+            },
         ),
     },
     {
@@ -317,6 +349,24 @@ DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
                 "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchDaemons/org.muyu.nvram-persist.plist",
                 "mode": "0644",
                 "runtime_link": "/Library/LaunchDaemons/org.muyu.nvram-persist.plist",
+            },
+        ),
+    },
+    {
+        "name": "state-watch",
+        "source_dir": "image/bringup",
+        "signed_macho": False,
+        "entries": (
+            {
+                "artifact": "state-watch/Library/Application Support/Muyu/bin/muyu-state.sh",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/bin/muyu-state.sh",
+                "mode": "0755",
+            },
+            {
+                "artifact": "state-watch/Library/LaunchDaemons/org.muyu.state-watch.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchDaemons/org.muyu.state-watch.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/LaunchDaemons/org.muyu.state-watch.plist",
             },
         ),
     },

@@ -137,18 +137,182 @@ const char *muyu_profile_name(MuyuProfile profile)
     }
 }
 
+static bool parse_u32_triplet(const char *s, uint32_t out[MUYU_CONTROL_NUM_CLUSTERS])
+{
+    const char *p = s;
+    if (!s || !out) {
+        return false;
+    }
+    for (size_t i = 0u; i < MUYU_CONTROL_NUM_CLUSTERS; ++i) {
+        const char *slash = strchr(p, '/');
+        char part[24];
+        size_t len;
+        uint64_t v = 0;
+
+        if (i + 1u < MUYU_CONTROL_NUM_CLUSTERS) {
+            if (!slash) {
+                return false;
+            }
+            len = (size_t)(slash - p);
+        } else {
+            if (slash) {
+                return false;
+            }
+            len = strlen(p);
+        }
+        if (len == 0u || len >= sizeof(part)) {
+            return false;
+        }
+        memcpy(part, p, len);
+        part[len] = '\0';
+        if (!parse_u64_strict(part, &v) || v > UINT32_MAX) {
+            return false;
+        }
+        out[i] = (uint32_t)v;
+        if (slash) {
+            p = slash + 1;
+        }
+    }
+    return true;
+}
+
+static bool parse_temp_deci_c(const char *text, const char *key, int32_t *out)
+{
+    char val[64];
+    int64_t n = 0;
+    if (!kv_find(text, key, val, sizeof(val)) || !parse_i64_strict(val, &n)) {
+        return false;
+    }
+    /* Reject sentinel values (e.g. -2049 deciC or uninitialized extremes). */
+    if (n < -400 || n > 1500) {
+        return false;
+    }
+    *out = (int32_t)n;
+    return true;
+}
+
+/* SM8635 Adreno 735 OPP ceiling presets (boards/muyu/board.toml); live OPP clamping
+ * semantics 待对照 muyu 实时 FDT/厂商模块核实. */
+static const uint32_t kGpuCapPresets[MUYU_GPU_CAP_PRESET_COUNT] = {
+    0u, 1000u, 900u, 835u, 684u, 500u, 353u,
+};
+
+const uint32_t *muyu_gpu_cap_presets(size_t *count_out)
+{
+    if (count_out) {
+        *count_out = MUYU_GPU_CAP_PRESET_COUNT;
+    }
+    return kGpuCapPresets;
+}
+
+bool muyu_is_valid_gpu_cap_mhz(uint32_t mhz)
+{
+    for (size_t i = 0u; i < MUYU_GPU_CAP_PRESET_COUNT; ++i) {
+        if (kGpuCapPresets[i] == mhz) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int32_t muyu_brightness_pct(int32_t code, int32_t min_code, int32_t max_code)
+{
+    if (max_code <= min_code) {
+        return -1;
+    }
+    if (code <= min_code) {
+        return 0;
+    }
+    if (code >= max_code) {
+        return 100;
+    }
+    const int64_t num = (int64_t)(code - min_code) * 100;
+    const int64_t den = (int64_t)(max_code - min_code);
+    return (int32_t)((num + den / 2) / den);
+}
+
+const char *muyu_persist_state_name(uint32_t state)
+{
+    switch (state) {
+    case 1u: return "blank";
+    case 2u: return "resumed";
+    case 3u: return "fresh";
+    case 4u: return "failed/volatile";
+    case 6u: return "readonly";
+    case 7u: return "kept";
+    default: return "unknown";
+    }
+}
+
+bool muyu_persist_is_volatile(const MuyuPersistInfo *p)
+{
+    if (!p || !p->valid) {
+        return false;
+    }
+    if (p->has_direct && !p->direct) {
+        return true;
+    }
+    if (p->has_state && (p->state == 4u || p->state == 7u)) {
+        return true;
+    }
+    if (p->unavailable[0] != '\0') {
+        return true;
+    }
+    return false;
+}
+
+int muyu_format_persist_status(const MuyuPersistInfo *p, char *buf, size_t cap)
+{
+    if (!buf || cap == 0u) {
+        return -1;
+    }
+    if (!p || !p->valid) {
+        return snprintf(buf, cap, "unknown");
+    }
+    if (muyu_persist_is_volatile(p)) {
+        if (p->unavailable[0] != '\0') {
+            if (p->has_state) {
+                return snprintf(buf, cap, "VOLATILE (state=%u %s) - %s",
+                                p->state, muyu_persist_state_name(p->state), p->unavailable);
+            }
+            return snprintf(buf, cap, "VOLATILE - %s", p->unavailable);
+        }
+        if (p->has_state) {
+            return snprintf(buf, cap, "VOLATILE (state=%u %s)",
+                            p->state, muyu_persist_state_name(p->state));
+        }
+        return snprintf(buf, cap, "VOLATILE (RAM only)");
+    }
+    if (p->has_direct && p->direct) {
+        if (p->has_state) {
+            return snprintf(buf, cap, "OK (direct, %s)", muyu_persist_state_name(p->state));
+        }
+        return snprintf(buf, cap, "OK (direct)");
+    }
+    if (p->has_state) {
+        return snprintf(buf, cap, "state=%u (%s)", p->state, muyu_persist_state_name(p->state));
+    }
+    return snprintf(buf, cap, "unknown");
+}
+
 bool muyu_parse_thermal(const char *text, MuyuThermalInfo *out)
 {
     char val[64];
     int64_t n = 0;
     uint64_t u = 0;
     bool any = false;
+    bool has_busy_valid = false;
+    bool busy_valid = true;
 
     if (!text || !out) {
         return false;
     }
     memset(out, 0, sizeof(*out));
     out->soc_deci_c = INT32_MIN;
+    out->cpu_deci_c = INT32_MIN;
+    out->gpu_deci_c = INT32_MIN;
+    out->ddr_deci_c = INT32_MIN;
+    out->pmic_deci_c = INT32_MIN;
     out->load_mw = -1;
     out->battery_pct = -1;
     out->ac = -1;
@@ -158,12 +322,21 @@ bool muyu_parse_thermal(const char *text, MuyuThermalInfo *out)
         out->valid_count = (uint32_t)u;
         any = true;
     }
-    if (kv_find(text, "soc", val, sizeof(val)) && parse_i64_strict(val, &n)) {
-        /* Reject sentinel values (e.g. -2049 deciC or uninitialized extremes). */
-        if (n >= -400 && n <= 1500) {
-            out->soc_deci_c = (int32_t)n;
-            any = true;
-        }
+    if (parse_temp_deci_c(text, "soc", &out->soc_deci_c)) {
+        any = true;
+    }
+    if (parse_temp_deci_c(text, "cpu", &out->cpu_deci_c)) {
+        any = true;
+    }
+    if (parse_temp_deci_c(text, "gpu", &out->gpu_deci_c)) {
+        any = true;
+    }
+    if (parse_temp_deci_c(text, "ddr", &out->ddr_deci_c)) {
+        any = true;
+    }
+    /* SM8635 PMIC thermal zone calibration 待对照 muyu 实时 FDT/厂商模块核实. */
+    if (parse_temp_deci_c(text, "pmic", &out->pmic_deci_c)) {
+        any = true;
     }
     if (kv_find(text, "load_mW", val, sizeof(val)) && parse_i64_strict(val, &n)) {
         if (n >= 0 && n <= 200000) {
@@ -180,6 +353,43 @@ bool muyu_parse_thermal(const char *text, MuyuThermalInfo *out)
     if (kv_find(text, "ac", val, sizeof(val)) && parse_i64_strict(val, &n)) {
         if (n == 0 || n == 1) {
             out->ac = (int32_t)n;
+            any = true;
+        }
+    }
+    if (kv_find(text, "gpuCap", val, sizeof(val)) && parse_u64_strict(val, &u) && u <= 32u) {
+        out->gpu_cap_level = (uint32_t)u;
+        out->has_gpu_cap = true;
+        any = true;
+    }
+    if (kv_find(text, "stage", val, sizeof(val)) && parse_u64_strict(val, &u) && u <= 32u) {
+        out->thermal_stage = (uint32_t)u;
+        out->has_stage = true;
+        any = true;
+    }
+    if (kv_find(text, "live_MHz", val, sizeof(val)) && parse_u32_triplet(val, out->cpu_live_mhz)) {
+        out->has_cpu_mhz = true;
+        any = true;
+    }
+    if (kv_find(text, "request_MHz", val, sizeof(val)) && parse_u32_triplet(val, out->cpu_req_mhz)) {
+        out->has_cpu_req_mhz = true;
+        any = true;
+    }
+    if (kv_find(text, "busy_valid", val, sizeof(val)) && parse_u64_strict(val, &u)) {
+        has_busy_valid = true;
+        busy_valid = (u != 0u);
+    }
+    if ((!has_busy_valid || busy_valid) &&
+        kv_find(text, "busy_pct", val, sizeof(val)) &&
+        parse_u32_triplet(val, out->cpu_busy_pct)) {
+        bool ok = true;
+        for (size_t i = 0u; i < MUYU_CONTROL_NUM_CLUSTERS; ++i) {
+            if (out->cpu_busy_pct[i] > 100u) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            out->has_cpu_busy = true;
             any = true;
         }
     }
@@ -449,6 +659,42 @@ void muyu_telemetry_build(const MuyuThermalInfo *thermal,
             out->has_soc = true;
             out->soc_c = (double)thermal->soc_deci_c / 10.0;
         }
+        if (thermal->cpu_deci_c != INT32_MIN) {
+            out->has_cpu_temp = true;
+            out->cpu_c = (double)thermal->cpu_deci_c / 10.0;
+        }
+        if (thermal->gpu_deci_c != INT32_MIN) {
+            out->has_gpu_temp = true;
+            out->gpu_c = (double)thermal->gpu_deci_c / 10.0;
+        }
+        if (thermal->ddr_deci_c != INT32_MIN) {
+            out->has_ddr_temp = true;
+            out->ddr_c = (double)thermal->ddr_deci_c / 10.0;
+        }
+        if (thermal->pmic_deci_c != INT32_MIN) {
+            out->has_pmic_temp = true;
+            out->pmic_c = (double)thermal->pmic_deci_c / 10.0;
+        }
+        if (thermal->has_cpu_mhz) {
+            out->has_cpu_mhz = true;
+            memcpy(out->cpu_live_mhz, thermal->cpu_live_mhz, sizeof(out->cpu_live_mhz));
+        }
+        if (thermal->has_cpu_req_mhz) {
+            out->has_cpu_req_mhz = true;
+            memcpy(out->cpu_req_mhz, thermal->cpu_req_mhz, sizeof(out->cpu_req_mhz));
+        }
+        if (thermal->has_cpu_busy) {
+            out->has_cpu_busy = true;
+            memcpy(out->cpu_busy_pct, thermal->cpu_busy_pct, sizeof(out->cpu_busy_pct));
+        }
+        if (thermal->has_gpu_cap) {
+            out->has_gpu_cap = true;
+            out->gpu_cap_level = thermal->gpu_cap_level;
+        }
+        if (thermal->has_stage) {
+            out->has_stage = true;
+            out->thermal_stage = thermal->thermal_stage;
+        }
         if (thermal->load_mw >= 0) {
             out->has_load_mw = true;
             out->load_mw = thermal->load_mw;
@@ -496,11 +742,37 @@ void muyu_telemetry_build(const MuyuThermalInfo *thermal,
     }
 }
 
+void muyu_telemetry_set_extras(MuyuTelemetry *out,
+                               bool has_gpu_max_mhz, uint32_t gpu_max_mhz,
+                               const MuyuDisplayInfo *display,
+                               const MuyuPersistInfo *persist,
+                               bool has_rotate_locked, bool rotate_locked)
+{
+    if (!out) {
+        return;
+    }
+    out->has_gpu_max_mhz = has_gpu_max_mhz;
+    out->gpu_max_mhz = gpu_max_mhz;
+    if (display) {
+        out->display = *display;
+    } else {
+        memset(&out->display, 0, sizeof(out->display));
+    }
+    if (persist) {
+        out->persist = *persist;
+    } else {
+        memset(&out->persist, 0, sizeof(out->persist));
+    }
+    out->has_rotate_locked = has_rotate_locked;
+    out->rotate_locked = rotate_locked;
+}
+
 int muyu_format_menubar_title(const MuyuTelemetry *t, char *buf, size_t cap)
 {
     char soc[16] = "--";
     char load[16] = "--";
     char batt[16] = "--";
+    const char *ram_tag = "";
 
     if (!t || !buf || cap == 0u) {
         return -1;
@@ -514,7 +786,10 @@ int muyu_format_menubar_title(const MuyuTelemetry *t, char *buf, size_t cap)
     if (t->has_battery_pct) {
         snprintf(batt, sizeof(batt), "%d%%%s", t->battery_pct, (t->ac == 1) ? "+" : "");
     }
-    return snprintf(buf, cap, "%s %s %s", soc, load, batt);
+    if (muyu_persist_is_volatile(&t->persist)) {
+        ram_tag = " [RAM]";
+    }
+    return snprintf(buf, cap, "%s %s %s%s", soc, load, batt, ram_tag);
 }
 
 int muyu_format_telemetry_report(const MuyuTelemetry *t, char *buf, size_t cap)
@@ -526,6 +801,12 @@ int muyu_format_telemetry_report(const MuyuTelemetry *t, char *buf, size_t cap)
     const char *ac_str = (t && t->ac == 1) ? "AC" : (t && t->ac == 0) ? "Battery" : "Unknown";
     char l3[24] = "--";
     char wifi[64] = "--";
+    char cpu_row[96] = "--";
+    char temps_row[128] = "--";
+    char gpu_row[96] = "--";
+    char disp_row[96] = "--";
+    char persist_row[192] = "unknown";
+    const char *rot_str = (t && t->has_rotate_locked) ? (t->rotate_locked ? "Locked" : "Auto") : "Unknown";
 
     if (!t || !buf || cap == 0u) {
         return -1;
@@ -551,14 +832,74 @@ int muyu_format_telemetry_report(const MuyuTelemetry *t, char *buf, size_t cap)
         snprintf(wifi, sizeof(wifi), "irqs=%" PRIu64 " empty=%" PRIu64 " mode=%u",
                  t->wifi_irqs, t->wifi_empty, t->wifi_mode);
     }
+    if (t->has_cpu_mhz && t->has_cpu_busy) {
+        snprintf(cpu_row, sizeof(cpu_row), "%u/%u/%u MHz (busy %u/%u/%u%%)",
+                 t->cpu_live_mhz[0], t->cpu_live_mhz[1], t->cpu_live_mhz[2],
+                 t->cpu_busy_pct[0], t->cpu_busy_pct[1], t->cpu_busy_pct[2]);
+    } else if (t->has_cpu_mhz) {
+        snprintf(cpu_row, sizeof(cpu_row), "%u/%u/%u MHz",
+                 t->cpu_live_mhz[0], t->cpu_live_mhz[1], t->cpu_live_mhz[2]);
+    } else if (t->has_cpu_busy) {
+        snprintf(cpu_row, sizeof(cpu_row), "busy %u/%u/%u%%",
+                 t->cpu_busy_pct[0], t->cpu_busy_pct[1], t->cpu_busy_pct[2]);
+    }
+    if (t->has_soc || t->has_cpu_temp || t->has_gpu_temp || t->has_ddr_temp || t->has_pmic_temp) {
+        char cbuf[16] = "--", gbuf[16] = "--", dbuf[16] = "--", pbuf[16] = "--";
+        if (t->has_cpu_temp) snprintf(cbuf, sizeof(cbuf), "%.1f", t->cpu_c);
+        if (t->has_gpu_temp) snprintf(gbuf, sizeof(gbuf), "%.1f", t->gpu_c);
+        if (t->has_ddr_temp) snprintf(dbuf, sizeof(dbuf), "%.1f", t->ddr_c);
+        if (t->has_pmic_temp) snprintf(pbuf, sizeof(pbuf), "%.1f", t->pmic_c);
+        snprintf(temps_row, sizeof(temps_row), "CPU %s / GPU %s / DDR %s / PMIC %s C",
+                 cbuf, gbuf, dbuf, pbuf);
+    }
+    {
+        char gt[24] = "--";
+        char cap_s[32] = "--";
+        char lvl[16] = "--";
+        if (t->has_gpu_temp) snprintf(gt, sizeof(gt), "%.1f C", t->gpu_c);
+        if (t->has_gpu_max_mhz) {
+            if (t->gpu_max_mhz == 0u) {
+                snprintf(cap_s, sizeof(cap_s), "uncapped (%u MHz)", MUYU_GPU_TOP_OPP_MHZ);
+            } else {
+                snprintf(cap_s, sizeof(cap_s), "%u MHz", t->gpu_max_mhz);
+            }
+        }
+        if (t->has_gpu_cap) snprintf(lvl, sizeof(lvl), "L%u", t->gpu_cap_level);
+        if (t->has_gpu_temp || t->has_gpu_max_mhz || t->has_gpu_cap) {
+            snprintf(gpu_row, sizeof(gpu_row), "%s (cap %s / %s)", gt, cap_s, lvl);
+        }
+    }
+    if (t->display.valid) {
+        char hz_s[24] = "--";
+        char bl_s[40] = "--";
+        if (t->display.refresh_hz > 0u) {
+            snprintf(hz_s, sizeof(hz_s), "%u Hz", t->display.refresh_hz);
+        } else if (t->display.refresh_mhz > 0u) {
+            snprintf(hz_s, sizeof(hz_s), "%.2f Hz", (double)t->display.refresh_mhz / 1000.0);
+        }
+        if (t->display.has_brightness) {
+            snprintf(bl_s, sizeof(bl_s), "%d%% (%d/%d)",
+                     t->display.brightness_pct, t->display.brightness_code, t->display.brightness_max);
+        }
+        snprintf(disp_row, sizeof(disp_row), "%s / Brightness %s", hz_s, bl_s);
+    }
+    (void)muyu_format_persist_status(&t->persist, persist_row, sizeof(persist_row));
+
     return snprintf(buf, cap,
                     "SoC: %s\n"
+                    "CPU 3E/4P/1S: %s\n"
+                    "Temps: %s\n"
+                    "GPU Adreno 735: %s\n"
+                    "Display: %s\n"
                     "SystemLoad: %s\n"
                     "Battery: %s\n"
                     "l3-off: %s\n"
                     "Wi-Fi MBI: %s\n"
+                    "Persistence: %s\n"
+                    "Rotation: %s\n"
                     "Profile: %s\n",
-                    soc, load, batt, l3, wifi, muyu_profile_name(t->profile));
+                    soc, cpu_row, temps_row, gpu_row, disp_row,
+                    load, batt, l3, wifi, persist_row, rot_str, muyu_profile_name(t->profile));
 }
 
 bool muyu_mailbox_encode_request(unsigned stage0_target_id, uint8_t pair_out[2])
@@ -581,6 +922,14 @@ bool muyu_parse_action_arg(const char *arg, MuyuAction *out)
     }
     if (strcasecmp(arg, "fastboot") == 0) {
         *out = MUYU_ACTION_REBOOT_FASTBOOT;
+        return true;
+    }
+    if (strcasecmp(arg, "menu") == 0 || strcasecmp(arg, "boot-menu") == 0) {
+        *out = MUYU_ACTION_REBOOT_MENU;
+        return true;
+    }
+    if (strcasecmp(arg, "osk") == 0 || strcasecmp(arg, "keyboard") == 0) {
+        *out = MUYU_ACTION_TOGGLE_OSK;
         return true;
     }
     if (strcasecmp(arg, "sleep") == 0 || strcasecmp(arg, "s2idle") == 0) {
@@ -652,6 +1001,32 @@ bool muyu_build_action(MuyuAction action,
         out->summary = "Reboot to Fastboot (Stage 0 SDAM2 one-shot)";
         return true;
 
+    case MUYU_ACTION_REBOOT_MENU:
+        out->uses_mailbox = true;
+        out->requires_reboot = true;
+        out->requires_confirm = true;
+        out->stage0_target_id = STAGE0_ID_MENU;
+        (void)muyu_mailbox_encode_request(STAGE0_ID_MENU, out->sdam_pair);
+        out->mailbox_service = MUYU_CONTROL_MAILBOX_SVC;
+        out->mailbox_key = "request-next";
+        out->mailbox_value = "menu";
+        out->argv[0] = MUYU_CONTROL_BOOT_SWITCH;
+        out->argv[1] = "next";
+        out->argv[2] = "menu";
+        out->argc = 3u;
+        out->summary = "Reboot to Boot Menu (Stage 0 SDAM2 one-shot)";
+        out->confirm_detail =
+            "The tablet will restart into the UEFI boot menu. "
+            "Use volume/power keys (or touch) to choose macOS, Android, Linux, "
+            "Fastboot, or Install and update.";
+        return true;
+
+    case MUYU_ACTION_TOGGLE_OSK:
+        out->uses_notification = true;
+        out->notification_name = MUYU_TOUCH_KEYBOARD_TOGGLE_NOTIFY;
+        out->summary = "Toggle Touch Keyboard";
+        return true;
+
     case MUYU_ACTION_SLEEP_NOW:
         out->argv[0] = MUYU_CONTROL_PMSET;
         out->argv[1] = "sleepnow";
@@ -687,6 +1062,41 @@ bool muyu_build_action(MuyuAction action,
     }
 }
 
+bool muyu_parse_gpu_cap_arg(const char *arg, uint32_t *mhz_out)
+{
+    uint64_t v = 0;
+    if (!arg || !mhz_out || strncasecmp(arg, "gpu-cap:", 8) != 0) {
+        return false;
+    }
+    if (!parse_u64_strict(arg + 8, &v) || v > UINT32_MAX || !muyu_is_valid_gpu_cap_mhz((uint32_t)v)) {
+        return false;
+    }
+    *mhz_out = (uint32_t)v;
+    return true;
+}
+
+bool muyu_build_gpu_cap_action(uint32_t mhz,
+                               char arg_buf[], size_t arg_cap,
+                               MuyuActionPlan *out)
+{
+    if (!arg_buf || arg_cap == 0u || !out || !muyu_is_valid_gpu_cap_mhz(mhz)) {
+        return false;
+    }
+    int n = snprintf(arg_buf, arg_cap, "%s=%u", MUYU_GPU_MAX_MHZ_SYSCTL, mhz);
+    if (n < 0 || (size_t)n >= arg_cap) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->requires_admin = true;
+    out->argv[0] = MUYU_CONTROL_SYSCTL;
+    out->argv[1] = "-w";
+    out->argv[2] = arg_buf;
+    out->argc = 3u;
+    out->summary = (mhz == 0u) ? "Set GPU frequency ceiling to uncapped (1100 MHz)"
+                               : "Set GPU frequency ceiling (machdep.muyu_gpu_max_mhz)";
+    return true;
+}
+
 int muyu_format_action_plan(const MuyuActionPlan *plan, char *buf, size_t cap)
 {
     int n;
@@ -710,6 +1120,14 @@ int muyu_format_action_plan(const MuyuActionPlan *plan, char *buf, size_t cap)
             return -1;
         }
         used += (size_t)n;
+    }
+    if (plan->uses_notification && plan->notification_name) {
+        n = snprintf(buf + used, cap - used, "notification: %s\n", plan->notification_name);
+        if (n < 0 || (size_t)n >= cap - used) {
+            return -1;
+        }
+        used += (size_t)n;
+        return (int)used;
     }
 
     n = snprintf(buf + used, cap - used, "argv:");
@@ -735,7 +1153,9 @@ int muyu_format_action_plan(const MuyuActionPlan *plan, char *buf, size_t cap)
 int muyu_selftest(char *errbuf, size_t errcap)
 {
     const char *thermal_sample =
-        "ms=12345 valid=8 soc=465 unit=deciC profile=balanced ac=1 percent=82 load_mW=3420";
+        "ms=12345 valid=8 soc=465 cpu=450 gpu=410 ddr=390 pmic=360 unit=deciC "
+        "stage=0 gpuCap=1 profile=balanced ac=1 percent=82 load_mW=3420 "
+        "busy_valid=1 busy_pct=12/45/88 live_MHz=1804/2400/3014 request_MHz=1804/2400/3014";
     const char *cpuidle_t0 =
         "cpu=0 ready=1 state=wfi entries=10 ns=100000000 state=l3-off entries=5 ns=100000000\n"
         "cpu=1 ready=1 state=wfi entries=10 ns=100000000 state=l3-off entries=5 ns=100000000\n";
@@ -753,7 +1173,10 @@ int muyu_selftest(char *errbuf, size_t errcap)
     MuyuActionPlan plan;
     char out[512];
 
-    if (!muyu_parse_thermal(thermal_sample, &th) || th.soc_deci_c != 465 || th.profile != MUYU_PROFILE_BALANCED) {
+    if (!muyu_parse_thermal(thermal_sample, &th) || th.soc_deci_c != 465 ||
+        th.profile != MUYU_PROFILE_BALANCED || !th.has_cpu_mhz ||
+        th.cpu_live_mhz[2] != 3014u || !th.has_cpu_busy || th.cpu_busy_pct[1] != 45u ||
+        !th.has_gpu_cap || th.gpu_cap_level != 1u) {
         if (errbuf && errcap) snprintf(errbuf, errcap, "thermal parse failed");
         return 1;
     }
@@ -784,6 +1207,28 @@ int muyu_selftest(char *errbuf, size_t errcap)
         (uint8_t)(plan.sdam_pair[0] ^ plan.sdam_pair[1]) != 0xFFu) {
         if (errbuf && errcap) snprintf(errbuf, errcap, "android mailbox plan failed");
         return 6;
+    }
+    if (!muyu_build_action(MUYU_ACTION_REBOOT_MENU, NULL, NULL, &plan) ||
+        plan.stage0_target_id != STAGE0_ID_MENU ||
+        plan.sdam_pair[0] != 0x04u || plan.sdam_pair[1] != 0xFBu ||
+        strcmp(plan.mailbox_value, "menu") != 0) {
+        if (errbuf && errcap) snprintf(errbuf, errcap, "menu mailbox plan failed");
+        return 9;
+    }
+    if (!muyu_build_action(MUYU_ACTION_TOGGLE_OSK, NULL, NULL, &plan) ||
+        !plan.uses_notification ||
+        strcmp(plan.notification_name, MUYU_TOUCH_KEYBOARD_TOGGLE_NOTIFY) != 0) {
+        if (errbuf && errcap) snprintf(errbuf, errcap, "osk toggle action failed");
+        return 10;
+    }
+    if (!muyu_is_valid_gpu_cap_mhz(0u) || !muyu_is_valid_gpu_cap_mhz(684u) ||
+        muyu_is_valid_gpu_cap_mhz(999u)) {
+        if (errbuf && errcap) snprintf(errbuf, errcap, "gpu cap preset check failed");
+        return 11;
+    }
+    if (muyu_brightness_pct(17, 17, 2047) != 0 || muyu_brightness_pct(2047, 17, 2047) != 100) {
+        if (errbuf && errcap) snprintf(errbuf, errcap, "brightness pct check failed");
+        return 12;
     }
     if (!muyu_build_action(MUYU_ACTION_SLEEP_NOW, NULL, NULL, &plan) ||
         plan.argc != 2u || strcmp(plan.argv[1], "sleepnow") != 0) {

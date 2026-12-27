@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Adapted from yzddmr6/onepluspad-2pro-macos userland/osk/OskPolicy.h
-// (commit 619a2d3b81c0f02ed9cee28880305500d4e489d9).
+// Pure C policy deciding between MuyuTouchKeyboard (IMK palette) and macOS's
+// built-in Accessibility Keyboard, plus HID report-descriptor keyboard filtering.
+//
+// Design reference: onepluspad-2pro-macos userland/osk/OskPolicy.h
+// (BSD-2-Clause-Patent, commits 75400b9a, ee8fe7ee, ed177e03).
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -10,56 +14,83 @@
 extern "C" {
 #endif
 
-// Policy for automatically showing macOS's Accessibility Keyboard when neither
-// the magnetic cover (MuyuKeyboard) nor an external physical keyboard is attached.
-enum MuyuOskAction {
-    MUYU_OSK_NONE = 0,
-    MUYU_OSK_SHOW = 1,
-    MUYU_OSK_HIDE = 2,
-};
-
-typedef struct {
-    bool initialized;
-    bool coverAttached;
-    unsigned externalCount;
-    bool lastHasKeyboard;
-} MuyuOskPolicy;
-
-typedef struct {
-    enum MuyuOskAction action;
-    bool hasKeyboard;
-    const char *reason;
-} MuyuOskDecision;
-
-static inline void muyu_osk_init(MuyuOskPolicy *p) {
-    memset(p, 0, sizeof(*p));
-}
-
 static inline bool muyu_osk_streq(const char *a, const char *b) {
     return a && b && strcmp(a, b) == 0;
 }
 
-// USB HID Usage Tables 1.4: Generic Desktop Page (0x01), Keyboard (0x06).
+// USB HID Usage Tables 1.4:
+//   Generic Desktop (0x01): Mouse (0x02), Keyboard (0x06)
+//   Keyboard/Keypad (0x07): 'a' (0x04)
+//   LEDs (0x08)
 #define MUYU_OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
+#define MUYU_OSK_HID_USAGE_GD_MOUSE 0x02u
 #define MUYU_OSK_HID_USAGE_GD_KEYBOARD 0x06u
+#define MUYU_OSK_HID_PAGE_KEYBOARD 0x07u
+#define MUYU_OSK_HID_PAGE_LED 0x08u
+#define MUYU_OSK_HID_USAGE_A 0x04u
 
-// Optional pogo cover VID/PID exclusion for Serial transport (0 = disabled until
-// verified on hardware; Built-In services are always excluded regardless).
+// Return true when a HID report descriptor (HID 1.11 §6.2.2) describes a keyboard
+// meant for typing letters:
+//   - has an Input item on Keyboard/Keypad page (0x07) covering 'a' (0x04), AND
+//   - either has an Output item on LEDs page (0x08) or has no Generic Desktop Mouse
+//     (0x01/0x02) collection.
+// This rejects styluses declaring shortcut keys without 'a' and composite mice
+// (e.g. Logitech M585) declaring a full key map alongside a pointer with no LEDs.
+static inline bool muyu_osk_types_letters(const uint8_t *d, size_t length) {
+    if (!d || length == 0) return false;
+    uint32_t page = 0, first = 0, usage = 0;
+    bool letter = false, letters = false, lights = false, mouse = false;
+    for (size_t i = 0; i < length;) {
+        const uint8_t item = d[i++];
+        if (item == 0xfeu) {
+            // Long item (HID 1.11 §6.2.2.3): [0xfe, dataSize, longTag, data...]
+            if (length - i < 2u) return false;
+            const size_t longSize = d[i];
+            if (longSize > length - i - 2u) return false;
+            i += 2u + longSize;
+            continue;
+        }
+        const size_t size = (item & 3u) == 3u ? 4u : (size_t)(item & 3u);
+        if (size > length - i) return false;
+        uint32_t value = 0;
+        for (size_t k = 0; k < size; ++k) value |= (uint32_t)d[i + k] << (8u * k);
+        i += size;
+        switch (item & 0xfcu) {
+            case 0x04: page = value; continue;
+            case 0x08: usage = value; letter |= (value == MUYU_OSK_HID_USAGE_A); continue;
+            case 0x18: first = value; continue;
+            case 0x28: letter |= (first <= MUYU_OSK_HID_USAGE_A && value >= MUYU_OSK_HID_USAGE_A); continue;
+            case 0x80: letters |= (letter && page == MUYU_OSK_HID_PAGE_KEYBOARD); break;
+            case 0x90: lights |= (page == MUYU_OSK_HID_PAGE_LED); break;
+            case 0xa0: mouse |= (page == MUYU_OSK_HID_PAGE_GENERIC_DESKTOP && usage == MUYU_OSK_HID_USAGE_GD_MOUSE); break;
+            case 0xb0: case 0xc0: break;
+            default: continue;
+        }
+        // Main item ends local items.
+        letter = false;
+        first = 0;
+        usage = 0;
+    }
+    return letters && (lights || !mouse);
+}
+
+// Classify an IOHIDDevice as an external physical keyboard. Built-In services and
+// Virtual keyboards never suppress the OSK. Optional Serial cover VID/PID exclusion
+// applies only to Transport=Serial (0 = disabled until verified on hardware).
 static inline bool muyu_osk_is_external_keyboard_ex(bool builtIn,
                                                     uint32_t vendorId,
                                                     uint32_t productId,
                                                     const char *transport,
                                                     uint32_t primaryUsagePage,
                                                     uint32_t primaryUsage,
+                                                    bool typesLetters,
                                                     uint32_t coverVendorId,
                                                     uint32_t coverProductId) {
-    if (builtIn) return false;
+    if (builtIn || !typesLetters) return false;
     if (primaryUsagePage != MUYU_OSK_HID_PAGE_GENERIC_DESKTOP ||
         primaryUsage != MUYU_OSK_HID_USAGE_GD_KEYBOARD) {
         return false;
     }
-    // Exclude the pogo cover when bound over Serial if its VID/PID is configured.
-    // The same cover paired over Bluetooth uses a non-Serial transport and counts.
     if (coverVendorId != 0u && coverProductId != 0u &&
         vendorId == coverVendorId && productId == coverProductId &&
         muyu_osk_streq(transport, "Serial")) {
@@ -68,63 +99,80 @@ static inline bool muyu_osk_is_external_keyboard_ex(bool builtIn,
     return !muyu_osk_streq(transport, "Virtual");
 }
 
-// Classify an IOHIDDevice as an external physical keyboard. The tablet's own HID
-// services publish Built-In (the Nanosic pogo cover is tracked via MuyuKeyboard's
-// muyu-keyboard-attached property), software keyboards must not hide the OSK, and
-// composite non-keyboard HID devices (BLE styluses, mice, gamepads, remotes whose
-// PrimaryUsage is not Generic Desktop / Keyboard) must not suppress OSK merely
-// because they expose a secondary keyboard usage pair.
 static inline bool muyu_osk_is_external_keyboard(bool builtIn,
                                                  uint32_t vendorId,
                                                  uint32_t productId,
                                                  const char *transport,
                                                  uint32_t primaryUsagePage,
-                                                 uint32_t primaryUsage) {
+                                                 uint32_t primaryUsage,
+                                                 bool typesLetters) {
     return muyu_osk_is_external_keyboard_ex(builtIn, vendorId, productId, transport,
-                                            primaryUsagePage, primaryUsage, 0u, 0u);
+                                            primaryUsagePage, primaryUsage, typesLetters, 0u, 0u);
 }
 
-// Without a physical keyboard the on-screen keyboard is the only way to type, at
-// the login window too, so it comes back whenever it is closed. With one, it hides
-// when the keyboard arrives and is otherwise the user's to open.
-static inline MuyuOskDecision muyu_osk_evaluate(MuyuOskPolicy *p,
-                                                bool coverAttached,
-                                                unsigned externalCount,
-                                                bool oskEnabled,
-                                                bool switchControlActive) {
-    p->coverAttached = coverAttached;
-    p->externalCount = externalCount;
-    const bool hasKeyboard = coverAttached || externalCount > 0;
-    MuyuOskDecision out = {MUYU_OSK_NONE, hasKeyboard, "unchanged"};
-    const bool wasInit = p->initialized;
-    const bool changed = !wasInit || (hasKeyboard != p->lastHasKeyboard);
-    p->initialized = true;
-    p->lastHasKeyboard = hasKeyboard;
+// MuyuKeyboard publishes muyu-keyboard-state="disabled" (when muyu-keyboard=0) or
+// "absent-parked" without needing to wait for muyu-keyboard-attached. Treat both
+// as an immediate "no cover attached" answer so loginwindow never stalls 5 s.
+static inline bool muyu_osk_cover_state_resolves_absent(const char *state) {
+    return muyu_osk_streq(state, "disabled") || muyu_osk_streq(state, "absent-parked");
+}
 
-    // Never interfere when Switch Control is active.
-    if (switchControlActive) {
-        if (changed) out.reason = "switch-control-active";
-        return out;
-    }
+enum MuyuTouchKeyboard {
+    MUYU_TOUCH_ABSENT,
+    MUYU_TOUCH_STARTING,
+    MUYU_TOUCH_THERE,
+    MUYU_TOUCH_FAILED,
+};
 
-    if (!hasKeyboard) {
-        if (oskEnabled) {
-            if (changed) out.reason = wasInit ? "already-shown" : "startup-already-shown";
-            return out;
-        }
-        out.action = MUYU_OSK_SHOW;
-        out.reason = !wasInit ? "startup-no-keyboard" : changed ? "keyboard-removed" : "closed-without-keyboard";
-        return out;
-    }
+static inline bool muyu_osk_starts_touch(enum MuyuTouchKeyboard *touch, bool wanted) {
+    if (!wanted || *touch != MUYU_TOUCH_ABSENT) return false;
+    *touch = MUYU_TOUCH_STARTING;
+    return true;
+}
 
-    if (!changed) return out;
-    if (!oskEnabled) {
-        out.reason = wasInit ? "already-hidden" : "startup-already-hidden";
-        return out;
+typedef struct {
+    bool switchControl;  // Switch Control draws its own keyboard
+    bool keyboard;       // Magnetic cover (in use) or external physical keyboard
+    bool coverUnknown;   // MuyuKeyboard has not published its first answer yet
+    bool loginOrLocked;  // No IMK input method runs at loginwindow / lock screen
+    enum MuyuTouchKeyboard touchKeyboard;
+} MuyuOskFacts;
+
+// Start MuyuTouchKeyboard on every unlocked desktop with Switch Control off so its
+// menu-bar icon remains available to raise/hide it even with a keyboard attached.
+static inline bool muyu_osk_wants_touch_app(MuyuOskFacts now) {
+    return !now.switchControl && !now.loginOrLocked;
+}
+
+enum MuyuOskState { MUYU_OSK_LEAVE, MUYU_OSK_ON, MUYU_OSK_OFF };
+
+typedef struct {
+    enum MuyuOskState touch;   // MuyuTouchKeyboard (IMK palette)
+    enum MuyuOskState system;  // macOS Accessibility Keyboard
+} MuyuOskTarget;
+
+static inline MuyuOskTarget muyu_osk_target(MuyuOskFacts now) {
+    MuyuOskTarget target = {MUYU_OSK_LEAVE, MUYU_OSK_LEAVE};
+    if (now.switchControl || (now.coverUnknown && !now.keyboard)) return target;
+    if (now.keyboard) {
+        target.touch = target.system = MUYU_OSK_OFF;
+    } else {
+        if (!now.loginOrLocked) target.touch = MUYU_OSK_ON;
+        // Keep the Accessibility Keyboard off while MuyuTouchKeyboard is starting so
+        // it does not linger on desktop after every login.
+        target.system = (now.loginOrLocked || now.touchKeyboard == MUYU_TOUCH_FAILED)
+            ? MUYU_OSK_ON
+            : MUYU_OSK_OFF;
     }
-    out.action = MUYU_OSK_HIDE;
-    out.reason = wasInit ? "keyboard-present" : "startup-keyboard-present";
-    return out;
+    return target;
+}
+
+// Decide whether to toggle macOS's Accessibility Keyboard. When ON, re-show it if
+// closed; when OFF, close it once on transition so the user can still open it manually.
+static inline bool muyu_osk_switches(enum MuyuOskState *last, enum MuyuOskState wanted, bool enabled) {
+    const bool changed = (wanted != *last);
+    *last = wanted;
+    return wanted == MUYU_OSK_ON ? !enabled : (wanted == MUYU_OSK_OFF && enabled && changed);
 }
 
 #ifdef __cplusplus
