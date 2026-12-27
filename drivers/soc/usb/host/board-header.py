@@ -20,7 +20,7 @@ def main():
     taken = {
         "restart reason": (uefi["sdam_restart_offset"], 1),
         "sleep forensics": (board["sleep"]["sdam_poll_offset"], 8),
-        # tools/boot-hook.py SDAM_RESERVED (0x48 belongs to restart reason).
+        # tools/boot/boot-hook.py SDAM_RESERVED (0x48 belongs to restart reason).
         "stock restart": (0x49, 1),
         "stock 0x4e": (0x4e, 1),
         "stock 0x58": (0x58, 1),

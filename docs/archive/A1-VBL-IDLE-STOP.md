@@ -10,7 +10,7 @@ Contrary to the initial assumption in the architecture review that `native-gop-d
 
 | Setting | Source | Effective Value |
 |---|---|---|
-| `NATIVE_GOP_IOMFB_ABI` | `tools/build-support/drivers.py:291`, `tools/check-kext-compile.py:103` | `2` (macOS 27.3; `kVsyncClients` at `+0x2078`) |
+| `NATIVE_GOP_IOMFB_ABI` | `tools/build-support/drivers.py:291`, `tools/checks/check-kext-compile.py:103` | `2` (macOS 27.3; `kVsyncClients` at `+0x2078`) |
 | `fDamageMode` | `NativeGopDisplay.cpp:1182` (unset in `Sample.plist` & golden TOML) | `1` |
 | `native-gop-display-vbl` | `NativeGopDisplay.cpp:1194` (`fDamageMode ? 2 : 1`) | **`2`** |
 | `fVblDarkStop` | `NativeGopDisplay.cpp:1196` (`vbl != 0 && !fExternal`) | **`true`** |

@@ -18,7 +18,7 @@
 
 `tools/privacy-scan.py` 检查 Git 索引中的路径、设备标识、MAC、序列号、诊断日志和固件/转储文件。用 `--diff BASE` 检查新增行与提交消息，用 `--staged` 检查暂存变更。历史命中由内容指纹记录在 `tools/privacy-baseline.txt`。扫描器自测使用 `--self-test`。
 
-`tools/check-porting.py` 校验 porting ledger 的 schema、必需区域、唯一 ID、状态、证据、来源、路径和下一步。GitHub Actions 在 `.github/workflows/checks.yml` 运行全量主机测试、隐私扫描和 ledger 校验。
+`tools/checks/check-porting.py` 校验 porting ledger 的 schema、必需区域、唯一 ID、状态、证据、来源、路径和下一步。GitHub Actions 在 `.github/workflows/checks.yml` 运行全量主机测试、隐私扫描和 ledger 校验。
 
 ## Wi-Fi 离线分析工具
 
@@ -30,4 +30,4 @@ Run `tools/test-host.sh --list` to discover suites, `tools/test-host.sh --all` t
 
 `tools/privacy-scan.py` scans indexed repository content for private paths, device IDs, MAC addresses, serial-like values, raw diagnostic logs and firmware/dump artifacts. `--diff BASE` checks added lines and commit messages against a base revision. `tools/privacy-baseline.txt` stores content fingerprints for findings already present in the repository history. Review new fingerprints rather than adding them blindly.
 
-`tools/check-porting.py` checks the schema version, required Muyu areas, unique IDs, status vocabulary, evidence, source lists, paths and next actions. GitHub Actions runs those checks and the full host matrix in `.github/workflows/checks.yml`.
+`tools/checks/check-porting.py` checks the schema version, required Muyu areas, unique IDs, status vocabulary, evidence, source lists, paths and next actions. GitHub Actions runs those checks and the full host matrix in `.github/workflows/checks.yml`.

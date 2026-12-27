@@ -78,7 +78,7 @@ flowchart LR
 #### A3. 统一主机测试、隐私扫描与 CI 门禁（已落地）
 - **[tools/test-host.sh](../../tools/test-host.sh)**（调用 [tools/host-tests.py](../../tools/host-tests.py)）：已支持 `--list` / `--all` / `--run FILTER...`，统一发现并运行 `NativeGopDisplay/tests`、`PianoDpu/tests`、`NativeUfs/tests`、`PianoWifi/tests`、`NativeRamBlock/tests`、`common/smmu/tests`、`common/log/tests`、`common/platform/tests`、`MuyuGpu`、`MuyuThermal`、`PianoVideo`、`PianoDwc3` 等全套主机测试。
 - **隐私与合规扫描（[tools/privacy-scan.py](../../tools/privacy-scan.py)）**：已接入全树扫描、`--staged` 与 `--diff` 基线校验。
-- **`porting.toml` 校验与 GitHub Actions（[.github/workflows/checks.yml](../../.github/workflows/checks.yml)）**：已启用 [tools/check-porting.py](../../tools/check-porting.py) 与 macOS runner `tools/test-host.sh --all`。
+- **`porting.toml` 校验与 GitHub Actions（[.github/workflows/checks.yml](../../.github/workflows/checks.yml)）**：已启用 [tools/checks/check-porting.py](../../tools/checks/check-porting.py) 与 macOS runner `tools/test-host.sh --all`。
 
 **Phase A 验收标准**：`git status` 干净；[RAM-CLOSEOUT.md](../archive/RAM-CLOSEOUT.md) 矩阵、Wi-Fi Boot 88、`PianoVideo` 多会话/VP9 与驱动拆分回归均有实机证据与 `porting.toml` 记录；`tools/test-host.sh --all` 与 CI checks 全绿。
 
@@ -167,5 +167,5 @@ flowchart LR
 ## 4. 风险与约束备忘
 
 1. **固件与隐私边界**：任何情况下不向仓库提交原厂提取固件（`vpu30_2v.mbn`、`gen71100_*`、`aw882xx_acf.bin`、`novatek_*.bin`）、本机 `/sys/firmware/fdt` 转储或身份数据；Phase A3 的 `privacy-scan.py` 应作为强制前置检查。
-2. **12 GB 内存预算约束**：`muyu` 为 12 GB RAM（HLOS 可用约 11.3 GiB 且高地址存在 3 段不可分配空洞），比 `piano` 的 16/24 GB 更紧；P0-2 已将 [tools/build](../../tools/build) 与 [tools/boot-build-kc.py](../../tools/boot-build-kc.py) 的默认 `vm_compression_limit` 从 `1572864`（6 GiB @ 4 KiB 页）收紧为 `655360`（2.5 GiB @ 4 KiB 页，对齐 `UniXNU-sheng` 163840@16K 基线），并在 [boards/muyu/board.toml](../../boards/muyu/board.toml) `[adt.defaults.u32]` 接入 `"kern.maxvnodes" = 32768`（已通过 [boot_args_test.py](../../boot/darwin/tests/boot_args_test.py) 主机验证，待纯 RAM 实机 `vm_stat` 复核）。
+2. **12 GB 内存预算约束**：`muyu` 为 12 GB RAM（HLOS 可用约 11.3 GiB 且高地址存在 3 段不可分配空洞），比 `piano` 的 16/24 GB 更紧；P0-2 已将 [tools/build](../../tools/build) 与 [tools/boot/boot-build-kc.py](../../tools/boot/boot-build-kc.py) 的默认 `vm_compression_limit` 从 `1572864`（6 GiB @ 4 KiB 页）收紧为 `655360`（2.5 GiB @ 4 KiB 页，对齐 `UniXNU-sheng` 163840@16K 基线），并在 [boards/muyu/board.toml](../../boards/muyu/board.toml) `[adt.defaults.u32]` 接入 `"kern.maxvnodes" = 32768`（已通过 [boot_args_test.py](../../boot/darwin/tests/boot_args_test.py) 主机验证，待纯 RAM 实机 `vm_stat` 复核）。
 3. **测试隔离原则**：Phase B 的驱动拆分须保证**每次只拆分一个子系统**，先通过主机 ASan/UBSan 回归，再以纯 RAM `fastboot boot`（`data-persist=0 piano-nvram-log=0`）比对硬件寄存器读写与功能行为，确认零退化后再讨论持久化镜像。

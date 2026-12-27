@@ -7,7 +7,7 @@
 | Reference | Key Settings / Facts | Mapping to This Tree |
 |---|---|---|
 | `UniXNU-sheng/configs/sheng_macos_defconfig` | `CONFIG_XNU_ARM64_16K_PAGES=y`, `CONFIG_XNU_NATIVE_CS_HASH_CACHE=n` | [tools/build-support/kernel.py](../../tools/build-support/kernel.py#L292-L297) passes `-DXNU_ARM64_16K_PAGES=1 -DXNU_NATIVE_CS_HASH_CACHE=0` when `--page-profile mixed16k` (default `4k` unchanged). |
-| `sheng` compression budget | `vm_compression_limit=163840` @ 16 KiB (2.5 GiB) | [tools/build](../../tools/build#L739-L808) sets `VM_COMPRESSION_LIMIT_4K = 655360` and `VM_COMPRESSION_LIMIT_16K = 163840`; enforced by [tools/check-page-assumptions.py](../../tools/check-page-assumptions.py#L109-L171). |
+| `sheng` compression budget | `vm_compression_limit=163840` @ 16 KiB (2.5 GiB) | [tools/build](../../tools/build#L739-L808) sets `VM_COMPRESSION_LIMIT_4K = 655360` and `VM_COMPRESSION_LIMIT_16K = 163840`; enforced by [tools/checks/check-page-assumptions.py](../../tools/checks/check-page-assumptions.py#L109-L171). |
 | `Adreno740` commit `29ae992` | 16K/4K hybrid `NativeAdrenoTablePages` (full CPU backing page ownership, `overlaps()` span, `backing_bytes_` budget, quarantine on refusal `complete()` failure) | Ported to [NativeAdrenoSmmuMemory.h](../../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoSmmuMemory.h) and [NativeAdrenoSmmuMemory.cpp](../../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoSmmuMemory.cpp) (keeping `mappingOf()` and default `backing_byte_budget = SIZE_MAX`). |
 | `LLM-Docs/native-metal/HYBRID_PAGE_TABLE_AND_DPU.md` | 16 KiB CPU `pmap` / native 16K CS + 4 KiB GPU/UFS SMMU (`ArmSmmu4K`), atomic subpage consistency, no relaxing hardware row-pitch | Confirmed across `ArmSmmu4K`, `PianoDpu`, `NativeUfs`, and `Adreno740`. |
 | Prior audits | [HYBRID-16K-STAGE-M1.md](HYBRID-16K-STAGE-M1.md), [MIXED-PAGES-AUDIT.md](MIXED-PAGES-AUDIT.md) | All M1 specs now verified; note `NativeUfs.cpp` `cs_native4k_*` symbols are already `weak_import` (superseding M1 §3 link-blocker note). |
@@ -50,7 +50,7 @@ All fixes generalize cleanly for **both `4k` and `mixed16k`** (zero behavioral r
 Default build profile stays `4k`. To produce an isolated `mixed16k` artifact (suffixed `-16k` in kernel/fakeroot/kext outputs):
 
 - [ ] Confirm clean `4k` baseline artifact and SHA recorded for A/B comparison.
-- [ ] Run `python3 tools/check-page-assumptions.py` (verifies `655360 @ 4K = 163840 @ 16K = 2.5 GiB` and rejects `PAGE_SIZE` in device-IOMMU code).
+- [ ] Run `python3 tools/checks/check-page-assumptions.py` (verifies `655360 @ 4K = 163840 @ 16K = 2.5 GiB` and rejects `PAGE_SIZE` in device-IOMMU code).
 - [ ] Build `mixed16k` kernel, kexts, and RAM boot image with `tools/build --page-profile mixed16k ...` (first build refreshes `fakeroot-16k` headers with `-DXNU_ARM64_16K_PAGES=1` and builds with `-DXNU_NATIVE_CS_HASH_CACHE=0`).
 - [ ] Verify generated boot-args contain `vm_compression_limit=163840` (NOT `655360`) and `data-persist=0` / `piano-nvram-log=0` for RAM-only bring-up.
 - [ ] Verify `NativeMetal V2` plugin signing compatibility under 16 KiB AMFI/`dyld` (`tools/build-native-metal-v2.py` currently signs with `--pagesize 4096`; if rejected on 16K, add a `--pagesize 16384` build/resign path).

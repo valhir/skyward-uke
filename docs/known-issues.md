@@ -101,5 +101,5 @@ done
   1. **WindowServer 帧余量紧凑**：`SwapSub[N+1] - GpuRetire[N]` `p50 ≈ +7.2 ms`（`100.0%` 串行，GPU 约 `1.15 ms`），遇后台抢占 CPU 时易掉落一个 vsync。
   2. **冷编译大着色器峰值高**：无缓存时 `fixed_frag_lph_cpf spec=Xghfc` 在 `ir3_spill::compute_next_distance()` 峰值达 `2.20 GiB / >38 s`（`WebKit.GPU` 达 `1.98 GiB / ~45 s`）。当前靠内置 368 项 `air-cache.nmpack` 规避；根治方案见 [GPU-NATIVEMETAL-V2.md](plans/GPU-NATIVEMETAL-V2.md) 第 7 节。
   3. **Spotlight 索引期间温度偏高**：开机后 `mds`/Spotlight 活跃期（`load1=65–122`）跑 TestUFO 时 `soc` 升至 **`79.6–83.6 °C`**（温控平滑切至 `band=1/2`，帧率约 `112.3 fps`）；索引空闲后回落至 `74.5–76.5 °C`（`band=0`）。
-  4. **旧 `/Library/GPUBundles` 残留遮蔽**：旧版 `macos_data` 副本会抢先遮蔽方案 A；升级须运行 [retire-legacy-gpubundles.sh](../tools/retire-legacy-gpubundles.sh)。
+  4. **旧 `/Library/GPUBundles` 残留遮蔽**：旧版 `macos_data` 副本会抢先遮蔽方案 A；升级须运行 [retire-legacy-gpubundles.sh](../tools/migrations/retire-legacy-gpubundles.sh)。
   5. **`wimg_cache` 运行期 fail-safe 触发**：`winW` 实测期间 `machdep.piano_dpu_wimg_cache_stats` 记录 `hits=11804 misses=4 full_scans=14 spot_checks=47217 spot_mismatches=1 invalidations=3 latched_disabled=1`，安全网自动关停缓存并退回全扫（拖窗 `dpu_work_us` 从 `14 µs` 升至 `260–271 µs`，`99.7–102.2 fps`）。需后续排查漏触发 `generation` 递增的页表重映射路径。

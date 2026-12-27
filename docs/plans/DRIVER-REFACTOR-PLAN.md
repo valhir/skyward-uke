@@ -31,7 +31,7 @@ B 类只允许迁移内部声明、定义和私有头，保留 C 类契约（boo
 
 ## PianoBacklight、PianoTouch 与板级关系
 
-`drivers/soc/display/PianoBacklight/PianoBacklightClient.h` 和 `PianoTouch/PianoTouchClient.h` 是跨驱动客户端接口，NativeGopDisplay 通过服务匹配和 platform function 调用它们。实现和清单在 `drivers/board/muyu/` 的板级模块中，属于 SoC 服务与板级实现的接口边界。背光的 `ErhaiBacklight*` IOKit/service 名称是 C 类契约，触控的 `PianoTouch*` service/function 名称同样保留。
+`drivers/soc/display/common/PianoBacklightClient.h` 和 `drivers/soc/display/common/PianoTouchClient.h` 是跨驱动客户端接口，NativeGopDisplay 通过服务匹配和 platform function 调用它们。实现和清单在 `drivers/board/muyu/` 的板级模块中，属于 SoC 服务与板级实现的接口边界。背光的 `ErhaiBacklight*` IOKit/service 名称是 C 类契约，触控的 `PianoTouch*` service/function 名称同样保留。
 
 ## 16 个 Erhai/Sm8750 路径的分类
 
@@ -61,8 +61,8 @@ B 类只允许迁移内部声明、定义和私有头，保留 C 类契约（boo
 | `drivers/soc/bluetooth/Sm8750BtTtyState.h` | C | `QbtTty.c` 与 `sleep_resume_host.cpp` include，sysctl/TTY 状态契约 | 不改名，保留 `machdep.sm8750_bt_*` |
 | `firmware/boot-manager/ErhaiBootBridge.c` | C | `ErhaiSdam.h`/Terminal/Board include，`test_menu_watchdog.py` 作为 linked 输入，patch 索引有路径 | 不改名，固件入口契约 |
 | `firmware/boot-manager/ErhaiBootTerminal.h` | C | `UniXNULaunchDxe.c`、BootBridge include，重启/VBUS 终端函数 | 不改名，固件接口契约 |
-| `firmware/boot-manager/ErhaiButtonsDxe.c` | C | `ErhaiButtonsDxe.inf` 与 `tools/boot-stage-darwin.py:124` 复制，包含 BootBoard | 不改名，INF/生成流程契约 |
-| `firmware/boot-manager/ErhaiButtonsDxe.inf` | C | `tools/boot-stage-darwin.py:124,178` 与 `muyuPkg/BootManager` 输出路径 | 不改名，固件清单契约 |
+| `firmware/boot-manager/ErhaiButtonsDxe.c` | C | `ErhaiButtonsDxe.inf` 与 `tools/boot/boot-stage-darwin.py:124` 复制，包含 BootBoard | 不改名，INF/生成流程契约 |
+| `firmware/boot-manager/ErhaiButtonsDxe.inf` | C | `tools/boot/boot-stage-darwin.py:124,178` 与 `muyuPkg/BootManager` 输出路径 | 不改名，固件清单契约 |
 | `firmware/boot-manager/ErhaiSdam.h` | C | DarwinLoader、UniXNULaunchDxe、BootBridge 使用，提供 SDAM 读写 API | 不改名，硬件访问契约；缺口待对照 muyu 实时 FDT/厂商模块核实 |
 
 ## 六个巨型驱动的真实测试映射

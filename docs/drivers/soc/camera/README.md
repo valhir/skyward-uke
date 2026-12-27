@@ -49,7 +49,7 @@ Do **not** enable by default. To register `MuyuCamera` in the main build:
    - Defines: `U:TARGET_OS_OSX`, `TARGET_OS_OSX=1`.
    - Descriptor: `drivers/soc/camera/MuyuCamera.json`.
 2. Wire the weak symbol `int muyu_camera_mm_vote(uint32_t voteBit, uint32_t levelOrOn)` to `Sm8750MmVotes` (`SM8750_MM_CAMERA`, tag `0x43414D31` / `"CAM1"`) for `MMCX`/`MXC`/`MM1` plus the board's `MM0` BCM vote.
-3. Add `MuyuCamera` to the KC build list in `tools/boot-build-kc.py` when ready for opt-in device bring-up with `muyu-camera=1`.
+3. Add `MuyuCamera` to the KC build list in `tools/boot/boot-build-kc.py` when ready for opt-in device bring-up with `muyu-camera=1`.
 
 ## Sleep / Power Hardening
 

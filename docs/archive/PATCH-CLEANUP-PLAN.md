@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 遗留补丁清理计划
 
-用 `python3 tools/check-patch-series.py --legacy-risk` 复核分组和序号。序号按
+用 `python3 tools/checks/check-patch-series.py --legacy-risk` 复核分组和序号。序号按
 [series](../../kernel/patches/xnu-12377.121.6/series) 跳过空行、注释，从 1 数起，
 与文件名前缀可能不同。分类取自 [CLASSIFICATION.toml](../../kernel/patches/xnu-12377.121.6/CLASSIFICATION.toml)。
 本次将三类补丁的新增行与全部 158 项中靠后的同路径上下文、删除行比对，再检查跨文件符号。

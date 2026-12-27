@@ -3,7 +3,7 @@
 
 Applied on top of pinned Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (`[mesa]` in [`pins/native-metal-v2.lock.toml`](../../../../pins/native-metal-v2.lock.toml)) by [`tools/build`](../../../../tools/build).
 
-`series` defines application order and must match `[mesa].patches` in `pins/native-metal-v2.lock.toml` (enforced by [`tools/check-patch-series.py`](../../../../tools/check-patch-series.py)).
+`series` defines application order and must match `[mesa].patches` in `pins/native-metal-v2.lock.toml` (enforced by [`tools/checks/check-patch-series.py`](../../../../tools/checks/check-patch-series.py)).
 
 | # | Patch | Target | Source / Kill switch |
 | --- | --- | --- | --- |

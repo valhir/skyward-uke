@@ -20,8 +20,8 @@
 - **代码缺口盘点**：
   - `boot/stage0/` 目前仅有 [handoff.h](../../boot/stage0/handoff.h)，尚缺上游对应的 `stage0.c`、`stage0_fdt.h` 与构建 `Makefile`。
   - [board.toml](../../boards/muyu/board.toml) 已记录 `[spmi]`（`0x0c400000` / `0x0c42d000` / `0x0c440000` / `0x0c500000`），但 `[boot.uefi]` 中的 `sdam_ppid = 0x071`、`sdam_restart_offset = 0x48` 仍明确标注“待对照 muyu 实时 FDT/厂商模块核实”，且缺失 `[boot.stage0]` 配置节（`sdam_ppid`、`sdam_offset`、`sdam_stage_offset`、`mailbox_base`、`splash_base`、`splash_size`、`charger_args`、`recovery_args`）。
-  - [board.toml](../../boards/muyu/board.toml) 的 `[sleep]` 注释预留了 `0x50..0x57`，`[usb.host]` 预留了 `trace_sdam_offset = 0x62`（`0x62..0x65`）；未来选定 8 字节 `sdam_offset` 与 2 字节 `sdam_stage_offset` 时必须避开 [boot-hook.py](../../tools/boot-hook.py) 中 `SDAM_RESERVED` 以及 `muyu` 全部原厂 NV cell（尤其注意 `0x40..0x47` 紧邻 `0x48` 重启原因字节）。
-  - [boot-hook.py](../../tools/boot-hook.py) 已实现 `parse_avb_footer()`（解析并校验 `AVBf`、`AVB0`、描述符表与 SHA-256/SHA-512 载荷摘要）及 `unhook_kernel()`，但其引用的 `tools/build-support/avbtool.py` 当前**不在**仓库 `tools/build-support/` 目录中，封包端工具链尚未补齐。
+  - [board.toml](../../boards/muyu/board.toml) 的 `[sleep]` 注释预留了 `0x50..0x57`，`[usb.host]` 预留了 `trace_sdam_offset = 0x62`（`0x62..0x65`）；未来选定 8 字节 `sdam_offset` 与 2 字节 `sdam_stage_offset` 时必须避开 [boot-hook.py](../../tools/boot/boot-hook.py) 中 `SDAM_RESERVED` 以及 `muyu` 全部原厂 NV cell（尤其注意 `0x40..0x47` 紧邻 `0x48` 重启原因字节）。
+  - [boot-hook.py](../../tools/boot/boot-hook.py) 已实现 `parse_avb_footer()`（解析并校验 `AVBf`、`AVB0`、描述符表与 SHA-256/SHA-512 载荷摘要）及 `unhook_kernel()`，但其引用的 `tools/build-support/avbtool.py` 当前**不在**仓库 `tools/build-support/` 目录中，封包端工具链尚未补齐。
   - [test_boot_manager.c](../../firmware/boot-manager/tests/test_boot_manager.c) 已覆盖既有 `BootHandoff.h` 策略的部分主机测试，但尚未串联 `AVBf`/`AVB0` 校验负例与完整 `boot-healthy` 清零闭环的统一纯 C 状态机。
 
 ### 1.2 既有 `Stage 0` 与 `SDAM2` 协议基线
@@ -30,7 +30,7 @@
 
 | 对象 | 关键常量 / 布局 | 校验与原子性 |
 | --- | --- | --- |
-| `Stage 0` 参数块 | `struct stage0_meta`（272 字节，magic `"STAGE0-META-V1\0\0"`） | 构建期由 [boot-hook.py](../../tools/boot-hook.py) 从板级配置回填；模板态全零 |
+| `Stage 0` 参数块 | `struct stage0_meta`（272 字节，magic `"STAGE0-META-V1\0\0"`） | 构建期由 [boot-hook.py](../../tools/boot/boot-hook.py) 从板级配置回填；模板态全零 |
 | 同次启动 DRAM 邮箱 | `mailbox_base + 0x40`，`struct stage0_record`（64 字节，`magic = 0x4F48304547415453ULL`） | IEEE 802.3 CRC-32（多项式 `0xEDB88320`）覆盖字节 `0..59`；**先清 magic、写主体、最后写 magic**；消费方校验通过后立即清零 magic |
 | `SDAM2` 跨复位区 | 连续 8 字节（`+0..+1` request，`+2..+3` launcher，`+4..+5` `(boot_bin<<4)\|macos`，`+6..+7` linux） | **值 + 按位反码对**（`val ^ inv == 0xFF`）；写非零值先写反码字节，清零先写值字节 `0x00`，每次写入后必须读回核对 |
 | `SDAM2` 阶段标记 | 连续 2 字节（`+0` current，`+1` previous），取值为 `0xB1`~`0xB4` | 仅识别自有阶段字节；遇到非零外部字节拒绝覆盖 |
@@ -95,7 +95,7 @@ enum muyu_guard_action {
    - 仅清零尝试计数（`launcher`、`boot_bin`、`macos`、`linux_os` → `0,0`），**不**干扰并发写入的一次性启动请求或外厂阶段标记。
    - 清零时同样执行“先写 `0x00` 值字节、再写 `0x00` 反码字节、回读核对”流程；若回读不一致则返回非零，严禁假报健康。
 4. **快照完整性校验**：`muyu_guard_snapshot` 校验须依次检查 `magic`、`version`、`reserved[0..6] == 0`、`flags` 未知位清零、各计数 `<= 15` 与 IEEE 802.3 CRC-32；任一失败视作无效记录并退回菜单安全态。
-5. **AVB 尾部完整性校验契约**（供 4-B 复刻纯 C 校验器并与 [boot-hook.py](../../tools/boot-hook.py) 对拍）：
+5. **AVB 尾部完整性校验契约**（供 4-B 复刻纯 C 校验器并与 [boot-hook.py](../../tools/boot/boot-hook.py) 对拍）：
    - 固定 64 字节尾部位于分区镜像末尾，`footer[0..3] == "AVBf"`（大端解析 `version_major`、`version_minor`、`orig_size`、`vbmeta_offset`、`vbmeta_size`）。
    - 边界检查：`0 < orig_size <= vbmeta_offset`，`256 <= vbmeta_size`，`vbmeta_offset + vbmeta_size <= image_size - 64`。
    - `vbmeta` 头前 4 字节为 `"AVB0"`；`256 + auth_size + aux_size <= vbmeta_size`；`desc_off`、`desc_size` 为 8 字节对齐且不越出 `aux_size`。
@@ -256,7 +256,7 @@ enum muyu_guard_action {
 | `Stage 0` 按键与启动模式 | `pmxr2230`/PON 按键 PPID、active-high/low 位与去抖时序；ABL `/chosen/bootargs` 中充电与 recovery token | 待核实 |
 | 看门狗 SMC | Gunyah 看门狗 PING SMC ID（上游 SM8750 使用 `0x86000007`）与默认超时阈值 | 待核实 |
 | 原厂 `boot_a` AVB 属性 | `muyu` `boot_a` 的 AVB 算法、rollback_index/location、props、分区名，以及 ABL 在缺失 AVB 尾部时是否拒绝 `fastboot boot` | 待核实 |
-| AVB 封包工具 | [boot-hook.py](../../tools/boot-hook.py) 引用的 `tools/build-support/avbtool.py` 当前缺失，需明确合法来源与哈希锁定 | 缺失 |
+| AVB 封包工具 | [boot-hook.py](../../tools/boot/boot-hook.py) 引用的 `tools/build-support/avbtool.py` 当前缺失，需明确合法来源与哈希锁定 | 缺失 |
 | 信任缓存命名空间 | [trust_gate.py](../../image/trust_gate.py) 第 309 行 UUID 命名空间仍为 `onepluspad-2pro-macos:` | 待清理 |
 
 ---

@@ -79,8 +79,8 @@
 当前仓库实况与历史默认值核对如下：
 
 - [tools/build](../../tools/build#L471)：`VM_COMPRESSION_LIMIT_4K = 655360`（2.5 GiB @ 4 KiB）；
-- [tools/boot-build-kc.py](../../tools/boot-build-kc.py#L20)：`BASE_ARGS` 同为 `vm_compression_limit=655360`；
-- [tools/check-page-assumptions.py](../../tools/check-page-assumptions.py#L123-L150)：硬性校验 `pages4 * 4096 == 5 * (1 << 29)`（2.5 GiB）且 `pages16 * 16384 == 2.5 GiB`；
+- [tools/boot/boot-build-kc.py](../../tools/boot/boot-build-kc.py#L20)：`BASE_ARGS` 同为 `vm_compression_limit=655360`；
+- [tools/checks/check-page-assumptions.py](../../tools/checks/check-page-assumptions.py#L123-L150)：硬性校验 `pages4 * 4096 == 5 * (1 << 29)`（2.5 GiB）且 `pages16 * 16384 == 2.5 GiB`；
 - [UPGRADE-PLAN.md](../plans/UPGRADE-PLAN.md#L170)：记录历史 P0-2 已将旧默认 `1572864`（6 GiB @ 4 KiB）收紧至现行 `655360`（2.5 GiB @ 4 KiB，对齐 `UniXNU-sheng` 的 `163840 @ 16K`）。
 
 | 场景 | 4 KiB 页数 | 总字节预算 | 等价 16 KiB 页数 | 未换算直接带入 16 KiB 后果 |
@@ -89,7 +89,7 @@
 | 历史默认值 / 手动覆写值 | `1572864` | 6.0 GiB | **`393216`** | 膨胀为 24 GiB（超出 12 GB 物理 RAM） |
 | 8 GB 覆写参考（[INSTALL.md](../INSTALL.md#L290)） | `393216` | 1.5 GiB | **`98304`** | 膨胀为 6 GiB |
 
-Stage M1 的 `mixed16k` profile 必须按页数 `÷ 4` 生成 `vm_compression_limit`（现行默认 `655360 -> 163840`；若沿用旧 6 GiB 覆写则 `1572864 -> 393216`），并同步扩展 `tools/check-page-assumptions.py` 支持 `4k|mixed16k` 双校验。
+Stage M1 的 `mixed16k` profile 必须按页数 `÷ 4` 生成 `vm_compression_limit`（现行默认 `655360 -> 163840`；若沿用旧 6 GiB 覆写则 `1572864 -> 393216`），并同步扩展 `tools/checks/check-page-assumptions.py` 支持 `4k|mixed16k` 双校验。
 
 ## 5. 其余 16 KiB 硬编码点核查
 

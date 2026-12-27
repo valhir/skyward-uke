@@ -23,7 +23,7 @@ MuyuCore Step 1 gives Xiaomi Pad 7 Pro (`muyu`) an OpenCore-style XML `config.pl
 
 `boards/muyu/Sample.plist` is the single source of truth for golden boot-args
 (`winN-final-12g-27ff`), migrated from `boards/muyu/boot-args-golden.toml`.
-`tools/check-boot-args-golden.py` and `tools/build --boot-recipe golden` read
+`tools/checks/check-boot-args-golden.py` and `tools/build --boot-recipe golden` read
 `boards/muyu/Sample.plist` directly.
 
 ## Precedence Rules

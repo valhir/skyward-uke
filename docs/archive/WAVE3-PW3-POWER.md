@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Wave 3 PW3: Structural Power Design & Gap Audit (`S1`–`S4`)
 
-> **Status**: Offline design, host-verified userland/header deliverables, and gap audit on branch `wt/w3-pw3`. **No hardware writes, no `boot_a` flash, no `s2idle` enablement.** All runtime mechanisms default **OFF** (`sleep-disabled = 1`, `piano-dpu-idle-refresh = 0`, `machdep.muyu_cpu_deadline_dvfs = 0`, `machdep.muyu_gpu_frame_dcvs = 0`, `machdep.muyu_edge_frame_role = 0`). Do **not** touch `AGENTS.md` or `tools/boot-build-kc.py`.
+> **Status**: Offline design, host-verified userland/header deliverables, and gap audit on branch `wt/w3-pw3`. **No hardware writes, no `boot_a` flash, no `s2idle` enablement.** All runtime mechanisms default **OFF** (`sleep-disabled = 1`, `piano-dpu-idle-refresh = 0`, `machdep.muyu_cpu_deadline_dvfs = 0`, `machdep.muyu_gpu_frame_dcvs = 0`, `machdep.muyu_edge_frame_role = 0`). Do **not** touch `AGENTS.md` or `tools/boot/boot-build-kc.py`.
 
 This document covers the four Wave 3 PW3 structural power tracks for Xiaomi Pad 7 Pro (`muyu` / SM8635 `cliffs`):
 

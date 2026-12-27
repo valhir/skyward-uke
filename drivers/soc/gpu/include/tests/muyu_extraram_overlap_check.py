@@ -93,7 +93,7 @@ LIVE_RESERVED_12G = [
     (0x0ff800000, 0x0ffb80000, "llcc_lpi_region"),
 ]
 
-# Platform/boot exclusions from boards/muyu/muyu.dts, tools/fw-stage-profile.py, and 9 GiB XNU window.
+# Platform/boot exclusions from boards/muyu/muyu.dts, tools/firmware/fw-stage-profile.py, and 9 GiB XNU window.
 PLATFORM_RESERVED = [
     (0x080000000, 0x080e00000, "muyu.dts:gunyah-hyp"),
     (0x0a7000000, 0x0a7100000, "muyu.dts:ramoops/FD_Reserved"),

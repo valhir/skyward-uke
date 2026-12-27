@@ -68,7 +68,7 @@
 
 ### 1.4 迁出 `k27-deny-exec` 的精确 `boot-args` 字节收益
 
-基于本仓 [tools/build](../../tools/build#L522-L556)（`build_boot_args()`）与 [tools/boot-build-kc.py](../../tools/boot-build-kc.py#L46-L71)（`split_boot_args()`，`COMMAND_LINE_HEAD_CAP = 896`、`PROJECT_IMAGE_HEAD_CAP = 780`、merged 上限 `4095 B`）的**实跑计算结果**：
+基于本仓 [tools/build](../../tools/build#L522-L556)（`build_boot_args()`）与 [tools/boot/boot-build-kc.py](../../tools/boot/boot-build-kc.py#L46-L71)（`split_boot_args()`，`COMMAND_LINE_HEAD_CAP = 896`、`PROJECT_IMAGE_HEAD_CAP = 780`、merged 上限 `4095 B`）的**实跑计算结果**：
 
 - 当前默认令牌：`k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices` = **`98 B`**（含前后分隔空格 **`99 B`**）。
 - **关键内核默认陷阱**：[droidvm/0035](../../kernel/patches/xnu-12377.121.6/droidvm/0035-k27-deny-exec-exec-of-the-listed-paths-fails-with-EP.patch#L30) 与 [muyu-wave18](../../kernel/patches/xnu-12377.121.6/local/muyu-wave18-cpuidle-and-deny-exec.patch#L23) 将 `k27_deny_exec` 的**编译期默认值**硬编码为 `"/usr/libexec/mobileactivationd"`！因此：
@@ -90,7 +90,7 @@
 | `RAM-CLOSEOUT wifi-boot87-88`（`timeout=900`） | `1393` / `855` / `537` | `1309` / `771` / `537` | `1294` / `756` / `537` | 是 | N/A |
 | `RAM-CLOSEOUT wifi-boot87-88 + project-image` | `1409` / `871` / `537` | `1325` / `787` / `537` | `1310` / `772` / `537` | 是 | 当前 **超限（871）**；空覆盖仍 **超限（787）**；仅**完全移除（772）通过** |
 
-> **关键发现**：在打开 `project-image=1` 的完整 `wifi-boot87-88` 测试命令行下，`tools/boot-build-kc.py:336` 会强制校验 `len(head) <= 780`。仅靠空覆盖 `k27-deny-exec=` 仍超限 7 字节，**彻底移出 `k27-deny-exec` 是让完整 Wi-Fi + `project-image=1` 参数行落回 `780 B` 预算内的直接手段**（无需触碰 `PROJECT_IMAGE_HEAD_CAP`）。
+> **关键发现**：在打开 `project-image=1` 的完整 `wifi-boot87-88` 测试命令行下，`tools/boot/boot-build-kc.py:336` 会强制校验 `len(head) <= 780`。仅靠空覆盖 `k27-deny-exec=` 仍超限 7 字节，**彻底移出 `k27-deny-exec` 是让完整 Wi-Fi + `project-image=1` 参数行落回 `780 B` 预算内的直接手段**（无需触碰 `PROJECT_IMAGE_HEAD_CAP`）。
 
 ### 1.5 后台 CPU / 崩溃噪声收益估算
 
@@ -217,7 +217,7 @@
 ### 高 ROI（优先推进，直接服务稳定性、120 fps 与 `Project Overlay`）
 
 1. **建立单一真源 `image/disabled-jobs` 并随 `Project Overlay` 落地（同步解除 `k27-deny-exec` 对 `head` 的挤压）**
-   - 前置依赖：[PROJECT-OVERLAY-PLAN.md](PROJECT-OVERLAY-PLAN.md) Step 1（`tools/boot-build-kc.py` 与 `tools/build` 接线 `--project-image`、`opt/muyu` 与 `org.muyu.project-links`）。
+   - 前置依赖：[PROJECT-OVERLAY-PLAN.md](PROJECT-OVERLAY-PLAN.md) Step 1（`tools/boot/boot-build-kc.py` 与 `tools/build` 接线 `--project-image`、`opt/muyu` 与 `org.muyu.project-links`）。
    - 推荐动作：先合并 `muyu` 现有 `DESKTOP_DISABLED` 中的确定安全项与 `erhai` 经核实的 `mobileactivationd`、`prngseedd`、`xprotectd`、`endpointsecurityd`（维持 `PerfPowerServices*` 单独做 A/B 对照）；同步在 `/private/var/db/muyu-disabled-jobs` 维护双向恢复记录，严格保留“运行中 `watchdogd` 不 `bootout`”保护；待纯 RAM 验证 `launchd` 确实不再拉起 `mobileactivationd` 后，移除 `tools/build` 的 `k27-deny-exec` 及内核默认项（释放 **`-99 B`** `head`/`merged`，解决 `wifi-boot87-88 + project-image` 超 `780 B` 阻塞）。
    - **严禁**：此过程中改写既有持久化 `scratch-data` seed（保持 `SHNGSEED2` 不变）。
 2. **借用 `snapdragon-hackintosh/` 通用压测工具 + `erhai-bench` 通用微基准**
@@ -253,7 +253,7 @@
 
 本阶段仅新增本文档，未改动任何其他文件；以下命令须全部退出码为 `0`（具体结果见主代理汇报）：
 
-- `python3 -B tools/check-doc-links.py`
-- `python3 -B tools/check-local-paths.py`
+- `python3 -B tools/checks/check-doc-links.py`
+- `python3 -B tools/checks/check-local-paths.py`
 - `git diff --check`
 - `tools/privacy-scan.py:inspect()`（`bytes` 路径）扫描 `docs/DISABLED-JOBS-AND-ECOSYSTEM-PLAN.md` 零命中

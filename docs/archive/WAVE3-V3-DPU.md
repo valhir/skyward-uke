@@ -139,4 +139,4 @@ Wired in `DpuFlip.h` and `DpuFlip.cpp` (registered only at `piano-dpu-flip=4`, r
 
 - `drivers/soc/display/PianoDpu/tests/v3_dpu_host.cpp`: ASan+UBSan unit & adversarial tests covering Stage a (default-OFF, linear/UBWC4, fast-flip invalidation, overlap/overflow/alignment), Stage b (NV12/P010 CSC10, exact split partitions at dual-LM & quad-pipe HiDPI scales, LUT row thresholds, all 330 clean-room LUT words summing to `256`, `programExact()` gating & write ordering), and Stage c (default-OFF multi-layer gate, ViG reservation for YUV, DMA cursor gate + cross-LM straddle block, adversarial flush/fetch/topmost violations, SmartDMA `TIME_MX`/`PARALLEL` guards, `scrubPipeToLinear()` on exact `0xc0000101` / `0xc0087` snapshots).
 - Existing `drivers/soc/display/PianoDpu/tests/muyu_dpu_host.cpp` remains green.
-- `python3 tools/check-kext-compile.py --kext-name PianoDpu` verifies clean freestanding kernel compilation.
+- `python3 tools/checks/check-kext-compile.py --kext-name PianoDpu` verifies clean freestanding kernel compilation.

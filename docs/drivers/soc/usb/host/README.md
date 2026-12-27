@@ -75,6 +75,6 @@ On 2026-12-18 the candidate RAM image booted twice via `fastboot boot`. On each 
 
 `PianoDwc3` wires the CDC-NCM callbacks behind `piano-usb-ncm=1|auto` (or legacy `piano-usb-net=1`; safe default `0` until live hardware verification — see [`docs/USB-NCM-LAB.md`](../../../../plans/USB-NCM-LAB.md)). CDC-NCM device-mode hardware validation, Type-C PD hub simultaneous power-sink and multi-device hotplug, plus USB audio/video isochronous `ir2` traffic remain real-device coverage items. No matching device was connected for this verification pass.
 
-The current offline verification passed `bash tools/test-host.sh --all`, `drivers/soc/usb/host/PianoDwc3/tests/run-host-tests.sh`, `drivers/soc/usb/host/tests/run-host-tests.sh`, `python3 tools/check-porting.py`, and `python3 tools/privacy-scan.py --staged`. A local collection and boot/RAM image build also completed. The images were not sent to a device.
+The current offline verification passed `bash tools/test-host.sh --all`, `drivers/soc/usb/host/PianoDwc3/tests/run-host-tests.sh`, `drivers/soc/usb/host/tests/run-host-tests.sh`, `python3 tools/checks/check-porting.py`, and `python3 tools/privacy-scan.py --staged`. A local collection and boot/RAM image build also completed. The images were not sent to a device.
 
 See [muyu USB validation](MUYU-USB-VALIDATION.md) for native PHY training, CDC-NCM, role handoff, sleep gates and the KC dependency analysis.

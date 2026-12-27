@@ -83,7 +83,7 @@ All 5 patches were diffed byte-for-byte against `kernel/patches/xnu-12377.121.6/
 ## 4. Clean-Room Verification & Build Status
 
 - Sequential clean-room `git apply --check --whitespace=error` verified against raw `xnu-12377.121.6` (`ac9718fb1af6`) + all 175 prior patches + 4 new patches (**179/179**; note pre-existing `droidvm/0002` whitespace warnings are unchanged, new patches `#176`–`#179` pass `--whitespace=error` strictly).
-- `python3 tools/check-patch-series.py` and `tools/pr-check --quick` pass on `wt/w3-xnu-high`.
+- `python3 tools/checks/check-patch-series.py` and `tools/pr-check --quick` pass on `wt/w3-xnu-high`.
 - **Hardware / XNU compile status:** Not yet compiled in `colima` XNU builder (both 4K and `mixed16k` configs required before enabling any gate on-device).
 
 ---

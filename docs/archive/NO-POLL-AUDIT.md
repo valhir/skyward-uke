@@ -1,12 +1,12 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Muyu No-Poll Audit (`PW2-Q2`)
 
-Static scan produced by [`tools/check-no-poll.py`](../../tools/check-no-poll.py) across `482` driver source files (excluding `tests/`, `stubs/`, `*_host.*`, `*_test.*`).
+Static scan produced by [`tools/checks/check-no-poll.py`](../../tools/checks/check-no-poll.py) across `482` driver source files (excluding `tests/`, `stubs/`, `*_host.*`, `*_test.*`).
 Wired into [`tools/pr-check`](../../tools/pr-check) as the non-blocking `no-poll` stage (`--info` mode for pre-existing debt).
 To gate new unexempted polls against a base revision:
 
 ```sh
-python3 -B tools/check-no-poll.py --diff HEAD~1
+python3 -B tools/checks/check-no-poll.py --diff HEAD~1
 ```
 
 ## 1. Summary Delta
@@ -22,7 +22,7 @@ python3 -B tools/check-no-poll.py --diff HEAD~1
 | Explicitly exempted (`// no-poll-exempt: <reason>`) | 0 | 10 | 10 | 12 |
 
 > [!NOTE]
-> `L1` upgraded [`tools/check-no-poll.py`](../../tools/check-no-poll.py) to detect **variable-interval** and non-`IOSleep` polling/deadline calls inside `for`/`while`/`do` loops and same-file helpers called from loops (`IODelay`, `clock_interval_to_deadline`, `clock_absolutetime_interval_to_deadline`, `IOLockSleepDeadline`, `assert_wait_timeout`, `assert_wait_deadline`, deadline-paired `thread_block`/`thread_block_parameter`, `setTimeout*`, and `thread_call_enter_delayed`), plus variable-interval re-arming timer callbacks outside loops (`variable-timer`).
+> `L1` upgraded [`tools/checks/check-no-poll.py`](../../tools/checks/check-no-poll.py) to detect **variable-interval** and non-`IOSleep` polling/deadline calls inside `for`/`while`/`do` loops and same-file helpers called from loops (`IODelay`, `clock_interval_to_deadline`, `clock_absolutetime_interval_to_deadline`, `IOLockSleepDeadline`, `assert_wait_timeout`, `assert_wait_deadline`, deadline-paired `thread_block`/`thread_block_parameter`, `setTimeout*`, and `thread_call_enter_delayed`), plus variable-interval re-arming timer callbacks outside loops (`variable-timer`).
 > `tools/pr-check` keeps the `no-poll` stage in non-blocking `--info` mode.
 
 ### `L1` Breakdown of Newly Caught Unexempted Findings (+84)

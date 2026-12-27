@@ -5,7 +5,7 @@
 
 ## Three-Layer Ownership (`layers.toml`)
 
-Every git-tracked file belongs to exactly one layer validated by `python3 -B tools/check-layers.py --strict` against [`layers.toml`](../layers.toml):
+Every git-tracked file belongs to exactly one layer validated by `python3 -B tools/checks/check-layers.py --strict` against [`layers.toml`](../layers.toml):
 
 | Layer | Responsibility | Key Paths |
 | --- | --- | --- |
@@ -33,6 +33,18 @@ Several driver directories and headers retain upstream origin prefixes intention
 | `Sheng*` | Derived from `UniXNU/UniXNU-sheng` (SM8550, codename `sheng`) | `ShengGmu.*`, `ShengGmuCommandDb.*`, `ShengGmuVotes.*` |
 | `Erhai*` | Ported from `yzddmr6/onepluspad-2pro-macos` (codename `erhai`) | `ErhaiBootMailbox`, `ErhaiBtHciShim.h`, `ErhaiBtUartIrq.h` |
 | `Muyu*` | Native Xiaomi Pad 7 Pro (`muyu` / SM8635) implementations and board glue | `MuyuAudio`, `MuyuBacklight`, `MuyuKeyboard`, `MuyuSensors`, `MuyuTouch`, `MuyuDevProxy`, `MuyuGpuGovernor.h`, `MuyuGpuTurnipBridge.*` |
+
+## Active Board Profiles (`boards/muyu/profiles/`)
+
+| Profile | Boot-args Size | Console | `piano-sleep-max` | Notes |
+| --- | --- | --- | --- | --- |
+| `winZ38-16k-daily.plist` | 924 B | verbose | `3600` | `gdsc-sleep=0`, perf |
+| `winZ38-16k-ufs-gdsc-m5.plist` | 967 B | verbose | `45` | `gdsc-sleep=1 mask=5`, perf |
+| `winZ39-16k-daily-quiet.plist` | 738 B | quiet | `3600` | perf; checked by `tools/checks/check-bootargs-len.py` |
+| `winZ40-16k-daily-quiet.plist` | 699 B | quiet | `3600` | perf; checked by `tools/checks/check-bootargs-len.py` |
+| `winZ53-16k-daily-quiet.plist` | 723 B | quiet | `86400` | perf; checked by `check-bootargs-len.py` & `test_project_links.py` |
+
+Older profiles live under `boards/muyu/profiles/archive/`.
 
 ## Related Documents
 

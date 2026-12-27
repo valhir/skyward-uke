@@ -63,7 +63,7 @@ STATIC CONST CHAR16 *CONST mEspPaths[] = {
     L"\\EFI\\UniXNU\\UniXNU.prev.efi",
 };
 
-// The Gunyah watchdog barks at 30 s and bites at 32 s (tools/boot-build-kc.py); the boot menu feeds it every 5 s.
+// The Gunyah watchdog barks at 30 s and bites at 32 s (tools/boot/boot-build-kc.py); the boot menu feeds it every 5 s.
 #define STOP_WAIT_100NS (30ULL * 10000000ULL)
 #define FEED_WAIT_100NS (5ULL * 10000000ULL)
 #define STOP_WAIT_TICKS (STOP_WAIT_100NS / FEED_WAIT_100NS)

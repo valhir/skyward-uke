@@ -54,5 +54,5 @@
 
 ## 默认路径修复与待评审的按键样例
 
-- `tools/boot-hook.py:29` 的默认路径已在提交 `ac906a1` 中修复为 `boards/muyu/board.toml`。
+- `tools/boot/boot-hook.py:29` 的默认路径已在提交 `ac906a1` 中修复为 `boards/muyu/board.toml`。
 - `firmware/boot-manager/tests/test_boot_manager.c:417` 的历史样例将音量上分配给 PON、音量下分配给 GPIO，与 `boards/muyu/board.toml:175–179` 相反。保留历史样例，另行评审 muyu 解码用例。实际接线待对照 muyu 实时 FDT/厂商模块核实。

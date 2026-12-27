@@ -5,7 +5,7 @@
 #
 # Select a preset at build time with:
 #   python3 tools/build boot --model-identity Mac16,1 ...
-# Or render a standalone board config for tools/boot-build-kc.py --board-config:
+# Or render a standalone board config for tools/boot/boot-build-kc.py --board-config:
 #   python3 tools/muyu-identity.py render --identity Mac16,1 --output /tmp/board-mac16-1.toml
 #
 # Note: changing model / compatible may affect CoreTypes icons, MobileGestalt lookups,

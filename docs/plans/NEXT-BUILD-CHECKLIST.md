@@ -82,7 +82,7 @@
 
 ### 3.1 为什么上次 12 GB 构建在 DTB 缺 `/ddr-regions` 的情况下仍能成功？
 
-经逐行读取 [tools/build](../../tools/build)、[tools/muyu-memory.py](../../tools/muyu-memory.py)、[tools/boot-stage-darwin.py](../../tools/boot-stage-darwin.py)、[tools/boot-build-kc.py](../../tools/boot-build-kc.py)、[tools/boot-hook.py](../../tools/boot-hook.py) 与 [tools/fw-prepare-diagnostic.py](../../tools/fw-prepare-diagnostic.py)：
+经逐行读取 [tools/build](../../tools/build)、[tools/muyu-memory.py](../../tools/muyu-memory.py)、[tools/boot/boot-stage-darwin.py](../../tools/boot/boot-stage-darwin.py)、[tools/boot/boot-build-kc.py](../../tools/boot/boot-build-kc.py)、[tools/boot/boot-hook.py](../../tools/boot/boot-hook.py) 与 [tools/firmware/fw-prepare-diagnostic.py](../../tools/firmware/fw-prepare-diagnostic.py)：
 
 1. **`/ddr-regions` 仅在离线提取阶段消费**：只有 [tools/muyu-memory.py](../../tools/muyu-memory.py#L83) `extract()` 读取 `dt['/ddr-regions']`（`region0`, `region1`, ...）并结合 `device_type = "memory"` 与 `/reserved-memory/` 输出 `muyu-memory.json`。
 2. **`tools/build` 不再从 `--dtb` 解析 `/ddr-regions`**：
@@ -242,7 +242,7 @@ python3 tools/esp-image "$OUT/BOOT.BIN" "$OUT/esp-integ-12g.img" \
 | `BOOT.BIN` 体积 | 约 `160–180 MiB`（须明显小于 `1 GiB` ESP 可用簇空间；若内嵌纯 RAM `boot.img` 则总包须 `< 240 MiB`） | `ls -lh "$OUT/BOOT.BIN" "$OUT/kernelcollection-persistent.bin"` |
 | `kernelcollection` 链接报告 | `collection-persistent.log` 中所有 vtable 检查为 `0 problem slots`；`readback` 报 `all requested bundles present`；无段重叠 | `grep -E "problem slots|all requested bundles|Bluetooth stack" "$OUT/collection-persistent.log"` |
 | 关键符号核验 | `gMuyuGpuTrace` / `erhai_trace_gpu`、`AppleKeyStore`、`PianoDpu`、`PianoWifi` 已编入且符号表存在 | `nm -g "$OUT/native-kexts/MuyuGpu/MuyuGpu.o" 2>/dev/null` 或在 `kernelcollection-persistent.natives.json` / `nm` 中核对 |
-| `boot-args` 核验 | 确认含 `piano-dpu-cursor=0`、`piano-wifi-iova=1` 及完整 Wi-Fi 参数；确认 `Head < 896 B`、`合并 < 4095 B` | `python3 tools/check-boot-args.py --boot-args="<合并串>"` |
+| `boot-args` 核验 | 确认含 `piano-dpu-cursor=0`、`piano-wifi-iova=1` 及完整 Wi-Fi 参数；确认 `Head < 896 B`、`合并 < 4095 B` | `python3 tools/checks/check-boot-args.py --boot-args="<合并串>"` |
 | `trustcache` 校验 | 与本次 seed 中的 NativeMetal V2 / 用户态二进制匹配（若重编 `0008` 必须重新生成 trustcache） | `ls -lh "$TRUST" && shasum -a 256 "$TRUST"` |
 | FAT32 `-c 2` 几何与回读 | `bytes_per_sector=4096`、`sectors_per_cluster=2`、`data_clusters=130928`（`>= 65525`）、镜像字节数 `= 262144 * 4096 = 1073741824`，`::/EFI/DARWIN/BOOT.BIN` SHA-256 与 `$OUT/BOOT.BIN` 逐字节一致 | `tools/esp-image` 内建校验 + `mdir -i "$OUT/esp-integ-12g.img" ::/EFI/DARWIN` + `mcopy -i "$OUT/esp-integ-12g.img" ::/EFI/DARWIN/BOOT.BIN - \| shasum -a 256` |
 | 完整 SHA-256 清单 | 归档 `BOOT.BIN`、`esp-integ-12g.img`、`kernelcollection-persistent.bin`、`muyu-esp.fd`、输入 `muyu-memory-12g.json` 与 `dtb` 的 SHA-256 | `(cd "$OUT" && shasum -a 256 BOOT.BIN esp-integ-12g.img kernelcollection-persistent.bin muyu-esp.fd > SHA256SUMS)` |
@@ -320,7 +320,7 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
 | `ba69bc5` | `DpuFlip.cpp::aperturePage()` 允许 16 KiB CPU 页下 `+0/+4K/+8K/+12K` 4 KiB SMMU 子页 | 主机测试通过，**未上机** | [HYBRID-16K-STAGE-M1.md](../archive/HYBRID-16K-STAGE-M1.md) |
 | `296328c` | `ArmSmmu4K` / `DpuSmmu.h` P0+P1（脏范围 clean、原子 PTE、可选 bit 52 Contiguous、`TLBIASID`/`TLBIVAL` 批处理） | 主机测试通过，**未上机** | [HYBRID-16K-STAGE-M1.md](../archive/HYBRID-16K-STAGE-M1.md) |
 | `091cb79` | XNU `local/arm64-bcm2837-16k-option.patch`（默认关闭，仅 `-DXNU_ARM64_16K_PAGES=1` 启用） | 补丁入 `series`，**未实机首启** | [HYBRID-16K-STAGE-M1.md](../archive/HYBRID-16K-STAGE-M1.md) |
-| `b29cefa` | `TAIL_ONLY_BOOT_PREFIXES` 下沉使 `head` 降至 `512 B`（RAM）/ `480 B`（持久）；新增 `--page-profile 4k\|mixed16k` 与 `build-native-metal-v2.py --codesign-pagesize` | 主机单测通过，**未上机** | [tools/build](../../tools/build)、[tools/boot-build-kc.py](../../tools/boot-build-kc.py)、[tools/build-native-metal-v2.py](../../tools/build-native-metal-v2.py) |
+| `b29cefa` | `TAIL_ONLY_BOOT_PREFIXES` 下沉使 `head` 降至 `512 B`（RAM）/ `480 B`（持久）；新增 `--page-profile 4k\|mixed16k` 与 `build-native-metal-v2.py --codesign-pagesize` | 主机单测通过，**未上机** | [tools/build](../../tools/build)、[tools/boot/boot-build-kc.py](../../tools/boot/boot-build-kc.py)、[tools/build-native-metal-v2.py](../../tools/build-native-metal-v2.py) |
 | `93fd631` | NativeMetal V2 `0009..0016`（PR #84 热路径回移，含 `0014` `NO_CPU_MAP` 占位默认关闭）+ `0017`（`submitSeq` 水线排空） | 离线主机测试通过，**`0008..0017` 均未重种入平板** | [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md) |
 | `fb06676` | `tools/project_overlay.py` 离线原型（USTAR/签名/页粒度/全量 `trustcache` 校验） | 纯合成主机测试通过，**`tools/build` 尚未接入 `--project-image`、未上机** | [PROJECT-OVERLAY-PLAN.md](PROJECT-OVERLAY-PLAN.md) |
 | `ae0ba2a` | 文档：`HYBRID-16K-STAGE-M1.md`、`UPSTREAM-PATCH-GAP.md`、`S2IDLE-SM8635-PLAN.md`、`AVBTOOL-PIN-PROPOSAL.md`、设备记录草案 | 纯离线文档 | [UPSTREAM-PATCH-GAP.md](../archive/UPSTREAM-PATCH-GAP.md) |
@@ -347,7 +347,7 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
   - **严禁触碰**第 `1..31` 号分区、全部 `*_b` 槽位、`userdata`、`macos_root`、`macos_data`。离线契约背景见 [PERSIST-SAFETY-CONTRACT.md](PERSIST-SAFETY-CONTRACT.md)。
 - [ ] **EDK2 同步门禁（重编固件前必查）**：
   - 提交 `b83e38a` 已把 `boot/darwin/muyu/` 下 5 个文件（`MuyuBoardReserved.h`、`MuyuMemoryFdt.c`、`MuyuMemoryFdt.h`、`MuyuMemoryHandoff.c`、`MuyuMemoryHandoff.h`）接入 `boot/darwin/DarwinLoader.c` 与 `DarwinLoader.inf`；
-  - 经核查 `ae0ba2a`，[tools/boot-stage-darwin.py](../../tools/boot-stage-darwin.py#L114-L116) 尚未拷贝 `boot/darwin/muyu/*`，[tools/build](../../tools/build#L208-L209) `firmware_version()` 亦未哈希 `boot/darwin/muyu/*`；
+  - 经核查 `ae0ba2a`，[tools/boot/boot-stage-darwin.py](../../tools/boot/boot-stage-darwin.py#L114-L116) 尚未拷贝 `boot/darwin/muyu/*`，[tools/build](../../tools/build#L208-L209) `firmware_version()` 亦未哈希 `boot/darwin/muyu/*`；
   - **在重编任何固件前**，必须先确认 **O3-A** 已将 `boot/darwin/muyu/*` 纳入 `boot-stage-darwin.py` 与 `tools/build` 缓存键（并确认 `--project-image` 接线进度）。
 - [ ] **工具提醒**：`muyu-trace-arm64e` 不在默认 `BOOT.BIN` 内，需按第 9 节交叉编译并确认平板内可执行路径可用；另确认 `015cc7e`（5 段 `submit-segs`）、`296328c`（SMMU P0+P1）、`ba69bc5`（`aperturePage`）均位于窗口 C 之后，**当前 `sda33` 上尚不包含**这些新代码。
 
@@ -427,7 +427,7 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
 | 台阶 ③b `mixed16k` 纯 RAM（不含 EPSS 变更，`piano-nvram-log=0`） | `530` | `592` | `1123` | 无 | ✅ `<= 780` |
 | 台阶 ③b `mixed16k` 纯 RAM（携带台阶 ② EPSS + `piano-nvram-log=0`） | `679` | `592` | `1272` | 无 | ✅ `<= 780` |
 
-   > 注意：`muyu-cpufreq*` 与 `muyu-thermal-*` 不在 `TAIL_ONLY_BOOT_PREFIXES` 内，会留在 `head` 段。正式构建前务必先跑 `--dry-run` 并把预览串喂给 [tools/check-boot-args.py](../../tools/check-boot-args.py) 复核 `head <= 780`（硬件硬上限 `895`）且零重复键：
+   > 注意：`muyu-cpufreq*` 与 `muyu-thermal-*` 不在 `TAIL_ONLY_BOOT_PREFIXES` 内，会留在 `head` 段。正式构建前务必先跑 `--dry-run` 并把预览串喂给 [tools/checks/check-boot-args.py](../../tools/checks/check-boot-args.py) 复核 `head <= 780`（硬件硬上限 `895`）且零重复键：
    ```sh
    OUT="$HOME/muyu-build/winD-epss-4k-$(date -u +%Y%m%dT%H%M%SZ)"
    MEM12="$HOME/muyu-inputs-12g/muyu-memory-12g.json"
@@ -455,7 +455,7 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
      --boot-arg muyu-cpufreq-prime=95 --boot-arg muyu-cpufreq-idle=15 \
      --boot-arg muyu-thermal-performance=1 \
      --boot-arg muyu-thermal-off=0 --boot-arg muyu-thermal-shutdown=0 \
-     | tail -n 1 | xargs -0 -I{} python3 tools/check-boot-args.py --boot-args="{}"
+     | tail -n 1 | xargs -0 -I{} python3 tools/checks/check-boot-args.py --boot-args="{}"
    ```
    - 核查 `dmesg` / `IOLog`：确认 `MuyuThermal: guard armed (... baseCpuPct=95% midPct=80% primePct=95% idlePct=15% ...)`、`dom1/dom2` 的 `live=` 与 `req=`、`stage=` / `band=`、`clamp_episodes`，以及（若含 `015cc7e`）`MuyuGpu: WindowServer submit-segs 10s` 五段延迟汇总。
    - **与台阶 ① 同口径采集**：使用完全相同的 6 s `muyu-trace capture` + `sample WindowServer` 流程，在 AC 态对比 `10.5` 表 5 项核心指标。
@@ -466,7 +466,7 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
 
 #### 3a：`Project Overlay` 上线 `0008..0017`（保持 `macos_data` 字节零改动）
 
-> **接线状态提醒（截至 `ae0ba2a`）**：[tools/build](../../tools/build) 与 [tools/boot-build-kc.py](../../tools/boot-build-kc.py) **尚未接入 `--project-image` 参数**；须等待 **O3-A** 完成 `--project-image` 接线（及真实 APFS `stage_project()` / `packed_ramdisk.py` / `trust_gate.gate()` 终验）后方可执行真机构建。设计与离线原型见 [PROJECT-OVERLAY-PLAN.md](PROJECT-OVERLAY-PLAN.md) 与 [tools/project_overlay.py](../../tools/project_overlay.py)。
+> **接线状态提醒（截至 `ae0ba2a`）**：[tools/build](../../tools/build) 与 [tools/boot/boot-build-kc.py](../../tools/boot/boot-build-kc.py) **尚未接入 `--project-image` 参数**；须等待 **O3-A** 完成 `--project-image` 接线（及真实 APFS `stage_project()` / `packed_ramdisk.py` / `trust_gate.gate()` 终验）后方可执行真机构建。设计与离线原型见 [PROJECT-OVERLAY-PLAN.md](PROJECT-OVERLAY-PLAN.md) 与 [tools/project_overlay.py](../../tools/project_overlay.py)。
 
 1. **构建门禁（待 O3-A 接线完成后执行）**：
    - 显式传 12 GB `--memory-map "$HOME/muyu-inputs-12g/muyu-memory-12g.json"` 与对应 12 GB `--dtb`（绝不省略）。
@@ -517,7 +517,7 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
      --boot-arg piano-wifi-native-boot=1 --boot-arg piano-wifi-phy=3 \
      --boot-arg piano-wifi-boot-on=1 \
      --boot-arg sheng-gpu-timeline=1 --boot-arg ca-metal-stats=1 \
-     | tail -n 1 | xargs -0 -I{} python3 tools/check-boot-args.py --boot-args="{}"
+     | tail -n 1 | xargs -0 -I{} python3 tools/checks/check-boot-args.py --boot-args="{}"
    # 单变量 4K->16K 对比时实测 head=530/895 tail=592 merged=1123/4095；
    # 如需 6 GiB 压缩预算再追加 --boot-arg vm_compression_limit=393216（勿用 1572864）。
    # 仅允许临时加载：fastboot -s <device> boot "$OUT16/boot.img"（切勿刷入 boot_a / macos_esp）。

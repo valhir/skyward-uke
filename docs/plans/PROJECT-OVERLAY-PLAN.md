@@ -56,7 +56,7 @@
 | 卷构建调度 | [volumes.py](../../tools/build-support/volumes.py#L66-L70)、[L257-L263](../../tools/build-support/volumes.py#L257-L263) | **已有** 按 `settings.get('project_mounts')` 产出 `project.img` + `scratch-project.img` |
 | 信任门禁 | [trust_gate.py](../../image/trust_gate.py#L66-L73)、[L156-L254](../../image/trust_gate.py#L156-L254)、[L257-L299](../../image/trust_gate.py#L257-L299)、[L302-L315](../../image/trust_gate.py#L302-L315)、[L342-L373](../../image/trust_gate.py#L342-L373) | **已有** `--project-image` 扫描、`parts[2] == seed + project` 校验、v2 trustcache 构建；**残留**：第 `309` 行 `uuid.uuid5` 命名空间仍为 `'onepluspad-2pro-macos:'`（参见 [PRODUCTIZATION-PLAN.md](PRODUCTIZATION-PLAN.md#L123)） |
 | 现行 Metal 写入器 | [stage-metal-seed.py](../../tools/stage-metal-seed.py#L21)、[L53](../../tools/stage-metal-seed.py#L53)、[L133-L200](../../tools/stage-metal-seed.py#L133-L200) | **锁死根因**：直接解包并改写 `scratch-data.img` 内的 `Library/GPUBundles`，必定改变 `SHNGSEED2`；且第 `53` 行命名空间为 `'xiaomipad7pro-macos-metal:'` |
-| Boot 打包入口 | [boot-build-kc.py](../../tools/boot-build-kc.py#L186-L209)、[build](../../tools/build#L514-L581)、[L653-L717](../../tools/build#L653-L717) | **接线缺口**：尚未接受 `--project-image`、尚未拼接 `fields[2] += project_image`、尚未自动附加 `project-image=1`、尚未调用 `trust_gate.gate()`；非 ESP `boot.img` 仍受 `240 MiB` 上限约束 |
+| Boot 打包入口 | [boot-build-kc.py](../../tools/boot/boot-build-kc.py#L186-L209)、[build](../../tools/build#L514-L581)、[L653-L717](../../tools/build#L653-L717) | **接线缺口**：尚未接受 `--project-image`、尚未拼接 `fields[2] += project_image`、尚未自动附加 `project-image=1`、尚未调用 `trust_gate.gate()`；非 ESP `boot.img` 仍受 `240 MiB` 上限约束 |
 | NativeMetal V2 标志 | [0001-feat-a735-port-Adreno-735-0x43030b00-FD735-support-o.patch](../../userland/native-metal-v2/patches/0001-feat-a735-port-Adreno-735-0x43030b00-FD735-support-o.patch#L533-L544) | `nm_check_publish_marker()` 取 `.bundle` 同父目录检查 `NativeAdrenoMetalV2.publish`（回退 `NativeAdrenoMetal.publish`），**不硬编码** `Library/GPUBundles` |
 | NativeMetal V2 缓存 | [0007-feat-muyu-harden-sandbox-shader-cache-fallback-trim-.patch](../../userland/native-metal-v2/patches/0007-feat-muyu-harden-sandbox-shader-cache-fallback-trim-.patch#L645-L666) | `kSysMslDir = "/Library/GPUBundles/NativeAdrenoMetal.cache/msl-v2"` 仅在 `nm_v2_msl_legacy_cache_dirs()` 中以 `R_OK \| X_OK` 作只读旧缓存回退，但只读化 `Library/GPUBundles` 前仍需确认无其他写入方 |
 
@@ -69,7 +69,7 @@
 | `PROJECT_MOUNTS` 列表 | `tools/build-support/desktop.py:26-37` | 含 `Library/Application Support/onepluspad-2pro-macos`、4 个 `Library/Firmware/*`、`System/Library/Extensions`、`System/Library/Launch{Agents,Daemons}`、`System/Library/Video/Plug-Ins`、`opt/erhai`；Metal 插件放在 `System/Library/Extensions` |
 | `RELOCATED` 与软链脚本 | `tools/build-support/desktop.py:40-93`、`image/project-links.sh:1-58` | 共享目录（`usr/local/bin/`、`Applications/`、`Library/Displays/` 等）留在 Data 保持可写，文件重定位进 `/opt/erhai` 或 `System/Library/Launch*`，并在开机同步软链与 `disabled-jobs`；`muyu` 对应应使用 `/opt/muyu` 与 `org.muyu.project-links`，且**不引入** `erhai-persist.sh`（参见 [wifi-services/README.md](../userland/wifi-services/README.md#L69-L77)，`muyu` 已有 `piano-rtc=1` 与 `macos_nvram`） |
 | 全量 APFS `trustcache` | `tools/build-support/desktop.py:247-343` | 对最终 `root` + `data_seed` + `project_image` APFS 字节运行 `trust_gate.scan()` 与 `make_trust()`，输出 `graphics.trustcache` |
-| Bundle 拼接与门禁 | `tools/boot-build-kc.py:203-204,215-216,227-228,262-266,283-288`、`tools/build:1220-1232,1719,1766-1767,1870-1880,1917-1918` | 要求 `--project-image` 必须配合 `--data-seed`，自动追加 `project-image=1`，执行 `fields[2] += project_image` 并校验 `<= 256 MiB`，打包后立即调用 `trust_gate.gate()` 终验 |
+| Bundle 拼接与门禁 | `tools/boot/boot-build-kc.py:203-204,215-216,227-228,262-266,283-288`、`tools/build:1220-1232,1719,1766-1767,1870-1880,1917-1918` | 要求 `--project-image` 必须配合 `--data-seed`，自动追加 `project-image=1`，执行 `fields[2] += project_image` 并校验 `<= 256 MiB`，打包后立即调用 `trust_gate.gate()` 终验 |
 | 签名页粒度 | `muyu` 当前保持 `4096`（见 [build-native-metal-v2.py](../../tools/build-native-metal-v2.py#L323-L328) 与 [MIXED-PAGES-AUDIT.md](../archive/MIXED-PAGES-AUDIT.md)） | SM8635 已实测 `MuyuTGran16=1`，但策略为先冲 120 fps、后迁 16 KiB（Stage M0→M5）；因此原型必须同时支持 `--pagesize 4096\|16384` 并默认/严检错配 |
 
 ---
@@ -119,7 +119,7 @@
 3. 保持 [apfs_macos.py](../../image/apfs_macos.py) 与现有 `115g` seed 默认路径不变。
 
 ### Step 1：补齐构建链 `--project-image` 接线（独立后续 PR）
-1. 在 [boot-build-kc.py](../../tools/boot-build-kc.py) 中对齐上游设计：新增 `--project-image`、`--root-image`、`--trust-inventory` 参数；要求 `--project-image` 搭配 `--data-seed`；自动追加 `project-image=1`；执行 `fields[2] += project_image` 并强制总长 `<= 256 MiB`；打包后调用 `trust_gate.gate()`。
+1. 在 [boot-build-kc.py](../../tools/boot/boot-build-kc.py) 中对齐上游设计：新增 `--project-image`、`--root-image`、`--trust-inventory` 参数；要求 `--project-image` 搭配 `--data-seed`；自动追加 `project-image=1`；执行 `fields[2] += project_image` 并强制总长 `<= 256 MiB`；打包后调用 `trust_gate.gate()`。
 2. 在 [build](../../tools/build) 中透传 `--project-image`，并新增 `muyu` 专用 recipe 生成逻辑（类似 `desktop.py`，使用 `/opt/muyu`、`xiaomipad7pro-macos` 命名空间，不搬用 `erhai-persist.sh`）。
 3. 统一 [trust_gate.py](../../image/trust_gate.py#L309) 与 [stage-metal-seed.py](../../tools/stage-metal-seed.py#L53) 的命名空间字符串为 `xiaomipad7pro-macos:`（新旧 `BOOT.BIN` 各自内嵌对应 `trustcache`，不影响 `seedIdentity`）。
 

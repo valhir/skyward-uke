@@ -617,7 +617,7 @@ static inline void stage0_emit_handoff(
 	stage0_handoff_write(mailbox_base, &h);
 }
 
-/* ---- Stage 0 binary parameter block populated by tools/boot-hook.py ---- */
+/* ---- Stage 0 binary parameter block populated by tools/boot/boot-hook.py ---- */
 
 #define STAGE0_META_BYTES    272u
 #define STAGE0_BOOTARG_CAP   64u

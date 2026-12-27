@@ -35,8 +35,8 @@ piano-wifi-native-boot=1 piano-wifi-boot-on=1 piano-wifi-phy=3
 `piano-wifi-iova=1` 由持久化桌面启动配置一并保留。改动 boot-args 时应以现有已验证参数
 为基线，只增加实验开关，不要删减这组 Wi-Fi 参数。
 
-[打包器](../tools/boot-build-kc.py) 规范化空格后为 CommandLine 保留最多 895 个 ASCII 字节。内核合并后最多 4095 字节，含两部分间的空格。可离线检查完整参数串。
+[打包器](../tools/boot/boot-build-kc.py) 规范化空格后为 CommandLine 保留最多 895 个 ASCII 字节。内核合并后最多 4095 字节，含两部分间的空格。可离线检查完整参数串。
 
 ```bash
-python3 tools/check-boot-args.py --boot-args='-v native-ufs-root=1 data-persist=0'
+python3 tools/checks/check-boot-args.py --boot-args='-v native-ufs-root=1 data-persist=0'
 ```

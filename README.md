@@ -46,8 +46,8 @@
 
 ```bash
 python3 -B tools/repro.py verify          # 锁文件、补丁、台账与启动参数检查
-python3 -B tools/check-pins.py            # 校验锁文件摘要
-python3 -B tools/check-doc-links.py       # 校验本地文档链接
+python3 -B tools/checks/check-pins.py            # 校验锁文件摘要
+python3 -B tools/checks/check-doc-links.py       # 校验本地文档链接
 python3 -B tools/gen-status.py --check    # 校验进度表与 porting.toml 一致
 
 tools/test-host.sh --list                 # 查看全部主机测试
@@ -160,7 +160,7 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
 - **CPU 三丛集满频与 `winZ28` 调度器**：`E 2,016` / `P 2,803` / `X4 3,014 request (2,918 live) MHz`（`cap_eff=100`）；`winZ28` 启用 `muyu-cpu-governor=1` 并引入 Performance `84/89/94 °C` 突发温控窗口（硬限值不变），并修复 `gGovSwitchLock` 递归加锁。
 - **视频编解码**：4K HEVC 自适应 `pipe=2` 编码 **`40.10 fps`**（`0` drops / `0` errors）；4K120 HEVC 8-bit 解码 **`167.46 fps`**（`p50=5.97 ms`, `zc=300/0`）；4K AV1 `178/180`（`p50=4.32 ms`, `zc=178/0`）。
 - **深睡与显示**：`panel=2` `2×45 s` `s2idle` `park` 低至 **`1,495 mW`**（`ac=1`），`WindowServer` PID `167` **`13/13`** 存活（`0` 新 `.ips`），GPU `cxcol=2/2`，`rail-pc=28 l3-off=32`。
-- **启动参数精简（`winZ29`）**：新增 `boards/muyu/profiles/winZ29-16k-daily.plist` 与 `winZ29-16k-safe.plist`，严格控制在 XNU `BOOT_LINE_LENGTH`（`<= 1,023 B`）内，并由 `tools/check-bootargs-len.py` 接入 `tools/pr-check` 门禁。
+- **启动参数精简（`winZ29`）**：新增 `boards/muyu/profiles/winZ29-16k-daily.plist` 与 `winZ29-16k-safe.plist`，严格控制在 XNU `BOOT_LINE_LENGTH`（`<= 1,023 B`）内，并由 `tools/checks/check-bootargs-len.py` 接入 `tools/pr-check` 门禁。
 
 ## 目录结构
 

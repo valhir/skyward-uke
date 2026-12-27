@@ -70,7 +70,7 @@ flowchart TD
 - **重要前置说明**：本文仅涵盖纯 RAM 临时启动流程，**不包含**创建或写入 `macos_root` 的授权或操作指令。若设备尚未预置有效的 `macos_root`，按本文执行 `fastboot boot` 只能进入早期内核调试，无法挂载桌面（会报 `no valid root manifest in macos_root`）。
 - **离线安全契约校验**（只检查本地合成 mock JSON，不探测磁盘也不执行写入，见 [PERSIST-SAFETY-CONTRACT.md](plans/PERSIST-SAFETY-CONTRACT.md)）：
   ```bash
-  python3 -B tools/check-persist-plan.py --self-test
+  python3 -B tools/checks/check-persist-plan.py --self-test
   ```
 - 不同容量（如 128 GB / 512 GB）或批次的分区表、容量、槽位与校准分区身份均**待对照 muyu 实时 FDT/厂商模块核实**。
 
@@ -291,7 +291,7 @@ echo "BOOT_IMG=$out/boot.img"
   --boot-arg 'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*'
   ```
 - **不要开启的项目**：首次验证不要加 `--profile daily`（会移除 `-v` 和自动复位）、不要加 `piano-sleep=1`（板级默认 `sleep-disabled = 1`，仍有已知自醒与灰屏问题）、不要加 `--persistent-data` 或 `--esp`。
-- 完整验收场景与 GPU/温控/视频/Wi-Fi 参数矩阵见 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md)；参数长度预算见 [boot-args.md](boot-args.md)（可先用 `tools/check-boot-args.py` 或 `tools/build boot --dry-run` 离线校验）。
+- 完整验收场景与 GPU/温控/视频/Wi-Fi 参数矩阵见 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md)；参数长度预算见 [boot-args.md](boot-args.md)（可先用 `tools/checks/check-boot-args.py` 或 `tools/build boot --dry-run` 离线校验）。
 
 ---
 
@@ -361,7 +361,7 @@ sudo dmesg | grep -Ei 'Muyu|GOP|GMU|HFI|Piano|WS-Metal|SMMU|fault|timeout|panic'
 持久化 `macos_data` 卷若遗留旧版 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`，会抢先遮蔽方案 A 在 `/System/Library/Extensions/` 挂载的新 bundle（导致 `WebKit.GPU` 被沙盒拒绝 `file-map-executable` 或仍加载旧驱动）。升级至 `winW`（或任意方案 A 镜像）并确认 `/System/Library/Extensions/NativeAdrenoMetalV2.bundle` 已就绪后，运行：
 
 ```sh
-sudo sh tools/retire-legacy-gpubundles.sh --data-root / --sys-root /
+sudo sh tools/migrations/retire-legacy-gpubundles.sh --data-root / --sys-root /
 ```
 
 脚本具备幂等与安全保护：仅当 `/System/Library/Extensions/NativeAdrenoMetalV2.bundle` 存在时才执行，拒绝符号链接，并将旧 bundle 与 `.publish` 可逆移至 `/Library/GPUBundles/.legacy-gpubundles-<UTC>/` 同时输出日志；无旧副本时直接返回 `OK`。

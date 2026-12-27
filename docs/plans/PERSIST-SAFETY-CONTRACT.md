@@ -3,7 +3,7 @@
 
 ## 范围
 
-当前工程只允许纯 RAM 临时启动。本文定义未来离线预检输入的约束，不授权安装、分区写入、切槽或设备维护。`tools/check-persist-plan.py` 只解析用户明确提供的本地 mock JSON，校验结构和值；它不探测磁盘，不读取板级配置，不调用外部程序，也不包含设备写入路径。
+当前工程只允许纯 RAM 临时启动。本文定义未来离线预检输入的约束，不授权安装、分区写入、切槽或设备维护。`tools/checks/check-persist-plan.py` 只解析用户明确提供的本地 mock JSON，校验结构和值；它不探测磁盘，不读取板级配置，不调用外部程序，也不包含设备写入路径。
 
 SM8635 分区表、容量、槽位与校准分区身份均须“待对照 muyu 实时 FDT/厂商模块核实”。参考工程中的 piano 分区布局不构成 muyu 证据。mock 数据只能演示格式，不能作为真实分区清单。
 
@@ -49,13 +49,13 @@ SM8635 分区表、容量、槽位与校准分区身份均须“待对照 muyu �
 运行正例与负例单元测试：
 
 ```sh
-python3 -B tools/check-persist-plan.py --self-test
+python3 -B tools/checks/check-persist-plan.py --self-test
 ```
 
 检查一个本地 mock JSON：
 
 ```sh
-python3 -B tools/check-persist-plan.py /path/to/mock-plan.json
+python3 -B tools/checks/check-persist-plan.py /path/to/mock-plan.json
 ```
 
 此工具不得被解释或扩展为 fastboot、adb、dd、块设备或分区维护工具。任何未来持久化功能须另行完成设备证据审查和安全设计。

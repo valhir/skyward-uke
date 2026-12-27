@@ -9,8 +9,8 @@
 当前仓库仍采用**构建期静态内存表**，同一份物理内存布局被同时固化到两个产物中：
 
 1. [tools/build](../../tools/build) 默认读取 `$MUYU_INPUTS/muyu-memory.json` 和 `$MUYU_INPUTS/muyu-stock-dtb.dtb`（未显式传 `--memory-map` / `--dtb` 时静默回退到这两个共享默认文件名）。
-2. [tools/boot-stage-darwin.py](../../tools/boot-stage-darwin.py) 调用 [muyu-memory.py](../../tools/muyu-memory.py) 将静态 `MemoryMapLib.c` 行与 `ErhaiMemory.h`（`MAIN_BASE`、`MAIN_SPAN`、`MAIN_USABLE`、`DdrBanks`、`MainHoles`、`OutsideInput`、`OutsideEligible`）编译进 `muyu.fd` / `muyu-esp.fd`。
-3. [tools/boot-build-kc.py](../../tools/boot-build-kc.py) 调用 [fw-prepare-diagnostic.py](../../tools/fw-prepare-diagnostic.py) 渲染 DDR banks 并通过 `update_adt()` 把静态 `/chosen` 内存属性写入 `boot.img` / `BOOT.BIN`。
+2. [tools/boot/boot-stage-darwin.py](../../tools/boot/boot-stage-darwin.py) 调用 [muyu-memory.py](../../tools/muyu-memory.py) 将静态 `MemoryMapLib.c` 行与 `ErhaiMemory.h`（`MAIN_BASE`、`MAIN_SPAN`、`MAIN_USABLE`、`DdrBanks`、`MainHoles`、`OutsideInput`、`OutsideEligible`）编译进 `muyu.fd` / `muyu-esp.fd`。
+3. [tools/boot/boot-build-kc.py](../../tools/boot/boot-build-kc.py) 调用 [fw-prepare-diagnostic.py](../../tools/firmware/fw-prepare-diagnostic.py) 渲染 DDR banks 并通过 `update_adt()` 把静态 `/chosen` 内存属性写入 `boot.img` / `BOOT.BIN`。
 4. [DarwinLoader.c](../../boot/darwin/DarwinLoader.c) 启动时用 `match_chosen()` 严格比对 ADT 与编译进 FD 的静态表，仅在两者一致时继续启动。
 
 ### 事故根因
@@ -32,8 +32,8 @@
 | --- | --- | --- | --- |
 | FDT 解析 | v16/v17 头部校验、`/memreserve/`、单遍属性顺序无关遍历、`#address-cells == 2 && #size-cells == 2`、深度跟踪上限 `16`（总遍历深度 `256`） | 仅接受 ABL 运行态 FDT（必须含 `/ddr-regions` 与非空 `/memory`），拒绝预注入前的原厂静态 DTB | 任何硬编码 12 GB / 16 GB 容量假设 |
 | 板级保留区 | 将板级 DTS `reserved-memory` 无条件并入 `retained`，防止精简 FDT 漏节点 | 由 [muyu.dts](../../boards/muyu/muyu.dts) 自动生成 `MuyuBoardReserved.h`（`gunyah-hyp`、`framebuffer`、`llcc-lpi`、`ramoops`） | `boards/erhai/erhai.dts` 的地址与 `ERHAI_RAMOOPS_*` 魔数 |
-| `fd_map` `Ramoops` 行 | 校验 `DXE_Heap`、`SplitBoot` 拆分、`ABL_Boot`、`XNU_RAM` 及 DDR 区间零重叠 | [fw-stage-profile.py](../../tools/fw-stage-profile.py) 已将 `FD_Reserved`（`0xA7000000..0xA7100000`）标为 `Reserv, UNCACHED_UNBUFFERED_XN`；须**先检查是否已被完整覆盖，再决定是否追加** | 上游 `em_build_fd_plan()` 无条件追加 `Ramoops` 行（在 `muyu` 上会与 `FD_Reserved` 重叠，触发 SEC `ValidateMemoryMap` 失败） |
-| Base `MemoryMapLib.c` 布局 | `other_usable` / `other_fixed` / `dxe_heap` / `split_boot` 分类接口 | `Kernel` `0xA8000000..0xC0000000`、`DXE_Heap` `0xC0000000..0xD3A00000`（见 [fw-stage-profile.py](../../tools/fw-stage-profile.py)） | `uefi-erhai.patch` 的基表地址及传感器/DSP/视频 carveout |
+| `fd_map` `Ramoops` 行 | 校验 `DXE_Heap`、`SplitBoot` 拆分、`ABL_Boot`、`XNU_RAM` 及 DDR 区间零重叠 | [fw-stage-profile.py](../../tools/firmware/fw-stage-profile.py) 已将 `FD_Reserved`（`0xA7000000..0xA7100000`）标为 `Reserv, UNCACHED_UNBUFFERED_XN`；须**先检查是否已被完整覆盖，再决定是否追加** | 上游 `em_build_fd_plan()` 无条件追加 `Ramoops` 行（在 `muyu` 上会与 `FD_Reserved` 重叠，触发 SEC `ValidateMemoryMap` 失败） |
+| Base `MemoryMapLib.c` 布局 | `other_usable` / `other_fixed` / `dxe_heap` / `split_boot` 分类接口 | `Kernel` `0xA8000000..0xC0000000`、`DXE_Heap` `0xC0000000..0xD3A00000`（见 [fw-stage-profile.py](../../tools/firmware/fw-stage-profile.py)） | `uefi-erhai.patch` 的基表地址及传感器/DSP/视频 carveout |
 
 > [!NOTE]
 > [Handoff.h](../../boot/darwin/Handoff.h)（`struct handoff` 偏移 `+0x30` 的 `const void *fdt`）与 [shim.c](../../boot/darwin/shim.c)（`handoff.fdt = fdt;`）已经向 UEFI 透传了实时 FDT 指针并有 `HANDOFF_HAS(h, fdt)` 保护，无需为动态内存表改动 `boot_a` shim ABI。
@@ -106,7 +106,7 @@
 1. **阶段 A（当前状态，零侵入）**：保留现有静态构建路径不变；使用独立原型 [muyu_memory_dynamic.py](../../tools/muyu_memory_dynamic.py) 的 `--check` 与 `--compare-json` 在构建前做只读预检，确认输入 FDT 为有效实时 `/sys/firmware/fdt` 且与目标机规格匹配。
 2. **阶段 B（C 解析器 + ASan/UBSan 托管对拍）**：实现 `boot/darwin/MuyuMemoryFdt.{h,c}` 与 `MuyuBoardReserved.h` 生成流程，在主机端用纯合成 8 GB / 12 GB / 负例 FDT 与 [muyu_memory_dynamic.py](../../tools/muyu_memory_dynamic.py) 对拍至逐字段一致，并补充 `darwin_adt_set_chosen_property()` 单测。
 3. **阶段 C（双轨切换与真机验证）**：在独立分支接入 `MemoryMapLib.c` 与 `DarwinLoader.c` 动态路径，分别在 **8 GB** 与 **12 GB** 真机上用**同一份** `muyu-esp.fd` + `BOOT.BIN` 启动验证（核验容量、空洞排除、视频/ADSP/ramoops 不冲突及冷重启回归）；通过前不移除静态构建选项。
-4. **阶段 D（彻底根除“8 GB 覆盖 12 GB”事故）**：参照上游 `89751fa`，将 `tools/build`、`tools/boot-stage-darwin.py`、`tools/boot-build-kc.py` 从构建期 `--memory-map` 解耦，安装/打包阶段仅对实时 FDT 执行只读兼容性校验；同时不再要求用户把任何机型专属 `muyu-memory.json` 覆盖写入共享默认路径 `$MUYU_INPUTS/muyu-memory.json`。
+4. **阶段 D（彻底根除“8 GB 覆盖 12 GB”事故）**：参照上游 `89751fa`，将 `tools/build`、`tools/boot/boot-stage-darwin.py`、`tools/boot/boot-build-kc.py` 从构建期 `--memory-map` 解耦，安装/打包阶段仅对实时 FDT 执行只读兼容性校验；同时不再要求用户把任何机型专属 `muyu-memory.json` 覆盖写入共享默认路径 `$MUYU_INPUTS/muyu-memory.json`。
 
 ## 5. 原型与测试使用说明
 
