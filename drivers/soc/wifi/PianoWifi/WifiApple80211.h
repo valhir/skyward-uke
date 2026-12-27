@@ -127,6 +127,24 @@ enum : uint32_t {
   kEvDriverAvailable = 55,
 };
 
+// XNU IFNET_LQM_THRESH_* values published via ifnet_set_link_quality() so configd/apsd/akd see en0 usability
+// (refs: erhai Sm8750Wifi80211.h:51,1308-1312; sqlsec d5b284a X1EWifiQuality.h; BSD-2-Clause-Patent).
+// Never infer ABORT from RSSI alone.
+enum : int32_t {
+  kLqmOff = -2,
+  kLqmUnknown = -1,
+  kLqmMinimallyViable = 20,
+  kLqmPoor = 50,
+  kLqmGood = 100,
+};
+
+inline constexpr int32_t linkQuality(bool enabled, bool authorized, int32_t rssiDbm)
+{
+  if (!enabled || !authorized) return kLqmOff;
+  if (rssiDbm >= 0 || rssiDbm <= -127) return kLqmUnknown;
+  return rssiDbm >= kMacRoamTriggerDbm ? kLqmGood : rssiDbm >= -82 ? kLqmPoor : kLqmMinimallyViable;
+}
+
 // Link quality report (BSD event 39, 184 bytes = 0xb8). Clean-room layout from Trogdor 97cf27a:
 // IO80211's __eventRead hands event 39 to __dispatchlqmChangedEvent, which drops payloads shorter
 // than 0xb8 bytes. Verified header offsets:

@@ -1123,7 +1123,8 @@ constexpr uint16_t kDot11CapEss = 0x0001, kDot11CapPrivacy = 0x0010, kDot11CapSh
 constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRsn = 48, kDot11ElementExtRates = 50,
                    kDot11ElementRsnxe = 244;
 constexpr uint8_t kRsnxeCapSaeH2e = 1u << 5;
-constexpr uint16_t kDot11ReasonLeaving = 3;
+constexpr uint16_t kDot11ReasonLeaving = 3, kDot11ReasonClass2 = 6, kDot11ReasonClass3 = 7,
+                   kDot11ReasonGroupKeyTimeout = 16;
 // RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP, 6 BIP-CMAC-128, 8 GCMP-128, 9 GCMP-256, 11 BIP-GMAC-128,
 // 12 BIP-GMAC-256; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN capability bits 6 (MFP required) and 7 (capable).
 constexpr uint32_t kRsnOui = 0x000fac;
@@ -1152,6 +1153,9 @@ constexpr uint32_t kAssocFrameBuffers = 4, kAssocFrameBytes = 1024;
 // the receive decapsulation (2 = 802.3: en1 is an Ethernet interface), the stream count, three power-save parameters (wake on
 // receive, wake on every transmit, no PS-Poll limit) and power save off.
 constexpr uint32_t kWmiVdevParamTxEncapType = 0x30, kWmiVdevParamRxDecapType = 0x5b;
+// Wake for every DTIM beacon in station power save (ref: erhai bc04a876, WMI_VDEV_PARAM_DTIM_POLICY = STICK).
+// 待对照 muyu 实时 FDT/厂商模块核实: confirm SM8635/WCN7850 firmware accepts DTIM_POLICY (0x47) = STICK (3).
+constexpr uint32_t kWmiVdevParamDtimPolicy = 0x47, kWmiDtimPolicyStick = 3;
 constexpr uint32_t kWmiTxRxRaw = 0, kWmiTxRxNativeWifi = 1, kWmiTxRxEthernet = 2;
 constexpr uint32_t kWmiCmdStaPowersaveParam = 0x09002, kWmiTagStaPowersaveParamCmd = 0x06d;
 constexpr uint32_t kWmiStaPsParamRxWakePolicy = 0, kWmiStaPsParamTxWakeThreshold = 1, kWmiStaPsParamPspollCount = 2;
@@ -1323,6 +1327,9 @@ constexpr uint32_t kDpMsduFirst = 1u << 0, kDpMsduLast = 1u << 1, kDpMsduContinu
 constexpr uint32_t kDpMsduLenShift = 3, kDpMsduLenMask = 0x3fff;
 constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoErrShift = 3;
 constexpr uint32_t kDpReoPushErrDetected = 0u, kDpReoPushRoutingInstruction = 1u;
+// HAL_REO_ENTR_RING_PUSH_REASON_ERR_DETECTED / RXDMA_ECODE_DECRYPT_ERR (ref: erhai 9ecc7cc8).
+// 待对照 muyu 实时 FDT/厂商模块核实: confirm WCN7850 RXDMA decrypt error code 3 on device.
+constexpr uint32_t kDpEntrPushErrDetected = 0u, kDpRxdmaErrDecrypt = 3u;
 // WCN7850 receive descriptor (400 bytes with the optional 128-byte packet header block):
 // offsets verified by clang offsetof against mainline ath12k wifi7/hal_rx_desc.h.
 constexpr uint32_t kRxDescBytes = 400, kRxDescInfo5 = 50, kRxDescInfo10 = 80, kRxDescInfo11 = 84, kRxDescInfo13 = 128,

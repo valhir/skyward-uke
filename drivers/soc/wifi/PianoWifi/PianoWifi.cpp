@@ -6789,8 +6789,25 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
     return;
   case kStaRepDisconnect:
     note("level 7: the association ended: %s, reason %u (%s), %u ms after the station came up", staDisconnectName(a), b,
-         (a == kStaDiscDeauth || a == kStaDiscDisassoc) ? dot11ReasonName(uint16_t(b)) : "the firmware's code",
+         (a == kStaDiscKickout || a == kStaDiscBeaconMiss) ? "the firmware's code" : dot11ReasonName(uint16_t(b)),
          gSta.disconnectMs);
+    return;
+  case kStaRepPmfRefused:
+    note("level 7: a deauthentication or disassociation refused (%s), %s %u; more of this kind are not logged",
+         staPmfRefusalName(a), a == kStaRefusedUnread ? "receive status" : "reason", b);
+    return;
+  case kStaRepSaQuery:
+    if (a == kStaSaQueryAsked) note("level 7: SA Query: does the access point still know us (reason %u)?", b);
+    else if (a == kStaSaQueryAnswered) note("level 7: SA Query: AP answered request %u, association kept", b);
+    else if (a == kStaSaQueryUnanswered)
+      note("level 7: SA Query: no answer to %u request(s), %u acknowledged on the air", b & 0xffu, b >> 8);
+    else note("level 7: SA Query: AP asked, our answer %u sent", b);
+    return;
+  case kStaRepGroupMissed:
+    note("level 7: an AP group frame failed to decrypt; key index %u", a);
+    return;
+  case kStaRepGroupLost:
+    note("level 7: %u AP group frames in %u ms failed to decrypt: group key changed without us", a, b);
     return;
   case kStaRepTry:
     note("level 7: %s: try %u of %u", staStepName(int(a)), b, gArgs.l7tries);
@@ -8024,7 +8041,7 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_
     IOLockLock(gPortLock);
     const bool client = gCtlUnit != 0;
     IOLockUnlock(gPortLock);
-    if (gL8.eapolLogged < 24) {
+    if (gL8.eapolLogged < 24 || k.message == 5) {
       ++gL8.eapolLogged;
       note("level 8: EAPOL frame %u %s: %u bytes (PDU %u), %s (descriptor %u, key information %#x, key data %u bytes), "
            "%llu ms after the association; %s",
@@ -8092,7 +8109,7 @@ void level8Follow(uint64_t now)
     ++gNetLink.generation;
     for (unsigned i = 0; i < 6; ++i) {
       gNetLink.own[i] = gLink.vdevMac[i];
-      gNetLink.bssid[i] = gSta.bssid[i];
+      gNetLink.bssid[i] = gDp.bssid[i] = gSta.bssid[i];
     }
     const uint32_t generation = gNetLink.generation;
     IOLockUnlock(gNetLock);
@@ -8117,7 +8134,7 @@ void level8Follow(uint64_t now)
     if (!fromSae) ++gNetLink.generation;
     for (unsigned i = 0; i < 6; ++i) {
       gNetLink.own[i] = gLink.vdevMac[i];
-      gNetLink.bssid[i] = gSta.bssid[i];
+      gNetLink.bssid[i] = gDp.bssid[i] = gSta.bssid[i];
     }
     const uint32_t generation = gNetLink.generation;
     IOLockUnlock(gNetLock);
@@ -8291,6 +8308,7 @@ void level8Requests(uint64_t now)
     const uint32_t seq = netKeysDone(gKeys, ok);
     IOLockUnlock(gPortLock);
     if (!answered) ++gL8.keyTimeouts;
+    if (ok && kind != PIANO_WIFI_KEY_IGTK) staKeyInstalled(gSta, kind == PIANO_WIFI_KEY_GTK);
     note("level 8: the %s key: %s",
          kind == PIANO_WIFI_KEY_IGTK ? "IGTK" : kind == PIANO_WIFI_KEY_GTK ? "group" : "pairwise",
          ok ? "installed" : answered ? "refused by the firmware" : "not answered within 2 s");
@@ -8541,12 +8559,14 @@ bool level8Turn(uint64_t now)
   stackMark();
   level8Selection();
   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
+  const uint32_t groupRead = gDp.st.groupRead, groupMissed = gDp.st.groupMissed;
   uint32_t rxDelivered = 0;
   dpPollEx(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
     ++rxDelivered;
     level8Deliver(kind, frame, length, csumValid, now);
   });
   if (rxDelivered) netQueueAction(PIANO_WIFI_RX_FLUSH);
+  staGroupFrames(gSta, gDp.st.groupRead - groupRead, gDp.st.groupMissed - groupMissed, gDp.st.groupMissedKey, now);
   level8Follow(now);
   level8Requests(now);
   const bool blocked = level8Transmit(now);
@@ -8622,7 +8642,11 @@ bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length)
 // The join machine's two entries, not inlined into level7: their own temporaries (a choice, a frame's parts) stay out of
 // level7's frame (the ladder's 16 KiB stack).
 __attribute__((noinline)) void staBeginOnce(const StaOptions &o, const StaEnv &env, uint64_t now) { staBegin(gSta, o, env, now); }
-__attribute__((noinline)) void staRunOnce(uint64_t now) { staRun(gSta, now); }
+__attribute__((noinline)) void staRunOnce(uint64_t now)
+{
+  gSta.scanning = gBgScan == kBgScanSent;
+  staRun(gSta, now);
+}
 
 // The wait for the 802.1X client (piano-wifi-clientwait, level 8): true while a WPA2 profile is ready for the join but no
 // client is connected to the port and the wait has time left; the join's profile deadline moves along meanwhile. waitFrom is

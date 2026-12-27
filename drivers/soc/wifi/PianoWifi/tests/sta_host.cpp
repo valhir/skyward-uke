@@ -2031,9 +2031,131 @@ static void testDailyDefaultsAndWeakLink()
   CHECK(!staShouldLeaveForCountry(cs, true, false));
 }
 
+// Z58 (erhai c0426f8c + 9ecc7cc8): 802.11w PMF SA Query & silent GTK rekey failure detector.
+static void testPmfSaQueryAndGtkWatch()
+{
+  static_assert(kDot11HeaderBytes == 24u && kCcmpHdrBytes == 8u, "DP undecrypted header constants must match Dot11");
+  const uint8_t own[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  const uint8_t ap[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+  uint8_t assocBuf[kAssocFrameBytes]{};
+  uint8_t deauthBuf[128]{};
+  uint8_t rxBuf[128]{};
+  Sta s{};
+  s.options.holdMs = 0;
+  s.env.ownMac = own;
+  s.env.frame[kStaFrameAssoc] = {assocBuf, 0x40010000ull, sizeof assocBuf};
+  s.env.frame[kStaFrameDeauth] = {deauthBuf, 0x40020000ull, sizeof deauthBuf};
+  s.choice.found = true;
+  std::memcpy(s.bssid, ap, 6);
+  s.step = kStaAssociated;
+  s.vdevUp = true;
+  s.pmf = true;
+  s.rsn = true;
+  s.assocAnswered = true;
+  s.assocStatus = kDot11StatusSuccess;
+  s.associatedAt = 1000;
+  staKeyInstalled(s, false);  // pairwise key installed -> PMF TX protection active
+  CHECK(s.pmfTxProtected);
+
+  // Build protected SA Query request from AP -> driver queues response with matching ID.
+  uint64_t apPn = 10;
+  const uint32_t reqLen = dot11BuildSaQuery(rxBuf, sizeof rxBuf, own, ap, 1, kSaQueryRequest, 0x1234, apPn);
+  // Swap DA/SA for AP->STA direction (BSSID stays `ap`).
+  std::memcpy(rxBuf + 4, own, 6);
+  std::memcpy(rxBuf + 10, ap, 6);
+  CHECK(reqLen == kSaQueryBytes);
+  CHECK(stadetail::saQueryHeard(s, rxBuf, reqLen));
+  CHECK(s.saQuery.answer && s.saQuery.answerId == 0x1234);
+  staRun(s, 2000);
+  CHECK(!s.saQuery.answer && s.outLength > 0);
+  // Parse the queued response frame.
+  uint8_t respAction = 0;
+  uint16_t respId = 0;
+  uint64_t respPn = 0;
+  const uint32_t respSlot = (0x1234u & 3u | 4u) * (kAssocFrameBytes / 8u);
+  uint8_t checkFrame[kSaQueryBytes]{};
+  std::memcpy(checkFrame, assocBuf + respSlot, sizeof checkFrame);
+  std::memcpy(checkFrame + 4, own, 6);
+  std::memcpy(checkFrame + 10, ap, 6);
+  CHECK(dot11ParseSaQuery(checkFrame, sizeof checkFrame, own, ap, respAction, respId, respPn));
+  CHECK(respAction == kSaQueryResponse && respId == 0x1234 && respPn == 1);
+  s.outLength = 0;
+
+  // Replay of same PN must be dropped without re-arming answer.
+  CHECK(stadetail::saQueryHeard(s, rxBuf, reqLen));
+  CHECK(!s.saQuery.answer && s.pmfDropped == 1);
+
+  // Unprotected deauth reason 7 (Class 3) triggers our SA Query (5 tries, 206 ms apart).
+  Dot11Answer deauth{};
+  deauth.kind = kDot11AnsDeauth;
+  deauth.toUs = true;
+  deauth.fromBssid = true;
+  deauth.protectedFrame = false;
+  deauth.reason = kDot11ReasonClass3;
+  CHECK(!staPmfEndAllowed(s, deauth));
+  stadetail::endRefused(s, deauth, 3000);
+  CHECK(s.saQuery.active && s.saQuery.reason == kDot11ReasonClass3);
+  // Scan pauses SA Query clock.
+  s.scanning = true;
+  staRun(s, 3000);
+  CHECK(s.saQuery.sent == 0);
+  s.scanning = false;
+  uint64_t t = 4000;
+  for (uint32_t i = 0; i < kSaQueryTries; ++i) {
+    staRun(s, t);
+    CHECK(s.saQuery.sent == i + 1);
+    s.outLength = 0;
+    t += kSaQueryRetryMs;
+  }
+  // No answer after 5 tries -> teardown with kStaDiscSaQuery (protected deauth emitted).
+  staRun(s, t);
+  CHECK(s.disconnect == kStaDiscSaQuery && s.step == kStaTeardown);
+
+  // Silent GTK rekey failure detector: 16 undecryptable group frames over >= 5 s triggers rejoin.
+  Sta g{};
+  g.env.ownMac = own;
+  g.env.frame[kStaFrameDeauth] = {deauthBuf, 0x40020000ull, sizeof deauthBuf};
+  std::memcpy(g.bssid, ap, 6);
+  g.step = kStaAssociated;
+  g.vdevUp = true;
+  g.associatedAt = 1000;
+  staKeyInstalled(g, true);
+  // Before first decrypted group frame, undecryptable frames must NOT trigger teardown.
+  staGroupFrames(g, 0, 20, 1, 2000);
+  staGroupFrames(g, 0, 20, 1, 9000);
+  CHECK(g.disconnect == kStaDiscNone && g.step == kStaAssociated);
+  // One decrypted frame enables watching (and clears streak).
+  staGroupFrames(g, 1, 0, 0, 10000);
+  staGroupFrames(g, 0, 15, 2, 11000);
+  CHECK(g.disconnect == kStaDiscNone);
+  staGroupFrames(g, 0, 1, 2, 16000);  // 16 frames over 5000 ms -> rejoin reason 16!
+  CHECK(g.disconnect == kStaDiscGroupKey && g.disconnectReason == kDot11ReasonGroupKeyTimeout);
+  CHECK(g.step == kStaTeardown && g.groupLostAt == 16000);
+
+  // staBegin() preserves groupLostAt hold-off across rejoins (10 minutes).
+  StaOptions opts{};
+  StaEnv env{};
+  staBegin(g, opts, env, 20000);
+  CHECK(g.groupLostAt == 16000);
+
+  // VLAN AP guard: 16 undecryptable frames followed by a decrypted one disables detector for this assoc.
+  g.step = kStaAssociated;
+  g.groupLostAt = 0;
+  g.disconnect = kStaDiscNone;
+  staKeyInstalled(g, true);
+  staGroupFrames(g, 1, 0, 0, 1000);
+  staGroupFrames(g, 0, 16, 1, 2000);
+  staGroupFrames(g, 1, 0, 0, 2500);
+  CHECK(g.group.others >= kGroupMissedFrames);
+  staGroupFrames(g, 0, 20, 2, 3000);
+  staGroupFrames(g, 0, 20, 2, 10000);
+  CHECK(g.disconnect == kStaDiscNone);
+}
+
 int main()
 {
   testDailyDefaultsAndWeakLink();
+  testPmfSaQueryAndGtkWatch();
   testFastRejoin();
   testBlockedTeardown();
   testStartResponseWindow();

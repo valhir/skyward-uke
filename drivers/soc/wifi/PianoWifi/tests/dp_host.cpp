@@ -1965,6 +1965,102 @@ int main()
     CHECK(!nullDp.txReady);
   }
 
+  // ---- Z58: REO exception >6-MSDU multi-link chain reclaim, backpressure, cycle guard, and null guard (erhai 688ca69e, 25c95c6e)
+  {
+    std::memset(window, 0, bytes);
+    Arena zArena;
+    arenaInit(zArena, window, 0x1'2340'0000ull, bytes);
+    HttRx zRx;
+    Dp zDp;
+    Chip zChip;
+    ChipIo zIo{&zChip, chipRead, chipWrite};
+    CHECK(httPlan(zRx, zArena, true) && dpPlan(zDp, zArena, &zRx));
+    httFill(zRx);
+    zRx.ring[kHttRefill].announced = true;
+    *zRx.ring[kHttRefill].tail = 32u * 2u;   // leave room in the refill ring so returned buffers flush immediately
+    dpProgram(zDp, zIo);
+    auto zSink = [](uint32_t, const uint8_t *, uint32_t) {};
+
+    const uint32_t idxA = 10, idxB = 11;
+    uint8_t *linkA = zDp.linkVa + idxA * kDpLinkDescBytes;
+    uint8_t *linkB = zDp.linkVa + idxB * kDpLinkDescBytes;
+    std::memset(linkA, 0, kDpLinkDescBytes);
+    std::memset(linkB, 0, kDpLinkDescBytes);
+    auto fillMsdu = [&](uint8_t *link, uint32_t slot, uint32_t cookie) {
+      uint8_t *info = link + kDpLinkMsduAt + slot * kDpLinkMsduBytes;
+      put32(info, uint32_t(zRx.refillBus[cookie]));
+      put32(info + 4, (uint32_t(zRx.refillBus[cookie] >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+    };
+    // Fill linkA with 6 MSDUs and linkB with 2 MSDUs (total 8 > 6); leave slot 2 null in linkB with stale entry at slot 3
+    for (uint32_t m = 0; m < 6; ++m) fillMsdu(linkA, m, 40 + m);
+    const uint64_t busA = zDp.linkBus + idxA * kDpLinkDescBytes;
+    const uint64_t busB = zDp.linkBus + idxB * kDpLinkDescBytes;
+    put32(linkA + kDpLinkNextAt + 0, uint32_t(busB));
+    put32(linkA + kDpLinkNextAt + 4, (uint32_t(busB >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxB << 12);
+    fillMsdu(linkB, 0, 46);
+    fillMsdu(linkB, 1, 47);
+    // Slot 2 stays zero (null guard must stop here and leave slot 3 untouched!).
+    fillMsdu(linkB, 3, 48);
+
+    uint8_t *e = zDp.reoExc.va;
+    put32(e + 0, uint32_t(busA));
+    put32(e + 4, (uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12);
+    put32(e + 28, kDpReoBufTypeLinkDesc | 2u << kDpReoPushShift | 7u << kDpReoErrShift);
+
+    // Room for only 1 of the 2 descriptors: must stall without partial reclaim.
+    zDp.sw2wbm.ours = zDp.sw2wbm.entries - 2;
+    *zDp.sw2wbm.theirs = 0;
+    const uint32_t retStart = zDp.sw2wbm.ours;
+    const uint32_t posted0 = zRx.refillPosted;
+    *zDp.reoExc.theirs = zDp.reoExc.words;
+    CHECK(dpPoll(zDp, zIo, zSink) == 0);
+    CHECK(zDp.reoExc.ours == 0 && zDp.st.excEntries == 0 && zDp.st.excSw2WbmFull == 1);
+    CHECK(zDp.st.excLinksReturned == 0 && zDp.st.excBufRecycled == 0 && zRx.refillPosted == posted0);
+
+    // Advance SW2WBM tail to make room for both descriptors.
+    *zDp.sw2wbm.theirs = zDp.sw2wbm.words;
+    CHECK(dpPoll(zDp, zIo, zSink) == 1);
+    CHECK(zDp.reoExc.ours == 1 && zDp.st.excEntries == 1);
+    CHECK(zDp.st.excLinks == 2 && zDp.st.excLinksReturned == 2);
+    // 6 from linkA + 2 from linkB (slot 3 behind null slot 2 must NOT be reclaimed).
+    CHECK(zDp.st.excBufRecycled == 8 && zRx.refillPosted == posted0 + 8);
+    const uint8_t *cmdA = zDp.sw2wbm.va + retStart * zDp.sw2wbm.words * 4;
+    const uint8_t *cmdB = zDp.sw2wbm.va + ((retStart + 1) % zDp.sw2wbm.entries) * zDp.sw2wbm.words * 4;
+    CHECK(get32(cmdA + 0) == uint32_t(busA) && get32(cmdB + 0) == uint32_t(busB));
+
+    // Self-cycle guard in countOwnedLinkChain().
+    put32(linkB + kDpLinkNextAt + 0, uint32_t(busA));
+    put32(linkB + kDpLinkNextAt + 4, (uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12);
+    CHECK(dpdetail::countOwnedLinkChain(zDp, e) == 2u);
+
+    // Z58: silent GTK rekey failure telemetry (erhai 9ecc7cc8): countGroupMissed and groupRead.
+    const uint8_t bssid[6] = {0x3c, 0x52, 0xa1, 0x10, 0x20, 0x30};
+    std::memcpy(zDp.bssid, bssid, 6);
+    uint8_t *va = zRx.refillVa[50];
+    std::memset(va, 0, kRxBufferBytes);
+    put32(va + kRxDescInfo13, kRxDescMcbc);
+    put32(va + kRxDescInfo10, kDpDot11HdrBytes + 2u + kDpCcmpHdrBytes + 16u);
+    uint8_t *f = va + rxPacketOffset(zDp.rxLayout);
+    f[0] = 0x88;  // QoS data
+    f[4] = 0xff;  // group DA
+    std::memcpy(f + 10, bssid, 6);
+    f[kDpDot11HdrBytes + 2u + 3u] = 2u << 6;  // key index 2
+    dpdetail::countGroupMissed(zDp, va, kDpEntrPushErrDetected, kDpRxdmaErrDecrypt);
+    CHECK(zDp.st.groupMissed == 1 && zDp.st.groupMissedKey == 2);
+    // Unicast or wrong push reason must not count.
+    f[4] = 0x02;
+    dpdetail::countGroupMissed(zDp, va, kDpEntrPushErrDetected, kDpRxdmaErrDecrypt);
+    CHECK(zDp.st.groupMissed == 1);
+    f[4] = 0xff;
+    dpdetail::countGroupMissed(zDp, va, 1u, kDpRxdmaErrDecrypt);
+    CHECK(zDp.st.groupMissed == 1);
+    // Decrypted group frame increments groupRead.
+    fillRx(zRx, 51, ethFrame(0x0800, 40, 1), 0, kRxDescMcbc);
+    reoEntry(zDp, 0, zRx.refillBus[51], 51, 54);
+    *zDp.reo.theirs = zDp.reo.words;
+    CHECK(dpPoll(zDp, zIo, zSink) == 1 && zDp.st.groupRead == 1);
+  }
+
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);

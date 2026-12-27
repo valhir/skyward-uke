@@ -48,8 +48,10 @@ constexpr uint32_t kDpLinkDescBytes = 128;
 // An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
 // a word, the PN (16), then six MSDU details of 16 bytes each, each starting with its buffer's address info (cookie in 31:12 of
 // its second word). 32 + 6 * 16 = 128 (layout facts as ath12k's hal_rx_msdu_link; no code taken).
-constexpr uint32_t kDpLinkMsduAt = 32, kDpLinkMsduBytes = 16, kDpMsdusPerLink = 6;
+constexpr uint32_t kDpLinkNextAt = 4, kDpLinkMsduAt = 32, kDpLinkMsduBytes = 16, kDpMsdusPerLink = 6;
 static_assert(kDpLinkMsduAt + kDpMsdusPerLink * kDpLinkMsduBytes == kDpLinkDescBytes, "MSDU link descriptor layout");
+constexpr uint32_t kDpMaxLinkChain = kDpSw2WbmEntries - 1u;   // longest link chain one SW2WBM0 batch returns
+constexpr uint32_t kDpDot11HdrBytes = 24u, kDpCcmpHdrBytes = 8u;
 constexpr uint32_t kDpFrameMax = 1600;   // an 802.3 frame of en0 (1514 and a VLAN tag, rounded)
 
 // piano-wifi-l8=N, level 8's switches (each the A/B of a default): bit 0 the receive buffers return to software ring 1 (the
@@ -99,6 +101,7 @@ struct DpStats {
   uint32_t relBySource[8] = {}, relRxdmaError[32] = {}, relReoError[32] = {}, relGroup = 0, relUnicast = 0;
   DpRelRecord rel[kDpRelRecords];   // the first kDpRelRecords releases
   uint32_t relRecorded = 0;
+  uint32_t groupRead = 0, groupMissed = 0, groupMissedKey = 0;   // AP group frames decrypted / undecryptable (ref: erhai 9ecc7cc8)
   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
   // transmit
   uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
@@ -153,6 +156,7 @@ struct Dp {
   RxLayout rxLayout = RxLayout::Port;
   bool planned = false, programmed = false, txReady = false, stockMmio = false, stockSrngReset = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
+  uint8_t bssid[6] = {};           // associated AP BSSID for silent GTK rekey failure detection
   uint32_t writes = 0;
   uint64_t msiBus = 0;
   uint32_t msiDataBase = 0, msiRings = 0;
@@ -330,19 +334,55 @@ inline uint32_t srcFree(const CeRing &r)
   return r.entries - 1 - used;
 }
 
-inline void returnLinkDesc(Dp &dp, const uint8_t *reoEntry, uint32_t action)
-{
-  CeRing &wbm = dp.sw2wbm;
-  uint8_t *dst = wbm.va + wbm.ours * wbm.words * 4;
-  for (uint32_t i = 0; i < wbm.words * 4; ++i) dst[i] = i < 8 ? reoEntry[i] : 0;
-  put32(dst + 8, kDpRelSrcSw | (action & 0x7u) << kDpWbmRelBmActShift |
-                     kDpWbmRelDescTypeMsduLink << kDpWbmRelDescTypeShift);
-  wbm.ours = (wbm.ours + 1) % wbm.entries;
-}
-
 // The cookie of a buffer address info (bits 31:12 of its second word), and its address.
 inline uint32_t cookieOf(const uint8_t *e) { return get32(e + 4) >> 12; }
 inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(get32(e + 4) & 0xffu) << 32; }
+
+inline bool isOwnedLinkAddr(const Dp &dp, const uint8_t *bufAddr)
+{
+  if (!dp.linkVa || !bufAddr) return false;
+  const uint32_t index = cookieOf(bufAddr);
+  return index < dp.linkDescs && addrOf(bufAddr) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
+}
+
+// Count the contiguous prefix of owned MSDU link descriptors in a chain starting at `firstBufAddr`,
+// guarding against cycles (Floyd) and capping at SW2WBM0's maximum batch size (ref: erhai 688ca69e).
+inline uint32_t countOwnedLinkChain(const Dp &dp, const uint8_t *firstBufAddr)
+{
+  auto nextOf = [&](const uint8_t *p) -> const uint8_t * {
+    if (!p || !isOwnedLinkAddr(dp, p)) return nullptr;
+    return dp.linkVa + uint64_t(cookieOf(p)) * kDpLinkDescBytes + kDpLinkNextAt;
+  };
+  const uint8_t *slow = firstBufAddr;
+  const uint8_t *fast = firstBufAddr;
+  uint32_t count = 0;
+  while (count < kDpMaxLinkChain && slow && isOwnedLinkAddr(dp, slow)) {
+    ++count;
+    slow = nextOf(slow);
+    if (fast) fast = nextOf(fast);
+    if (fast) fast = nextOf(fast);
+    if (slow && fast && isOwnedLinkAddr(dp, slow) && isOwnedLinkAddr(dp, fast) && cookieOf(slow) == cookieOf(fast))
+      break;
+  }
+  return count;
+}
+
+inline void returnLinkDescAddr(Dp &dp, uint32_t lo, uint32_t hi, uint32_t action)
+{
+  CeRing &wbm = dp.sw2wbm;
+  uint8_t *dst = wbm.va + wbm.ours * wbm.words * 4;
+  put32(dst + 0, lo);
+  put32(dst + 4, hi);
+  put32(dst + 8, kDpRelSrcSw | (action & 0x7u) << kDpWbmRelBmActShift |
+                     kDpWbmRelDescTypeMsduLink << kDpWbmRelDescTypeShift);
+  for (uint32_t w = 3; w < wbm.words; ++w) put32(dst + w * 4, 0);
+  wbm.ours = (wbm.ours + 1) % wbm.entries;
+}
+
+inline void returnLinkDesc(Dp &dp, const uint8_t *reoEntry, uint32_t action)
+{
+  returnLinkDescAddr(dp, get32(reoEntry + 0), get32(reoEntry + 4), action);
+}
 // Two consecutive words as one 64-bit value (a converted entry's SPT value).
 inline uint64_t vaAt(const uint8_t *e, unsigned word) { return uint64_t(get32(e + 4 * word)) | uint64_t(get32(e + 4 * word + 4)) << 32; }
 // The cookie an SPT value of this host names; false for any other value.
@@ -1071,6 +1111,31 @@ inline bool isRfc1042Da(const uint8_t *frame)
   return frame[0] == 0xaa && frame[1] == 0xaa && frame[2] == 0x03 && frame[3] == 0x00 && frame[4] == 0x00 && frame[5] == 0x00;
 }
 
+inline bool sameMac(const uint8_t *a, const uint8_t *b)
+{
+  for (unsigned i = 0; i < 6; ++i)
+    if (a[i] != b[i]) return false;
+  return true;
+}
+
+// Count undecryptable group-addressed frames from the associated AP (ref: erhai 9ecc7cc8).
+// Undecrypted frames retain their 802.11 header (addr2 == BSSID) and CCMP/TKIP header (key index in byte 3 bits 7:6).
+// 待对照 muyu 实时 FDT/厂商模块核实: confirm WCN7850 raw undecrypted frame layout and decrypt error code 3 on device.
+inline void countGroupMissed(Dp &dp, const uint8_t *va, uint32_t push, uint32_t error)
+{
+  if (push != kDpEntrPushErrDetected || error != kDpRxdmaErrDecrypt || !(get32(va + kRxDescInfo13) & kRxDescMcbc)) return;
+  const uint32_t pad = (get16(va + kRxDescInfo5) >> kRxDescL3PadShift) & kRxDescL3PadMask;
+  const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
+  const uint32_t offset = rxPacketOffset(dp.rxLayout) + pad;
+  if (offset >= kRxBufferBytes || length > kRxBufferBytes - offset) return;
+  const uint8_t *f = va + offset;
+  if (length < kDpDot11HdrBytes) return;
+  const uint32_t header = kDpDot11HdrBytes + ((f[0] & 0x80u) ? 2u : 0u);
+  if (length < header + kDpCcmpHdrBytes || !(f[4] & 1u) || !sameMac(f + 10, dp.bssid)) return;
+  ++dp.st.groupMissed;
+  dp.st.groupMissedKey = f[header + 3] >> 6;
+}
+
 // One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, single buffer, Ethernet II, a
 // length that fits), then deliver(kind, frame, length). `first`/`last`/`continuation` are the MSDU's place in its MPDU, as the
 // ring entry (or, for a released buffer, the descriptor) gives it. On WCN7850 each single-buffer A-MSDU subframe (!first ||
@@ -1129,6 +1194,8 @@ inline bool deliverBufferEx(Dp &dp, const uint8_t *va, bool first, bool last, bo
     if (csumValid) ++dp.st.rxCsumValid;
     ++dp.st.rxFrames;
     dp.st.rxBytes += length;
+    // 待对照 muyu 实时 FDT/厂商模块核实: verify WCN7850 rx_mpdu_start addr2/addr2_valid offsets to filter non-BSSID AWDL group frames when AWDL RX is enabled.
+    if (group) ++dp.st.groupRead;
     if (amsdu) ++dp.st.rxAmsdu;
     if (eapol) {
       ++dp.st.rxEapol;
@@ -1275,10 +1342,8 @@ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
       const uint8_t *e = r.va + r.ours * r.words * 4;
       const uint32_t info0 = get32(e + 28);
       const bool isLink = (info0 & kDpReoBufTypeLinkDesc) != 0;
-      const uint32_t index = cookieOf(e);
-      const bool ownedLink = isLink && dp.linkVa && index < dp.linkDescs &&
-                             addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
-      if (ownedLink && !sw2wbmRoom) {
+      const uint32_t ownedChain = isLink ? countOwnedLinkChain(dp, e) : 0u;
+      if (ownedChain > sw2wbmRoom) {
         ++dp.st.excSw2WbmFull;
         break;
       }
@@ -1299,34 +1364,44 @@ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
         takeBack(e);
         continue;
       }
-      if (!ownedLink) {
+      if (!ownedChain) {
         ++dp.st.excLinkForeign;
         continue;
       }
-      ++dp.st.excLinks;
-      const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
-      bool ownAll = dp.rx != nullptr;
-      for (uint32_t m = 0; m < kDpMsdusPerLink && ownAll; ++m) {
-        const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
-        if (!addrOf(info)) break;
-        const uint32_t rbm = info[5] & 0xfu;
-        ownAll = rbm == dp.rx->rbm || rbm == kRxBufRbmSw3 || rbm == kDpRbmIdleDescDev0;
-      }
-      uint32_t action = kDpWbmRelBmActRelMsdu;
-      if (ownAll) {
-        action = kDpWbmRelBmActPutInIdle;
-        for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+      // Walk and reclaim the full >6-MSDU multi-link descriptor chain (ref: erhai 688ca69e).
+      // Preserve the null-address early break inside every link descriptor (ref: erhai 25c95c6e).
+      uint32_t curLo = get32(e + 0), curHi = get32(e + 4);
+      for (uint32_t hop = 0; hop < ownedChain; ++hop) {
+        ++dp.st.excLinks;
+        const uint32_t index = curHi >> 12;
+        const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+        const uint32_t nextLo = get32(link + kDpLinkNextAt + 0);
+        const uint32_t nextHi = get32(link + kDpLinkNextAt + 4);
+        bool ownAll = dp.rx != nullptr;
+        for (uint32_t m = 0; m < kDpMsdusPerLink && ownAll; ++m) {
           const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
           if (!addrOf(info)) break;
-          takeBack(info);
+          const uint32_t rbm = info[5] & 0xfu;
+          ownAll = rbm == dp.rx->rbm || rbm == kRxBufRbmSw3 || rbm == kDpRbmIdleDescDev0;
         }
-      } else {
-        ++dp.st.excLinksRelMsdu;
+        uint32_t action = kDpWbmRelBmActRelMsdu;
+        if (ownAll) {
+          action = kDpWbmRelBmActPutInIdle;
+          for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+            const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+            if (!addrOf(info)) break;
+            takeBack(info);
+          }
+        } else {
+          ++dp.st.excLinksRelMsdu;
+        }
+        returnLinkDescAddr(dp, curLo, curHi, action);
+        ++dp.st.excLinksReturned;
+        --sw2wbmRoom;
+        sw2wbmMoved = true;
+        curLo = nextLo;
+        curHi = nextHi;
       }
-      returnLinkDesc(dp, e, action);
-      ++dp.st.excLinksReturned;
-      --sw2wbmRoom;
-      sw2wbmMoved = true;
     }
     if (sw2wbmMoved) {
       dmaWmb();
@@ -1387,6 +1462,7 @@ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
         const uint8_t *va = rx->refillVa[cookie];
         syncRxForCpu(dp, va);
         rec.descRead = true;
+        if (rec.source == kDpRelSrcRxdma) countGroupMissed(dp, va, rec.rxdmaPush, rec.rxdmaError);
         rec.info13 = get32(va + kRxDescInfo13);
         rec.length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
         const uint8_t *frame = rxFrame(dp, va, get16(va + kRxDescInfo5), rec.length);

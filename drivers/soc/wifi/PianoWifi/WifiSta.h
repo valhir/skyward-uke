@@ -152,9 +152,23 @@ enum StaReport : uint32_t {
   kStaRepScanPlan,         // a: the scan's number, b: its kind (1 directed 5 GHz, 2 directed 2.4 GHz, 3 passive) | channels << 8
   kStaRepKickoutKept,      // a: the firmware's reason, b: how many in this association (options.kickoutEnds off)
   kStaRepJoinSync,         // a: management subtype, or zero on timeout, b: ms from start response
+  kStaRepPmfRefused,       // a: why (StaPmfRefusal), b: frame reason or receive status (ref: erhai c0426f8c)
+  kStaRepSaQuery,          // a: event (StaSaQueryEvent), b: reason, request index, or sent | acked << 8
+  kStaRepGroupMissed,      // a: key index of first undecryptable AP group frame (ref: erhai 9ecc7cc8)
+  kStaRepGroupLost,        // a: missed count, b: elapsed ms before rejoin
 };
 
-enum StaDisconnect : uint32_t { kStaDiscNone = 0, kStaDiscDeauth, kStaDiscDisassoc, kStaDiscKickout, kStaDiscBeaconMiss };
+enum StaDisconnect : uint32_t {
+  kStaDiscNone = 0,
+  kStaDiscDeauth,
+  kStaDiscDisassoc,
+  kStaDiscKickout,
+  kStaDiscBeaconMiss,
+  kStaDiscSaQuery,
+  kStaDiscGroupKey,
+};
+enum StaPmfRefusal : uint32_t { kStaRefusedNotKnown = 0, kStaRefusedOpen, kStaRefusedReplay, kStaRefusedGroup, kStaRefusedUnread };
+enum StaSaQueryEvent : uint32_t { kStaSaQueryAsked = 0, kStaSaQueryAnswered, kStaSaQueryUnanswered, kStaSaQueryOurAnswer };
 enum StaTeardownPiece : uint32_t { kStaTdDeauth = 1, kStaTdDown, kStaTdPeerDelete, kStaTdStop };
 
 inline const char *staStepName(int step)
@@ -208,7 +222,20 @@ inline const char *staDisconnectName(uint32_t kind)
   case kStaDiscDisassoc: return "a disassociation";
   case kStaDiscKickout: return "the firmware's kickout";
   case kStaDiscBeaconMiss: return "a beacon miss";
+  case kStaDiscSaQuery: return "no answer to our SA Query";
+  case kStaDiscGroupKey: return "the group key changed without us";
   default: return "nothing";
+  }
+}
+
+inline const char *staPmfRefusalName(uint32_t why)
+{
+  switch (why) {
+  case kStaRefusedNotKnown: return "unprotected, AP says unknown: starting SA Query";
+  case kStaRefusedOpen: return "unprotected";
+  case kStaRefusedReplay: return "protected with an old packet number";
+  case kStaRefusedGroup: return "group addressed under PMF";
+  default: return "it did not decrypt";
   }
 }
 
@@ -284,6 +311,28 @@ struct StaSyncRx {
   uint32_t result[kSyncResultCount] = {};
 };
 
+// IEEE 802.11-2020 11.13 SA Query timing (ref: erhai c0426f8c): 201 TU (~206 ms) retry, 5 tries, 10 s quiet window.
+constexpr uint32_t kSaQueryRetryMs = 206, kSaQueryTries = 5, kSaQueryQuietMs = 10000;
+constexpr uint32_t kSaQueryLogged = 4;
+constexpr uint32_t kSaQueryDescBase = 0x5a000000u, kSaQueryDescAnswer = 1u << 16;
+
+struct StaSaQuery {
+  bool active = false, answer = false;
+  uint16_t answerId = 0, firstId = 0, reason = 0;
+  uint32_t sent = 0, acked = 0, begun = 0, answers = 0;
+  uint64_t begunAt = 0, nextAt = 0;
+};
+
+// Silent GTK rekey failure detector (ref: erhai 9ecc7cc8): 16 undecryptable AP group frames over 5 s
+// with none decrypted in between triggers teardown/rejoin (reason 16), with 10 min hold-off and VLAN guard.
+constexpr uint32_t kGroupMissedFrames = 16, kGroupMissedMs = 5000, kGroupHoldOffMs = 600000;
+
+struct StaGroupWatch {
+  bool keyed = false, read = false, said = false;
+  uint32_t missed = 0, others = 0;
+  uint64_t since = 0;
+};
+
 struct Sta {
   StaOptions options;
   PhyChoice phy;                       // boot 10r: this candidate's HT/VHT (postVdevStart)
@@ -300,6 +349,13 @@ struct Sta {
   bool nextCandidate = false;           // the teardown running is between two candidates: the next one follows it
   uint8_t bssid[6] = {};
   bool rsn = false, pmf = false, pmfRequired = false, sae = false, saeH2e = false;
+  bool pmfTxProtected = false, rxMgmtPnSet = false;
+  uint64_t txMgmtPn = 0, rxMgmtPn = 0;
+  uint32_t pmfDropped = 0, pmfRefusalsSaid = 0;
+  StaSaQuery saQuery;
+  StaGroupWatch group;
+  uint64_t groupLostAt = 0;   // preserved across staBegin()
+  bool scanning = false;      // owner sets true while a scan holds the radio off-channel
   uint8_t groupCipher = 0, pairwise = 0, akm = 0, groupMgmtCipher = 0;
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
@@ -360,6 +416,43 @@ inline bool staShouldLeaveForCountry(const Sta &sta, bool joining, bool channelA
   return sta.choice.freq != 0;
 }
 
+inline void staKeyInstalled(Sta &s, bool group)
+{
+  if (!group) {
+    if (s.pmf) s.pmfTxProtected = true;
+    return;
+  }
+  const uint32_t others = s.group.others;
+  s.group = StaGroupWatch{};
+  s.group.keyed = true;
+  if (others >= kGroupMissedFrames) s.group.others = others;
+}
+
+inline bool staMgmtPnTake(Sta &s, uint64_t pn)
+{
+  if (!pn || (s.rxMgmtPnSet && pn <= s.rxMgmtPn)) return false;
+  s.rxMgmtPn = pn;
+  s.rxMgmtPnSet = true;
+  return true;
+}
+
+inline bool staPmfEndAllowed(Sta &s, const Dot11Answer &a)
+{
+  if (!s.pmf) return !a.protectedFrame;
+  if (a.toUs) {
+    if (!s.pmfTxProtected) return !a.protectedFrame;
+    if (!a.protectedFrame) return false;
+    return staMgmtPnTake(s, a.pn);
+  }
+  if (a.broadcast) {
+    if (!s.assocAnswered || s.assocStatus != kDot11StatusSuccess) return !a.protectedFrame;
+    // 待对照 muyu 实时 FDT/厂商模块核实: software BIP-CMAC/GMAC MMIE verification is not yet present on PianoWifi;
+    // reject unprotected/non-verified broadcast deauth/disassoc once PMF association is established.
+    return false;
+  }
+  return false;
+}
+
 namespace stadetail {
 
 inline bool sameMac(const uint8_t *a, const uint8_t *b)
@@ -386,9 +479,19 @@ inline void say(Sta &s, uint32_t what, uint32_t a, uint32_t b)
 inline void beginTeardown(Sta &s, uint64_t nowMs)
 {
   s.outLength = 0;
+  s.saQuery.active = s.saQuery.answer = false;
   enter(s, kStaTeardown, nowMs, s.options.stepMs * 4);
   s.teardownWait = 0;
   s.tdPhase = 0;
+}
+
+inline void loseAssociation(Sta &s, uint32_t kind, uint32_t reason, uint64_t nowMs)
+{
+  s.disconnect = kind;
+  s.disconnectReason = reason;
+  s.disconnectMs = s.associatedAt ? uint32_t(nowMs - s.associatedAt) : 0;
+  say(s, kStaRepDisconnect, kind, reason);
+  beginTeardown(s, nowMs);
 }
 
 inline int fail(Sta &s, int error, uint64_t nowMs)
@@ -663,7 +766,7 @@ constexpr uint32_t kStaReoqBytes = 16 * kReoQueueQosBytes + kReoQueueNonQosBytes
 
 // The frame and its command, checked against what they must carry (StaFrameCheck), from the bytes that go out: the frame in
 // the window and the command in the outbox, read back as the firmware and the access point read them.
-inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8_t subtype)
+inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8_t subtype, bool protectedFrame = false)
 {
   uint32_t bits = 0;
   const uint8_t *f = d.va;
@@ -674,7 +777,7 @@ inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8
     if ((f[0] & kDot11FcTypeMask) == kDot11FcTypeManagement && (f[0] & kDot11FcSubtypeMask) == subtype &&
         (f[0] & 0x03) == 0)
       bits |= kStaChkType;
-    if (f[1] == 0) bits |= kStaChkFlags;
+    if (f[1] == (protectedFrame ? kDot11FcProtected : 0u)) bits |= kStaChkFlags;
     if (uint32_t(f[22] | f[23] << 8) == uint32_t(s.seq) << kStaFrameSeqShift) bits |= kStaChkSeq;
   }
   if (s.env.ownMac && wmiMacUsable(s.env.ownMac)) bits |= kStaChkOwnUsable;
@@ -699,7 +802,7 @@ inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8
   return bits;
 }
 
-inline bool postFrame(Sta &s, unsigned which, uint32_t length, uint8_t subtype)
+inline bool postFrame(Sta &s, unsigned which, uint32_t length, uint8_t subtype, bool protectedFrame = false)
 {
   const StaDma &d = s.env.frame[which];
   MgmtTx tx;
@@ -710,9 +813,111 @@ inline bool postFrame(Sta &s, unsigned which, uint32_t length, uint8_t subtype)
   tx.frame = d.va;
   tx.bytes = length;
   if (!post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildMgmtTx(w, b, c, tx); })) return false;
-  s.lastFrameCheck = frameCheck(s, d, length, subtype);
+  s.lastFrameCheck = frameCheck(s, d, length, subtype, protectedFrame);
   say(s, kStaRepFrameCheck, tx.descId, s.lastFrameCheck);
   return true;
+}
+
+// Reuse the idle association request DMA buffer (8 x 128 B slots) for protected SA Query frames.
+inline bool postSaQuery(Sta &s, uint8_t action, uint16_t id)
+{
+  constexpr uint32_t slot = kAssocFrameBytes / 8u;
+  static_assert(slot >= kSaQueryBytes, "SA Query slot must fit frame");
+  const StaDma &all = s.env.frame[kStaFrameAssoc];
+  const uint32_t at = ((id & 3u) | (action == kSaQueryResponse ? 4u : 0u)) * slot;
+  if (!all.va || all.bytes < at + slot) return false;
+  const StaDma d{all.va + at, all.bus + at, slot};
+  uint64_t pn = s.txMgmtPn;
+  MgmtTx tx;
+  tx.vdevId = s.options.vdevId;
+  tx.descId = kSaQueryDescBase | (action == kSaQueryResponse ? kSaQueryDescAnswer : 0u) | id;
+  tx.freq = 0;
+  tx.bus = d.bus;
+  tx.frame = d.va;
+  tx.bytes = dot11BuildSaQuery(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, action, id, pn);
+  if (!tx.bytes || !post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildMgmtTx(w, b, c, tx); })) return false;
+  s.txMgmtPn = pn;
+  s.lastFrameCheck = frameCheck(s, d, tx.bytes, kDot11Action, true);
+  return true;
+}
+
+inline void sayRefused(Sta &s, uint32_t why, uint32_t detail)
+{
+  if (s.pmfRefusalsSaid & (1u << why)) return;
+  s.pmfRefusalsSaid |= 1u << why;
+  say(s, kStaRepPmfRefused, why, detail);
+}
+
+inline void sayQuery(Sta &s, uint32_t event, uint32_t detail)
+{
+  if (s.saQuery.begun <= kSaQueryLogged) say(s, kStaRepSaQuery, event, detail);
+}
+
+inline void endRefused(Sta &s, const Dot11Answer &a, uint64_t nowMs)
+{
+  ++s.pmfDropped;
+  const bool open = a.toUs && !a.protectedFrame;
+  const bool notKnown = open && (a.reason == kDot11ReasonClass2 || a.reason == kDot11ReasonClass3);
+  sayRefused(s, notKnown ? kStaRefusedNotKnown : open ? kStaRefusedOpen : a.broadcast ? kStaRefusedGroup : kStaRefusedReplay,
+             a.reason);
+  StaSaQuery &q = s.saQuery;
+  if (!notKnown || s.step != kStaAssociated || q.active || (q.begun && nowMs - q.begunAt < kSaQueryQuietMs)) return;
+  q.active = true;
+  q.reason = a.reason;
+  q.firstId = uint16_t(q.firstId + q.sent);
+  q.sent = q.acked = 0;
+  ++q.begun;
+  q.begunAt = q.nextAt = nowMs;
+  sayQuery(s, kStaSaQueryAsked, a.reason);
+}
+
+inline bool saQueryHeard(Sta &s, const uint8_t *f, uint32_t length)
+{
+  uint8_t action = 0;
+  uint16_t id = 0;
+  uint64_t pn = 0;
+  if (!s.pmf || !s.pmfTxProtected || !dot11ParseSaQuery(f, length, s.env.ownMac, s.bssid, action, id, pn)) return false;
+  StaSaQuery &q = s.saQuery;
+  if (!staMgmtPnTake(s, pn)) {
+    ++s.pmfDropped;
+    return true;
+  }
+  if (action == kSaQueryRequest) {
+    q.answer = true;
+    q.answerId = id;
+  } else if (q.active && uint16_t(id - q.firstId) < q.sent) {
+    q.active = false;
+    sayQuery(s, kStaSaQueryAnswered, uint16_t(id - q.firstId) + 1u);
+  }
+  return true;
+}
+
+inline void saQueryTurn(Sta &s, uint64_t nowMs)
+{
+  StaSaQuery &q = s.saQuery;
+  if (q.answer) {
+    q.answer = false;
+    if (postSaQuery(s, kSaQueryResponse, q.answerId) && ++q.answers <= kSaQueryLogged)
+      say(s, kStaRepSaQuery, kStaSaQueryOurAnswer, q.answers);
+    return;
+  }
+  if (!q.active) return;
+  if (s.scanning) {
+    q.nextAt = nowMs + kSaQueryRetryMs;
+    return;
+  }
+  if (nowMs < q.nextAt) return;
+  if (q.sent >= kSaQueryTries) {
+    q.active = false;
+    sayQuery(s, kStaSaQueryUnanswered, (q.sent & 0xffu) | (q.acked << 8));
+    loseAssociation(s, kStaDiscSaQuery, q.reason, nowMs);
+    return;
+  }
+  const uint16_t id = uint16_t(q.firstId + q.sent);
+  if (postSaQuery(s, kSaQueryRequest, id)) {
+    ++q.sent;
+    q.nextAt = nowMs + kSaQueryRetryMs;
+  }
 }
 
 inline bool postAuth(Sta &s)
@@ -746,7 +951,7 @@ inline bool postAssoc(Sta &s)
   r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
   r.channelCount = uint8_t(s.choice.channel >= 149 ? 5 : s.choice.channel >= 100 ? 12 : 4);
   r.ht = s.phy.kind != kPhyLegacy;
-  r.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+  r.vht = (s.phy.peerFlags & kWmiPeerFlagVht) != 0;
   r.he = s.phy.kind == kPhyHe ? &s.phy.ownHe : nullptr;
   r.wmm = s.phy.qos;
   const uint32_t length = dot11BuildAssocRequest(d.va, d.bytes, r);
@@ -792,7 +997,7 @@ inline bool postPeerAssoc(Sta &s)
     a.vhtCaps = s.phy.vhtCaps;
     for (uint32_t i = 0; i < s.phy.htRateCount && i < sizeof a.htRates; ++i) a.htRates[i] = s.phy.htRates[i];
     a.htRateCount = s.phy.htRateCount;
-    a.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+    a.vht = (s.phy.peerFlags & kWmiPeerFlagVht) != 0;
     a.vhtRxMaxRate = s.phy.vhtRxMaxRate;
     a.vhtRxMcs = s.phy.vhtRxMcs;
     a.vhtTxMaxRate = s.phy.vhtTxMaxRate;
@@ -846,7 +1051,7 @@ inline bool postVdevStart(Sta &s)
   v.centerFreq2 = s.phy.centerFreq2;
   v.heOps = s.phy.heOpParams;
   v.allowHt = s.phy.kind != kPhyLegacy;
-  v.allowVht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+  v.allowVht = (s.phy.peerFlags & kWmiPeerFlagVht) != 0;
   v.allowHe = s.phy.kind == kPhyHe;
   v.ht40Above = s.phy.ht40Above;
   v.beaconIntervalTu = s.choice.net.beaconInterval ? s.choice.net.beaconInterval : 100;
@@ -898,6 +1103,11 @@ inline void resetJoin(Sta &s)
   s.associatedAt = 0;
   s.disconnect = kStaDiscNone;
   s.disconnectReason = s.disconnectMs = 0;
+  s.pmfTxProtected = s.rxMgmtPnSet = false;
+  s.txMgmtPn = s.rxMgmtPn = 0;
+  s.pmfDropped = s.pmfRefusalsSaid = 0;
+  s.saQuery = StaSaQuery{};
+  s.group = StaGroupWatch{};
   s.deauthSent = s.downSent = s.peerDeleteSent = s.peerDeleted = s.stopSent = s.vdevStopped = false;
   s.tdPhase = 0;
   s.teardownWait = 0;
@@ -1021,6 +1231,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   const bool hadProfile = s.profileSet;
   uint8_t ssid[kSsidMax] = {}, bssid[6] = {};
   const uint8_t ssidLength = s.ssidLength, security = s.security;
+  const uint64_t groupLostAt = s.groupLostAt;
   const bool bssidGiven = s.bssidGiven;
   for (unsigned i = 0; i < kSsidMax; ++i) ssid[i] = s.ssid[i];
   for (unsigned i = 0; i < 6; ++i) bssid[i] = s.bssidPref[i];
@@ -1029,6 +1240,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   s.report = report;
   s.onSaeRx = onSaeRx;
   s.ctx = ctx;
+  s.groupLostAt = groupLostAt;
   if (hadProfile) {
     s.profileSet = true;
     s.ssidLength = ssidLength;
@@ -1196,7 +1408,14 @@ inline bool staSaeComplete(Sta &s, bool ok, bool usedH2e, uint16_t status, uint6
 
 inline bool staTxComplete(Sta &s, const MgmtTxComplete &c)
 {
-  if (!c.descId || c.descId > s.descId || s.step == kStaIdle || staFinished(s)) return false;
+  if (s.step == kStaIdle || staFinished(s)) return false;
+  if ((c.descId & 0xff000000u) == kSaQueryDescBase) {
+    if (s.saQuery.active && !(c.descId & kSaQueryDescAnswer) &&
+        uint16_t(c.descId - s.saQuery.firstId) < s.saQuery.sent && c.status == kWmiMgmtTxStatusOk)
+      ++s.saQuery.acked;
+    return true;
+  }
+  if (!c.descId || c.descId > s.descId) return false;
   ++s.txCompletions;
   if (c.status == kWmiMgmtTxStatusOk) ++s.txAcked;
   s.txLastStatus = c.status;
@@ -1323,9 +1542,20 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
         if (!stats.targets++) stats.firstTargetMs = elapsed;
       }
     }
-    if (!parsed || (rx.status & kWmiRxStatusBad)) return false;
+    if (!parsed) return false;
+    const Dot11Answer a = s.choice.found ? dot11Classify(rx.frame, rx.bytes, s.env.ownMac, s.bssid) : Dot11Answer{};
+    if (rx.status & kWmiRxStatusBad) {
+      if (!(rx.status & kWmiRxStatusErrCrc) && s.step == kStaAssociated && a.fromBssid && a.toUs &&
+          (a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc))
+        sayRefused(s, kStaRefusedUnread, rx.status);
+      return false;
+    }
     ++s.mgmtSeen;
     if (!s.choice.found) return false;
+    if (saQueryHeard(s, rx.frame, rx.bytes)) {
+      ++s.mgmtOurs;
+      return true;
+    }
     if (waiting && inWindow && (rx.frame[0] == kDot11SubtypeBeacon || rx.frame[0] == kDot11SubtypeProbeResponse)) {
       ++s.syncFrames;
       if (result == kSyncMatched) {
@@ -1335,7 +1565,6 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       }
       return false;   // keep the scan list's normal processing of this event
     }
-    const Dot11Answer a = dot11Classify(rx.frame, rx.bytes, s.env.ownMac, s.bssid);
     if (!a.fromBssid || a.kind == kDot11AnsNone || a.kind == kDot11AnsOther) {
       ++s.mgmtOthers;
       return false;   // a beacon or someone else's: the scan list's
@@ -1396,7 +1625,10 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       return true;
     }
     if ((a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc) && (a.toUs || a.broadcast)) {
-      if (s.pmf && s.authorized && !(rx.frame[1] & kDot11FcProtected)) return false;
+      if (!staPmfEndAllowed(s, a)) {
+        endRefused(s, a, nowMs);
+        return true;
+      }
       ++s.mgmtOurs;
       if (!s.sae && (s.step == kStaAuth || s.step == kStaAssoc) && s.tries < s.options.frameTries) {
         s.frameOut = false;
@@ -1436,24 +1668,15 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
         say(s, kStaRepKickoutKept, k.reason, s.kickouts);
         return true;
       }
-      s.disconnect = kStaDiscKickout;
-      s.disconnectReason = k.reason;
-      s.disconnectMs = s.associatedAt ? uint32_t(nowMs - s.associatedAt) : 0;
-      say(s, kStaRepDisconnect, s.disconnect, k.reason);
-      beginTeardown(s, nowMs);
+      loseAssociation(s, kStaDiscKickout, k.reason, nowMs);
     }
     return true;
   }
   case kWmiEvtRoam: {
     RoamEvent r;
     if (!assocParseRoam(r, payload, length) || r.vdevId != s.options.vdevId) return false;
-    if (r.reason == kWmiRoamReasonBeaconMiss && !s.disconnect && s.step == kStaAssociated) {
-      s.disconnect = kStaDiscBeaconMiss;
-      s.disconnectReason = r.reason;
-      s.disconnectMs = uint32_t(nowMs - s.associatedAt);
-      say(s, kStaRepDisconnect, s.disconnect, r.reason);
-      beginTeardown(s, nowMs);
-    }
+    if (r.reason == kWmiRoamReasonBeaconMiss && !s.disconnect && s.step == kStaAssociated)
+      loseAssociation(s, kStaDiscBeaconMiss, r.reason, nowMs);
     return true;
   }
   case kWmiEvtVdevStopped: {
@@ -1480,6 +1703,34 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   }
 }
 
+// Track AP group frames seen by the data path per turn (ref: erhai 9ecc7cc8).
+inline void staGroupFrames(Sta &s, uint32_t read, uint32_t missed, uint32_t keyIndex, uint64_t nowMs)
+{
+  StaGroupWatch &g = s.group;
+  if (s.step != kStaAssociated || !g.keyed) return;
+  if (read) {
+    // Frames arriving before the first decrypted group frame under a key (during an ordinary rekey)
+    // must not poison the VLAN guard counter.
+    if (g.read) g.others += g.missed + missed;
+    g.missed = 0;
+    g.read = true;
+    return;
+  }
+  if (!missed || !g.read) return;
+  if (!g.missed) g.since = nowMs;
+  g.missed += missed;
+  if (!g.said) {
+    g.said = true;
+    stadetail::say(s, kStaRepGroupMissed, keyIndex, 0);
+  }
+  if (!g.read || g.others >= kGroupMissedFrames || g.missed < kGroupMissedFrames || nowMs - g.since < kGroupMissedMs ||
+      (s.groupLostAt && nowMs - s.groupLostAt < kGroupHoldOffMs))
+    return;
+  s.groupLostAt = nowMs;
+  stadetail::say(s, kStaRepGroupLost, g.missed, uint32_t(nowMs - g.since));
+  stadetail::loseAssociation(s, kStaDiscGroupKey, kDot11ReasonGroupKeyTimeout, nowMs);
+}
+
 // One turn: the step's own progress, its deadline, the next command into the outbox. Returns the step.
 inline int staRun(Sta &s, uint64_t nowMs)
 {
@@ -1500,7 +1751,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
   }
   if (s.outLength) {
     // a command is still waiting for the transport; only a step's deadline moves the machine meanwhile
-    if (nowMs > s.deadline + s.options.stepMs && s.step != kStaTeardown) fail(s, kStaErrTimeout, nowMs);
+    if (s.step == kStaAssociated) s.saQuery.nextAt = nowMs + kSaQueryRetryMs;
+    else if (nowMs > s.deadline + s.options.stepMs && s.step != kStaTeardown) fail(s, kStaErrTimeout, nowMs);
     return s.step;
   }
   const bool paced = nowMs >= s.pace;
@@ -1808,6 +2060,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
     break;
   case kStaAssociated:
     if (s.options.holdMs && nowMs > s.deadline) beginTeardown(s, nowMs);
+    else saQueryTurn(s, nowMs);
     break;
   case kStaTeardown: {
     // In order, each piece only when what it undoes was done: our deauthentication (and a moment for it to leave), the station
@@ -1821,10 +2074,15 @@ inline int staRun(Sta &s, uint64_t nowMs)
     switch (s.tdPhase) {
     case 0:
       s.tdPhase = 1;
-      if (s.vdevUp && !s.disconnect && (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
+      if (s.vdevUp && (!s.disconnect || s.disconnect == kStaDiscSaQuery || s.disconnect == kStaDiscGroupKey) &&
+          (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
         const StaDma &d = s.env.frame[kStaFrameDeauth];
-        const uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving);
-        if (length && postFrame(s, kStaFrameDeauth, length, kDot11Deauth)) {
+        const bool protect = s.pmf && s.pmfTxProtected;
+        uint64_t nextPn = s.txMgmtPn;
+        const uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving,
+                                                 protect, protect ? &nextPn : nullptr);
+        if (length && postFrame(s, kStaFrameDeauth, length, kDot11Deauth, protect)) {
+          if (protect) s.txMgmtPn = nextPn;
           s.deauthSent = true;
           s.teardownWait = nowMs + 150;   // the frame leaves before the station goes down
           say(s, kStaRepTeardown, kStaTdDeauth, 1);

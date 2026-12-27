@@ -40,11 +40,14 @@
 #include <sys/sockio.h>   // SIOCGIFMEDIA
 #include <sys/sysctl.h>
 #include "WifiApple80211.h"
+#include "WifiScanCacheNotify.h"
 #include "WifiScanPolicy.h"
 #include "PianoWifiUcTransport.h"
 
 // The KPI's private poster (Unsupported.exports): kev_msg_post refuses Apple's vendor code, which the apple80211 events carry.
 extern "C" int piano_kev_post_msg(struct kev_msg *) __asm__("_kev_post_msg");
+// kpi_interface.h's KERNEL_PRIVATE setter (Private.exports; com.apple.kpi.private in PianoWifiEthernet.json).
+extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 // IONetworkInterface::setInterfaceSubType(unsigned int), a non-virtual member exported by the 27.3 IONetworkingFamily and absent
 // from the SDK's header: called with the interface as its object (x0) and the subfamily (w1); true when it took the value
 // (the interface not yet attached to the network stack).
@@ -90,12 +93,14 @@ class PianoWifi80211 : public IO80211Controller {
   IOService *fWifi = nullptr;             // PianoWifi, whose registry property piano-wifi-scan is the scan list
   interface_filter_t fFilter = nullptr;
   volatile bool fFilterGone = false, fStopping = false;
-  thread_call_t fAttachCall = nullptr, fScanDoneCall = nullptr, fReportCall = nullptr, fAssociationCall = nullptr;
+  thread_call_t fAttachCall = nullptr, fScanDoneCall = nullptr, fScanCacheCall = nullptr, fReportCall = nullptr,
+                fAssociationCall = nullptr;
   char fIfName[16] = {};
   unsigned fAttachTries = 0;
   bool fSubtypeTaken = false, fRegistered = false, fSysctl = false;
   int fAirportdPid = 0;
   int fDriverAvailablePosted = -1;   // the last DRIVER_AVAILABLE value posted (-1: none yet); guarded by fLock
+  int32_t fLinkQuality = -3;         // last IFNET_LQM_THRESH_* accepted by ifnet_set_link_quality (-3: none yet); under fSyncLock
   // counters (under fLock)
   uint64_t fRequests = 0, fUnknown = 0, fEvents = 0, fEventErrors = 0, fListRefreshes = 0, fOtherIoctls = 0;
   // Redacted join trace. Values only, never SSID, BSSID, credentials or caller data.
@@ -119,6 +124,7 @@ class PianoWifi80211 : public IO80211Controller {
   uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
   uint32_t fScanDonePending = 0; // one completion is required for every accepted scan request
   bool fScanDoneArmed = false;   // guarded by fLock; the delayed callback drains fScanDonePending
+  pianowifi::a80211::ScanCacheNotifyState fScanCacheNotify = {}; // guarded by fLock; delays/coalesces event 15 after event 10
   uint32_t fOnDemandScanSeq = 0; // non-zero while waiting for piano_wifi_request_scan() completion
   uint64_t fOnDemandDeadlineMs = 0;
   bool fOnDemandScanActive = false;
@@ -140,6 +146,7 @@ class PianoWifi80211 : public IO80211Controller {
   static void filterDetached(void *cookie, ifnet_t);
   static void attachTick(thread_call_param_t self, thread_call_param_t);
   static void scanDoneTick(thread_call_param_t self, thread_call_param_t);
+  static void scanCacheTick(thread_call_param_t self, thread_call_param_t);
   static void reportTick(thread_call_param_t self, thread_call_param_t);
   static void associationTick(thread_call_param_t self, thread_call_param_t);
   static int userIn(void *, uint64_t from, void *to, uint32_t length) { return copyin(from, to, length); }
@@ -156,6 +163,10 @@ class PianoWifi80211 : public IO80211Controller {
   void postEvent(uint32_t code, const pianowifi::a80211::LinkEvent &link = {},
                  const pianowifi::a80211::LinkQualityEvent *lqm = nullptr);
   void postLqmIfDue();
+  void syncLinkQualityLocked(bool enabled, bool authorized, int32_t rssiDbm);
+  void syncLinkQuality(bool enabled, bool authorized, int32_t rssiDbm);
+  void scheduleScanCacheUpdated(bool powered, bool cachedOnly, uint64_t nowMs);
+  void cancelScanCacheUpdated();
   void postDriverAvailable(bool available, const char *why);
   void syncDriverAvailable(bool force, const char *why);
   void waitAssociationOutcome();
@@ -428,13 +439,16 @@ bool PianoWifi80211::start(IOService *provider)
   fSeen = static_cast<Seen *>(IOMallocZeroData(sizeof(Seen)));
   fAttachCall = thread_call_allocate(&PianoWifi80211::attachTick, this);
   fScanDoneCall = thread_call_allocate(&PianoWifi80211::scanDoneTick, this);
+  fScanCacheCall = thread_call_allocate(&PianoWifi80211::scanCacheTick, this);
   fReportCall = thread_call_allocate(&PianoWifi80211::reportTick, this);
   fAssociationCall = thread_call_allocate(&PianoWifi80211::associationTick, this);
-  if (!fLock || !fSyncLock || !fState || !fScratch || !fSeen || !fAttachCall || !fScanDoneCall || !fReportCall || !fAssociationCall) {
+  if (!fLock || !fSyncLock || !fState || !fScratch || !fSeen || !fAttachCall || !fScanDoneCall || !fScanCacheCall ||
+      !fReportCall || !fAssociationCall) {
     note80211("no memory for the apple80211 state: not started");
     return false;
   }
   reset(*fState);
+  scanCacheNotifyInit(fScanCacheNotify);
   uint32_t accept = 0;
   if (PE_parse_boot_argn("piano-wifi-apple80211-accept", &accept, sizeof accept)) fState->accept = accept;
   uint32_t gaps = kGapDefault;
@@ -549,6 +563,8 @@ void PianoWifi80211::attachStep()
   setProperty("piano-wifi-apple80211-answering", fIfName);   // the BSD name; the airportd starter waits for this key
   note80211("%s: the controller is registered (class chain PianoWifi80211 < IO80211Controller < PianoWifiEthernet): airportd's "
             "IOKit match may fire", fIfName);
+  // Publish initial OFF link quality so SystemConfiguration/apsd start from a known metric.
+  syncLinkQuality(false, false, 0);
   // Publish the completed binding before sending the initial BSD notifications.
   postEvent(pianowifi::a80211::kEvPowerChanged);
   pianowifi::a80211::LinkEvent down = {};
@@ -765,8 +781,10 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     a.error = piano_wifi_user_control((a.effects & kDoDisassociate) ? PIANO_WIFI_USER_LEAVE :
                                      a.powerOn ? PIANO_WIFI_USER_ON : PIANO_WIFI_USER_OFF);
     const bool powerSetAccepted = !a.error && (a.effects & kDoPowerChanged);
-    if (powerSetAccepted)
+    if (powerSetAccepted) {
       note80211("PianoWifiPowerAckV2 SET19 %s accepted: coherent power notification", a.powerOn ? "on" : "off");
+      if (!a.powerOn) cancelScanCacheUpdated();
+    }
     syncAssociation(true, powerSetAccepted);
   }
   IOLockLock(fLock);
@@ -1128,18 +1146,45 @@ void PianoWifi80211::scanDoneTick(thread_call_param_t p, thread_call_param_t)
   self->fScanDoneArmed = false;
   IOLockUnlock(self->fLock);
   while (pending--) {
-    // Apple80211Scan consumes the synchronous records first.  The subset
-    // manager then waits for the separate cache transition (event 11) before
-    // replying to CoreWLAN; both notifications use the socket fallback in
-    // this profile because selector 5 reports no IOUC event pipe.
-    if (power) {
-      self->postEvent(pianowifi::a80211::kEvScanCacheUpdated);
-      if (self->fDebugLog)
-        note80211("%s: PianoWifiPowerAckV2 scan cache updated BSD event %u posted before scan done", self->fIfName,
-                  unsigned(pianowifi::a80211::kEvScanCacheUpdated));
-    }
+    // Emit kEvScanDone (10) first, then delay and coalesce kEvScanCacheUpdated (15) by 50 ms
+    // so airportd/CoreWLAN commit scan records before cache observers re-query (ref: sqlsec eaa3489).
     self->postEvent(pianowifi::a80211::kEvScanDone);
+    if (power) self->scheduleScanCacheUpdated(true, false, nowMs);
   }
+}
+
+void PianoWifi80211::scheduleScanCacheUpdated(bool powered, bool cachedOnly, uint64_t nowMs)
+{
+  uint32_t delayMs = 0;
+  IOLockLock(fLock);
+  const bool shouldArm = pianowifi::a80211::scanCacheNotifyOnScanDone(fScanCacheNotify, powered, cachedOnly, nowMs, &delayMs);
+  IOLockUnlock(fLock);
+  if (shouldArm) arm(fScanCacheCall, delayMs);
+}
+
+void PianoWifi80211::cancelScanCacheUpdated()
+{
+  bool cancelled = false;
+  IOLockLock(fLock);
+  cancelled = pianowifi::a80211::scanCacheNotifyOnPowerOff(fScanCacheNotify);
+  IOLockUnlock(fLock);
+  if (cancelled && fScanCacheCall) thread_call_cancel(fScanCacheCall);
+}
+
+void PianoWifi80211::scanCacheTick(thread_call_param_t p, thread_call_param_t)
+{
+  auto *self = static_cast<PianoWifi80211 *>(p);
+  Tick tick(self);
+  if (!tick.run) return;
+  IOLockLock(self->fLock);
+  const bool power = self->fState && self->fState->power;
+  const bool emit = pianowifi::a80211::scanCacheNotifyOnFire(self->fScanCacheNotify, power);
+  IOLockUnlock(self->fLock);
+  if (!emit) return;
+  self->postEvent(pianowifi::a80211::kEvScanCacheUpdated);
+  if (self->fDebugLog)
+    note80211("%s: PianoWifiPowerAckV2 scan cache updated BSD event %u posted %u ms after scan done", self->fIfName,
+              unsigned(pianowifi::a80211::kEvScanCacheUpdated), unsigned(pianowifi::a80211::kScanCacheNotifyDelayMs));
 }
 
 void PianoWifi80211::noteOtherIoctl(unsigned long cmd)
@@ -1343,6 +1388,10 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   }
   IOLockUnlock(fLock);
   if (!emit) { IOLockUnlock(fSyncLock); return; }
+  // Maintain en0 IFNET_LQM_THRESH_* / OFF on associate, roam, RSSI change, disconnect, and power off
+  // (refs: erhai Sm8750Wifi80211.h:1308-1312; sqlsec d5b284a X1EEthernet.cpp:917-942).
+  syncLinkQualityLocked(raw.power != 0, next.authorized, next.rssi);
+  if (powerChanged && !raw.power) cancelScanCacheUpdated();
   // The initial idle state has no authorization edge. Reconcile after BSD
   // publication and family enable as well as on subsequent link changes,
   // before airportd/configd receive the matching power/association events.
@@ -1362,6 +1411,27 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   IOLockUnlock(fSyncLock);
 }
 
+void PianoWifi80211::syncLinkQualityLocked(bool enabled, bool authorized, int32_t rssiDbm)
+{
+  const int32_t quality = pianowifi::a80211::linkQuality(enabled, authorized, rssiDbm);
+  if (quality == fLinkQuality) return;
+  ifnet_t ifp = fNetif ? fNetif->getIfnet() : nullptr;
+  if (!ifp) return;
+  if (ifnet_set_link_quality(ifp, quality) == 0) {
+    fLinkQuality = quality;
+    note80211("%s: en0 link quality -> %d (power=%u, auth=%u, rssi=%d)", fIfName, int(quality), enabled ? 1u : 0u,
+              authorized ? 1u : 0u, int(rssiDbm));
+  }
+}
+
+void PianoWifi80211::syncLinkQuality(bool enabled, bool authorized, int32_t rssiDbm)
+{
+  if (!fSyncLock) return;
+  IOLockLock(fSyncLock);
+  syncLinkQualityLocked(enabled, authorized, rssiDbm);
+  IOLockUnlock(fSyncLock);
+}
+
 void PianoWifi80211::postLqmIfDue()
 {
   using namespace pianowifi::a80211;
@@ -1372,6 +1442,8 @@ void PianoWifi80211::postLqmIfDue()
   absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   const uint64_t nowMs = nowNs / 1000000ull;
   IOLockLock(fLock);
+  const bool power = fState && fState->power;
+  const bool authorized = fState && fState->assoc.authorized;
   const uint64_t elapsed = fLqmLastPostMs && nowMs >= fLqmLastPostMs ? nowMs - fLqmLastPostMs : UINT64_MAX;
   const int32_t dRssi = raw.rssi_dbm >= fLqmLastRssi ? raw.rssi_dbm - fLqmLastRssi : fLqmLastRssi - raw.rssi_dbm;
   const uint8_t dCca = raw.cca_percent >= fLqmLastCca ? raw.cca_percent - fLqmLastCca : fLqmLastCca - raw.cca_percent;
@@ -1379,6 +1451,7 @@ void PianoWifi80211::postLqmIfDue()
                    (elapsed >= kLqmMinIntervalMs && (dRssi >= 3 || (raw.cca_valid && dCca >= 10)));
   if (!due) {
     IOLockUnlock(fLock);
+    syncLinkQuality(power, authorized, raw.rssi_dbm);
     return;
   }
   fLqmLastPostMs = nowMs;
@@ -1387,6 +1460,7 @@ void PianoWifi80211::postLqmIfDue()
   const bool first = fLqmEvents == 0;
   ++fLqmEvents;
   IOLockUnlock(fLock);
+  syncLinkQuality(power, authorized, raw.rssi_dbm);
   LqmMetrics m = {};
   m.rssiValid = true;
   m.rssiDbm = raw.rssi_dbm;
@@ -2054,6 +2128,7 @@ void PianoWifi80211::quiesceCalls()
 {
   if (fAttachCall) thread_call_cancel_wait(fAttachCall);
   if (fScanDoneCall) thread_call_cancel_wait(fScanDoneCall);
+  if (fScanCacheCall) thread_call_cancel_wait(fScanCacheCall);
   if (fReportCall) thread_call_cancel_wait(fReportCall);
   if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
   // cancel_wait either drained the callback or removed its queued invocation.
@@ -2062,6 +2137,7 @@ void PianoWifi80211::quiesceCalls()
     if (!__atomic_load_n(&fCallsArmed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fCallsInside, __ATOMIC_ACQUIRE)) return;
     if (fAttachCall) thread_call_cancel_wait(fAttachCall);
     if (fScanDoneCall) thread_call_cancel_wait(fScanDoneCall);
+    if (fScanCacheCall) thread_call_cancel_wait(fScanCacheCall);
     if (fReportCall) thread_call_cancel_wait(fReportCall);
     if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
     __atomic_store_n(&fCallsArmed, 0u, __ATOMIC_RELEASE);
@@ -2074,10 +2150,12 @@ void PianoWifi80211::stop(IOService *provider)
 {
   IOLockLock(fLock);
   __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+  pianowifi::a80211::scanCacheNotifyOnPowerOff(fScanCacheNotify);
   IOLockUnlock(fLock);
   if (fSysctl) unregisterAcceptSysctl();
   fSysctl = false;
   quiesceCalls();
+  syncLinkQuality(false, false, 0);
   // Only a filter the stack has not freed itself may be detached (review F2): fFilterGone / fFilter are set by the detached
   // callback, which the stack calls for its own teardown too.
   interface_filter_t filter = fFilter;
@@ -2103,9 +2181,10 @@ void PianoWifi80211::free()
 {
   if (fAttachCall) thread_call_free(fAttachCall);
   if (fScanDoneCall) thread_call_free(fScanDoneCall);
+  if (fScanCacheCall) thread_call_free(fScanCacheCall);
   if (fReportCall) thread_call_free(fReportCall);
   if (fAssociationCall) thread_call_free(fAssociationCall);
-  fAttachCall = fScanDoneCall = fReportCall = fAssociationCall = nullptr;
+  fAttachCall = fScanDoneCall = fScanCacheCall = fReportCall = fAssociationCall = nullptr;
   if (fState) IOFreeData(fState, sizeof(State));
   if (fScratch) IOFreeData(fScratch, pianowifi::a80211::kScratchBytes);
   if (fSeen) IOFreeData(fSeen, sizeof(Seen));

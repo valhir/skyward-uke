@@ -16,6 +16,29 @@
 namespace pianowifi {
 
 constexpr uint8_t kDot11FcProtected = 0x40u;
+constexpr uint32_t kCcmpHdrBytes = 8u, kCcmpMicBytes = 8u;
+constexpr uint8_t kCcmpExtIv = 0x20u;
+
+inline void dot11CcmpWriteIv(uint8_t *iv, uint64_t pn, uint8_t keyId = 0)
+{
+  iv[0] = uint8_t(pn);
+  iv[1] = uint8_t(pn >> 8);
+  iv[2] = 0;
+  iv[3] = uint8_t(kCcmpExtIv | ((keyId & 0x3u) << 6));
+  iv[4] = uint8_t(pn >> 16);
+  iv[5] = uint8_t(pn >> 24);
+  iv[6] = uint8_t(pn >> 32);
+  iv[7] = uint8_t(pn >> 40);
+}
+
+inline bool dot11CcmpReadPn(const uint8_t *iv, uint64_t &pn)
+{
+  pn = 0;
+  if (!iv || iv[2] != 0 || (iv[3] & kCcmpExtIv) == 0) return false;
+  pn = uint64_t(iv[0]) | (uint64_t(iv[1]) << 8) | (uint64_t(iv[4]) << 16) | (uint64_t(iv[5]) << 24) |
+       (uint64_t(iv[6]) << 32) | (uint64_t(iv[7]) << 40);
+  return true;
+}
 
 namespace dot11detail {
 
@@ -267,7 +290,8 @@ enum Dot11FrameKind : uint32_t {
 struct Dot11Answer {
   uint32_t kind = kDot11AnsNone;
   uint16_t status = 0, reason = 0, aid = 0, capability = 0, authSeq = 0, authAlg = 0;
-  bool toUs = false, fromBssid = false, broadcast = false;
+  bool toUs = false, fromBssid = false, broadcast = false, protectedFrame = false;
+  uint64_t pn = 0;
   uint8_t rates[16] = {};
   uint8_t rateCount = 0;
   bool qos = false;     // the answer carries a WMM element (we never ask for QoS, so this is noted only)
@@ -336,8 +360,12 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
   case kDot11Disassoc:
     a.kind = subtype == kDot11Deauth ? kDot11AnsDeauth : kDot11AnsDisassoc;
     if (f[1] & kDot11FcProtected) {
-      if (bodyBytes < 8 || !(f[kDot11HeaderBytes + 3] & 0x20u) || bodyBytes < 10) return Dot11Answer{};
-      body += 8;
+      uint64_t pn = 0;
+      if (bodyBytes < kCcmpHdrBytes + 2u + kCcmpMicBytes || !dot11CcmpReadPn(body, pn)) return Dot11Answer{};
+      a.protectedFrame = true;
+      a.pn = pn;
+      a.reason = uint16_t(get16(body + kCcmpHdrBytes));
+      return a;
     }
     if (bodyBytes < 2) return Dot11Answer{};
     a.reason = uint16_t(get16(body));
@@ -349,15 +377,62 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
 }
 
 // A deauthentication of ours (the teardown of an association: reason 3, "leaving").
+// When `protect` is set, writes a CCMP-headered protected frame (MIC left zeroed for hardware encryption).
 inline uint32_t dot11BuildDeauth(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
-                                 uint16_t reason)
+                                 uint16_t reason, bool protect = false, uint64_t *txPn = nullptr)
 {
   using namespace dot11detail;
-  const uint32_t bytes = kDot11HeaderBytes + 2;
-  if (!f || capacity < bytes || !own || !bssid) return 0;
+  const uint32_t bytes = kDot11HeaderBytes + (protect ? (kCcmpHdrBytes + 2u + kCcmpMicBytes) : 2u);
+  if (!f || capacity < bytes || !own || !bssid || (protect && !txPn)) return 0;
   header(f, kDot11Deauth, bssid, own, bssid, seq);
-  put16(f + kDot11HeaderBytes, reason);
+  if (protect) {
+    f[1] |= kDot11FcProtected;
+    dot11CcmpWriteIv(f + kDot11HeaderBytes, ++(*txPn));
+    put16(f + kDot11HeaderBytes + kCcmpHdrBytes, reason);
+    for (uint32_t i = 0; i < kCcmpMicBytes; ++i) f[kDot11HeaderBytes + kCcmpHdrBytes + 2u + i] = 0;
+  } else {
+    put16(f + kDot11HeaderBytes, reason);
+  }
   return bytes;
+}
+
+// IEEE 802.11-2020 9.6.9 SA Query Action frame (ref: erhai c0426f8c): category, action, transaction ID.
+constexpr uint8_t kDot11Action = 0xd0u;
+constexpr uint8_t kSaQueryCategory = 8u, kSaQueryRequest = 0u, kSaQueryResponse = 1u;
+constexpr uint32_t kSaQueryBody = 4u;
+constexpr uint32_t kSaQueryBytes = kDot11HeaderBytes + kCcmpHdrBytes + kSaQueryBody + kCcmpMicBytes;
+
+inline uint32_t dot11BuildSaQuery(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
+                                  uint8_t action, uint16_t id, uint64_t &txPn)
+{
+  using namespace dot11detail;
+  if (!f || capacity < kSaQueryBytes || !own || !bssid) return 0;
+  header(f, kDot11Action, bssid, own, bssid, seq);
+  f[1] |= kDot11FcProtected;
+  uint8_t *body = f + kDot11HeaderBytes;
+  dot11CcmpWriteIv(body, ++txPn);
+  body += kCcmpHdrBytes;
+  body[0] = kSaQueryCategory;
+  body[1] = action;
+  put16(body + 2, id);
+  for (uint32_t i = 0; i < kCcmpMicBytes; ++i) body[kSaQueryBody + i] = 0;
+  return kSaQueryBytes;
+}
+
+// Parse a protected SA Query frame from the BSSID addressed to us (802.11-2020 11.13).
+inline bool dot11ParseSaQuery(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid, uint8_t &action,
+                              uint16_t &id, uint64_t &pn)
+{
+  using namespace dot11detail;
+  if (!f || !own || !bssid || length < kSaQueryBytes || (f[0] & 0xfcu) != kDot11Action || !(f[1] & kDot11FcProtected))
+    return false;
+  for (unsigned i = 0; i < 6; ++i)
+    if (f[4 + i] != own[i] || f[10 + i] != bssid[i] || f[16 + i] != bssid[i]) return false;
+  const uint8_t *body = f + kDot11HeaderBytes + kCcmpHdrBytes;
+  if (body[0] != kSaQueryCategory || body[1] > kSaQueryResponse || !dot11CcmpReadPn(f + kDot11HeaderBytes, pn)) return false;
+  action = body[1];
+  id = uint16_t(get16(body + 2));
+  return true;
 }
 
 // The names the log gives the status and reason codes that matter for a first join (802.11's table; anything else is its

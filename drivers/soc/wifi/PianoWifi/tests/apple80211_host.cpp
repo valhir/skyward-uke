@@ -6,6 +6,7 @@
 // request, the scan list's address parse and the rebuilt elements, and the log's one-line-per-kind table.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. apple80211_host.cpp -o /tmp/apple80211_host && /tmp/apple80211_host
 #include "WifiApple80211.h"
+#include "WifiScanCacheNotify.h"
 #include "WifiHtVht.h"
 #include "PianoWifiUcTransport.h"
 #include "WifiUserControl.h"
@@ -1131,6 +1132,45 @@ int main()
     st.cacheCleared = false;
     st.power = false;
     CHECK(!shouldRefreshScanList(true, st));
+
+    // Z58 (erhai Sm8750Wifi80211.h + sqlsec d5b284a): IFNET_LQM_THRESH_* mapping for en0 LinkQuality.
+    CHECK(linkQuality(false, false, -50) == kLqmOff);
+    CHECK(linkQuality(false, true, -50) == kLqmOff);
+    CHECK(linkQuality(true, false, -50) == kLqmOff);
+    CHECK(linkQuality(true, true, 0) == kLqmUnknown);
+    CHECK(linkQuality(true, true, 5) == kLqmUnknown);
+    CHECK(linkQuality(true, true, -127) == kLqmUnknown);
+    CHECK(linkQuality(true, true, -128) == kLqmUnknown);
+    CHECK(linkQuality(true, true, -50) == kLqmGood);
+    CHECK(linkQuality(true, true, -75) == kLqmGood);
+    CHECK(linkQuality(true, true, -76) == kLqmPoor);
+    CHECK(linkQuality(true, true, -82) == kLqmPoor);
+    CHECK(linkQuality(true, true, -83) == kLqmMinimallyViable);
+    CHECK(linkQuality(true, true, -110) == kLqmMinimallyViable);
+
+    // Z58 (sqlsec eaa3489): WifiScanCacheNotify 50 ms delayed & coalesced kEvScanCacheUpdated (15) after kEvScanDone (10).
+    static_assert(kEvScanCacheUpdated == 15u && kEvScanDone == 10u && kScanCacheNotifyDelayMs == 50u);
+    ScanCacheNotifyState scn{};
+    scanCacheNotifyInit(scn);
+    uint32_t delay = 0;
+    CHECK(scanCacheNotifyOnScanDone(scn, true, false, 1000, &delay));
+    CHECK(delay == 50u && scn.pending && scn.fireAtMs == 1050 && scn.scheduledCount == 1 && scn.coalescedCount == 0);
+    // Back-to-back scan coalesces.
+    CHECK(scanCacheNotifyOnScanDone(scn, true, false, 1020, &delay));
+    CHECK(delay == 50u && scn.fireAtMs == 1070 && scn.scheduledCount == 1 && scn.coalescedCount == 1);
+    CHECK(scanCacheNotifyOnFire(scn, true));
+    CHECK(!scn.pending && scn.emittedCount == 1);
+    // Cached-only read never schedules.
+    delay = 999;
+    CHECK(!scanCacheNotifyOnScanDone(scn, true, true, 2000, &delay));
+    CHECK(delay == 999 && !scn.pending && scn.scheduledCount == 1);
+    // Power-off cancels pending and suppresses in-flight fire race.
+    CHECK(scanCacheNotifyOnScanDone(scn, true, false, 3000, &delay));
+    CHECK(scanCacheNotifyOnPowerOff(scn) && !scn.pending && scn.cancelledCount == 1);
+    CHECK(!scanCacheNotifyOnPowerOff(scn) && scn.cancelledCount == 1);
+    CHECK(scanCacheNotifyOnScanDone(scn, true, false, 4000, &delay));
+    CHECK(!scanCacheNotifyOnFire(scn, false) && !scn.pending && scn.emittedCount == 1);
+    CHECK(!scanCacheNotifyOnScanDone(scn, false, false, 5000, &delay));
   }
 
   if (failures) {

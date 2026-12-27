@@ -11,10 +11,12 @@
 //       3 = INACTIVITY_TIME    (ms without traffic before dozing)
 //
 // Enable sequence (one WMI command per worker turn, resilient to transport-busy):
-//   step 0: INACTIVITY_TIME = idleMs
-//   step 1: RX_WAKE_POLICY  = kWmiStaPsRxWakePolicyWake (beacon/DTIM wake)
-//   step 2: TX_WAKE_THRESHOLD = kWmiStaPsTxWakeThresholdAlways (FW wake on TX)
-//   step 3: WMI_STA_POWERSAVE_MODE = kWmiStaPsOn
+//   step 0: WMI_VDEV_PARAM_DTIM_POLICY (0x47) = STICK (3) (ref: erhai bc04a876)
+//   step 1: INACTIVITY_TIME = idleMs
+//   step 2: RX_WAKE_POLICY  = kWmiStaPsRxWakePolicyWake (beacon/DTIM wake)
+//   step 3: TX_WAKE_THRESHOLD = kWmiStaPsTxWakeThresholdAlways (FW wake on TX)
+//   step 4: WMI_STA_POWERSAVE_MODE = kWmiStaPsOn
+// 待对照 muyu 实时 FDT/厂商模块核实: confirm WCN7850 accepts WMI_VDEV_PARAM_DTIM_POLICY = 3 before PS on.
 //
 // Optional host-driven TX exit-PS (config.txExitPs = true):
 //   - On TX activity while PS is active, immediately send WMI_STA_POWERSAVE_MODE(0)
@@ -47,6 +49,7 @@ struct StaPsConfig {
 
 enum class StaPsAction : uint8_t {
   None = 0,
+  SendDtimPolicy,
   SendInactivityParam,
   SendRxWakePolicy,
   SendTxWakeThreshold,
@@ -58,7 +61,7 @@ struct StaPsState {
   uint32_t generation = 0;
   uint32_t applied = 0;         // 0 = off, 1 = on (firmware state)
   uint32_t appliedIdleMs = 0;   // last inactivity timeout sent successfully
-  uint32_t step = 0;            // 0 = idle, 1 = inactivity sent, 2 = rxWake sent, 3 = txWake sent
+  uint32_t step = 0;            // 0 = idle, 1 = DTIM policy sent, 2 = inactivity sent, 3 = rxWake sent, 4 = txWake sent
   bool paramsReady = false;     // rxWake + txWake pushed for current association generation
   bool txAwake = false;         // host exited PS due to TX burst (txExitPs mode)
   bool failed = false;          // suppress retry loop until config or generation changes
@@ -138,9 +141,10 @@ struct StaPsState {
     }
 
     switch (step) {
-    case 0: return StaPsAction::SendInactivityParam;
-    case 1: return StaPsAction::SendRxWakePolicy;
-    case 2: return StaPsAction::SendTxWakeThreshold;
+    case 0: return StaPsAction::SendDtimPolicy;
+    case 1: return StaPsAction::SendInactivityParam;
+    case 2: return StaPsAction::SendRxWakePolicy;
+    case 3: return StaPsAction::SendTxWakeThreshold;
     default: return StaPsAction::SendModeOn;
     }
   }
@@ -160,22 +164,26 @@ struct StaPsState {
       return false;
     }
     switch (action) {
+    case StaPsAction::SendDtimPolicy:
+      step = want ? 1u : 0u;
+      if (!want) txAwake = false;
+      return false;
     case StaPsAction::SendInactivityParam:
       appliedIdleMs = idleMs;
       if (!want) {
         step = 0;
         txAwake = false;
       } else if (!applied) {
-        step = 1;
+        step = 2;
       }
       return false;
     case StaPsAction::SendRxWakePolicy:
-      step = want ? 2u : 0u;
+      step = want ? 3u : 0u;
       if (!want) txAwake = false;
       return false;
     case StaPsAction::SendTxWakeThreshold:
       paramsReady = true;
-      step = want ? 3u : 0u;
+      step = want ? 4u : 0u;
       if (!want) txAwake = false;
       return false;
     case StaPsAction::SendModeOn:
@@ -217,6 +225,8 @@ inline uint32_t staPsBuildAction(StaPsAction action, WmiWriter &w, uint8_t *buff
 {
   const uint32_t cleanIdle = staPsSanitizeIdleMs(idleMs);
   switch (action) {
+  case StaPsAction::SendDtimPolicy:
+    return assocBuildVdevSetParam(w, buffer, capacity, vdevId, kWmiVdevParamDtimPolicy, kWmiDtimPolicyStick);
   case StaPsAction::SendInactivityParam:
     return assocBuildStaPsParam(w, buffer, capacity, vdevId, kWmiStaPsParamInactivityTime, cleanIdle);
   case StaPsAction::SendRxWakePolicy:

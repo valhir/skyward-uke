@@ -231,6 +231,57 @@ int main()
     const PhyChoice noPeer80 = phyChoose(ap, kPhyHe, 2, true, 5180, &r5, true, nullptr, true);
     CHECK(noPeer80.phyMode != kWmiModeHe80 && !noPeer80.bw80);
   }
+  // ---- Z58 (erhai 93fa3939): VHT width 2 (160 MHz old encoding) primary80 center, invalid width/seg -> 40 MHz,
+  // and HE AP with VHT operation embedded ONLY inside HE operation (no VHT peer flag).
+  {
+    const ScanEntry ap = vhtAp();
+    ScanEntry vht160 = ap;
+    vht160.vhtOp[0] = 2;   // old 160 MHz encoding: seg0=50 is the 160 MHz centre; primary80 is ch 42 (5210 MHz)
+    vht160.vhtOp[1] = 50;
+    vht160.vhtOp[2] = 0;
+    const PhyChoice c160 = phyChoose(vht160, kPhyVht, 2, true, 5180);
+    CHECK(c160.kind == kPhyVht && c160.bw80 && c160.phyMode == kWmiModeVht80 && c160.centerFreq == 5210);
+    ScanEntry badWidth = ap;
+    badWidth.vhtOp[0] = 4;
+    badWidth.vhtOp[1] = 42;
+    const PhyChoice bw = phyChoose(badWidth, kPhyVht, 2, true, 5180);
+    CHECK(bw.kind == kPhyVht && !bw.bw80 && bw.phyMode == kWmiModeVht40);
+    ScanEntry badSeg = ap;
+    badSeg.vhtOp[0] = 1;
+    badSeg.vhtOp[1] = 58;  // 5290 MHz does not contain ch 36 (5180 MHz)
+    const PhyChoice bs = phyChoose(badSeg, kPhyVht, 2, true, 5180);
+    CHECK(bs.kind == kPhyVht && !bs.bw80 && bs.phyMode == kWmiModeVht40);
+
+    ScanEntry emb = ap;
+    emb.htPrimary = 36;
+    emb.vhtOpSeen = false;
+    emb.vhtCapSeen = false;
+    emb.he.seen = true;
+    emb.he.phy[0] = kHePhyCap0Bw80 | kHePhyCap0Bw160;
+    emb.he.rx[0] = emb.he.tx[0] = 0xfffau;
+    emb.he.rx[1] = emb.he.tx[1] = 0xfffau;
+    emb.heOp.seen = true;
+    emb.heOp.basic = 0xfffcu;
+    emb.heOp.params = (1u << 14);  // VHT Operation Information Present
+    emb.heOp.vht[0] = 1;
+    emb.heOp.vht[1] = 42;
+    emb.heOp.vht[2] = 50;
+    HeRadio r5;
+    r5.caps.seen = true;
+    r5.caps.phy[0] = kHePhyCap0Bw80 | kHePhyCap0Bw160;
+    r5.caps.rx[0] = r5.caps.tx[0] = 0xfffau;
+    r5.caps.rx[1] = r5.caps.tx[1] = 0xfffau;
+    r5.halRange = {5150, 5850};
+    const PhyChoice emb160 = phyChoose(emb, kPhyHe, 2, true, 5180, &r5, true, nullptr, true);
+    CHECK(emb160.kind == kPhyHe && emb160.phyMode == kWmiModeHe160 && emb160.bw80 && emb160.bw160);
+    CHECK(emb160.centerFreq == 5210 && emb160.centerFreq2 == 5250 && emb160.why && !emb160.why[0]);
+    CHECK(!(emb160.peerFlags & kWmiPeerFlagVht) && emb160.vhtCaps == 0);
+    // Even if VHT cap is seen without VHT op, peerFlags must NOT claim VHT peer.
+    ScanEntry embWithCap = emb;
+    embWithCap.vhtCapSeen = true;
+    const PhyChoice embCap = phyChoose(embWithCap, kPhyHe, 2, true, 5180, &r5, true, nullptr, true);
+    CHECK(embCap.kind == kPhyHe && embCap.bw160 && !(embCap.peerFlags & kWmiPeerFlagVht) && embCap.vhtCaps == 0);
+  }
   // ---- UniXNU/Ath12kWifi a42666a: clamp vendor 4096-QAM HE MCS 12/13 to MCS 11 instead of returning 0
   {
     const uint32_t mcs11 = phydetail::ofdmRateMbps(980u, 11u, 2u, 136u);

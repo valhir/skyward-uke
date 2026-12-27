@@ -30,6 +30,21 @@ static void checkParamCmd(StaPsAction action, uint32_t vdevId, uint32_t idleMs, 
   CHECK(wmiGet(tlv, 2) == expValue);
 }
 
+static void checkVdevParamCmd(StaPsAction action, uint32_t vdevId, uint32_t expParam, uint32_t expValue)
+{
+  uint8_t buf[128]{};
+  WmiWriter w;
+  const uint32_t n = staPsBuildAction(action, w, buf, sizeof buf, vdevId, kStaPsIdleDefaultMs);
+  CHECK(n > 4);
+  CHECK((read32(buf) & kWmiCmdIdMask) == kWmiCmdVdevSetParam);
+  uint32_t size = 0;
+  const uint8_t *tlv = wmiFind(buf + 4, n - 4, kWmiTagVdevSetParamCmd, &size);
+  CHECK(tlv && size == 12);
+  CHECK(wmiGet(tlv, 0) == vdevId);
+  CHECK(wmiGet(tlv, 1) == expParam);
+  CHECK(wmiGet(tlv, 2) == expValue);
+}
+
 static void checkModeCmd(StaPsAction action, uint32_t vdevId, uint32_t expMode)
 {
   uint8_t buf[128]{};
@@ -64,16 +79,24 @@ static void testEnableDisableSequence()
   CHECK(ps.nextAction(1, cfg, 100) == StaPsAction::None);
   CHECK(ps.applied == 0 && ps.changes == 0);
 
-  // Turn on: inactivity -> rx wake policy -> tx wake threshold -> mode ON.
+  // Turn on: DTIM_POLICY=STICK (0x47, 3) -> inactivity -> rx wake policy -> tx wake threshold -> mode ON.
   cfg.wanted = true;
   StaPsAction a = ps.nextAction(1, cfg, 200);
-  CHECK(a == StaPsAction::SendInactivityParam);
-  checkParamCmd(a, 0, 250, kWmiStaPsParamInactivityTime, 250);
+  CHECK(a == StaPsAction::SendDtimPolicy);
+  checkVdevParamCmd(a, 0, kWmiVdevParamDtimPolicy, kWmiDtimPolicyStick);
   // Busy transport must not advance step.
   CHECK(!ps.completeAction(a, cfg, 0));
   CHECK(ps.step == 0 && ps.appliedIdleMs == 0);
   CHECK(!ps.completeAction(a, cfg, 1));
-  CHECK(ps.step == 1 && ps.appliedIdleMs == 250);
+  CHECK(ps.step == 1);
+
+  a = ps.nextAction(1, cfg, 202);
+  CHECK(a == StaPsAction::SendInactivityParam);
+  checkParamCmd(a, 0, 250, kWmiStaPsParamInactivityTime, 250);
+  CHECK(!ps.completeAction(a, cfg, 0));
+  CHECK(ps.step == 1 && ps.appliedIdleMs == 0);
+  CHECK(!ps.completeAction(a, cfg, 1));
+  CHECK(ps.step == 2 && ps.appliedIdleMs == 250);
 
   a = ps.nextAction(1, cfg, 205);
   CHECK(a == StaPsAction::SendRxWakePolicy);
@@ -120,9 +143,13 @@ static void testCancelMidEnableNoSpuriousOff()
   cfg.idleMs = 200;
 
   StaPsAction a = ps.nextAction(1, cfg, 10);
-  CHECK(a == StaPsAction::SendInactivityParam);
+  CHECK(a == StaPsAction::SendDtimPolicy);
   ps.completeAction(a, cfg, 1);
   CHECK(ps.step == 1 && ps.applied == 0);
+  a = ps.nextAction(1, cfg, 11);
+  CHECK(a == StaPsAction::SendInactivityParam);
+  ps.completeAction(a, cfg, 1);
+  CHECK(ps.step == 2 && ps.applied == 0);
 
   // Cancel before mode ON is sent: must reset step and emit NO redundant mode OFF.
   cfg.wanted = false;
@@ -138,8 +165,8 @@ static void testTxExitPsAndIdleReentry()
   cfg.idleMs = 200;
   cfg.txExitPs = true;
 
-  // Bring PS ON first.
-  for (int i = 0; i < 4; ++i) {
+  // Bring PS ON first (DTIM policy + 3 PS params + mode ON).
+  for (int i = 0; i < 5; ++i) {
     const StaPsAction a = ps.nextAction(2, cfg, uint64_t(100 + i));
     CHECK(a != StaPsAction::None);
     ps.completeAction(a, cfg, 1);
@@ -182,16 +209,16 @@ static void testPauseFailureAndGenerationReset()
 
   // Send failure suppresses retry until config or generation changes.
   StaPsAction a = ps.nextAction(3, cfg, 100);
-  CHECK(a == StaPsAction::SendInactivityParam);
+  CHECK(a == StaPsAction::SendDtimPolicy);
   CHECK(!ps.completeAction(a, cfg, -1));
   CHECK(ps.failed && ps.nextAction(3, cfg, 105) == StaPsAction::None);
 
   // Changing idleMs clears suppression and retries cleanly.
   cfg.idleMs = 300;
   a = ps.nextAction(3, cfg, 110);
-  CHECK(a == StaPsAction::SendInactivityParam);
+  CHECK(a == StaPsAction::SendDtimPolicy);
   CHECK(!ps.failed);
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < 5; ++i) {
     a = ps.nextAction(3, cfg, uint64_t(110 + i));
     ps.completeAction(a, cfg, 1);
   }
@@ -212,7 +239,7 @@ static void testPauseFailureAndGenerationReset()
   CHECK(ps.applied == 1 && ps.paramsReady);
 
   a = ps.nextAction(4, cfg, 300);
-  CHECK(a == StaPsAction::SendInactivityParam);
+  CHECK(a == StaPsAction::SendDtimPolicy);
   CHECK(ps.generation == 4 && ps.applied == 0 && !ps.paramsReady && !ps.txAwake);
 
   // Ensure SendModeOff during concurrent disable does not miscount txExits.
@@ -231,11 +258,14 @@ static void testNotWantIntermediateStateAndReason()
   cfg.wanted = true;
   cfg.idleMs = 200;
 
-  // Enter intermediate step 1, then complete next param while !want: must NOT leave step stranded > 0.
+  // Enter intermediate step 2, then complete next param while !want: must NOT leave step stranded > 0.
   StaPsAction a = ps.nextAction(5, cfg, 10);
+  CHECK(a == StaPsAction::SendDtimPolicy);
+  ps.completeAction(a, cfg, 1);
+  a = ps.nextAction(5, cfg, 11);
   CHECK(a == StaPsAction::SendInactivityParam);
   ps.completeAction(a, cfg, 1);
-  CHECK(ps.step == 1 && ps.applied == 0);
+  CHECK(ps.step == 2 && ps.applied == 0);
 
   cfg.wanted = false;
   ps.completeAction(StaPsAction::SendRxWakePolicy, cfg, 1);
