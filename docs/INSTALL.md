@@ -291,7 +291,7 @@ echo "BOOT_IMG=$out/boot.img"
   --boot-arg 'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*'
   ```
 - **不要开启的项目**：首次验证不要加 `--profile daily`（会移除 `-v` 和自动复位）、不要加 `piano-sleep=1`（板级默认 `sleep-disabled = 1`，仍有已知自醒与灰屏问题）、不要加 `--persistent-data` 或 `--esp`。
-- 完整验收场景与 GPU/温控/视频/Wi-Fi 参数矩阵见 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md)；参数长度预算见 [boot-args.md](boot-args.md)（可先用 `tools/check-boot-args.py` 或 `tools/build boot --dry-run` 离线校验）。
+- 完整验收场景与 GPU/温控/视频/Wi-Fi 参数矩阵见 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md)；参数长度预算见 [boot-args.md](boot-args.md)（可先用 `tools/check-boot-args.py` 或 `tools/build boot --dry-run` 离线校验）。
 
 ---
 
@@ -354,7 +354,7 @@ sudo dmesg | grep -Ei 'Muyu|GOP|GMU|HFI|Piano|WS-Metal|SMMU|fault|timeout|panic'
 | 8 GB 机型进桌面卡顿或重启 | 默认 3 GiB 易失盘 + 2.5 GiB 压缩池预算过紧 | 按阶段 4 的 8 GB 覆写参数收紧 `data-volatile-mib`、`data-volatile-reserve-mib`、`vm_compression_limit` 并先关 `piano-video` |
 | `HFI P6` 失败、传感失读、异常升温或总线错误 | 硬件交互或温控/总线异常 | **立即停止并退回原系统**，不要循环重试，也不要加热测试停机 |
 
-更多验收矩阵与回归步骤见 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 与 [BUILDING.md](BUILDING.md)。
+更多验收矩阵与回归步骤见 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md) 与 [BUILDING.md](BUILDING.md)。
 
 ### 3. 从旧 `/Library/GPUBundles` 布局升级到方案 A（`/System/Library/Extensions`）
 

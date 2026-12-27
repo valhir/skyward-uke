@@ -71,7 +71,7 @@ def check(legacy_risk=False):
     xnu = ROOT / "kernel/patches" / version
     series, disk = inventory(xnu)
     index = tomllib.loads((xnu / "CLASSIFICATION.toml").read_text())
-    match = re.search(r"当前\s*(\d+)\s*项", (xnu / "README.md").read_text())
+    match = re.search(r"当前\s*(\d+)\s*项", (ROOT / "docs/kernel/xnu-12377.121.6-patches.md").read_text())
     validate(series, disk, index, int(match[1]) if match else -1)
     # ArmCpu loops over basenames, ArmDT uses the full repository-relative path.
     script = ast.parse((ROOT / "tools/build-support/kernel.py").read_text())

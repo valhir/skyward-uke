@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 小米平板 7 Pro Wi-Fi 操作与交接
 
-更新时间：2026-12-17。目标设备为 `muyu`（SM8635、WCN7850 `kiwi_v2`，PCI `17cb:1107`）。命令从仓库根目录运行。本文记录当前状态和操作入口；Boot 逐轮证据见 [Wi-Fi 流程历史](WIFI-MUYU-FLOW-HISTORY.md) 与 [RXDMA 章节索引](WIFI-QWZ-RXDMA.md)。
+更新时间：2026-12-17。目标设备为 `muyu`（SM8635、WCN7850 `kiwi_v2`，PCI `17cb:1107`）。命令从仓库根目录运行。本文记录当前状态和操作入口；Boot 逐轮证据见 [Wi-Fi 流程历史](../archive/wifi/WIFI-MUYU-FLOW-HISTORY.md) 与 [RXDMA 章节索引](../archive/wifi/WIFI-QWZ-RXDMA.md)。
 
 ## 当前状态
 
@@ -12,9 +12,9 @@
 
 ## 操作入口
 
-- 主机测试入口与覆盖说明：[`tools/README.md`](../../tools/README.md)；`tools/test-host.sh --list` 列出全部测试项，`--all` 执行全套主机测试（含 `PianoWifi/tests/*_host.cpp`）。
-- 驱动流程和验证依据：[Wi-Fi 流程历史](WIFI-MUYU-FLOW-HISTORY.md)。
-- RXDMA 研究章节：[RXDMA 索引](WIFI-QWZ-RXDMA.md)。
+- 主机测试入口与覆盖说明：[`tools/README.md`](../tools/README.md)；`tools/test-host.sh --list` 列出全部测试项，`--all` 执行全套主机测试（含 `PianoWifi/tests/*_host.cpp`）。
+- 驱动流程和验证依据：[Wi-Fi 流程历史](../archive/wifi/WIFI-MUYU-FLOW-HISTORY.md)。
+- RXDMA 研究章节：[RXDMA 索引](../archive/wifi/WIFI-QWZ-RXDMA.md)。
 - 日用 WPA2 构建归档：`../muyu-build/boot87-daily-wifi/`（离线构建，未因此授权刷机）。
 - 最新 WPA3 构建归档：`../muyu-build/boot88-wpa3-sae/`（离线构建，待实机验证）。
 
@@ -51,7 +51,7 @@
 
 ## 历史记录与兼容锚点
 
-逐轮历史见 [流程核查索引](WIFI-MUYU-FLOW.md) 和 [RXDMA 索引](WIFI-QWZ-RXDMA.md)。下列旧标题保留为兼容锚点，历史正文见 [Wi-Fi 流程历史](WIFI-MUYU-FLOW-HISTORY.md)；Boot 88 技术记录见 [RXDMA 第 83 节](WIFI-QWZ-RXDMA.md#83-pure-wpa3-only-wpa3-sae-group-19-nist-p-256-pmf-required-全栈离线实现与-boot-88-就绪)。
+逐轮历史见 [流程核查索引](../archive/wifi/WIFI-MUYU-FLOW.md) 和 [RXDMA 索引](../archive/wifi/WIFI-QWZ-RXDMA.md)。下列旧标题保留为兼容锚点，历史正文见 [Wi-Fi 流程历史](../archive/wifi/WIFI-MUYU-FLOW-HISTORY.md)；Boot 88 技术记录见 [RXDMA 第 83 节](../archive/wifi/WIFI-QWZ-RXDMA.md#83-pure-wpa3-only-wpa3-sae-group-19-nist-p-256-pmf-required-全栈离线实现与-boot-88-就绪)。
 
 ### Boot 59 实机对照归档
 

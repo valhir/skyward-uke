@@ -16,7 +16,7 @@
 
 ## 1. 当前已实现驱动与工程基线盘点
 
-当前处于 P0 收口阶段。以 [移植台账](../porting.toml) 的五级状态为准。25 项中，原厂硬件资料与诊断为 `planned`（2 项），主机环境、音频和 DPU 切片为 `host-verified`（3 项），其余 20 项为 `code-written`。`ram-verified` 与 `installed-verified` 均为 0 项。纯 RAM 验收须符合 [纯 RAM 报告规范](RAM-REPORTS.md)。
+当前处于 P0 收口阶段。以 [移植台账](../porting.toml) 的五级状态为准。25 项中，原厂硬件资料与诊断为 `planned`（2 项），主机环境、音频和 DPU 切片为 `host-verified`（3 项），其余 20 项为 `code-written`。`ram-verified` 与 `installed-verified` 均为 0 项。纯 RAM 验收须符合 [纯 RAM 报告规范](archive/RAM-REPORTS.md)。
 
 下表按 [内核集合](../tools/build-support/collection.py) 与用户态组件归类。未单列的模块不推定为已验证。所有未证实的 SM8635 硬件缺口均待对照 muyu 实时 FDT/厂商模块核实。
 
@@ -59,13 +59,13 @@ flowchart LR
 **目标**：补齐已有代码的实机验证和测试覆盖，为后续重构建立安全护栏。
 
 #### A1. 工作区清理（已完成）
-- 旧双跳图形栈（`userland/metal`、`userland/turnip`）已清理。`main` 在提交 `c267790` 后复核时工作区干净。[14 组清单](RAM-COMMIT-GROUPS.md) 留作历史复核参考。
+- 旧双跳图形栈（`userland/metal`、`userland/turnip`）已清理。`main` 在提交 `c267790` 后复核时工作区干净（原 14 组历史清单已退役删除）。
 
-#### A2. 纯 RAM 联合收官验证（见 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md)）
+#### A2. 纯 RAM 联合收官验证（见 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md)）
 1. **NativeMetal V2 + `MuyuThermal`**：
-   - 以历史 240 s 冒烟为对照，按 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 补齐 `thermal-0` / `thermal-9` 对照、**Chrome / Safari WebGPU/WebGL2、VS Code（Electron）、着色器缓存二次启动**及 15 分钟连续长稳回归。
+   - 以历史 240 s 冒烟为对照，按 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md) 补齐 `thermal-0` / `thermal-9` 对照、**Chrome / Safari WebGPU/WebGL2、VS Code（Electron）、着色器缓存二次启动**及 15 分钟连续长稳回归。
 2. **Wi-Fi Boot 87 & Boot 88（WPA3-SAE）**：
-   - 按 [wifi/README.md](wifi/README.md) 与 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 完成 Boot 87 加固镜像在 WPA2 下的稳态复测，以及 Boot 88 在 WPA3-only AP 下的 SAE Group 19 / PMF 入网实机验证。
+   - 按 [wifi/README.md](wifi/README.md) 与 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md) 完成 Boot 87 加固镜像在 WPA2 下的稳态复测，以及 Boot 88 在 WPA3-only AP 下的 SAE Group 19 / PMF 入网实机验证。
 3. **Video 硬解（`PianoVideo`）与拆分模块复测**：
    - 旧视频测试镜像使用了持久化配置，不能用于纯 RAM 验收。需在目标 muyu 上以当前版本复测多会话调度、AV1 Main10 `P010` 4K60、VP9 Profile 0/2（`piano-video-vp9=1`）以及 `MuyuAdspCore`/`MuyuPower`/`MuyuAudioBackend`/`PianoDwc3` 拆分后的联合/角色切换行为。
 
@@ -80,7 +80,7 @@ flowchart LR
 - **隐私与合规扫描（[tools/privacy-scan.py](../tools/privacy-scan.py)）**：已接入全树扫描、`--staged` 与 `--diff` 基线校验。
 - **`porting.toml` 校验与 GitHub Actions（[.github/workflows/checks.yml](../.github/workflows/checks.yml)）**：已启用 [tools/check-porting.py](../tools/check-porting.py) 与 macOS runner `tools/test-host.sh --all`。
 
-**Phase A 验收标准**：`git status` 干净；[RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 矩阵、Wi-Fi Boot 88、`PianoVideo` 多会话/VP9 与驱动拆分回归均有实机证据与 `porting.toml` 记录；`tools/test-host.sh --all` 与 CI checks 全绿。
+**Phase A 验收标准**：`git status` 干净；[RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md) 矩阵、Wi-Fi Boot 88、`PianoVideo` 多会话/VP9 与驱动拆分回归均有实机证据与 `porting.toml` 记录；`tools/test-host.sh --all` 与 CI checks 全绿。
 
 ---
 
@@ -93,7 +93,7 @@ flowchart LR
 - **待验证**：通过 `split-nousb.img`（`piano-usbhost=0 muyu-power=2 muyu-audio=192`）对比 `piano-usbhost=6` 与 `piano-usbhost=0` 下 `MuyuPower` 的电池/充电/UCSI、`MuyuAudioBackend` + `MuyuAudioOutput` 的扬声器/双麦全双工以及重启恢复行为（既有设备验证记录来自拆分前）。
 
 #### B2. 拆分独立温控与 CPUFreq 子系统（`MuyuThermal`，已完成拆解，待长稳评估）
-- **现状**：[MuyuThermalGuard.h](../drivers/soc/thermal/MuyuThermalGuard.h) 已迁入独立 kext [`MuyuThermal`](../drivers/soc/thermal/README.md)（[drivers/soc/thermal/](../drivers/soc/thermal/)），负责三组 `tsens-v2`（`0x0c228000` / `0x0c229000` / `0x0c22a000`）、三簇 CPU EPSS（A520 / A720 / X4）与总线投票统计，并通过 `muyu-thermal-gpu` 与 `MuyuGpu` 解耦协作；当前 `muyu-cpufreq` / `muyu-bus-dcvs` / `muyu-rpmh-unproxy` 默认仍为 `0`，待 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) `thermal-0` vs `thermal-9` 对照与 Park/AC 往返评估后逐项转正。
+- **现状**：[MuyuThermalGuard.h](../drivers/soc/thermal/MuyuThermalGuard.h) 已迁入独立 kext [`MuyuThermal`](drivers/soc/thermal/README.md)（[drivers/soc/thermal/](../drivers/soc/thermal/)），负责三组 `tsens-v2`（`0x0c228000` / `0x0c229000` / `0x0c22a000`）、三簇 CPU EPSS（A520 / A720 / X4）与总线投票统计，并通过 `muyu-thermal-gpu` 与 `MuyuGpu` 解耦协作；当前 `muyu-cpufreq` / `muyu-bus-dcvs` / `muyu-rpmh-unproxy` 默认仍为 `0`，待 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md) `thermal-0` vs `thermal-9` 对照与 Park/AC 往返评估后逐项转正。
 
 #### B3. 解除对外部 `UniXNU-xiaomipad8pro` 旧提交的构建期隐式依赖
 - **已完成部分**：平台源码和 `CmdDb.h` 已收归 [drivers/common/](../drivers/common/)；[tools/k27/](../tools/k27/) 与 [tools/k273/](../tools/k273/) 保存胶水、描述符、ADT 生成器、ABI 工具与 KC 补丁（按 `k27-kc`、`k273-kc` 顺序应用于 [固定版本 builder](../pins/kernel-build.lock.toml) 的临时副本，不再依赖 `native` 或 `caihong` 分支）；`NativeUfs` 已将构建宏切换为 `NATIVE_UFS_SM8635=1`（[drivers.py](../tools/build-support/drivers.py)）。
@@ -114,7 +114,7 @@ flowchart LR
 - **静态核查已知缺口（转正前必修）**：
   1. **DPU 10.x 活跃 mixer 读取**：`DpuSlices.h` 的 `activeMixers()` 和 `DpuPanel.h` 的 `resetPanelCtl()` 已基于 DPU 10.x `CTL_LAYER*` 推导活跃 LM/DSPP 掩码。该逻辑仍只有主机证据，真实寄存器语义待对照 muyu 实时 FDT/厂商模块核实。
   2. **SM8635 DSI 复位与影子寄存器核对**：`kDsiResetClocks`、`kDsiDmaCtrl1 (0x390)`、`kDsiShadow` 与 `kIntEnables` 待对照 muyu 实时 FDT/厂商模块核实。`DpuSlices.cpp` 的 `voteModeBandwidth()` 已包含门控与预算检查，但尚未取得 SM8635 真机长稳帧时基证据。`piano-dpu-refresh-db=1|2` 的影子寄存器顺序需在纯 RAM 实机先跑 `piano-dpu-refresh=plan` 再单变量验证。
-  3. **硬件光标与 UBWC4 零拷贝**：`piano-dpu-cursor=1` 与 `piano-dpu-ubwc=2` 在 `NativeGopDisplay` + `PianoDpu` 链路有 240 s 历史冒烟记录（见 [GPU-NATIVEMETAL-V2.md](../docs/GPU-NATIVEMETAL-V2.md)），后续需纳入 15 分钟桌面长稳回归。
+  3. **硬件光标与 UBWC4 零拷贝**：`piano-dpu-cursor=1` 与 `piano-dpu-ubwc=2` 在 `NativeGopDisplay` + `PianoDpu` 链路有 240 s 历史冒烟记录（见 [GPU-NATIVEMETAL-V2.md](GPU-NATIVEMETAL-V2.md)），后续需纳入 15 分钟桌面长稳回归。
 
 #### C2. 实现 SM8635 (`cliffs`) 系统级真睡眠与唤醒（`s2idle` / `MuyuSleep`）
 - **参考**：`UniXNU-sheng` `ShengSleep.cpp` + `ShengDisplayStandby.cpp`，以及 `UniXNU-xiaomipad8pro` `PianoSleep` / `local/arm64-*-s2idle-*` 经验。

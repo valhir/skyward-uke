@@ -182,7 +182,7 @@ the kernel collection. Read the active mask and summary on macOS with `sysctl ma
 | 7 | `0x0080` | `#174 xnuconfig-work-interval-counters` | Atomic counters in `work_interval_ctl` (`kern.work_interval_stats`) |
 | 8 | `0x0100` | `#168 xnuconfig-timebase-trap-count` | Slow-path trap counter (`machdep.timebase_traps`) |
 
-See [`docs/C1-WINZ2-DIFF-REPORT.md`](C1-WINZ2-DIFF-REPORT.md) and `tools/effective-config-report.py`
+See [`docs/C1-WINZ2-DIFF-REPORT.md`](archive/C1-WINZ2-DIFF-REPORT.md) and `tools/effective-config-report.py`
 for the full `winW` vs `winZ2` diff and `config.plist` binary-search plan.
 
 ## Companion Tools

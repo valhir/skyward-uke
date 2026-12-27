@@ -72,7 +72,7 @@
 | [drivers/soc/wifi/PianoWifi/PianoWifi.cpp](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) | ✅ 已纳入 | `drivers.py:501`、`collection.py:21`、`tools/build:416`。`psTurn()` 的 `if (!want) gPs.step = 0;` 卫生修复已写入（STA PS 默认值仍保持 `0`）；4 KiB IOMMU/DMA 粒度常量与 `static_assert` 已加固 |
 | [userland/native-metal-v2/patches/0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch](../userland/native-metal-v2/patches/0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch) | ✅ 已入锁（`check-pins.py` 通过） | [series](../userland/native-metal-v2/patches/series) 第 8 行与 [pins/native-metal-v2.lock.toml](../pins/native-metal-v2.lock.toml) `[nativemetal].patches` / `[local_sha256]` 已同步（`0008` 与新 `series` 摘要校验通过） |
 | [userland/frametrace-analyze/](../userland/frametrace-analyze/) | ❌ 不在默认构建（符合预期） | `drivers.py`、`collection.py`、`tools/build`、`image/`、`pins/` 均无引用，不在 `BOOT.BIN` 内。[Makefile](../userland/frametrace-analyze/Makefile) 默认编译宿主 `build/muyu-trace`；若需在目标板运行，须单独按第 9 节交叉编译为 `arm64e-apple-macos14.0` 并执行 4 KiB 页签名，且需另行部署（不会自动进镜像） |
-| [userland/wifi-services/](../userland/wifi-services/) | ✅ 未意外接线 | 全仓 `image/`、`tools/`、`pins/`、`boards/` 零引用；[README.md](../userland/wifi-services/README.md) 明确 `piano-wifi-join` 尚无 Objective-C/CoreWLAN 可执行体，未接入 `image/` 与 `trustcache` |
+| [userland/wifi-services/](../userland/wifi-services/) | ✅ 未意外接线 | 全仓 `image/`、`tools/`、`pins/`、`boards/` 零引用；[README.md](userland/wifi-services/README.md) 明确 `piano-wifi-join` 尚无 Objective-C/CoreWLAN 可执行体，未接入 `image/` 与 `trustcache` |
 
 > **工作区其它并行变更备注**：`git status` 显示 [tools/esp-image](../tools/esp-image) 已改 `-c 2` 并加 FAT32 几何校验；另存在 `drivers/soc/video/PianoVideo/PianoVideo.cpp`、`firmware/boot-manager/ErhaiBootBridge.c`、`tools/muyu_memory_dynamic.py`、`docs/MUYU-DYNAMIC-MEMORY.md`、`tools/cursor-scan.sh` 改动。打包集成候选前务必先确认每项改动是否属于本轮冻结范围。
 
@@ -172,7 +172,7 @@
 | KeyStore 窄移植 | `KeyStoreStandIn.cpp`（`AKSHandle.systemKeychain (-6)` 只读状态/配置路径、DER 序列化增强） | 源码已入工作区且被 `drivers.py` 纳入（注：`XNU_TARGET_OS_OSX` 隐式传入问题见第 2 节） |
 | PianoDpu | `DpuCursor.h` / `DpuFlip.cpp` / `DpuFlip.h` / `PianoDpuFlipClient.h`（`piano-dpu-cursor` 与诊断/实验开关全部默认 `0`，全量 `revert()` 读回与 `cursor-off` 非致命拒绝码） | 源码已入工作区且被 `drivers.py` 纳入（主机测试通过，待内核交叉编译与实机验证） |
 | NativeMetal V2 `0008` | `0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch`（`loop_iv_strength_reduce` SSA 支配修复） | 锁文件已同步；需在容器构建新 bundle 并重新打包进 seed |
-| PianoWifi 卫生修复 | `psTurn()` `!want` 归零 `gPs.step`（见 [userland/wifi-services/README.md](../userland/wifi-services/README.md#L45-L55)） | 源码已入工作区（STA PS 默认 `0`） |
+| PianoWifi 卫生修复 | `psTurn()` `!want` 归零 `gPs.step`（见 [userland/wifi-services/README.md](userland/wifi-services/README.md#L45-L55)） | 源码已入工作区（STA PS 默认 `0`） |
 | ESP 工具 | `tools/esp-image` `-c 2` + FAT32 几何校验与回读 SHA-256 | 工作区已改 |
 
 ---
@@ -231,7 +231,7 @@ python3 tools/esp-image "$OUT/BOOT.BIN" "$OUT/esp-integ-12g.img" \
   --blocks 262144 --first-lba 18690048
 ```
 
-> 若本次需先验证纯净改动、零写持久盘，应优先打纯 RAM 镜像（`--boot-arg data-persist=0 --boot-arg piano-nvram-log=0`）并参照 [docs/RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 验证通过后再生成持久 ESP 候选。
+> 若本次需先验证纯净改动、零写持久盘，应优先打纯 RAM 镜像（`--boot-arg data-persist=0 --boot-arg piano-nvram-log=0`）并参照 [docs/RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md) 验证通过后再生成持久 ESP 候选。
 
 ---
 
@@ -317,13 +317,13 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
 | --- | --- | --- | --- |
 | `015cc7e` | `NativeAdrenoPublish` 5 段 `SubmitManifestFlex` `submit-segs` 10s 汇总（`ca-metal-stats=1` 或 `MUYU_GPU_TRACE_ON()` 门控） | 主机测试通过，**未上机** | `drivers/soc/gpu/drivers/Adreno740/NativeAdrenoPublish.cpp` |
 | `b83e38a` | `MuyuMemoryFdt` + `MuyuMemoryHandoff` 接入 `boot/darwin/DarwinLoader.c`（保留静态回退） | 主机测试通过，**未接入 EDK2 staging/缓存键、未上机** | `boot/darwin/muyu/` |
-| `ba69bc5` | `DpuFlip.cpp::aperturePage()` 允许 16 KiB CPU 页下 `+0/+4K/+8K/+12K` 4 KiB SMMU 子页 | 主机测试通过，**未上机** | [HYBRID-16K-STAGE-M1.md](HYBRID-16K-STAGE-M1.md) |
-| `296328c` | `ArmSmmu4K` / `DpuSmmu.h` P0+P1（脏范围 clean、原子 PTE、可选 bit 52 Contiguous、`TLBIASID`/`TLBIVAL` 批处理） | 主机测试通过，**未上机** | [HYBRID-16K-STAGE-M1.md](HYBRID-16K-STAGE-M1.md) |
-| `091cb79` | XNU `local/arm64-bcm2837-16k-option.patch`（默认关闭，仅 `-DXNU_ARM64_16K_PAGES=1` 启用） | 补丁入 `series`，**未实机首启** | [HYBRID-16K-STAGE-M1.md](HYBRID-16K-STAGE-M1.md) |
+| `ba69bc5` | `DpuFlip.cpp::aperturePage()` 允许 16 KiB CPU 页下 `+0/+4K/+8K/+12K` 4 KiB SMMU 子页 | 主机测试通过，**未上机** | [HYBRID-16K-STAGE-M1.md](archive/HYBRID-16K-STAGE-M1.md) |
+| `296328c` | `ArmSmmu4K` / `DpuSmmu.h` P0+P1（脏范围 clean、原子 PTE、可选 bit 52 Contiguous、`TLBIASID`/`TLBIVAL` 批处理） | 主机测试通过，**未上机** | [HYBRID-16K-STAGE-M1.md](archive/HYBRID-16K-STAGE-M1.md) |
+| `091cb79` | XNU `local/arm64-bcm2837-16k-option.patch`（默认关闭，仅 `-DXNU_ARM64_16K_PAGES=1` 启用） | 补丁入 `series`，**未实机首启** | [HYBRID-16K-STAGE-M1.md](archive/HYBRID-16K-STAGE-M1.md) |
 | `b29cefa` | `TAIL_ONLY_BOOT_PREFIXES` 下沉使 `head` 降至 `512 B`（RAM）/ `480 B`（持久）；新增 `--page-profile 4k\|mixed16k` 与 `build-native-metal-v2.py --codesign-pagesize` | 主机单测通过，**未上机** | [tools/build](../tools/build)、[tools/boot-build-kc.py](../tools/boot-build-kc.py)、[tools/build-native-metal-v2.py](../tools/build-native-metal-v2.py) |
-| `93fd631` | NativeMetal V2 `0009..0016`（PR #84 热路径回移，含 `0014` `NO_CPU_MAP` 占位默认关闭）+ `0017`（`submitSeq` 水线排空） | 离线主机测试通过，**`0008..0017` 均未重种入平板** | [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md) |
+| `93fd631` | NativeMetal V2 `0009..0016`（PR #84 热路径回移，含 `0014` `NO_CPU_MAP` 占位默认关闭）+ `0017`（`submitSeq` 水线排空） | 离线主机测试通过，**`0008..0017` 均未重种入平板** | [userland/native-metal-v2/README.md](userland/native-metal-v2/README.md) |
 | `fb06676` | `tools/project_overlay.py` 离线原型（USTAR/签名/页粒度/全量 `trustcache` 校验） | 纯合成主机测试通过，**`tools/build` 尚未接入 `--project-image`、未上机** | [PROJECT-OVERLAY-PLAN.md](PROJECT-OVERLAY-PLAN.md) |
-| `ae0ba2a` | 文档：`HYBRID-16K-STAGE-M1.md`、`UPSTREAM-PATCH-GAP.md`、`S2IDLE-SM8635-PLAN.md`、`AVBTOOL-PIN-PROPOSAL.md`、设备记录草案 | 纯离线文档 | [UPSTREAM-PATCH-GAP.md](UPSTREAM-PATCH-GAP.md) |
+| `ae0ba2a` | 文档：`HYBRID-16K-STAGE-M1.md`、`UPSTREAM-PATCH-GAP.md`、`S2IDLE-SM8635-PLAN.md`、`AVBTOOL-PIN-PROPOSAL.md`、设备记录草案 | 纯离线文档 | [UPSTREAM-PATCH-GAP.md](archive/UPSTREAM-PATCH-GAP.md) |
 
 ---
 
@@ -397,7 +397,7 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
 
 ### 10.3 台阶 ②｜单变量：`EPSS` `95/80/95` + `muyu-thermal-performance=1`（保留 `muyu-thermal-off=0` 保护）
 
-> **依据（`O1-E` 离线审计结论，详见 [UPSTREAM-PATCH-GAP.md](UPSTREAM-PATCH-GAP.md#L144-L207)）**：
+> **依据（`O1-E` 离线审计结论，详见 [UPSTREAM-PATCH-GAP.md](archive/UPSTREAM-PATCH-GAP.md#L144-L207)）**：
 > - SM8635 正常桌面温度 `40–55 °C`（`band=0`），限频来自静态策略表 [Governor.h](../drivers/soc/thermal/Governor.h#L48-L60) `limitTargets()` 而非热节流。
 > - **重要陷阱**：**仅提高 `muyu-cpufreq` / `muyu-cpufreq-prime` 无效**——`Profile::AC` 下仍被 `{95,85,80}` 截断（`dom1=2362 MHz`、`dom2=2304 MHz`），`Profile::Battery`/`Unknown` 下更被 `{95,70,60}` 截断（`dom1=2074 MHz`、`dom2 req=1901 / live=2150 MHz`，因共享 APC1 `srb=0x1` 抬升）；且 `dom0` 另受 `kDom0InteractiveMaxPct=65` 限制（`1478 MHz`）。
 > - **必须在有效 AC 外接电源下同时传入 `muyu-thermal-performance=1`**，才会进入 `Profile::Performance` 解锁 `{95,95,95}`（`dom1` → `2803 MHz`、`dom2` → `3014 MHz`）。
@@ -473,7 +473,7 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
    - **固定原 `data_seed` 字节不变**（`scratch-data-nmv2-115g.img` 绝不重打/修改），以保持 `SHNGSEED2` `seedIdentity` 完全一致；**严禁传 `data-store-replace=1`**，零写/零清 `macos_data`。
    - **全量 Mach-O `trustcache` 校验**：对最终 `root + data_seed + scratch-project.img` 执行 `tools/project_overlay.py --verify`（及 `image/trust_gate.py` `gate()`），确认 `seed + project <= 256 MiB` 且全部可签名切片 100% 覆盖、`--pagesize 4096` 与 `4k` 内核匹配、`NativeAdrenoMetalV2.publish` 位于 `required_markers`。
    - 透传 `--project-image <scratch-project.img>` 与 `--boot-arg project-image=1`，按 `10.3` 表复核 `head <= 780/895`（含台阶 ② EPSS 时实测 `645/895`）。
-   - **`0014` `NO_CPU_MAP` 必须保持关闭**：在 `nm_v2_resource_reset_ubwc_flags` 完成 GPU-timeline 延迟清零闭环前，**严禁**从 FFI/ObjC 传入 `0x20`（见 [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md#L23)）。
+   - **`0014` `NO_CPU_MAP` 必须保持关闭**：在 `nm_v2_resource_reset_ubwc_flags` 完成 GPU-timeline 延迟清零闭环前，**严禁**从 FFI/ObjC 传入 `0x20`（见 [userland/native-metal-v2/README.md](userland/native-metal-v2/README.md#L23)）。
    - **`0017` 可做 AB 对照**：默认启用 `submitSeq` 水线排空；若需与旧全排空行为对照或紧急止损，在 `WindowServer` 环境中设置 `NM_V2_WS_FULL_DRAIN=1` 强制回退全排空。
 2. **启动日志与功能验收**：
    - [ ] 核查开机日志确认 **`project image: ..., stage 5, ..., 0 refused, status 0`**（`native_project_stage=5`、`refused=0`、`status=0`）。
@@ -485,7 +485,7 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
 
 > **隔离红线**：**绝不覆写持久 `macos_esp` 或 `macos_data`**；本阶段仅产出独立目录的纯 RAM 临时 `boot.img`，使用 `fastboot boot` 启动验证，通过后再讨论持久化迁移。
 
-1. **构建关键约束（依据 [HYBRID-16K-STAGE-M1.md](HYBRID-16K-STAGE-M1.md) 与 `ae0ba2a` 实查）**：
+1. **构建关键约束（依据 [HYBRID-16K-STAGE-M1.md](archive/HYBRID-16K-STAGE-M1.md) 与 `ae0ba2a` 实查）**：
    - **独立输出目录**：例如 `OUT16="$HOME/muyu-build/k27-16k-$(date -u +%Y%m%dT%H%M%SZ)"`（严禁复用 `4k` 构建目录）。
    - **页表配置**：传 **`--page-profile mixed16k`**（开启 `-DXNU_ARM64_16K_PAGES=1`，默认值 **`vm_compression_limit=163840`** = `2.5 GiB` @ 16 KiB；若要 `6 GiB` 则显式传 `--boot-arg vm_compression_limit=393216`；**绝不可把 4K 页数 `655360`/`1572864` 原样带入**，否则分别膨胀成 `10 GiB`/`24 GiB`）。
    - **保持 `-DXNU_NATIVE_CS_HASH_CACHE=1`**：`NativeUfs.cpp:2413-2422` 对 `cs_native4k_*` 有无条件链接依赖，不可直接改 `0`；`PAGE_SHIFT == 14` 下运行期会自动旁路 pre-hash。

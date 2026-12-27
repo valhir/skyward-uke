@@ -77,7 +77,7 @@
 
 ## 7. Ath12kWifi 与 QcaBluetooth（WCN7850 参考上游）
 
-详细逐模块对比见 [`docs/WIFI-BT-UPSTREAM.md`](WIFI-BT-UPSTREAM.md)。两者均以 `role = "reference-only"` 登记于 [`layers.toml`](../layers.toml)，**不替换**本仓库现有 `PianoWifi` 与 `Sm8750Bluetooth` 基座。
+详细逐模块对比见 [`docs/WIFI-BT-UPSTREAM.md`](archive/WIFI-BT-UPSTREAM.md)。两者均以 `role = "reference-only"` 登记于 [`layers.toml`](../layers.toml)，**不替换**本仓库现有 `PianoWifi` 与 `Sm8750Bluetooth` 基座。
 
 | 上游 PR | 分类 | 说明 |
 | --- | --- | --- |

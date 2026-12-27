@@ -4,9 +4,8 @@ This document summarizes the `muyu` boot chain ported from upstream `erhai` `0.1
 (`190aa67`), including `f9c99b2` (`macos_nvram` boot guard counters) and
 `619ba8c` / #327 (one-shot fastboot target via Stage 0 mailbox and UEFI).
 
-> Hardware status: `boards/muyu/board.toml` intentionally omits `[boot.stage0]`
-> until SM8635 `sdam_offset`, `sdam_stage_offset`, `mailbox_base`, and stock
-> `boot_a` AVB properties are verified on live hardware. All tooling loads
+> Hardware status: `boards/muyu/board.toml` `[boot.stage0]` parameters remain
+> subject to live verification (`待对照 muyu 实时 FDT/厂商模块核实`). All tooling loads
 > addresses from `board.toml` with no hardcoded board addresses.
 
 ## ESP Layout (`macos_esp`)

@@ -67,10 +67,10 @@
 | 机制 | `erhai` 参考实现位置 | `muyu` 对照与差异 |
 | --- | --- | --- |
 | `PROJECT_MOUNTS` 列表 | `tools/build-support/desktop.py:26-37` | 含 `Library/Application Support/onepluspad-2pro-macos`、4 个 `Library/Firmware/*`、`System/Library/Extensions`、`System/Library/Launch{Agents,Daemons}`、`System/Library/Video/Plug-Ins`、`opt/erhai`；Metal 插件放在 `System/Library/Extensions` |
-| `RELOCATED` 与软链脚本 | `tools/build-support/desktop.py:40-93`、`image/project-links.sh:1-58` | 共享目录（`usr/local/bin/`、`Applications/`、`Library/Displays/` 等）留在 Data 保持可写，文件重定位进 `/opt/erhai` 或 `System/Library/Launch*`，并在开机同步软链与 `disabled-jobs`；`muyu` 对应应使用 `/opt/muyu` 与 `org.muyu.project-links`，且**不引入** `erhai-persist.sh`（参见 [wifi-services/README.md](../userland/wifi-services/README.md#L69-L77)，`muyu` 已有 `piano-rtc=1` 与 `macos_nvram`） |
+| `RELOCATED` 与软链脚本 | `tools/build-support/desktop.py:40-93`、`image/project-links.sh:1-58` | 共享目录（`usr/local/bin/`、`Applications/`、`Library/Displays/` 等）留在 Data 保持可写，文件重定位进 `/opt/erhai` 或 `System/Library/Launch*`，并在开机同步软链与 `disabled-jobs`；`muyu` 对应应使用 `/opt/muyu` 与 `org.muyu.project-links`，且**不引入** `erhai-persist.sh`（参见 [wifi-services/README.md](userland/wifi-services/README.md#L69-L77)，`muyu` 已有 `piano-rtc=1` 与 `macos_nvram`） |
 | 全量 APFS `trustcache` | `tools/build-support/desktop.py:247-343` | 对最终 `root` + `data_seed` + `project_image` APFS 字节运行 `trust_gate.scan()` 与 `make_trust()`，输出 `graphics.trustcache` |
 | Bundle 拼接与门禁 | `tools/boot-build-kc.py:203-204,215-216,227-228,262-266,283-288`、`tools/build:1220-1232,1719,1766-1767,1870-1880,1917-1918` | 要求 `--project-image` 必须配合 `--data-seed`，自动追加 `project-image=1`，执行 `fields[2] += project_image` 并校验 `<= 256 MiB`，打包后立即调用 `trust_gate.gate()` 终验 |
-| 签名页粒度 | `muyu` 当前保持 `4096`（见 [build-native-metal-v2.py](../tools/build-native-metal-v2.py#L323-L328) 与 [MIXED-PAGES-AUDIT.md](MIXED-PAGES-AUDIT.md)） | SM8635 已实测 `MuyuTGran16=1`，但策略为先冲 120 fps、后迁 16 KiB（Stage M0→M5）；因此原型必须同时支持 `--pagesize 4096\|16384` 并默认/严检错配 |
+| 签名页粒度 | `muyu` 当前保持 `4096`（见 [build-native-metal-v2.py](../tools/build-native-metal-v2.py#L323-L328) 与 [MIXED-PAGES-AUDIT.md](archive/MIXED-PAGES-AUDIT.md)） | SM8635 已实测 `MuyuTGran16=1`，但策略为先冲 120 fps、后迁 16 KiB（Stage M0→M5）；因此原型必须同时支持 `--pagesize 4096\|16384` 并默认/严检错配 |
 
 ---
 
@@ -134,7 +134,7 @@
 无论选 A 或 B，打包清单必须把 `NativeAdrenoMetalV2.publish` 列入 `required_markers`（与 `.bundle` 同父目录），通过 [project_overlay.py](../tools/project_overlay.py) 与 `trust_gate.py` 双重校验，并在纯 RAM 启动日志确认 `project image: ..., stage 5, ..., 0 refused, status 0`。
 
 ### Step 3：迁出未来用户态服务与工具
-1. **Wi-Fi 服务**：注意 [userland/wifi-services/README.md](../userland/wifi-services/README.md#L4) 明确当前仍为离线草案且 CoreWLAN 后端未实现。后续实机具备条件并定型后，可将可执行文件放入 `opt/muyu/libexec/`、plist 放入 `System/Library/LaunchDaemons/`（`MNT_UNION`）；凭据 Profile `/private/var/db/piano-wifi/profile` **必须继续留在可写 Data 卷**，绝不打入项目映像。
+1. **Wi-Fi 服务**：注意 [userland/wifi-services/README.md](userland/wifi-services/README.md#L4) 明确当前仍为离线草案且 CoreWLAN 后端未实现。后续实机具备条件并定型后，可将可执行文件放入 `opt/muyu/libexec/`、plist 放入 `System/Library/LaunchDaemons/`（`MNT_UNION`）；凭据 Profile `/private/var/db/piano-wifi/profile` **必须继续留在可写 Data 卷**，绝不打入项目映像。
 2. **命令行与诊断工具**：`userland/gop-shot`、`userland/frametrace-analyze` 等放入 `opt/muyu/bin/`，由开机软链脚本（对标 `image/project-links.sh`）在 `/usr/local/bin/` 维护只读指向 `/opt/muyu/bin/...` 的符号链接，并清理失效悬空链。
 
 ### Step 4：无损升级 `PR #84` / `0008` 与日常迭代

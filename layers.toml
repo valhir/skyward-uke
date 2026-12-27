@@ -213,7 +213,6 @@ globs = [
     "drivers/common/policy/**",
     "drivers/common/ramblock/**",
     "drivers/common/smmu/**",
-    "drivers/common/README.md",
 ]
 upstream = "erhai"
 upstream_commit = "821a644b2e47f6238feaaca9ad42b92ad37e1c00"
@@ -296,8 +295,6 @@ globs = [
     "drivers/common/MuyuDevProxy/**",
     "drivers/common/config/**",
     "firmware/muyu/**",
-    "drivers/README.md",
-    "kernel/README.md",
 ]
 notes = "muyu board config, audio/touch/input/backlight drivers, and board firmware."
 

@@ -23,7 +23,7 @@
 
 ## 2026-12-20 窗口 A/B 实测更新
 
-> 以下为 `muyu`（12 GB，持久化测试配置 `data-persist=2`）窗口 A/B 的只读实测与排障记录；不替代 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 纯 RAM（`data-persist=0`、`piano-nvram-log=0`）验收，`porting.toml` 等级不升级。**Stage M0 修复与离线 PR #84 均尚未实机验证**；`NativeMetal V2 0008` 暂未重种入平板。
+> 以下为 `muyu`（12 GB，持久化测试配置 `data-persist=2`）窗口 A/B 的只读实测与排障记录；不替代 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md) 纯 RAM（`data-persist=0`、`piano-nvram-log=0`）验收，`porting.toml` 等级不升级。**Stage M0 修复与离线 PR #84 均尚未实机验证**；`NativeMetal V2 0008` 暂未重种入平板。
 
 ### 显示与 GPU 性能基线及 5 个已排除假警报
 
@@ -40,7 +40,7 @@
   - `late_arrival_before_flpreq`：**`173`（`71.8%`）** — `ws_main_thread` `45.3%` `CGXRunOneEventPass` + `30%` 帧串行双 GPU 提交 + `finish_external_update` `50/70` `__psynch_cvwait` 等 `rt-submit` offload。
   - `dpu_work_clean`：**`63`（`26.1%`）** — `clean-skip=0` 下 `1.20 ms` `DC CVAC`。
   - 其余 `5` 帧（约 `2.1%`）待后续细化采样。
-- **16 KiB 页表支持与策略**：实测 `MuyuTGran4=0`、`MuyuTGran64=0`、`MuyuTGran16=1`，SM8635 Gunyah EL1 原生支持 16 KiB 页表；已新发现 3 处 16K 硬阻断（见 [MIXED-PAGES-AUDIT.md](MIXED-PAGES-AUDIT.md)），采用“先冲 120 fps、后迁 16 KiB（Stage M0→M5）”策略（Stage M0 修复尚未实机验证）。
+- **16 KiB 页表支持与策略**：实测 `MuyuTGran4=0`、`MuyuTGran64=0`、`MuyuTGran16=1`，SM8635 Gunyah EL1 原生支持 16 KiB 页表；已新发现 3 处 16K 硬阻断（见 [MIXED-PAGES-AUDIT.md](archive/MIXED-PAGES-AUDIT.md)），采用“先冲 120 fps、后迁 16 KiB（Stage M0→M5）”策略（Stage M0 修复尚未实机验证）。
 
 ### 双真机 FDT 与 `ramoops` `1+3 MiB` 布局
 
@@ -96,7 +96,7 @@ done
 
 ## 2026-12-21 120 fps 里程碑（`winW-final-12g` LKG）与已知限制
 
-- **当前最佳状态**：持久化 12 GB 线（`winW-final-12g`，tag `v-120fps-winW`）已完成方案 A（`/System/Library/Extensions/NativeAdrenoMetalV2.bundle`，已 `git revert 1367d95`）、368 项内置只读 `air-cache.nmpack` 与 `machdep.muyu_gpu_turbo_busy_pct=70` 默认化；拖窗 3 轮均值 **`118.589 fps`**（`0.691%` 长帧），`winV` TestUFO 稳态 **`118.497–120.000 fps`**（`950 MHz`，`band=0`）。详见 [120FPS-MILESTONE.md](120FPS-MILESTONE.md)。
+- **当前最佳状态**：持久化 12 GB 线（`winW-final-12g`，tag `v-120fps-winW`）已完成方案 A（`/System/Library/Extensions/NativeAdrenoMetalV2.bundle`，已 `git revert 1367d95`）、368 项内置只读 `air-cache.nmpack` 与 `machdep.muyu_gpu_turbo_busy_pct=70` 默认化；拖窗 3 轮均值 **`118.589 fps`**（`0.691%` 长帧），`winV` TestUFO 稳态 **`118.497–120.000 fps`**（`950 MHz`，`band=0`）。详见 [120FPS-MILESTONE.md](archive/120FPS-MILESTONE.md)。
 - **已知限制**：
   1. **WindowServer 帧余量紧凑**：`SwapSub[N+1] - GpuRetire[N]` `p50 ≈ +7.2 ms`（`100.0%` 串行，GPU 约 `1.15 ms`），遇后台抢占 CPU 时易掉落一个 vsync。
   2. **冷编译大着色器峰值高**：无缓存时 `fixed_frag_lph_cpf spec=Xghfc` 在 `ir3_spill::compute_next_distance()` 峰值达 `2.20 GiB / >38 s`（`WebKit.GPU` 达 `1.98 GiB / ~45 s`）。当前靠内置 368 项 `air-cache.nmpack` 规避；根治方案见 [GPU-NATIVEMETAL-V2.md](GPU-NATIVEMETAL-V2.md) 第 7 节。

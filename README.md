@@ -4,7 +4,7 @@
 小米平板 7 Pro（`muyu` / SM8635）原生 macOS 移植与驱动开发仓库。
 
 > [!WARNING]
-> **研究开发阶段，仅限已授权的临时纯 RAM 引导。** 持久化 16 KiB 测试线已达成 **Wave F (`v-z27` / `winZ27-16k`) 与 `winZ28`** 基线（详见 [WAVE-E-RELEASE-REPORT.md](docs/WAVE-E-RELEASE-REPORT.md)），含 `panel=2` 冷睡 `1,495 mW`、`QD=4` 顺序读 `4,084 MB/s`、4K120 HEVC 解码 `167.46 fps`、4K HEVC 编码 `40.10 fps`、`muyu-cpu-governor=1` + 84/89/94 °C 突发温控窗口；历史 120 fps 里程碑见 [120FPS-MILESTONE.md](docs/120FPS-MILESTONE.md)。纯 RAM / `daily` 验收仍待收口（`ram-verified: 0` / `installed-verified: 0`）；切勿刷写或修改受保护原厂分区。仓库不含 Apple 系统文件、原厂固件、身份或校准数据。
+> **研究开发阶段，仅限已授权的临时纯 RAM 引导。** 持久化 16 KiB 测试线已达成 **Wave F (`v-z27` / `winZ27-16k`) 与 `winZ28`** 基线（详见 [WAVE-E-RELEASE-REPORT.md](docs/archive/WAVE-E-RELEASE-REPORT.md)），含 `panel=2` 冷睡 `1,495 mW`、`QD=4` 顺序读 `4,084 MB/s`、4K120 HEVC 解码 `167.46 fps`、4K HEVC 编码 `40.10 fps`、`muyu-cpu-governor=1` + 84/89/94 °C 突发温控窗口；历史 120 fps 里程碑见 [120FPS-MILESTONE.md](docs/archive/120FPS-MILESTONE.md)。纯 RAM / `daily` 验收仍待收口（`ram-verified: 0` / `installed-verified: 0`）；切勿刷写或修改受保护原厂分区。仓库不含 Apple 系统文件、原厂固件、身份或校准数据。
 
 ## 目标硬件与构建基线
 
@@ -69,7 +69,7 @@ tools/build boot --profile bringup --inputs "$MUYU_INPUTS" --output "$out" \
   --boot-arg data-persist=0 --boot-arg piano-nvram-log=0
 ```
 
-只编译 `PianoPolicy` 对象可运行 `tools/build t1 --inputs "$MUYU_INPUTS" --output "$out"`。细节见 [BUILDING.md](docs/BUILDING.md)、[boot-args.md](docs/boot-args.md) 与 [tools/README.md](tools/README.md)。
+只编译 `Sm8750Policy` 对象可运行 `tools/build t1 --inputs "$MUYU_INPUTS" --output "$out"`。细节见 [BUILDING.md](docs/BUILDING.md)、[boot-args.md](docs/boot-args.md) 与 [tools/README.md](docs/tools/README.md)。
 
 ### 3. 临时纯 RAM 启动（仅限已授权设备）
 
@@ -87,7 +87,7 @@ Get-FileHash .\boot.img -Algorithm SHA256
 fastboot -s $env:MUYU_SERIAL boot .\boot.img
 ```
 
-失败时立即停止并按原厂流程恢复，完整检查项见 [INSTALL.md](docs/INSTALL.md) 与 [RAM-CLOSEOUT.md](docs/RAM-CLOSEOUT.md)。
+失败时立即停止并按原厂流程恢复，完整检查项见 [INSTALL.md](docs/INSTALL.md) 与 [RAM-CLOSEOUT.md](docs/archive/RAM-CLOSEOUT.md)。
 
 ## 当前进度
 
@@ -127,7 +127,7 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
 
 ### 实机联合验证记录（2026-12-19，12 GB 持久化环境）
 
-> 以下为 `muyu`（12 GB + 256 GB）在持久化测试配置（`data-persist=2`、`macos_esp` + `EFI/UniXNU/unixnu.toml`）下的实机观测；不替代 [RAM-CLOSEOUT.md](docs/RAM-CLOSEOUT.md) 要求的纯 RAM（`data-persist=0`、`piano-nvram-log=0`）验收，`porting.toml` 等级暂不升级。
+> 以下为 `muyu`（12 GB + 256 GB）在持久化测试配置（`data-persist=2`、`macos_esp` + `EFI/UniXNU/unixnu.toml`）下的实机观测；不替代 [RAM-CLOSEOUT.md](docs/archive/RAM-CLOSEOUT.md) 要求的纯 RAM（`data-persist=0`、`piano-nvram-log=0`）验收，`porting.toml` 等级暂不升级。
 
 - **已通过项**：
   - **存储与内存（`NativeUfs` / `NativeRamBlock`）**：扩容后 `/System/Volumes/Data` 达 `116 GiB`（可用 `113 GiB`，`--data-mib 118528` 稀疏打包约 `56 MiB`），`data-persist=2` 重启后 `state 2 (resumed)` 正常，`kern.maxvnodes=32768`。
@@ -148,13 +148,13 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
 > 仍属持久化测试配置（`data-persist=2`）实机观测，不替代纯 RAM 验收；`porting.toml` 等级不升级。
 
 - **显示与 GPU 基线**：`cursor=0, ubwc=2, copy=6, clean=2, flip-lossless=1` 下 100% 零拷贝 UBWC flip（`0` copied），拖窗 `78.2–86.3 fps`（6 s `FrameTrace` 双环 `avg 79.8 fps`、`479` 帧、`0` 回绕）；GPU 稳锁 `950 MHz`、`avg_busy 29.6%`、`gpu_render p50 0.98 ms`、`dpu_work p50 1.20 ms`、`tcap/pcap/ecap=0`；`s400 = CB_FSR FORMAT AArch64`（非 fault）；5 个假警报已排除，真实 `241` 丢失 VSync 主因为 `late_arrival_before_flpreq` `173`（`71.8%`）与 `dpu_work_clean` `63`（`26.1%`）。详见 [known-issues.md](docs/known-issues.md)。
-- **16 KiB 页表支持与策略**：实测 `MuyuTGran4=0`、`MuyuTGran64=0`、`MuyuTGran16=1`，SM8635 Gunyah EL1 原生支持 16 KiB 页表；已定位 3 处新 16K 硬阻断，采用“先冲 120 fps、后迁 16 KiB（Stage M0→M5）”策略（Stage M0 修复及离线 PR #84 均尚未实机验证）。详见 [MIXED-PAGES-AUDIT.md](docs/MIXED-PAGES-AUDIT.md)。
+- **16 KiB 页表支持与策略**：实测 `MuyuTGran4=0`、`MuyuTGran64=0`、`MuyuTGran16=1`，SM8635 Gunyah EL1 原生支持 16 KiB 页表；已定位 3 处新 16K 硬阻断，采用“先冲 120 fps、后迁 16 KiB（Stage M0→M5）”策略（Stage M0 修复及离线 PR #84 均尚未实机验证）。详见 [MIXED-PAGES-AUDIT.md](docs/archive/MIXED-PAGES-AUDIT.md)。
 - **双真机 FDT 与动态内存前置项**：8 GB / 12 GB 实机 FDT 均确认 `ramoops_region` `0xa7000000`（`1+3 MiB`）、`splash_region` `0xe3940000`（`43 MiB`）、`pmk8550@0/sdam@7100` 原厂子节点 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76`、高空洞按 SKU 位移、12 GB 顶部 `1 MiB` `0xafff00000..0xb00000000` 保守保留；动态内存接入前置项含 `DARWIN_ADT_EXTRA_BYTES`（`256 -> 4096`）与 `finalize_outside()`。详见 [MUYU-DYNAMIC-MEMORY.md](docs/MUYU-DYNAMIC-MEMORY.md)。
 - **`ctkahp` 与 Wi-Fi 观察**：`~/Desktop/persist-check.txt` 跨重启存活，`/chosen/unique-chip-id` 跨重启稳定且非零（`len=8`）；`apfs_keybag_init err=2` 仍见 `2–6` 次（`ctkahp`，因果尚未证实）；`AppleKeyStore` 实连含 `ctkd` 无 `dasd`/`ProactiveSupport`/`LockScreen.appex`；窗口 B 开机 Wi-Fi 未自动关联（手动后 `airportd runs=1, apple-set20`）；`NativeMetal V2 0008` 暂未重种入平板。脱敏只读取证命令见 [known-issues.md](docs/known-issues.md)。
 
 ### Wave F (`v-z27` / `winZ27-16k`) 与 `winZ28` 实测更新（2026-12-22，12 GB 持久化 16K 环境）
 
-> 仍属持久化测试配置（`data-persist=2`）实机观测，不替代纯 RAM 验收；`porting.toml` 等级不升级。完整数据见 [WAVE-E-RELEASE-REPORT.md](docs/WAVE-E-RELEASE-REPORT.md)。
+> 仍属持久化测试配置（`data-persist=2`）实机观测，不替代纯 RAM 验收；`porting.toml` 等级不升级。完整数据见 [WAVE-E-RELEASE-REPORT.md](docs/archive/WAVE-E-RELEASE-REPORT.md)。
 
 - **UFS 4.0（256 MiB `F_NOCACHE`，`verify_errors=0`）**：`QD=1` `1,002.22 W / 961.08 R MB/s`；`QD=4` **`4,084.37 MB/s R`** / `1,458.51 W`；`QD=8` **`1,713.32 MB/s W`** / `3,634.83 R`。
 - **CPU 三丛集满频与 `winZ28` 调度器**：`E 2,016` / `P 2,803` / `X4 3,014 request (2,918 live) MHz`（`cap_eff=100`）；`winZ28` 启用 `muyu-cpu-governor=1` 并引入 Performance `84/89/94 °C` 突发温控窗口（硬限值不变），并修复 `gGovSwitchLock` 递归加锁。
@@ -168,20 +168,20 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
 | --- | --- |
 | `boards/` | `muyu` 板级配置（[board.toml](boards/muyu/board.toml)）与启动参数 |
 | `boot/` | DarwinBoot 加载器与引导入口 |
-| `drivers/` | 原生驱动源码、离线模型与主机测试（[索引](drivers/README.md)） |
+| `drivers/` | 原生驱动源码、离线模型与主机测试（[索引](docs/drivers/README.md)） |
 | `firmware/` | 固件接口与引导阶段适配 |
 | `kernel/` | XNU `12377.121.6` 补丁系列与分类清单 |
 | `userland/` | 用户态组件与 NativeMetal V2 补丁 |
 | `image/` | 镜像布局与 APFS 卷工具补丁 |
 | `pins/` | 上游版本、补丁与 SDK 摘要锁文件 |
-| `tools/` | 离线门禁、复现检查与主机测试入口（[索引](tools/README.md)） |
+| `tools/` | 离线门禁、复现检查与主机测试入口（[索引](docs/tools/README.md)） |
 | `docs/` | 构建、引导、排查与重构文档（[索引](docs/README.md)） |
 
 ## 关键文档与驱动
 
 - **入门与发布**：[构建](docs/BUILDING.md) · [纯 RAM 验证](docs/INSTALL.md) · [启动参数](docs/boot-args.md) · [已知问题](docs/known-issues.md) · [变更记录](CHANGELOG.md)
-- **专项记录**：[Wi-Fi 交接](docs/wifi/README.md) · [Wi-Fi 流程](docs/wifi/WIFI-MUYU-FLOW.md) · [Wi-Fi 历史](docs/wifi/wifi-history.toml) · [NativeMetal V2](docs/GPU-NATIVEMETAL-V2.md)
-- **驱动**：[Wi-Fi](drivers/soc/wifi/PianoWifi/README.md) · [蓝牙](drivers/soc/bluetooth/README.md) · [显示/DPU](drivers/soc/display/README.md) · [视频](drivers/soc/video/PianoVideo/README.md) · [音频](drivers/board/muyu/audio/README.md) · [触控](drivers/board/muyu/touch/README.md) · [按键](drivers/board/muyu/input/README.md) · [背光](drivers/board/muyu/backlight/README.md) · [USB](drivers/soc/usb/host/README.md) · [UFS](drivers/soc/ufs/README.md) · [ADSP](drivers/soc/adsp/README.md) · [电源/电池](drivers/soc/power/README.md) · [温控](drivers/soc/thermal/README.md) · [电源策略](drivers/common/policy/README.md)
+- **专项记录**：[Wi-Fi 交接](docs/wifi/README.md) · [Wi-Fi 流程](docs/archive/wifi/WIFI-MUYU-FLOW.md) · [Wi-Fi 历史](docs/wifi/wifi-history.toml) · [NativeMetal V2](docs/GPU-NATIVEMETAL-V2.md)
+- **驱动**：[Wi-Fi](docs/drivers/soc/wifi/PianoWifi/README.md) · [蓝牙](docs/drivers/soc/bluetooth/README.md) · [显示/DPU](docs/drivers/soc/display/README.md) · [视频](docs/drivers/soc/video/PianoVideo/README.md) · [音频](docs/drivers/board/muyu/audio/README.md) · [触控](docs/drivers/board/muyu/touch/README.md) · [按键](docs/drivers/board/muyu/input/README.md) · [背光](docs/drivers/board/muyu/backlight/README.md) · [USB](docs/drivers/soc/usb/host/README.md) · [UFS](docs/drivers/soc/ufs/README.md) · [ADSP](docs/drivers/soc/adsp/README.md) · [电源/电池](docs/drivers/soc/power/README.md) · [温控](docs/drivers/soc/thermal/README.md) · [电源策略](docs/drivers/common/policy/README.md)
 
 ## 参考与合规
 

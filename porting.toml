@@ -514,9 +514,9 @@ evidence_incomplete = true
 sources = [
   "drivers/common/policy/Policy.h",
   "drivers/common/policy/.clang-format",
-  "drivers/common/policy/PianoPolicy.cpp",
-  "drivers/common/policy/PianoPolicy.json",
-  "drivers/common/policy/README.md",
+  "drivers/common/policy/Sm8750Policy.cpp",
+  "drivers/common/policy/Sm8750Policy.json",
+  "docs/drivers/common/policy/README.md",
   "drivers/common/policy/tests/policy_host.cpp",
   "drivers/common/policy/tests/run-host-tests.sh",
   "drivers/board/muyu/touch/MuyuTouch.cpp",

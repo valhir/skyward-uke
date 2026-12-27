@@ -56,15 +56,15 @@
 2. **`com.apple.watchdogd`（运行时操作红线）**：
    - 仅可在 `launchd` override 中预置并在启动时由 `launchd` 跳过加载；在同步脚本中必须检查 `launchctl print` 状态，**遇到 `state = running` 绝不调用 `launchctl bootout`**，否则立即触发内核 panic。
 3. **Keychain / 凭证 / 加密相关（绝不能禁）**：
-   - `com.apple.secd`、`com.apple.applekeystored`（及 `KeyStoreStandIn` 依赖链路）、`com.apple.ctkd`、`com.apple.ctkahp`：参见 [KEYSTORE-RAM-CHECK.md](KEYSTORE-RAM-CHECK.md) 与 [known-issues.md](known-issues.md#L55-L66)，`secd` 会话与 `ctkahp`/`ctkd` 直接关系到钥匙串解锁、`System.keychain` 与 Wi-Fi 开机自动关联；盲禁会导致登录、Safari/Wi-Fi 凭据与 App 签名/权限彻底失效。
+   - `com.apple.secd`、`com.apple.applekeystored`（及 `KeyStoreStandIn` 依赖链路）、`com.apple.ctkd`、`com.apple.ctkahp`：参见 [KEYSTORE-RAM-CHECK.md](archive/KEYSTORE-RAM-CHECK.md) 与 [known-issues.md](known-issues.md#L55-L66)，`secd` 会话与 `ctkahp`/`ctkd` 直接关系到钥匙串解锁、`System.keychain` 与 Wi-Fi 开机自动关联；盲禁会导致登录、Safari/Wi-Fi 凭据与 App 签名/权限彻底失效。
 4. **蓝牙相关（绝不能禁）**：
    - `com.apple.bluetoothd` 等：直接承担经典蓝牙/BLE 配对与 HID 键盘/触控外设。另注：上游 `image/project-links.sh:54-58` 额外修改了 `com.apple.MobileBluetooth.debug`（删除 `DisableScanEnhancements` 并强制 `GATT MTU = 512` 以适配其 567 B 键盘皮套 HID report map）——该值属于 `erhai` 配件特化参数，**不可**盲搬至 `muyu`，须待 `muyu` 蓝牙外设实测确认。
 5. **Wi-Fi / `airportd` 相关（绝不能禁）**：
-   - `com.apple.airportd`（参见 [known-issues.md](known-issues.md#L55) 及 [userland/wifi-services/README.md](../userland/wifi-services/README.md)）、`piano-wifi-supplicant`：负责 `IO80211`/`Skywalk` 关联与 EAPOL/SAE 握手，禁止列入 `disabled-jobs`。
+   - `com.apple.airportd`（参见 [known-issues.md](known-issues.md#L55) 及 [userland/wifi-services/README.md](userland/wifi-services/README.md)）、`piano-wifi-supplicant`：负责 `IO80211`/`Skywalk` 关联与 EAPOL/SAE 握手，禁止列入 `disabled-jobs`。
 6. **历史曾误禁的必需系统服务（保持启用）**：
    - [seed_settings.py](../image/seed_settings.py#L124-L131) 已显式解禁 `com.apple.audiomxd`（Safari 默认媒体路由）、`com.apple.apsd`（推送与网络就绪后必需），默认也不禁 `com.apple.filesystems.fskitd`（内核已有 `lifs`）；本地 Spotlight `mds.index`/`mds.scan` 同样保持启用。
 7. **壁纸进程（`k27-deny-exec2` 单独管理）**：
-   - [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md#L55) 使用的 `k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*` 属于动态壁纸进程名通配过滤（约 `99 B`，含空格 `100 B`），不在 `erhai` `disabled-jobs` 范畴；若后续迁移，须先核实对应 `LaunchAgent` 标签并确认静态壁纸回退正常，不可未经验证盲塞进 `system/` `disabled-jobs`。
+   - [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md#L55) 使用的 `k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*` 属于动态壁纸进程名通配过滤（约 `99 B`，含空格 `100 B`），不在 `erhai` `disabled-jobs` 范畴；若后续迁移，须先核实对应 `LaunchAgent` 标签并确认静态壁纸回退正常，不可未经验证盲塞进 `system/` `disabled-jobs`。
 
 ### 1.4 迁出 `k27-deny-exec` 的精确 `boot-args` 字节收益
 
@@ -229,7 +229,7 @@
    - 前置依赖：在构建容器准备 `26C5035r` 解压 `mac17j` 并验证 `evict()` 对 `muyu` 的兼容与单测（对应上游 `tests/collection/test_eviction.py`），量测实际 KC 与 `BOOT.BIN` 字节增量，并复核 `com.apple.kext.triggers` 与 `com.apple.kec.Compression` 在 4 KiB 页内核下的符号与 VFS 行为。
    - 价值：日常局域网 SMB 传文件与 NFS 调试体验显著提升，且与 `26C62` 解耦、零影响 `SHNGSEED2`。
 4. **轻量 `muyu-thermald`（仅 `OSThermalPressureLevel` 与 LPM 镜像桥）**
-   - 推荐动作：在 `MuyuThermal` 中复核 `ThermalStage`/`SmoothBand` 到 `OSThermalPressureLevel` 的语义映射，并新增可控的低电量模式 sysctl（类似 `machdep.muyu_lpm`），再配一个 `~150–200` 行事件驱动 LaunchDaemon；与上游 `sched_perfcontrol` v5 评估（见 [UPSTREAM-PATCH-GAP.md](UPSTREAM-PATCH-GAP.md#L174-L207)）相互独立，可先行上线。
+   - 推荐动作：在 `MuyuThermal` 中复核 `ThermalStage`/`SmoothBand` 到 `OSThermalPressureLevel` 的语义映射，并新增可控的低电量模式 sysctl（类似 `machdep.muyu_lpm`），再配一个 `~150–200` 行事件驱动 LaunchDaemon；与上游 `sched_perfcontrol` v5 评估（见 [UPSTREAM-PATCH-GAP.md](archive/UPSTREAM-PATCH-GAP.md#L174-L207)）相互独立，可先行上线。
 5. **纯 RAM A/B 复审 `PerfPowerServices` / `PerfPowerServicesExtended`**
    - 目标：验证放行后在 `muyu` 上是否稳定常驻且补齐系统设置“电池”历史记录，以及是否增加额外后台 CPU 开销。
 
