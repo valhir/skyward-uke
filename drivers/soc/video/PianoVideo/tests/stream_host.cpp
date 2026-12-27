@@ -612,20 +612,29 @@ static void invalidateHangGuardTests() {
   CHECK(!exitEmit(asyncEmitted, false) && !exitEmit(asyncEmitted, true));
   CHECK(!exitEmit(syncSubmitted, false) && exitEmit(syncSubmitted, true));
 
-  // InvalidateGate answers dinv exactly once, only after worker exits and all owed guest replies arrive.
+  // InvalidateGate matches exact (request, type), rejects stray/duplicate replies, and answers dinv once.
   InvalidateGate g;
   uint64_t ans = 0;
+  constexpr uint32_t kDbuf = 0x44627566u, kDemt = 0x44656d74u;
   g.workerRunning = true;
-  g.onRequestSent(); // in-flight Dbuf
+  CHECK(g.onRequestSent(100u, kDbuf)); // in-flight Dbuf
+  CHECK(!g.onRequestSent(100u, kDbuf)); // duplicate pending rejected
   g.onInvalidate(42u);
   CHECK(!g.takeAnswer(ans)); // worker still running & reply owed
-  g.onRequestSent(); // worker emits dropped Demt on exit
+  CHECK(g.onRequestSent(101u, kDemt)); // worker emits dropped Demt on exit
+  CHECK(g.onRequestSent(102u, kDemt)); // send-failed request cancelled below
+  g.cancelRequest(102u, kDemt);
+  CHECK(g.unanswered == 2u);
   g.onWorkerExit();
   CHECK(!g.takeAnswer(ans)); // 2 replies still owed
-  CHECK(g.onGuestReply() && !g.takeAnswer(ans)); // 1 reply still owed
-  CHECK(g.onGuestReply() && g.takeAnswer(ans) && ans == 42u);
+  // Stray / wrong-type replies must not decrement unanswered or release dinv prematurely.
+  CHECK(!g.onGuestReply(999u, kDbuf) && g.unanswered == 2u);
+  CHECK(!g.onGuestReply(100u, kDemt) && g.unanswered == 2u);
+  CHECK(g.onGuestReply(100u, kDbuf) && !g.takeAnswer(ans)); // 1 reply still owed
+  CHECK(!g.onGuestReply(100u, kDbuf) && g.unanswered == 1u); // duplicate rejected
+  CHECK(g.onGuestReply(101u, kDemt) && g.takeAnswer(ans) && ans == 42u);
   CHECK(!g.takeAnswer(ans)); // answered exactly once
-  CHECK(!g.onGuestReply());  // extra unsolicited reply rejected
+  CHECK(!g.onGuestReply(101u, kDemt));  // extra unsolicited reply rejected
 }
 int main() {
   firstTimeoutObservationTests();passiveHardwareTests();

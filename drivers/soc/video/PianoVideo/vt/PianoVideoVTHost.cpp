@@ -474,14 +474,16 @@ void closeSurface(Session *s, bool nativeAlreadyClosed = false){
   if(s->surfaceRootSvc){OSSafeReleaseNULL(s->surfaceRootSvc);++s->surfaceCloses;}
 }
 bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
-  IOLockLock(s->lock);const bool admitted=!s->stopping&&s->guest.begin(id,type,nowMs());s->replyHasSurface=false;
+  IOLockLock(s->lock);
+  bool admitted=!s->stopping&&s->guest.begin(id,type,nowMs());
+  s->replyHasSurface=false;
   s->replyError=kDecodeError;
-  if(admitted)s->invalidateGate.onRequestSent();
+  if(admitted && !s->invalidateGate.onRequestSent(id,type)){s->guest.clear();admitted=false;}
   IOLockUnlock(s->lock);
   if(!admitted)return false;
   const bool ok=send(s->client,w,b);
   if(!ok){
-    IOLockLock(s->lock);(void)s->invalidateGate.onGuestReply();IOLockUnlock(s->lock);
+    IOLockLock(s->lock);s->invalidateGate.cancelRequest(id,type);IOLockUnlock(s->lock);
     failure(s,30,kDecodeError);
   }
   return ok;
@@ -932,14 +934,15 @@ void worker(void *arg,wait_result_t){
   const uint32_t tokKey=s->tiles?cc(",til"):cc(",frm");
   const int termErr=invalidated?0:pianovideo::stream::externalDecodeError(s->firstError);
   const auto emitExitDropped=[&](uint64_t token,uint32_t flags,int err,const uint8_t *canvasUuid){
-    uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,s->nextRequest++);
+    const uint64_t reqId=s->nextRequest++;
+    uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,reqId);
     w.s64(tokKey,int64_t(token));w.s32(cc(",err"),err);w.u32(cc(",inf"),contract::completionInfo(flags,false,err));
     if(canvasUuid)w.uuid(cc(",uui"),canvasUuid);
-    s->invalidateGate.onRequestSent();
+    const bool tracked=s->invalidateGate.onRequestSent(reqId,emitType);
     IOLockUnlock(s->lock);
     const bool sent=send(s->client,w,b);
     IOLockLock(s->lock);
-    if(!sent)(void)s->invalidateGate.onGuestReply();
+    if(tracked&&!sent)s->invalidateGate.cancelRequest(reqId,emitType);
   };
   if(s->current && !s->currentAccepted && !s->currentEmitted && (s->tiles || !s->currentSync)){
     emitExitDropped(s->currentToken,s->currentFlags,termErr,nullptr);
@@ -996,8 +999,17 @@ void worker(void *arg,wait_result_t){
   if(s->timing.stages[unsigned(pianovideo::timing::Stage::ReadyAck)].count)
     droidvm_vthost_ack_avg_us=finalAckUs>UINT32_MAX?UINT32_MAX:uint32_t(finalAckUs);
   piano_video_vt_publish_telemetry();
-  IOLockLock(s->lock);s->workerRunning=false;s->invalidateGate.onWorkerExit();IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
-  answerInvalidate(s);
+  // Resolve and send dinv reply while s->workerRunning is still true so teardown()/destroy()
+  // cannot free s before this worker finishes touching s->lock/client/uuid.
+  uint64_t dinvReq=0;
+  int dinvErr=0;
+  IOLockLock(s->lock);
+  s->invalidateGate.onWorkerExit();
+  const bool sendDinv=s->invalidateGate.takeAnswer(dinvReq);
+  if(sendDinv)dinvErr=s->closeError?kDecodeError:0;
+  IOLockUnlock(s->lock);
+  if(sendDinv){Header h;h.type=cc("dinv");h.request=dinvReq;memcpy(h.uuid,s->uuid,16);status(s->client,h,dinvErr);}
+  IOLockLock(s->lock);s->workerRunning=false;IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
   thread_terminate(current_thread());
 }
 void teardown(Session *s) {
@@ -1917,7 +1929,7 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
     // Ref: erhai b9aef621 (BSD-2-Clause-Patent). Replies owed for in-flight requests must still
     // be accepted after dinv starts so answerInvalidate() can release the caller without hanging.
     IOLockLock(s->lock);
-    const bool owed=s->invalidateGate.onGuestReply();
+    const bool owed=s->invalidateGate.onGuestReply(h.request,h.type);
     const bool awaited=!s->stopping&&!s->guest.expired(nowMs())&&s->guest.reply(h.request,h.type);
     if(awaited){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}s->workEvent=true;IOLockWakeup(s->lock,&s->workEvent,false);}
     const unsigned total=s->perfTotal;

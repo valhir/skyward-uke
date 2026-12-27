@@ -53,20 +53,42 @@ inline bool exitEmit(const Record &f, bool tiles) {
   if (f.phase == Phase::Free || f.phase == Phase::Emitted) return false;
   return tiles || !f.sync;
 }
-// Tracks in-flight host->guest requests so dinv is answered only after the worker exits and
-// every owed guest reply has arrived, avoiding teardown deadlocks (ref: erhai b9aef621).
+// Tracks outstanding host->guest requests by exact (request, type) so dinv is answered only after
+// the worker exits and every owed guest reply has arrived, without letting stray/duplicate replies
+// steal slots or hang teardown (ref: erhai b9aef621).
 struct InvalidateGate {
+  static constexpr unsigned Capacity = 32u; // Credits(8)+Rejected(8)+Dropped(8)+Dbuf/current+headroom
+  struct Pending { uint64_t id = 0; uint32_t type = 0; };
+  Pending pending[Capacity] = {};
   uint64_t request = 0;
   unsigned unanswered = 0;
   bool workerRunning = false;
   bool answered = false;
 
-  void onRequestSent() { ++unanswered; }
-  bool onGuestReply() {
-    if (!unanswered) return false;
-    --unanswered;
+  bool onRequestSent(uint64_t id, uint32_t type) {
+    if (!id || !type) return false;
+    int freeIdx = -1;
+    for (unsigned i = 0; i < Capacity; ++i) {
+      if (pending[i].id == id && pending[i].type == type) return false;
+      if (freeIdx < 0 && !pending[i].id) freeIdx = int(i);
+    }
+    if (freeIdx < 0) return false;
+    pending[freeIdx] = {id, type};
+    ++unanswered;
     return true;
   }
+  bool onGuestReply(uint64_t id, uint32_t type) {
+    if (!id || !type || !unanswered) return false;
+    for (unsigned i = 0; i < Capacity; ++i) {
+      if (pending[i].id == id && pending[i].type == type) {
+        pending[i] = {};
+        --unanswered;
+        return true;
+      }
+    }
+    return false;
+  }
+  void cancelRequest(uint64_t id, uint32_t type) { (void)onGuestReply(id, type); }
   void onInvalidate(uint64_t req) { request = req; }
   void onWorkerExit() { workerRunning = false; }
   bool takeAnswer(uint64_t &outReq) {
