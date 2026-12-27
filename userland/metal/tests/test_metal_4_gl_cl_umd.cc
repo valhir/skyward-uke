@@ -113,8 +113,11 @@ void testWireSelectorsFrozenContract() {
     assert(wireOf(GpuMethodQueueCreate) == 14u);
     assert(wireOf(GpuMethodEventCreate) == 15u);
 
-    // Zero collision between 16u/17u and any existing GpuMethod wire selector.
+    // Zero collision between 16u/17u and any non-window GpuMethod wire selector.
+    assert(wireOf(GpuMethodWindow) == kWindowSel);
+    assert(wireOf(GpuMethodWindowImage) == kWindowImageSel);
     for (uint32_t m = 0; m < GpuMethodCount; ++m) {
+        if (m == GpuMethodWindow || m == GpuMethodWindowImage) continue;
         const uint32_t w = wireOf(GpuMethod(m));
         assert(w != kWindowSel);
         assert(w != kWindowImageSel);
