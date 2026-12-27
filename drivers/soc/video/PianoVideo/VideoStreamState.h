@@ -37,6 +37,16 @@ inline FinishDecision finishDecision(bool started, bool invalidating, bool faile
   if(failed)return FinishDecision::Failed;
   return running&&!stopping&&!pending?FinishDecision::Schedule:FinishDecision::BadState;
 }
+// An admitted session whose native decoder has not yet been lazily prepared
+// (e.g. dsta -> dcop -> dfin with 0 frames queued) has no HFI session or
+// in-flight frames; draining it completes immediately instead of returning -22.
+inline bool shouldSkipNativeDrain(uint32_t nativeSid, bool nativePrepared, bool nativeStarted) {
+  return !nativeSid || (!nativePrepared && !nativeStarted);
+}
+inline int unpreparedDrainResult(bool hasDecoder, bool schedulerOwns, bool statusQuery) {
+  if (hasDecoder || schedulerOwns) return statusQuery ? 1 : 0;
+  return -22;
+}
 enum class Phase : uint8_t { Free, Admitting, Queued, Submitted, Picture, Delivering, Emitted };
 struct Record {
   uint64_t token = 0, serial = 0;

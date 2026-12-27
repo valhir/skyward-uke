@@ -129,4 +129,111 @@ struct PanelPower {
     bool canPresent() const { return wantedOn && !pending && ready; }
 };
 
+// Post-wake first-latched-flip backlight gate (under fCopyLock).
+// Holds backlightCallout(true) after panelWake() until the first post-wake
+// frame latches (or finishes a full compose in non-flip mode), preventing a
+// brief white flash on CSOT O81 wake while keeping a bounded timeout fallback
+// so static screens with no new swaps can never stay permanently black.
+struct WakeBacklightGate {
+    static constexpr uint64_t kDefaultTimeoutNs = 200000000ull; // 200 ms
+
+    enum class Reason : uint8_t {
+        None = 0,
+        LatchedFlip = 1,
+        FullCompose = 2,
+        Timeout = 3,
+        Shutdown = 4,
+    };
+
+    bool armed = false;
+    bool lightPending = false;
+    Reason lastReason = Reason::None;
+    uint64_t armedAbs = 0;
+    uint64_t deadlineAbs = 0;
+
+    static const char *reasonName(Reason r)
+    {
+        switch (r) {
+        case Reason::LatchedFlip: return "latched-flip";
+        case Reason::FullCompose: return "full-compose";
+        case Reason::Timeout:     return "timeout";
+        case Reason::Shutdown:    return "shutdown";
+        default:                  return "none";
+        }
+    }
+
+    // Arms on confirmed panel wake. Calling while already armed keeps the
+    // earlier deadline so repeated wake notifications cannot postpone light.
+    bool arm(uint64_t nowAbs, uint64_t timeoutAbs)
+    {
+        if (armed || !timeoutAbs)
+            return false;
+        armed = true;
+        lightPending = false;
+        lastReason = Reason::None;
+        armedAbs = nowAbs;
+        deadlineAbs = (UINT64_MAX - nowAbs < timeoutAbs) ? UINT64_MAX : (nowAbs + timeoutAbs);
+        return true;
+    }
+
+    void cancel()
+    {
+        armed = false;
+        lightPending = false;
+        armedAbs = 0;
+        deadlineAbs = 0;
+    }
+
+    bool shouldDeferBacklight() const { return armed || lightPending; }
+
+    bool onFrameReady(bool latchedFlip, bool fullCompose)
+    {
+        if (!armed || (!latchedFlip && !fullCompose))
+            return false;
+        armed = false;
+        lightPending = true;
+        lastReason = latchedFlip ? Reason::LatchedFlip : Reason::FullCompose;
+        deadlineAbs = 0;
+        return true;
+    }
+
+    bool pollTimeout(uint64_t nowAbs)
+    {
+        if (!armed || nowAbs < deadlineAbs)
+            return false;
+        armed = false;
+        lightPending = true;
+        lastReason = Reason::Timeout;
+        deadlineAbs = 0;
+        return true;
+    }
+
+    bool onShutdown()
+    {
+        if (!armed)
+            return false;
+        armed = false;
+        lightPending = true;
+        lastReason = Reason::Shutdown;
+        deadlineAbs = 0;
+        return true;
+    }
+
+    // Consumes pending backlight enable on the work loop (or stopCopies).
+    // If canLight is false (e.g. power-off raced in), clears pending without lighting.
+    bool takePendingLight(bool canLight, Reason *outReason = nullptr, uint64_t *outArmedAbs = nullptr)
+    {
+        if (!lightPending)
+            return false;
+        lightPending = false;
+        if (!canLight)
+            return false;
+        if (outReason)
+            *outReason = lastReason;
+        if (outArmedAbs)
+            *outArmedAbs = armedAbs;
+        return true;
+    }
+};
+
 } // namespace gopcompose

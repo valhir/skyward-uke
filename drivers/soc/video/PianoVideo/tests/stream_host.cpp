@@ -636,10 +636,46 @@ static void invalidateHangGuardTests() {
   CHECK(!g.takeAnswer(ans)); // answered exactly once
   CHECK(!g.onGuestReply(101u, kDemt));  // extra unsolicited reply rejected
 }
+static void unpreparedDrainTests() {
+  using namespace pianovideo::stream;
+  // Z60: live Z59c hit stage 71 status -22 when VTDecoderXPCService sent dfin
+  // after dsta/dcop with zero frames queued (admitted slot, unprepared decoder).
+  CHECK(shouldSkipNativeDrain(0u, false, false));
+  CHECK(shouldSkipNativeDrain(1446379525u, false, false));
+  CHECK(!shouldSkipNativeDrain(1446379525u, true, false));
+  CHECK(!shouldSkipNativeDrain(1446379525u, false, true)); // ZcDisabled path submits lazily
+  CHECK(!shouldSkipNativeDrain(1446379525u, true, true));
+
+  CHECK(unpreparedDrainResult(false, true, false) == 0);
+  CHECK(unpreparedDrainResult(false, true, true) == 1);
+  CHECK(unpreparedDrainResult(true, false, false) == 0);
+  CHECK(unpreparedDrainResult(true, false, true) == 1);
+  CHECK(unpreparedDrainResult(false, false, false) == -22);
+  CHECK(unpreparedDrainResult(false, false, true) == -22);
+
+  SessionScheduler sched;
+  SessionBudgetReq req{};
+  req.width = 1920u; req.height = 1080u; req.codedW = 1920u; req.codedH = 1088u;
+  req.wiredBytes = 64u * 1024u * 1024u; req.arenaBytes = 64u * 1024u * 1024u;
+  req.zcSlotStride = 4u * 1024u * 1024u;
+  uint32_t sid = 0; unsigned slot = 0;
+  CHECK(sched.admit(req, 1000ull, &sid, &slot) == AdmitError::Ok && sid != 0u);
+  // Reserved slot with no prepared NativeSession still owns sid -> clean idle drain.
+  CHECK(sched.owns(sid));
+  CHECK(unpreparedDrainResult(false, sched.owns(sid), false) == 0);
+  CHECK(unpreparedDrainResult(false, sched.owns(sid), true) == 1);
+  // After closing, sid is no longer owned -> returns -22 (-EINVAL).
+  CHECK(sched.closing(sid, false, &slot) == 0);
+  sched.closed(slot, false);
+  CHECK(!sched.owns(sid));
+  CHECK(unpreparedDrainResult(false, sched.owns(sid), false) == -22);
+  CHECK(unpreparedDrainResult(false, sched.owns(sid), true) == -22);
+}
 int main() {
   firstTimeoutObservationTests();passiveHardwareTests();
   ancillaryPictureTests();
   finishDispositionTests();
+  unpreparedDrainTests();
   admissionPublication();
   profileAbiTests();
   ledgerTests();guestTests();ownerTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();corruptPictureTests();capacityTests();

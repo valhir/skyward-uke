@@ -3924,6 +3924,70 @@ int main()
     CHECK(pp.canPresent() && pp.wakeComplete);
     CHECK(!pp.requeueWake());
   }
+  // Z60: Post-wake first-latched-flip backlight gate state machine.
+  {
+    WakeBacklightGate gate;
+    CHECK(WakeBacklightGate::kDefaultTimeoutNs == 200000000ull);
+    const uint64_t t0 = 1000000ull;
+    const uint64_t timeout = 200u * 19200u; // 200 ms at 19.2 MHz
+    WakeBacklightGate::Reason reason = WakeBacklightGate::Reason::None;
+    uint64_t armedAt = 0;
+
+    // 1. Wake -> arm -> unlatched reshow / partial copy stay gated -> first latched flip lights backlight.
+    CHECK(!gate.shouldDeferBacklight());
+    CHECK(!gate.onFrameReady(true, false));
+    CHECK(gate.arm(t0, timeout));
+    CHECK(gate.shouldDeferBacklight() && gate.deadlineAbs == t0 + timeout);
+    // Repeated arm keeps the earlier deadline so wake notifications cannot postpone light.
+    CHECK(!gate.arm(t0 + 50000u, timeout) && gate.deadlineAbs == t0 + timeout);
+    CHECK(!gate.onFrameReady(false, false)); // unlatched reshow or partial damage copy
+    CHECK(gate.shouldDeferBacklight());
+    CHECK(!gate.pollTimeout(t0 + timeout - 1u));
+    CHECK(gate.onFrameReady(true, false));
+    CHECK(!gate.armed && gate.lightPending && gate.shouldDeferBacklight());
+    CHECK(gate.takePendingLight(true, &reason, &armedAt));
+    CHECK(reason == WakeBacklightGate::Reason::LatchedFlip && armedAt == t0);
+    CHECK(!gate.shouldDeferBacklight());
+    CHECK(!gate.takePendingLight(true)); // fires exactly once
+
+    // 2. Non-flip mode: full compose releases backlight gate.
+    CHECK(gate.arm(t0 + 100u, timeout));
+    CHECK(gate.onFrameReady(false, true));
+    CHECK(gate.takePendingLight(true, &reason, &armedAt));
+    CHECK(reason == WakeBacklightGate::Reason::FullCompose && armedAt == t0 + 100u);
+
+    // 3. Static lock screen (no swap after wake): 200 ms timeout fallback lights backlight.
+    CHECK(gate.arm(t0, timeout));
+    CHECK(!gate.pollTimeout(t0 + timeout - 1u));
+    CHECK(gate.pollTimeout(t0 + timeout));
+    CHECK(!gate.pollTimeout(t0 + timeout + 1000u));
+    CHECK(gate.takePendingLight(true, &reason, &armedAt));
+    CHECK(reason == WakeBacklightGate::Reason::Timeout && armedAt == t0);
+
+    // 4. Power-off cancels gate safely (both while armed and when racing with pending light).
+    CHECK(gate.arm(t0, timeout));
+    gate.cancel();
+    CHECK(!gate.armed && !gate.lightPending && !gate.shouldDeferBacklight());
+    CHECK(!gate.onFrameReady(true, false));
+    CHECK(!gate.pollTimeout(t0 + timeout + 1000u));
+    CHECK(gate.arm(t0, timeout));
+    CHECK(gate.onFrameReady(true, false));
+    // Simulated racing power-off: canLight=false clears pending without lighting.
+    CHECK(!gate.takePendingLight(false, &reason, &armedAt));
+    CHECK(!gate.lightPending && !gate.shouldDeferBacklight());
+
+    // 5. Shutdown while still armed marks Shutdown pending (lights only if still wantedOn & awake).
+    CHECK(gate.arm(t0, timeout));
+    CHECK(gate.onShutdown());
+    CHECK(gate.takePendingLight(true, &reason, &armedAt));
+    CHECK(reason == WakeBacklightGate::Reason::Shutdown);
+    CHECK(!gate.onShutdown());
+
+    // 6. Overflow-safe deadline calculation.
+    CHECK(gate.arm(UINT64_MAX - 10u, 100u));
+    CHECK(gate.deadlineAbs == UINT64_MAX);
+    gate.cancel();
+  }
   // Z53b: HW cursor defaults ON (piano-dpu-cursor=1) with emergency override (=0) preserved.
   {
     CHECK(kDefaultHwCursorEnabled == 1u);

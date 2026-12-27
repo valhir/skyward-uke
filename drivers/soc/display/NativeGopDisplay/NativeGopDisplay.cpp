@@ -484,7 +484,8 @@ private:
     bool openSource(IOSurface *, gopcompose::RowSource *, Mapped *, bool base);
     bool ensureBuffers();
     uint64_t fHardwareScaleRefusals = 0, fHardwareScaledFrames = 0;
-    void runJob(const Job &, bool retired, bool covered, bool *flipped, bool *holdSlot = nullptr);
+    void runJob(const Job &, bool retired, bool covered, bool *flipped, bool *holdSlot = nullptr,
+                bool *latchedOut = nullptr, bool *fullCopiedOut = nullptr);
     struct Pointer {                             // layer 1 as one job shows it
         gopcompose::Overlay overlay{};
         Rect onPanel{};
@@ -912,6 +913,7 @@ private:
         uint64_t surfaceSyncFallback = 0;
         uint64_t timedDeferred = 0;
         uint64_t latchupBroken = 0;
+        gopcompose::WakeBacklightGate wakeBacklightGate{};
     };
     PacingAux *fPacing = nullptr;   // heap-allocated alongside fInFlight (keeps sizeof(NativeGopDisplay) <= 16 KiB)
     bool fSurfaceSync = true;       // native-gop-display-surface-sync=1 (0 falls back to coarse DisplayHold / global fence)
@@ -3209,15 +3211,18 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         IOLockLock(fCopyLock);
         fPanelSystem = system;
         fPanelAPI = api;
+        if (!on && fPacing)
+            fPacing->wakeBacklightGate.cancel();
         if (fPanelPower.request(on))
             IOLockWakeup(fCopyLock, &fSlot, true);
         const bool publishOn = on && fPanelPower.canPresent();
+        const bool deferBacklight = fPacing && fPacing->wakeBacklightGate.shouldDeferBacklight();
         IOLockUnlock(fCopyLock);
         if (on)
             fPowerPublish.noteOn();
         if (publishOn) {
             publish(true);
-            if (fBacklightCallout)
+            if (fBacklightCallout && !deferBacklight)
                 backlightCallout(true);
         }
     } else {
@@ -4133,16 +4138,39 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
     IOLockLock(display->fCopyLock);
     const bool wake = display->fPanelPower.wakeComplete;
     display->fPanelPower.wakeComplete = false;
+    bool lightNow = false;
+    gopcompose::WakeBacklightGate::Reason lightReason = gopcompose::WakeBacklightGate::Reason::None;
+    uint64_t armedAbs = 0;
+    const bool canLight = display->fPanelPower.canPresent() && !display->fPanelNeedsWake && !display->fCopyStop;
+    if (display->fPacing)
+        lightNow = display->fPacing->wakeBacklightGate.takePendingLight(canLight, &lightReason, &armedAbs);
+    const bool gateHolding = display->fPacing && display->fPacing->wakeBacklightGate.shouldDeferBacklight();
     IOLockUnlock(display->fCopyLock);
     if (wake) {
         if (!display->fPanelNeedsWake) {
             display->publishDisplayPower(true);
-            if (display->fBacklightCallout)
+            if (display->fBacklightCallout && !display->fPacing)
                 display->backlightCallout(true);
+            else if (display->fBacklightCallout && gateHolding)
+                IOLog("%s: post-wake backlight gated waiting for first latched flip (200 ms timeout)\n",
+                      display->fExternal ? "NativeGopDisplay-ext" : "NativeGopDisplay");
         } else {
             IOLog("%s: wake completion suppressed: panel still needs wake; keeping backlight off\n",
                   display->fExternal ? "NativeGopDisplay-ext" : "NativeGopDisplay");
         }
+    }
+    if (lightNow && display->fBacklightCallout) {
+        uint64_t waitedNs = 0;
+        if (armedAbs) {
+            const uint64_t nowAbs = mach_absolute_time();
+            if (nowAbs > armedAbs)
+                absolutetime_to_nanoseconds(nowAbs - armedAbs, &waitedNs);
+        }
+        IOLog("%s: post-wake backlight on (%s, waited=%llu us)\n",
+              display->fExternal ? "NativeGopDisplay-ext" : "NativeGopDisplay",
+              gopcompose::WakeBacklightGate::reasonName(lightReason),
+              (unsigned long long)(waitedNs / 1000ull));
+        display->backlightCallout(true);
     }
     if (display->completeInFlight() || wake)
         display->swap_begin_gated();
@@ -4361,11 +4389,16 @@ void NativeGopDisplay::scalePointer(Pointer &p, const gopcompose::BaseGeometry &
 // One job on the copy thread, after its fence wait: whether it is drawn at all (GopCompose.h verdict: never a frame the GPU has not
 // finished), the plan of what the panel shows (planJob), then a flip, a composition, or both (a refused flip is composed and the boot
 // framebuffer put back).
-void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *flipped, bool *holdSlot)
+void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *flipped, bool *holdSlot,
+                              bool *latchedOut, bool *fullCopiedOut)
 {
     *flipped = false;
     if (holdSlot)
         *holdSlot = false;
+    if (latchedOut)
+        *latchedOut = false;
+    if (fullCopiedOut)
+        *fullCopiedOut = false;
     if (job.kind == Job::kFull && !job.refresh)
         fFrameCovered = covered;
     if (!job.refresh) {   // the newest swap job's fence: what the panel's state needs
@@ -4600,6 +4633,10 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     if (*flipped || (plan.count && plan.full))   // the panel shows the whole current state again
         __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
     gopcompose::commitJob(fPanel, plan, *flipped, onPanel);
+    if (latchedOut)
+        *latchedOut = *flipped && latched;
+    if (fullCopiedOut)
+        *fullCopiedOut = !*flipped && copied && plan.full && plan.count;
     // One count per content generation, including a previously unfinished frame's successful retry.
     // Refresh copies, a reshow without a latch, dropped jobs and failed/partial copies do not count.
     if (!fExternal && *flipped && !latched) {
@@ -5075,6 +5112,13 @@ void NativeGopDisplay::copyLoop()
                 fPanelPower.finish(on);
                 gPanelWakeRetries = 0;
                 gPanelWakeRetryDueAbs = 0;
+                if (on && fPanelPower.wakeComplete && fBacklightCallout && fPacing) {
+                    uint64_t timeoutAbs = 0;
+                    nanoseconds_to_absolutetime(gopcompose::WakeBacklightGate::kDefaultTimeoutNs, &timeoutAbs);
+                    fPacing->wakeBacklightGate.arm(mach_absolute_time(), timeoutAbs);
+                } else if (!on && fPacing) {
+                    fPacing->wakeBacklightGate.cancel();
+                }
             } else if (fPanelPower.wantedOn && !fPanelPower.pending) {
                 if (gPanelWakeRetries < kMaxPanelWakeRetries) {
                     ++gPanelWakeRetries;
@@ -5170,6 +5214,17 @@ void NativeGopDisplay::copyLoop()
         }
         Job job;
         if (!fPanelPower.canPresent() || !gopcompose::takeJob(fSlot, fBusy, &job)) {
+            if (fPanelPower.canPresent() && fPacing && fPacing->wakeBacklightGate.armed) {
+                if (fPacing->wakeBacklightGate.pollTimeout(mach_absolute_time())) {
+                    IOLockUnlock(fCopyLock);
+                    if (fJobDone)
+                        fJobDone->interruptOccurred(nullptr, nullptr, 0);
+                    IOLockLock(fCopyLock);
+                    continue;
+                }
+                IOLockSleepDeadline(fCopyLock, &fSlot, fPacing->wakeBacklightGate.deadlineAbs, THREAD_UNINT);
+                continue;
+            }
             IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
             continue;
         }
@@ -5327,9 +5382,11 @@ void NativeGopDisplay::copyLoop()
                    (retired ? 1u : 0u) | (answered ? 2u : 0u) | (tracedFenced ? 4u : 0u) | (job.refresh ? 8u : 0u));
         bool flipped = false;
         bool holdSlot = false;
+        bool jobLatched = false;
+        bool jobFullCopied = false;
         if (fShotEnabled)
             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_ACQ_REL);
-        runJob(job, retired, covered, &flipped, &holdSlot);
+        runJob(job, retired, covered, &flipped, &holdSlot, &jobLatched, &jobFullCopied);
         if (fShotEnabled)
             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
@@ -5347,9 +5404,16 @@ void NativeGopDisplay::copyLoop()
             __atomic_store_n(&fBootBackRetryActive, 0u, __ATOMIC_RELEASE);
             fBootBackRetryDue = false;
         }
+        bool gateSignal = false;
+        if (fPacing) {
+            if (jobLatched || jobFullCopied)
+                gateSignal = fPacing->wakeBacklightGate.onFrameReady(jobLatched, jobFullCopied);
+            else if (fPacing->wakeBacklightGate.armed)
+                gateSignal = fPacing->wakeBacklightGate.pollTimeout(mach_absolute_time());
+        }
         IOLockUnlock(fCopyLock);
         releaseJob(job);
-        if (signal && fJobDone)
+        if ((signal || gateSignal) && fJobDone)
             fJobDone->interruptOccurred(nullptr, nullptr, 0);
         IOLockLock(fCopyLock);
     }
@@ -5612,8 +5676,12 @@ void NativeGopDisplay::stopCopies()
 {
     if (!fCopyLock)
         return;
+    bool lightOnStop = false;
     IOLockLock(fCopyLock);
     fCopyStop = true;
+    if (fPacing && fPacing->wakeBacklightGate.onShutdown())
+        lightOnStop = fPacing->wakeBacklightGate.takePendingLight(
+            fPanelPower.wantedOn && !fPanelNeedsWake && fBacklightCallout);
     IOLockWakeup(fCopyLock, &fSlot, true);
     while (!fCopyThreadDone)
         IOLockSleep(fCopyLock, &fCopyThreadDone, THREAD_UNINT);
@@ -5621,6 +5689,8 @@ void NativeGopDisplay::stopCopies()
     const Job job = fSlot.job;
     fSlot = gopcompose::Slot();
     IOLockUnlock(fCopyLock);
+    if (lightOnStop)
+        backlightCallout(true);
     if (left)
         releaseJob(job);
     setFlippedSurface(nullptr, {});

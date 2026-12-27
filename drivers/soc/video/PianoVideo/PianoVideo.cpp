@@ -2550,7 +2550,7 @@ extern "C" int piano_video_native_drain(uint32_t sid)
   NativeOp op;
   if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   NativeSession *sp = findDecoderLocked(sid);
-  if (!sp) return -22;
+  if (!sp) return stream::unpreparedDrainResult(false, gScheduler.owns(sid), false);
   return sp->attempted ? sp->tx.beginDrain() : 0;
 }
 
@@ -2560,7 +2560,7 @@ extern "C" int piano_video_native_drain_status(uint32_t sid, uint64_t *noOutputT
   NativeOp op;
   if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   NativeSession *sp = findDecoderLocked(sid);
-  if (!sp) return -22;
+  if (!sp) return stream::unpreparedDrainResult(false, gScheduler.owns(sid), true);
   if (!sp->attempted) return 1;
   auto &tx = sp->tx;
   const int status = tx.drainStatus();

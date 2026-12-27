@@ -858,19 +858,19 @@ void worker(void *arg,wait_result_t){
     const unsigned inFlightCount=s->frames.pending;
     IOLockUnlock(s->lock);
     if(finish&&chosen<0&&!s->pendingPrefetch&&!waitingGuest){
-      if(!s->native){
+      if(pianovideo::stream::shouldSkipNativeDrain(s->native,s->nativePrepared,nativeStarted)){
         if(!s->current&&!s->frame.memory&&s->frame.zcSlot<0&&!rejectedPending){
           IOLockLock(s->lock);const bool done=s->frames.pending==0;
           Header h;h.type=s->finishType?s->finishType:cc("dfin");h.request=s->finishRequest;memcpy(h.uuid,s->uuid,16);
           if(done){s->finishWanted=false;s->drainStarted=false;s->hevcRa.reset(true);}
           IOLockUnlock(s->lock);
-          if(done){didWork=true;status(s->client,h,s->firstError?kDecodeError:0);IOLog("PianoVideoVT V6: drain barrier session 0 ACK idle pending0 terminal0\n");}
+          if(done){didWork=true;status(s->client,h,s->firstError?kDecodeError:0);IOLog("PianoVideoVT V6: drain barrier session %u ACK idle pending0 terminal0\n",s->native);}
         }
       }else{
-        if(!s->drainStarted){didWork=true;const int rc=piano_video_native_drain(s->native);if(rc){failure(s,71,rc);break;}s->drainStarted=true;}
+        if(!s->drainStarted){didWork=true;const int rc=piano_video_native_drain(s->native);if(rc){IOLog("PianoVideoVT V6: drain failed rc=%d session=%u prepared=%u started=%u\n",rc,s->native,unsigned(s->nativePrepared),unsigned(nativeStarted));failure(s,71,rc);break;}s->drainStarted=true;}
         if(!s->current&&!s->frame.memory&&s->frame.zcSlot<0&&!rejectedPending){
           uint64_t noOutput=0;const int rc=piano_video_native_drain_status(s->native,&noOutput);
-          if(rc<0){failure(s,71,rc);break;}
+          if(rc<0){IOLog("PianoVideoVT V6: drain-status failed rc=%d session=%u prepared=%u started=%u\n",rc,s->native,unsigned(s->nativePrepared),unsigned(nativeStarted));failure(s,71,rc);break;}
           if(rc==2){
             didWork=true;
             IOLockLock(s->lock);auto *f=s->frames.find(noOutput);const bool valid=f&&f->phase==pianovideo::stream::Phase::Submitted;
