@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PERF_GATE_PATH = REPO_ROOT / "tools" / "perf-gate.py"
+PERF_GATE_PATH = REPO_ROOT / "tools" / "lab" / "perf-gate.py"
 HISTORY_DIR = REPO_ROOT / "docs" / "perf-history"
 BASELINE_PATH = HISTORY_DIR / "baseline.json"
 WINZ_CP1_PATH = HISTORY_DIR / "2026-12-21-winZ-cp1.json"

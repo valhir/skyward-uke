@@ -9,7 +9,7 @@ Authoritative hardware telemetry records and promotion-gate baselines for `muyu`
 | --- | --- |
 | `baseline.json` | Authoritative promotion baseline (`winW` normal `118.589 fps`, `long_frame_pct=0.691%`, `dpu_us=11.0 µs`, `timebase_traps=0`) and Phase 2 power/residency targets |
 | `2026-12-21-winZ-cp1.json` | Live CP1 `winZ` capture (`113.14 fps`, `4.05%` long frames, `11.0 µs` DPU, `0` traps, `5153–5494 mW`, `2929 wakes/s`, `l3-off=0.0%`, `gate_pass=false`) |
-| `YYYY-MM-DD-*.json` | Timestamped candidate records written via `tools/perf-gate.py --record` |
+| `YYYY-MM-DD-*.json` | Timestamped candidate records written via `tools/lab/perf-gate.py --record` |
 
 ## Schema (v1)
 
@@ -26,7 +26,7 @@ Every JSON record in this directory uses `schema_version: 1`:
 | `workload` | `object` | Optional | Display mode, profile, and per-round drag arrays |
 | `metrics` | `object` | Yes | Measured telemetry (see below) |
 | `targets` | `object` | Baseline only | Gate thresholds, phase wake budgets, `l3-off` and idle power targets |
-| `gate_pass` | `bool` | Recorded verdicts | Gate result computed by `tools/perf-gate.py` |
+| `gate_pass` | `bool` | Recorded verdicts | Gate result computed by `tools/lab/perf-gate.py` |
 | `gate_failures` | `list[str]` | Recorded verdicts | Human-readable failing checks |
 
 ### Required `metrics` fields
@@ -43,7 +43,7 @@ Every JSON record in this directory uses `schema_version: 1`:
 
 Optional `metrics` fields include `idle_load_mw`, `idle_load_mw_min`, `idle_load_mw_max`, `idle_wakes_breakdown`, `cpuidle_l3_off_pct` (`{"E": float, "P": float, "X": float}`), `cpuidle_rail_pc_pct`, `drag_peak_soc_c`, and `cpu_live_mhz`.
 
-## Gatekeeper Rules (`tools/perf-gate.py`)
+## Gatekeeper Rules (`tools/lab/perf-gate.py`)
 
 Promotion fails (`gate_pass=false`, exit code `1`) if **any** of the following hold:
 
@@ -84,21 +84,21 @@ Throughput keys use `_MBps` (megabytes per second, `MB/s`); legacy `_mbps` keys 
 
 ```sh
 # Evaluate a candidate against baseline.json for Phase 2 (default):
-python3 tools/perf-gate.py docs/perf-history/2026-12-21-winZ-cp1.json --phase 2
+python3 tools/lab/perf-gate.py docs/perf-history/2026-12-21-winZ-cp1.json --phase 2
 
 # Require subsystem functional metrics to be present:
-python3 tools/perf-gate.py /tmp/candidate.json --phase 2 --require-subsystems
+python3 tools/lab/perf-gate.py /tmp/candidate.json --phase 2 --require-subsystems
 
 # Record a timestamped JSON verdict into docs/perf-history/:
-python3 tools/perf-gate.py /tmp/candidate.json --phase 2 --record
+python3 tools/lab/perf-gate.py /tmp/candidate.json --phase 2 --record
 
 # Use a custom baseline or history directory:
-python3 tools/perf-gate.py /tmp/candidate.json --baseline docs/perf-history/baseline.json --history-dir /tmp/perf-out --record
+python3 tools/lab/perf-gate.py /tmp/candidate.json --baseline docs/perf-history/baseline.json --history-dir /tmp/perf-out --record
 ```
 
 ## Automatic Attribution Hints
 
-When a gate check fails, `tools/perf-gate.py` emits follow-up hints in `attribution_hints`:
+When a gate check fails, `tools/lab/perf-gate.py` emits follow-up hints in `attribution_hints`:
 
 - Frame-rate / long-frame / DPU regressions → `tools/lab/trace/to_perfetto.py`
 - Idle wake-budget / `l3-off` / thermal failures → `tools/lab/powertop/muyu-powertop`

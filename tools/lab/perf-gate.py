@@ -13,7 +13,7 @@ import sys
 from typing import Any
 
 SCHEMA_VERSION = 1
-DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_HISTORY_DIR = DEFAULT_REPO_ROOT / "docs" / "perf-history"
 DEFAULT_BASELINE_PATH = DEFAULT_HISTORY_DIR / "baseline.json"
 

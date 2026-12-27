@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-TOOL_PATH = REPO_ROOT / "tools" / "deploy-nmv2-usb.py"
+TOOL_PATH = REPO_ROOT / "tools" / "lab" / "deploy-nmv2-usb.py"
 SPEC = importlib.util.spec_from_file_location("deploy_nmv2_usb", TOOL_PATH)
 assert SPEC and SPEC.loader
 MOD = importlib.util.module_from_spec(SPEC)

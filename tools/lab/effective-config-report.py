@@ -18,7 +18,7 @@ import sys
 import tomllib
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 APPLE_COMMON_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 SERIES_PATH = "kernel/patches/xnu-12377.121.6/series"
 PATCH_DIR = "kernel/patches/xnu-12377.121.6"
