@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .util import Error, expand
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 KINDS = {'driver': 'drivers', 'kit': 'kits', 'patch': 'patches', 'script': 'scripts', 'package': 'package', 'refer': 'refer', 'soc': 'socs'}
 LOCAL_KINDS = ('drivers', 'kits', 'patches', 'scripts', 'package')
 

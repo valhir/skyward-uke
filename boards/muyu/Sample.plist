@@ -4,8 +4,8 @@
   SPDX-License-Identifier: BSD-2-Clause-Patent
   MuyuCore Sample Configuration (EFI/DARWIN/config.plist) for Xiaomi Pad 7 Pro (muyu).
 
-  Migrated golden baseline: winN-final-12g-27ff (4k page profile, persistent_data=true,
-  project_image=true, reset_after=0).
+  Legacy compatibility baseline (EFI/DARWIN/config.plist): retained for golden boot-args linting
+  (see boards/muyu/profiles/daily-quiet.plist for the current mixed16k daily profile).
   Clean golden base (Wave B):
     - vm_compressor=4 (removed vm_compression_limit=1572864; mixed16k KVA prerequisite)
     - vm_compressor_validation=0

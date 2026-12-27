@@ -15,7 +15,7 @@
 default = "Mac17,11"
 
 [identities."Mac17,11"]
-description = "MacBook Pro (14-inch PROLED XDR Display) — native macOS 27.3 (26C60) identity"
+description = "MacBook Pro (14-inch PROLED XDR Display) — native macOS 27.3 (26C5035r) identity"
 root_model = "Mac17,11"
 target_type = "K114c"
 target_sub_type = "K114cAP"

@@ -28,7 +28,7 @@ XNU 内核直接驱动 SM8635 硬件，无虚拟机、无模拟层。默认 **`m
 | :---: | --- | --- |
 | ✅ | **系统与内核** | macOS 27.3 · XNU `12377.121.6`，默认 `mixed16k`（保留 `--page-profile 4k` 作为回退） |
 | ✅ | **CPU 与存储** | 八核 SM8635（`E` / `P` / `X4`）与 UFS 4.0（含 iowait CPU 频率拉升与 DDR 带宽投票） |
-| ✅ | **GPU 与图形栈** | Adreno 735 硬件加速，默认 **TurnipMetal**（保留 **NativeMetal V2** 作为回退/对照）；详见 [GRAPHICS.md](docs/GRAPHICS.md) |
+| ✅ | **GPU 与图形栈** | Adreno 735 硬件加速；`daily-quiet.plist` 默认启用 **TurnipMetal**（`muyu-gpu-turnip=1`），驱动级默认 `0` 回退 **NativeMetal V2**；详见 [GRAPHICS.md](docs/GRAPHICS.md) |
 | ✅ | **屏幕刷新率** | CSOT 双 DSI DSC（`3200×2136`），默认 **120 Hz**，支持在「系统设置 → 显示器」切换 **60 Hz / 120 Hz** |
 | 🟡 | **硬件光标** | `piano-dpu-cursor` 默认 `1`（已启用单管 DMA0 硬件光标；若异常可传 `piano-dpu-cursor=0` 退回软件光标） |
 
@@ -49,7 +49,7 @@ XNU 内核直接驱动 SM8635 硬件，无虚拟机、无模拟层。默认 **`m
 | ✅ | **Wi-Fi** | 5 GHz WPA2 / WPA3 / 802.1X，冷启动自动回连；允许在系统 UI 中自由开关（`piano-wifi-boot-on` 原生默认 `0`） |
 | ✅ | **蓝牙** | 经典蓝牙与 BLE，默认开启 Wi-Fi 共存限流与 BLE 扫描去重 |
 | 🟡 | **AirDrop (`awdl0`)** | 原生 BSD `PianoAirLink` / `awdl0`（默认 `piano-wifi-awdl=1`），免 PIN 配对，已完成双向收发建链 |
-| ✅ | **音频** | 扬声器与双麦 48 kHz 双工，按安卓曲线与 XML 响度参数调校 |
+| ✅ | **音频** | 扬声器 48 kHz 播放（按安卓曲线与 XML 响度调校）；内置双麦因 GPL `Wcd9395.cpp` 解耦暂返回不可用，待净室重写 |
 | ✅ | **视频编解码** | `PianoVideo` 硬件解码（H.264 / HEVC / AV1）与 H.265 编码（补齐 13 个 Table A.8 Level） |
 | 🟡 | **USB-C 主机** | DWC3 / xHCI USB 主机支持，角色切换与外设兼容性持续收敛 |
 | ❌ | **外接显示器 (DP Alt-Mode)** | `PianoDp` 仅骨架未注册 |
@@ -69,7 +69,7 @@ XNU 内核直接驱动 SM8635 硬件，无虚拟机、无模拟层。默认 **`m
 | 设备 | Xiaomi Pad 7 Pro（`muyu`，`24091RPADC`，CN） |
 | SoC / GPU | Qualcomm SM8635（`cliffs`） / Adreno 735（`gen7_11_0`） |
 | 屏幕 | CSOT `mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid`（双 DSI DSC，120 Hz / 60 Hz） |
-| 默认内存预算 | 12 GB 机型：`vm_compression_limit=163840`（16K 页下 2.5 GiB）、`data-volatile-mib=3072`、`kern.maxvnodes=32768` |
+| 默认内存预算 | 12 GB 机型：未带种子默认 `vm_compression_limit=163840`（16K 页下 2.5 GiB），带种子默认 `vm_compressor=4`；`data-volatile-mib=3072`、`kern.maxvnodes=98304` |
 | 8 GB 机型 | 需用本机实时 FDT 生成 `muyu-memory.json`，并通过 `--boot-arg` 下调内存预算（见 [INSTALL.md](docs/INSTALL.md)） |
 
 ## 快速开始

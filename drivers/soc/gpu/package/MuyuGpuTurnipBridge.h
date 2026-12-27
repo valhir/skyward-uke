@@ -351,7 +351,7 @@ extern "C" {
 /* Boot-arg switch: `muyu-gpu-turnip=0|1` (default 0 = legacy NativeAdrenoMetalV2). */
 bool muyu_gpu_turnip_enabled(void);
 
-/* Boot-arg switch: `muyu-gpu-turnip-preempt=0|1` (safe opt-in default 0 = single-ring). */
+/* Boot-arg switch: `muyu-gpu-turnip-preempt=0|1` (defaults to 1 when turnip is enabled; 0 = single-ring). */
 bool muyu_gpu_turnip_preempt_enabled(void);
 
 /* Stage 1 (called from gpuStart() when muyu-gpu-turnip=1): prepares GpuSpace, programs CB0 + SID 0,

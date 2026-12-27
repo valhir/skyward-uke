@@ -178,7 +178,7 @@ power_mode = 9
 dcvs = true
 ifpc = true
 llcc_mode = 3
-# Default-safe idle policy knobs (see docs/POWER-Q4-DDR-GPU-LLCC.md & erhai PR #81 / eb1b431e).
+# Default-safe idle policy knobs (see erhai PR #81 / eb1b431e).
 # idle_mode=0 keeps existing IFPC-only behavior; idle_ddr_level is bounded to HFI BW indices 1..6
 # (SHENG_GPU_BANDWIDTHS = 7u: 2136718..16500000 KB/s; 0 = off). Note: erhai's index 8 is out of bounds on SM8635.
 idle_mode = 0
@@ -668,7 +668,7 @@ amp_addresses = [0x34, 0x35, 0x36, 0x37]
 amp_reset_gpios = [30, 149, 123, 124]
 amp_irq_gpios = [47, 69, 31, 129]
 landscape_slot_positions = ["bottom-left", "top-right", "top-left", "bottom-right"]
-default_atten = 0x60
+default_atten = 0x18
 min_atten = 0x18
 max_atten = 0x180
 volume_floor_db = -42

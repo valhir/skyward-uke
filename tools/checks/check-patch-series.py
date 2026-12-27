@@ -35,7 +35,7 @@ def inventory(folder):
 
 def validate(series, disk, index, count):
     if len(set(series)) != len(series) or count != len(series):
-        raise ValueError("duplicate entry or incorrect README count")
+        raise ValueError("duplicate entry or incorrect patch-index count")
     platform = {p for p in disk if p.startswith("platform/")}
     if platform != PLATFORM:
         raise ValueError(f"platform manifest differs: {sorted(platform ^ PLATFORM)}")
@@ -101,7 +101,7 @@ def check(legacy_risk=False):
     print(f"XNU {len(series)}, platform {len(PLATFORM)}, NativeMetal {len(metal)}, Mesa ir3 {len(mesa_series)}, TurnipMesa {len(turnip_series)} patches checked")
     if legacy_risk:
         print(*risk_summary(series, index["patches"]), sep="\n")
-        print("分类仅用于风险筛查，依赖见 docs/PATCH-CLEANUP-PLAN.md。待对照 muyu 实时 FDT/厂商模块核实")
+        print("分类仅用于风险筛查。待对照 muyu 实时 FDT/厂商模块核实")
 
 
 def self_test():

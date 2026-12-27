@@ -66,6 +66,10 @@ def discover():
     menu_test = Path("boot/menu/test_config.py")
     if menu_test.is_file():
         yield menu_test
+    offline_dir = Path("tools/lab/offline_models")
+    if offline_dir.is_dir():
+        for p in sorted(offline_dir.glob("test_*.py")):
+            yield p
     top_tests = Path("tests")
     if top_tests.is_dir():
         for p in sorted(top_tests.rglob("*")):

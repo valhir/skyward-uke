@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Show what upstream changed in an imported tree since the revision its ORIGIN.toml records, or merge it.
 
-  tools/upstream-diff MODULE [COMMIT] [--apply] [--repo CLONE]
+  tools/lab/upstream-diff MODULE [COMMIT] [--apply] [--repo CLONE]
 
 MODULE is a directory holding an ORIGIN.toml (drivers/soc/usb/host/PianoDwc3), or the end of its path when
 only one tree ends so (crypto, PianoDwc3). COMMIT is the upstream revision to compare with, by default the
@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 SEARCH_ROOTS = ("drivers", "userland", "image", "tools")
 
 

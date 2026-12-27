@@ -283,7 +283,10 @@ echo "BOOT_IMG=$out/boot.img"
 ```
 
 ### 按机型与场景调整 `--boot-arg`
-- **默认基线（12 GB，`bringup`）**：上例默认附带 `vm_compression_limit=163840`（`mixed16k` 16K 页下 2.5 GiB；`--page-profile 4k` 下为 `655360`）、`data-volatile-mib=3072`、`data-volatile-reserve-mib=512`、`piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1 piano-wifi-iova=1`。
+> [!NOTE]
+> 本文阶段 3 演示的是回退/对照栈 **`NativeMetal V2`**（`NativeAdrenoMetalV2.bundle`）的纯 RAM 打包流程。日常 `daily-quiet.plist` 配置默认使用 **`TurnipMetal`**（`muyu-gpu-turnip=1`，由 `userland/metal/build-macos.py` 构建）；底层驱动级开关 `muyu-gpu-turnip` 仍默认 `0`（回退 `NativeAdrenoMetalV2`）。
+
+- **默认基线（12 GB，`bringup`）**：带种子时默认附带 `vm_compressor=4 vm_compressor_validation=0`（未带种子时才附带 `vm_compression_limit=163840`）、`data-volatile-mib=3072`、`data-volatile-reserve-mib=512`、`piano-dpu=2 piano-dpu-flip=4 piano-wifi-iova=1`（`piano-dpu-ubwc=2` 与 `piano-dpu-cursor=1` 由驱动默认生效）。
 - **8 GB 运存机型**：不要修改仓库默认 16K 基线，在 `tools/build boot` 命令行追加以下覆写以降低 OOM 风险（完整说明见 [README.md](../README.md#硬件与基线)）：
   ```bash
   --boot-arg data-volatile-mib=1536 --boot-arg data-volatile-reserve-mib=256 \

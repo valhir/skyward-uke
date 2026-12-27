@@ -9,7 +9,7 @@ namespace controls {
 
 enum class Vp9Mode : uint8_t {
   DisabledFallbackSw = 0, // Cleanly return kUnsupported so VideoToolbox falls back to SW VP9
-  EnabledBringup = 1,     // Opt-in via piano-video-vp9=1
+  EnabledBringup = 1,     // Default 1 (piano-video-vp9=0 disables and falls back to SW VP9)
 };
 
 enum class Verdict : uint8_t {

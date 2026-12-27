@@ -55,13 +55,25 @@ def self_test():
     raise AssertionError("invalid TOML contract was accepted")
 
 
+def _is_python_script(path):
+    if path.suffix == ".py":
+        return True
+    if path.suffix or not path.is_file():
+        return False
+    try:
+        first = path.read_bytes().split(b"\n", 1)[0]
+    except OSError:
+        return False
+    return first.startswith(b"#!") and b"python" in first
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
     if parser.parse_args().self_test:
         return self_test()
     tracked = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, text=True).split("\0")
-    python_files = [ROOT / f for f in tracked if f.endswith(".py") and f]
+    python_files = [ROOT / f for f in tracked if f and _is_python_script(ROOT / f)]
     toml_files = [ROOT / f for f in tracked if
                   (f.startswith("pins/") and f.endswith(".lock.toml")) or f.endswith(("ORIGIN.toml", "CLASSIFICATION.toml")) or f in ("boards/muyu/gop.toml", "image/system-macos.toml") or
                   f in ("boards/muyu/board.toml", "porting.toml", "docs/wifi/wifi-history.toml")]

@@ -19,9 +19,9 @@
 //      branches/UBWC4.3/VBIF/DSI/PHY, runs O81 reset + init sequence + 0x11 + 0x29, restores DPU 10.0.1 state,
 //      flushes CTL, compares against the pre-sleep snapshot, and rolls back fail-safely on any error or mismatch.
 //
-// Fail-closed compile-time gates:
-//   Unverified dispcc-cliffs PLL base/aux RCG offsets, CFG_GDSCR offset, and O81 init command bytes stay gated OFF
-//   until verified on SM8635 hardware; live piano-dpu-panel=2 falls back safely to Level 1 while gated.
+// Compile-time verification gates (all enabled in current SM8635 cliffs tree):
+//   kCliffsPllOffsetsVerified, kCliffsAuxClocksVerified, kCliffsGdscCfgVerified, and kO81InitCommandsVerified
+//   are currently true; setting any gate to false forces piano-dpu-panel=2 to fall back safely to Level 1.
 #pragma once
 #include <stdarg.h>
 #include <stddef.h>

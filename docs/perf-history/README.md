@@ -66,7 +66,7 @@ Phase 2 deep-idle residency targets (reported as warnings if below target when `
 - X cluster (`CPU 7`): `l3-off >= 80%`
 
 Idle power targets (reference in `baseline.json`):
-- Target range: `600–1200 mW` (prior `5086 mW` / `1470 mW` entries invalidated in `baseline.json`).
+- Target range: `2800–3800 mW` (matching `baseline.json`; prior `5086 mW` / `1470 mW` entries invalidated).
 
 ## Subsystem Functional Performance Gates
 

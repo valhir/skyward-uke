@@ -20,7 +20,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd || pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." 2>/dev/null && pwd || pwd)"
 STATE_DIR="${MUYU_LAB_STATE_DIR:-/private/var/db/muyu-lab}"
 LOG_DIR="${MUYU_LAB_LOG_DIR:-/private/var/log/muyu-lab}"
 

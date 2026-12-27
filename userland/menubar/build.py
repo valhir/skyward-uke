@@ -124,7 +124,7 @@ def build_cross(work: Path, codesign_pagesize: int = 16384) -> Path:
     ld_cmd.extend(["-lobjc", "-lSystem"])
     subprocess.run(ld_cmd, check=True)
     subprocess.run(
-        make_signer_command(signer, binary, codesign_pagesize=codesign_pagesize),
+        make_signer_command(signer, app, codesign_pagesize=codesign_pagesize),
         check=True,
     )
     binary.chmod(0o755)
@@ -149,11 +149,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    out = (
-        build_host(args.work)
-        if (args.host or "SDK" not in os.environ)
-        else build_cross(args.work, codesign_pagesize=args.codesign_pagesize)
-    )
+    if args.host or "SDK" not in os.environ:
+        if args.codesign_pagesize != 16384 and not args.host:
+            parser.error("--codesign-pagesize requires SDK for cross build")
+        out = build_host(args.work)
+    else:
+        out = build_cross(args.work, codesign_pagesize=args.codesign_pagesize)
     print(f"built {out}")
     return 0
 

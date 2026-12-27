@@ -16,8 +16,15 @@ if command -v plutil >/dev/null 2>&1; then
   done
 fi
 
-if [ -f "$SUPP_DIR/run-host-tests.sh" ]; then
-  sh "$SUPP_DIR/run-host-tests.sh"
+if [ ! -f "$SUPP_DIR/tests/sae_host.c" ]; then
+  echo "missing required test: $SUPP_DIR/tests/sae_host.c" >&2
+  exit 1
 fi
+
+CC_BIN=${CC:-clang}
+TMP_BIN=$(mktemp "${TMPDIR:-/tmp}/muyu-sae-host.XXXXXX")
+trap 'rm -f "$TMP_BIN"' EXIT
+"$CC_BIN" -std=c11 -O1 -Wall -Wextra -Werror "$SUPP_DIR/tests/sae_host.c" -o "$TMP_BIN"
+"$TMP_BIN"
 
 echo "userland/wifi-services host checks: ALL PASSED"

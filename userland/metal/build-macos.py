@@ -5,7 +5,7 @@
 Builds:
   1. Native arm64 llvm-tblgen + 12 arm64e-apple-macos26.0 static LLVM 21.1.8 libraries
      (from pins/metal-compiler.lock.toml, SHA-256 verified).
-  2. Three static Meson Turnip builds (from pins/mesa.lock.toml + 27 MIT patches)
+  2. Three static Meson Turnip builds (from pins/mesa.lock.toml + 31 MIT patches)
      targeting <A7XX>:
        - build-host-compiler -> runs native builtin-shaders -> emits builtin_shaders.h
        - build-compiler (arm64e, freedreno-kmds=wsl) -> compiler/libturnip.a

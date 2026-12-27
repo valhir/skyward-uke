@@ -627,8 +627,8 @@ def main() -> int:
         "--pagesize",
         type=int,
         choices=ALLOWED_PAGESIZES,
-        default=4096,
-        help="Project overlay CodeDirectory page size enforcement (default: 4096; use 16384 for mixed16k)",
+        default=16384,
+        help="Project overlay CodeDirectory page size enforcement (default: 16384; use 4096 for legacy 4k)",
     )
     ap.add_argument(
         "--extra-file",

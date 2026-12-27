@@ -12,8 +12,8 @@ This directory collects verbatim copies of standard license texts used by compon
 | [`Apache-2.0.txt`](Apache-2.0.txt) | `Apache-2.0` | [`drivers/board/muyu/touch/LICENSE`](../drivers/board/muyu/touch/LICENSE) and compatible components |
 | [`APSL-1.1.txt`](APSL-1.1.txt) | `APSL-1.1` | Apple headers under `drivers/common/network/include/` and matching sidecars |
 | [`APSL-2.0.txt`](APSL-2.0.txt) | `APSL-2.0` | XNU patch queue and Apple-derived kernel/driver code |
-| [`GPL-2.0-only.txt`](GPL-2.0-only.txt) | `GPL-2.0-only` | Standalone host scripts (`image/apfs_vm.py`, `image/packed_ramdisk.py`, `image/patches/*.license`) |
-| [`GPL-2.0-or-later.txt`](GPL-2.0-or-later.txt) | `GPL-2.0-or-later` | Matching GPL-2.0+ licensed files |
+| [`GPL-2.0-only.txt`](GPL-2.0-only.txt) | `GPL-2.0-only` | `image/apfs_vm.py` and `drivers/board/muyu/audio/capture/Wcd9395.cpp` (decoupled) |
+| [`GPL-2.0-or-later.txt`](GPL-2.0-or-later.txt) | `GPL-2.0-or-later` | `image/packed_ramdisk.py.license` and `image/patches/*.license` |
 | [`OFL-1.1.txt`](OFL-1.1.txt) | `OFL-1.1` | Embedded font glyph data in `firmware/boot-manager/generated/PickerAssets.h` |
 
 Per-component `LICENSE`, `ORIGIN.toml`, and `.license` sidecars remain authoritative. External build-time inputs (not vendored) are pinned in [`pins/mesa.lock.toml`](../pins/mesa.lock.toml) (`MIT`), [`pins/metal-compiler.lock.toml`](../pins/metal-compiler.lock.toml) (`Apache-2.0 WITH LLVM-exception`), and [`pins/native-metal-v2.lock.toml`](../pins/native-metal-v2.lock.toml).

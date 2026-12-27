@@ -31,7 +31,7 @@ typedef unsigned long      mc_size;
 #define MUYU_CORE_MAX_PLIST_BYTES   (256U * 1024U)
 #define MUYU_CORE_MAX_XML_DEPTH     16U
 #define MUYU_CORE_MAX_BOOT_ARGS     4096U
-#define MUYU_CORE_HEAD_CAP          895U
+#define MUYU_CORE_HEAD_CAP          896U
 #define MUYU_CORE_ADT_EXTRA_BYTES   8192U
 
 #define MUYU_CORE_MAX_NVRAM_ADD     48U

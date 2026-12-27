@@ -36,8 +36,8 @@ note = "KMD ancestor. 34/106 exact matches inside drivers/soc/gpu/drivers/Adreno
 [upstreams.nativemetal]
 repo = "https://github.com/UniXNU/NativeMetal"
 local_ref = "NativeMetal"
-pinned_commit = "24d15979cf470f90b312c2c5db42f41a80638e0b"
-head_commit = "24d15979cf470f90b312c2c5db42f41a80638e0b"
+pinned_commit = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
+head_commit = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
 patch_queue = "userland/native-metal-v2/patches"
 pin_file = "pins/native-metal-v2.lock.toml"
 note = "NativeMetal V2 userland compiler/frontend pinned at HEAD with 23 local A735/muyu patches."
@@ -88,7 +88,7 @@ id = "l0-nativemetal-v2"
 layer = "L0"
 globs = ["userland/native-metal-v2/**"]
 upstream = "nativemetal"
-upstream_commit = "24d15979cf470f90b312c2c5db42f41a80638e0b"
+upstream_commit = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
 patch_queue = "userland/native-metal-v2/patches"
 notes = "Pinned NativeMetal V2 patches + series + PAC rewrite helper."
 

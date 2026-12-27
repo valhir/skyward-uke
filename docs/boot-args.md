@@ -7,7 +7,7 @@
 
 | 参数 | 默认值 / 含义 |
 | --- | --- |
-| `--page-profile` | 默认 `mixed16k`（`vm_compression_limit=163840`，即 16K 页下 2.5 GiB）；可选 `--page-profile 4k`（`655360`）作为回退 |
+| `--page-profile` | 默认 `mixed16k`（未带种子时 `vm_compression_limit=163840`，即 16K 页下 2.5 GiB；带种子时改用 `vm_compressor=4`）；可选 `--page-profile 4k`（`655360`）作为回退 |
 | `--profile daily` | 移除 `-v`、`rootauth=0`、`acm_fastsim=1`、`panic_on_crash_disabled=1` 和 `piano-reset-after` |
 | `piano-reset-after` | bringup 默认 60 秒，`--reset-after 0` 取消自动复位 |
 | `data-persist=0` | 仅易失 Data（纯 RAM 验证模式） |
@@ -15,7 +15,7 @@
 | `piano-wifi-boot-on` | 原生启动默认 `0`，允许在系统 UI 中自由开关 Wi-Fi；传 `1` 强制开机上电 |
 | `sm8750-bt-coex-clamp` | 默认 `1`（启用蓝牙/Wi-Fi 共存限流） |
 | `sm8750-bt-le-dedup` | 默认 `1`（启用 BLE 扫描去重） |
-| `muyu-audio=192` | 默认扬声器和麦克风双工，`0` 关闭 |
+| `muyu-audio=192` | 默认扬声器+麦克风全双工标志（`0` 关闭）；注：内置双麦因 `Wcd9395.cpp` 解耦暂返回不可用 |
 | `muyu-thermal-shutdown` | 默认 `1`（≥107 °C 持续 1 s 应急关机保护）；传 `0` 仅用于调试 |
 | `piano-sleep-max` | `daily-quiet.plist` 设为 `86400`（24 小时）；切勿设为 `0` |
 | `piano-dpu-cursor` | 默认 `1`（硬件光标）；传 `0` 应急退回软件光标 |

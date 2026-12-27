@@ -70,9 +70,14 @@ def build(work):
         'com.apple.systemstatus.publisher.domains': ['media'],
     }))
 
-    subprocess.run([signer, 'sign', '--config-file', '/dev/null',
-                    '--entitlements-xml-file', str(entitlements),
-                    str(ext_bundle)], check=True)
+    pagesize = str(int(os.environ.get('MUYU_PAGE_SIZE', '16384')))
+    if Path(signer).name == 'codesign':
+        subprocess.run([signer, '--force', '--sign', '-', '--pagesize', pagesize,
+                        '--entitlements', str(entitlements), str(ext_bundle)], check=True)
+    else:
+        subprocess.run([signer, 'sign', '--config-file', '/dev/null',
+                        '--entitlements-xml-file', str(entitlements),
+                        str(ext_bundle)], check=True)
     binary.chmod(0o755)
 
     launch = root / 'Library/LaunchDaemons/org.muyu.camera.extension.plist'

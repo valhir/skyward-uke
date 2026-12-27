@@ -38,7 +38,7 @@ Several driver directories and headers retain upstream origin prefixes intention
 
 | Profile | Boot-args Size | Console | `piano-sleep-max` | Notes |
 | --- | --- | --- | --- | --- |
-| `daily-quiet.plist` | 723 B | quiet | `86400` | Default `mixed16k` quiet daily profile; checked by `tools/checks/check-bootargs-len.py` & `test_project_links.py` |
+| `daily-quiet.plist` | 723 B raw (878 B merged) | quiet | `86400` | Default `mixed16k` quiet daily profile (`muyu-gpu-turnip=1`, `data-persist=2`); checked by `tools/checks/check-bootargs-len.py` & `test_project_links.py` |
 
 ## Related Documents
 

@@ -21,9 +21,9 @@ arm64e: muyu-battery-limit.c BatteryLimitCore.h
 	@mkdir -p $(BUILD)
 	xcrun --sdk macosx clang -target arm64e-apple-macos14.0 $(CFLAGS) -I. muyu-battery-limit.c $(LDFLAGS) -o $(BUILD)/$(TARGET)-arm64e
 
-sign: $(BUILD)/$(TARGET)
-	codesign --force --sign - --pagesize $(PAGESIZE) --identifier $(IDENT) $(BUILD)/$(TARGET)
-	codesign --verify --strict $(BUILD)/$(TARGET)
+sign: $(BUILD)/$(TARGET)-arm64e
+	codesign --force --sign - --pagesize $(PAGESIZE) --identifier $(IDENT) $(BUILD)/$(TARGET)-arm64e
+	codesign --verify --strict $(BUILD)/$(TARGET)-arm64e
 
 test:
 	sh ./run-host-tests.sh
