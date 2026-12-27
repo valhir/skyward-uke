@@ -878,19 +878,27 @@ public:
     if (storeAttached) { IOLockUnlock(gate); return; }
     storeAttached = true;
     char ours[9], theirs[9] = "-";
+    const char *unavailable = nullptr;
+    uint64_t requiredBlocks = 0;
     seedText(seedHash, ours);
+    if (isBig || sparse.pages) {
+      uint64_t diskPages = (isBig ? big.bytes : sparse.bytes) / 4096;
+      if (diskPages) requiredBlocks = persist::windowBlocks(diskPages);
+    }
     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
     storeTrace("set-up: data-persist=%u, seed %s, %s disk", mode, ours, isBig ? "large" : sparse.pages ? "sparse" : "flat");
     if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
       const char *why = "";
+      requiredBlocks = persist::windowBlocks(pages);
       native_data_persist_pages = pages;
       storeTrace("GPT check");
       native_data_persist_gpt = native_ufs_store_gpt_check();
-      storeTrace("GPT check: %u; opening the window (%llu blocks)", native_data_persist_gpt, persist::windowBlocks(pages));
-      if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why)) {
+      storeTrace("GPT check: %u; opening the window (%llu blocks)", native_data_persist_gpt, requiredBlocks);
+      if (!native_ufs_store_open(requiredBlocks, &first, &why)) {
         native_data_persist_state = 4;
+        unavailable = (why && why[0]) ? why : "store window refused";
         storeTrace("window refused: %s", why);
         IOLog("NativeRamBlock: persistent store refused: %s\n", why);
       } else {
@@ -923,17 +931,23 @@ public:
         if (result == persist::Open::Failed) {
           native_data_persist_state = 4;
           overlay.active = false;
+          unavailable = (!overlayBits || !stage) ? "store buffer allocation failed" : "store open failed";
         } else if (result == persist::Open::Blank) {
           native_data_persist_state = 1;
+          unavailable = "store is blank (read-only mode)";
         } else if (result == persist::Open::Kept) {
           // UniXNU-piano store guard: another seed's store (a test image, a rebuilt seed) is never replaced without being asked to.
           native_data_persist_state = 7;
           overlay.active = false;
+          unavailable = overlay.boundElsewhere
+                          ? (overlay.boundLba ? "kept: store bound to another window" : "kept: store not bound to a window")
+                          : "kept: store belongs to another seed";
           IOLog("NativeRamBlock: the store belongs to seed %s (this seed %s): kept; Data is volatile this boot; data-store-replace=1 starts over\n",
                 theirs, ours);
         } else if (result == persist::Open::Fresh) {
           native_data_persist_state = 3;
           direct = mode == 2;
+          if (!direct) unavailable = "read-only mode";
           if (overlay.replaced)
             IOLog("NativeRamBlock: the store was started over on request (data-store-replace or sheng-data-reset): a new store for seed %s, "
                   "generation %llu\n", ours, overlay.generation);
@@ -946,6 +960,7 @@ public:
           // header and bitmap and leaves them alone.
           native_data_persist_state = 6;
           overlay.active = false;
+          unavailable = "read-only probe on large disk";
           IOLog("NativeRamBlock: read-only probe: the store's %llu pages are not applied to a large disk; Data is the seed's this boot\n",
                 overlay.present);
         } else {
@@ -971,12 +986,14 @@ public:
           } load = { this };
           if (overlay.forEachPresent(ops, load, stage, kStagePages)) {
             native_data_persist_state = mode == 1 ? 6 : 2;
+            if (mode == 1) unavailable = "read-only mode";
             native_ram_block_resident_bytes = sparse.resident;
           } else {
             // A partly restored disk would be worse than a volatile one, but the pages already copied are consistent
             // overlay content; stop writing back and let the system decide what it can mount.
             native_data_persist_state = 4;
             overlay.active = false;
+            unavailable = "store replay failed";
           }
         }
         if (result == persist::Open::Resumed && overlay.selfContained)
@@ -994,6 +1011,8 @@ public:
           storeUnmapOpen();
         }
       }
+    } else if (mode) {
+      unavailable = "persistent store backend unavailable";
     }
     if (isBig && !direct) {
       // UniXNU-piano: a large seed without the store open read-write runs volatile (VolatileDisk.h) instead of refusing writes, its
@@ -1034,6 +1053,16 @@ public:
                         "chunks of 2 MiB down to a page; a write past the budget (no space, after %u ms TRIM grace) or after %u ms without pages (no memory) fails as an "
                         "I/O error; unmap %s",
                         pool.budgetPages / 256, pool.metaReservePages / 256, pool.prefillPages / 256, kSpaceWaitMs, kAdmitMs, unmapOn ? "on" : "off (data-volatile-unmap=0)");
+      }
+    }
+    if (directFailed && !unavailable) unavailable = "flatten failed; Data writes disabled";
+    setProperty("DataStoreState", static_cast<uint64_t>(native_data_persist_state), 32);
+    setProperty("DataStoreDirect", direct ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("DataStoreRequiredBlocks", requiredBlocks, 64);
+    if ((!direct || directFailed) && unavailable && unavailable[0]) {
+      if (OSString *text = OSString::withCString(unavailable)) {
+        setProperty("DataStoreUnavailable", text);
+        text->release();
       }
     }
     if (!direct)

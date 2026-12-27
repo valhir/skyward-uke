@@ -24,6 +24,9 @@
 #      under /Library/Application Support/Muyu, link /usr/local/bin/boot-switch
 #      and (unless /System/Library/LaunchDaemons/org.muyu.boot-healthy.plist is
 #      already mounted) install/bootstrap /Library/LaunchDaemons/org.muyu.boot-healthy.plist.
+#      Also wire /Library/LaunchDaemons/org.muyu.nvram-persist.plist when staged
+#      under /Library/Application Support/Muyu/LaunchDaemons and absent from
+#      /System/Library/LaunchDaemons.
 #   5. Spotlight-off LaunchDaemon wiring (idempotent): when staged under
 #      /Library/Application Support/Muyu/LaunchDaemons/org.unixnu.spotlight-off.plist
 #      (and not opted back in via .unixnu-spotlight-enable), install and bootstrap
@@ -102,6 +105,9 @@ BOOT_SWITCH_TARGET="${MUYU_BOOT_SWITCH_TARGET:-/Library/Application Support/Muyu
 BOOT_HEALTHY_SYS_PLIST="${MUYU_BOOT_HEALTHY_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.muyu.boot-healthy.plist}"
 BOOT_HEALTHY_OVERLAY_PLIST="${MUYU_BOOT_HEALTHY_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.muyu.boot-healthy.plist}"
 BOOT_HEALTHY_DATA_PLIST="${MUYU_BOOT_HEALTHY_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.muyu.boot-healthy.plist}"
+NVRAM_PERSIST_SYS_PLIST="${MUYU_NVRAM_PERSIST_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.muyu.nvram-persist.plist}"
+NVRAM_PERSIST_OVERLAY_PLIST="${MUYU_NVRAM_PERSIST_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.muyu.nvram-persist.plist}"
+NVRAM_PERSIST_DATA_PLIST="${MUYU_NVRAM_PERSIST_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.muyu.nvram-persist.plist}"
 SPOTLIGHT_OFF_SYS_PLIST="${MUYU_SPOTLIGHT_OFF_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.unixnu.spotlight-off.plist}"
 SPOTLIGHT_OFF_OVERLAY_PLIST="${MUYU_SPOTLIGHT_OFF_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.unixnu.spotlight-off.plist}"
 SPOTLIGHT_OFF_DATA_PLIST="${MUYU_SPOTLIGHT_OFF_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.unixnu.spotlight-off.plist}"
@@ -536,6 +542,59 @@ wire_boot_healthy() {
     fi
 }
 
+# Step D2: Idempotent org.muyu.nvram-persist LaunchDaemon wiring.
+# No-op unless staged in the overlay (and absent from /System/Library/LaunchDaemons).
+wire_nvram_persist() {
+    # If System/Library/LaunchDaemons already provides org.muyu.nvram-persist.plist,
+    # launchd loads it directly at boot; avoid duplicating it in /Library/LaunchDaemons.
+    if [ -f "$NVRAM_PERSIST_SYS_PLIST" ] || [ ! -f "$NVRAM_PERSIST_OVERLAY_PLIST" ]; then
+        return 0
+    fi
+
+    np_dir="$(dirname "$NVRAM_PERSIST_DATA_PLIST")"
+    if ! mkdir -p "$np_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$np_dir" >&2
+        return 0
+    fi
+
+    np_need_copy=1
+    if [ -f "$NVRAM_PERSIST_DATA_PLIST" ] && [ ! -L "$NVRAM_PERSIST_DATA_PLIST" ] && \
+        cmp -s "$NVRAM_PERSIST_OVERLAY_PLIST" "$NVRAM_PERSIST_DATA_PLIST"; then
+        np_need_copy=0
+    fi
+    if [ "$np_need_copy" -eq 1 ]; then
+        np_tmp="${NVRAM_PERSIST_DATA_PLIST}.tmp.$$"
+        if cp "$NVRAM_PERSIST_OVERLAY_PLIST" "$np_tmp" 2>/dev/null && \
+            chmod 0644 "$np_tmp" 2>/dev/null; then
+            if [ "$(id -u)" -eq 0 ]; then
+                chown 0:0 "$np_tmp" 2>/dev/null || true
+            fi
+            if mv -f "$np_tmp" "$NVRAM_PERSIST_DATA_PLIST" 2>/dev/null; then
+                printf 'muyu-project-links: installed %s\n' "$NVRAM_PERSIST_DATA_PLIST" >&2
+            else
+                rm -f "$np_tmp" 2>/dev/null || true
+                printf 'muyu-project-links: failed to install %s\n' "$NVRAM_PERSIST_DATA_PLIST" >&2
+                return 0
+            fi
+        else
+            rm -f "$np_tmp" 2>/dev/null || true
+            printf 'muyu-project-links: failed to stage %s\n' "$NVRAM_PERSIST_DATA_PLIST" >&2
+            return 0
+        fi
+    fi
+
+    if [ -x "$LAUNCHCTL" ]; then
+        "$LAUNCHCTL" enable system/org.muyu.nvram-persist >/dev/null 2>&1 || true
+        if ! "$LAUNCHCTL" print system/org.muyu.nvram-persist >/dev/null 2>&1; then
+            if "$LAUNCHCTL" bootstrap system "$NVRAM_PERSIST_DATA_PLIST" >/dev/null 2>&1; then
+                printf 'muyu-project-links: bootstrapped system/org.muyu.nvram-persist\n' >&2
+            else
+                printf 'muyu-project-links: launchctl bootstrap system %s failed\n' "$NVRAM_PERSIST_DATA_PLIST" >&2
+            fi
+        fi
+    fi
+}
+
 # Step E: Idempotent org.unixnu.spotlight-off LaunchDaemon wiring.
 # No-op unless staged in the overlay and not opted back in via .unixnu-spotlight-enable.
 wire_spotlight_off() {
@@ -942,6 +1001,7 @@ retire_legacy_gpubundles
 bootstrap_ssh
 install_lab_ssh_keys
 wire_boot_healthy
+wire_nvram_persist
 wire_spotlight_off
 wire_display_override
 wire_rotate_agent

@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "image" / "bringup" / "project-links.sh"
 PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.project-links.plist"
 SPOTLIGHT_PLIST = REPO_ROOT / "image" / "bringup" / "org.unixnu.spotlight-off.plist"
+NVRAM_PERSIST_PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.nvram-persist.plist"
 DISABLED_JOBS = REPO_ROOT / "image" / "disabled-jobs"
 ROTATE_PLIST = REPO_ROOT / "userland" / "rotationsync" / "org.muyu.rotate.plist"
 LEGACY_REENABLE_SYSTEM_CALLS = [
@@ -941,6 +942,114 @@ class ProjectLinksTests(unittest.TestCase):
         merged = f"{boot_args} {perf_args}"
         self.assertLessEqual(len(merged.encode("ascii")), 894)
         self.assertLessEqual(len(f"{merged} muyu-gpu-gl=0".encode("ascii")), 894)
+
+    def test_wire_nvram_persist_installs_bootstraps_and_skips_sys_plist(self) -> None:
+        self.assertTrue(NVRAM_PERSIST_PLIST.is_file())
+        if shutil.which("plutil"):
+            subprocess.run(["plutil", "-lint", str(NVRAM_PERSIST_PLIST)], check=True, capture_output=True)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            sys_root = root / "_sandbox/sys"
+            data_root = root / "_sandbox/data"
+            log = root / "calls.log"
+            log.write_text("")
+            lctl_unloaded = _make_fake_launchctl(root, log)
+            empty_jobs = root / "empty-jobs"
+            empty_jobs.write_text("")
+            env = {
+                "MUYU_DEFAULTS": "/usr/bin/true",
+                "MUYU_DSCL": "/usr/bin/true",
+                "MUYU_CHFLAGS": "/usr/bin/true",
+            }
+            data_plist = data_root / "Library/LaunchDaemons/org.muyu.nvram-persist.plist"
+
+            # 1) Guard: absent from overlay -> no Data plist, no nvram-persist launchctl calls.
+            res0 = self._run(empty_jobs, state_dir, lctl_unloaded, extra_env=env)
+            self.assertEqual(res0.returncode, 0, res0.stderr)
+            self.assertFalse(data_plist.exists() or data_plist.is_symlink())
+            self.assertFalse(any("nvram-persist" in ln for ln in log.read_text().splitlines()))
+
+            # 2) Stage overlay plist (no system plist) -> copied 0644, enabled, and bootstrapped.
+            overlay_plist = sys_root / "Library/Application Support/Muyu/LaunchDaemons/org.muyu.nvram-persist.plist"
+            overlay_plist.parent.mkdir(parents=True, exist_ok=True)
+            overlay_plist.write_bytes(NVRAM_PERSIST_PLIST.read_bytes())
+            log.write_text("")
+            res1 = self._run(empty_jobs, state_dir, lctl_unloaded, extra_env=env)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertTrue(data_plist.is_file() and not data_plist.is_symlink())
+            self.assertEqual(stat.S_IMODE(data_plist.stat().st_mode), 0o644)
+            self.assertEqual(data_plist.read_bytes(), NVRAM_PERSIST_PLIST.read_bytes())
+            calls1 = log.read_text().splitlines()
+            self.assertIn("enable system/org.muyu.nvram-persist", calls1)
+            self.assertIn(f"bootstrap system {data_plist}", calls1)
+
+            # 3) Second run when already loaded & identical -> no reinstall, no bootstrap call.
+            loaded_dir = root / "loaded_bin"
+            loaded_dir.mkdir()
+            lctl_loaded = _make_fake_launchctl(
+                loaded_dir,
+                log,
+                print_states={"system/org.muyu.nvram-persist": "state = running"},
+            )
+            log.write_text("")
+            res2 = self._run(empty_jobs, state_dir, lctl_loaded, extra_env=env)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertNotIn("org.muyu.nvram-persist.plist", res2.stderr)
+            calls2 = log.read_text().splitlines()
+            self.assertIn("enable system/org.muyu.nvram-persist", calls2)
+            self.assertFalse(any(c.startswith("bootstrap ") for c in calls2), calls2)
+
+            # 4) Stale/symlink Data plist is replaced atomically with 0644 regular file.
+            data_plist.unlink()
+            data_plist.symlink_to("/nonexistent/nvram-persist.plist")
+            log.write_text("")
+            res3 = self._run(empty_jobs, state_dir, lctl_loaded, extra_env=env)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertTrue(data_plist.is_file() and not data_plist.is_symlink())
+            self.assertEqual(stat.S_IMODE(data_plist.stat().st_mode), 0o644)
+            self.assertEqual(data_plist.read_bytes(), NVRAM_PERSIST_PLIST.read_bytes())
+
+            # 5) System/Library/LaunchDaemons plist present -> skip Data copy and launchctl calls.
+            data_plist.unlink()
+            sys_plist = sys_root / "System/Library/LaunchDaemons/org.muyu.nvram-persist.plist"
+            sys_plist.parent.mkdir(parents=True, exist_ok=True)
+            sys_plist.write_bytes(NVRAM_PERSIST_PLIST.read_bytes())
+            log.write_text("")
+            res4 = self._run(empty_jobs, state_dir, lctl_unloaded, extra_env=env)
+            self.assertEqual(res4.returncode, 0, res4.stderr)
+            self.assertFalse(data_plist.exists() or data_plist.is_symlink())
+            self.assertEqual(log.read_text().splitlines(), LEGACY_REENABLE_SYSTEM_CALLS)
+
+    def test_project_overlay_daily_driver_includes_nvram_persist(self) -> None:
+        import importlib.util
+
+        overlay_path = REPO_ROOT / "tools" / "project_overlay.py"
+        spec = importlib.util.spec_from_file_location("project_overlay_nvram_persist", overlay_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        manifest = mod.build_daily_driver_overlay_manifest(
+            Path("/artifacts/daily-driver"),
+            pagesize=16384,
+            build_id="z61a-nvram-persist",
+        )
+        self.assertIn("nvram-persist", manifest["components"])
+        by_path = {e["path"]: e for e in manifest["entries"]}
+        sh_path = "Library/Application Support/Muyu/bin/muyu-nvram-persist.sh"
+        pl_path = "Library/Application Support/Muyu/LaunchDaemons/org.muyu.nvram-persist.plist"
+        self.assertIn(sh_path, by_path)
+        self.assertIn(pl_path, by_path)
+        self.assertEqual(by_path[sh_path]["mode"], "0755")
+        self.assertNotIn("codesign_pagesize", by_path[sh_path])
+        self.assertEqual(by_path[pl_path]["mode"], "0644")
+        self.assertNotIn("codesign_pagesize", by_path[pl_path])
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.nvram-persist.plist"],
+            f"/{pl_path}",
+        )
 
 
 if __name__ == "__main__":

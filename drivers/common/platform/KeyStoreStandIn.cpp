@@ -3,7 +3,7 @@
 //
 // Software AppleKeyStore service upgraded to UniXNU/AppleKeyStoreState (2051df3,
 // BSD-2-Clause-Patent) with MinimalAppleSEP (2662e83) companion bridge support:
-//   - Device/system keybag (handles 0, -3, -6 for state/config) with backward-compatible
+//   - Device/system keybag (handles 0, -3, -6) with backward-compatible
 //     legacy SHA-256 wrap/unwrap AND opt-in (`aks-keybag=1`) RFC 3394 AES-256 Key Wrap
 //     ('UXKW') + Argon2id v1.3 / PBKDF2-SHA-256 dual-slot ('UXKB') keybag persistence via
 //     NativeKeyStoreKeybagFile.h (VNODE_LOOKUP_NOFOLLOW_ANY + F_FULLFSYNC).
@@ -322,7 +322,7 @@ bool isSystemBag(uint64_t raw)
     return normHandle(raw, h) && (h == 0 || h == -3);
 }
 
-// AKSHandle.systemKeychain (-6): read-only state/config/soft-lock (not system crypto/UUID/flow).
+// AKSHandle.systemKeychain (-6): device/system keychain bag alias (securityd_system).
 bool isSystemKeychainBag(uint64_t raw)
 {
     int32_t h = 0;
@@ -838,7 +838,7 @@ public:
         if (!fLock || !normHandle(rawHandle, h) || !normHandle(rawTarget, t) || h != kStagingHandle)
             return kAksError;
         uint32_t uid = 0;
-        if (t == 0)
+        if (t == 0 || t == kSystemKeychainHandle)
             uid = 0;
         else if (t == -3)
             uid = callerUid;
@@ -1466,7 +1466,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
 
     bool resolveCryptoKey(uint64_t handle, uint64_t keyclass, uint8_t key[kSha256Bytes]) const
     {
-        if (isSystemBag(handle))
+        if (isSystemBag(handle) || isSystemKeychainBag(handle))
             return deviceKey(key);
         uint32_t uid = 0;
         int32_t canon = 0;
@@ -1486,7 +1486,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return rc;
 
         // When aks-keybag=1 is initialized with a passcode, system bag wraps use RFC 3394 'UXKW'.
-        if (isSystemBag(args->scalarInput[0]) && keybagModeEnabled()) {
+        if ((isSystemBag(args->scalarInput[0]) || isSystemKeychainBag(args->scalarInput[0])) &&
+            keybagModeEnabled()) {
             KeybagLockGuard guard;
             if (gKeybag.isInitialized() && gKeybag.hasPasscode()) {
                 uint8_t kbBlob[unixnu::aks_keybag::kWrapMaxBlobBytes];
@@ -1535,7 +1536,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (rc != kIOReturnSuccess)
             return rc;
 
-        if (isSystemBag(args->scalarInput[0]) && unixnu::aks_keybag::KeybagEngine::isKeybagBlob(blob, n)) {
+        if ((isSystemBag(args->scalarInput[0]) || isSystemKeychainBag(args->scalarInput[0])) &&
+            unixnu::aks_keybag::KeybagEngine::isKeybagBlob(blob, n)) {
             if (!keybagModeEnabled()) {
                 wipe(blob, sizeof(blob));
                 return kAksError;
@@ -1586,7 +1588,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     {
         if (args->scalarInputCount != 1 || !args->scalarInput)
             return kIOReturnBadArgument;
-        if (!isSystemBag(args->scalarInput[0])) {
+        if (!isSystemBag(args->scalarInput[0]) && !isSystemKeychainBag(args->scalarInput[0])) {
             uint32_t uid = 0;
             int32_t canon = 0;
             bool unlocked = false;
@@ -1862,6 +1864,32 @@ public:
         }
         case kSelUnlockDevice: {
             args->scalarOutputCount = 0;
+            auto unlockAccountBag = [&]() {
+                if (!hasCap(kCapScreenLock))
+                    return;
+                uint32_t targetUid = 0;
+                if (args->scalarInputCount >= 1u && args->scalarInput) {
+                    int32_t h = 0;
+                    if (!normHandle(args->scalarInput[0], h))
+                        return;
+                    if (isPerUserBagHandle(h)) {
+                        const int64_t neg = -static_cast<int64_t>(h);
+                        if (neg < kMinUserUid || neg > 0x7fffffffLL)
+                            return;
+                        targetUid = static_cast<uint32_t>(neg);
+                    } else if (h == -3 && fUid >= kMinUserUid) {
+                        targetUid = fUid;
+                    }
+                } else if (fUid >= kMinUserUid) {
+                    targetUid = fUid;
+                }
+                if (targetUid < kMinUserUid)
+                    return;
+                if (!hasCap(kCapBags) && fUid >= kMinUserUid && targetUid != fUid)
+                    return;
+                activeStore->setUnlocked(
+                    static_cast<uint64_t>(static_cast<int64_t>(-static_cast<int32_t>(targetUid))), true);
+            };
             if (keybagModeEnabled()) {
                 KeybagSnapshot snap = snapshotKeybag();
                 if (snap.initialized && snap.hasPasscode) {
@@ -1896,10 +1924,15 @@ public:
                         rc = kIOReturnBadArgument;
                         break;
                     }
-                    KeybagLockGuard guard;
-                    rc = static_cast<IOReturn>(gKeybag.unlockWithPrepared(prep, cb));
-                    if (rc == kIOReturnSuccess)
+                    {
+                        KeybagLockGuard guard;
+                        rc = static_cast<IOReturn>(gKeybag.unlockWithPrepared(prep, cb));
+                    }
+                    if (rc == kIOReturnSuccess) {
                         __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+                        // applekeystored loads the account's keybag locked; at login selector 9 alone carries the password.
+                        unlockAccountBag();
+                    }
                     break;
                 }
             }
@@ -1916,8 +1949,10 @@ public:
                 rc = kAksNotPermitted;
                 break;
             }
-            if (hasPasscode)
+            if (hasPasscode) {
                 __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+                unlockAccountBag();
+            }
             rc = kIOReturnSuccess;
             break;
         }
@@ -2081,6 +2116,7 @@ public:
                 int32_t canon = 0;
                 bool unlocked = false;
                 if (!isSystemBag(args->scalarInput[0]) &&
+                    !isSystemKeychainBag(args->scalarInput[0]) &&
                     resolveUser(args->scalarInput[0], false, uid, canon, unlocked) != kIOReturnSuccess) {
                     rc = kAksError;
                     break;
@@ -2145,7 +2181,7 @@ public:
                 rc = kIOReturnBadArgument;
                 break;
             }
-            if (isSystemBag(args->scalarInput[0])) {
+            if (isSystemBag(args->scalarInput[0]) || isSystemKeychainBag(args->scalarInput[0])) {
                 uint64_t outFlags = kUnlockedSinceBoot;
                 if (keybagModeEnabled()) {
                     KeybagLockGuard guard;

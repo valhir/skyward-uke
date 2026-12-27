@@ -1278,6 +1278,7 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
                 "securetoken-disable",
                 "muyu-rotate",
                 "boot-switch",
+                "nvram-persist",
                 "PianoVideoService.bundle",
             ],
         )
@@ -1347,6 +1348,15 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
         self.assertEqual(
             manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.boot-healthy.plist"],
             "/Library/Application Support/Muyu/LaunchDaemons/org.muyu.boot-healthy.plist",
+        )
+        self.assertIn("Library/Application Support/Muyu/bin/muyu-nvram-persist.sh", paths)
+        self.assertIn(
+            "Library/Application Support/Muyu/LaunchDaemons/org.muyu.nvram-persist.plist",
+            paths,
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.nvram-persist.plist"],
+            "/Library/Application Support/Muyu/LaunchDaemons/org.muyu.nvram-persist.plist",
         )
         for entry in manifest["entries"]:
             if entry["mode"] == "0755":

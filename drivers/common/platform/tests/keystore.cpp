@@ -141,7 +141,9 @@ int main()
     //    key wrap/unwrap and keybag management return NotPermitted.
     IOUserClient *btClient = openAs(service, bluetoothd, 0);
     for (uint64_t bag : {uint64_t(0), static_cast<uint64_t>(static_cast<uint32_t>(-3)),
-                         static_cast<uint64_t>(static_cast<int64_t>(-3))}) {
+                         static_cast<uint64_t>(static_cast<int64_t>(-3)),
+                         static_cast<uint64_t>(static_cast<uint32_t>(-6)),
+                         static_cast<uint64_t>(static_cast<int64_t>(-6))}) {
         uint64_t outScalar = 0;
         IOExternalMethodArguments lockArgs{&bag, 1, &outScalar, 1};
         assert(btClient->externalMethod(7, &lockArgs) == kIOReturnSuccess && outScalar == 4);
@@ -164,6 +166,11 @@ int main()
         assert(btClient->externalMethod(10, &w) == kIOReturnNotPermitted);
         IOExternalMethodArguments u{wrapIn, 2, nullptr, 0, key, sizeof(key), nullptr, 0, blob, 24};
         assert(btClient->externalMethod(11, &u) == kIOReturnNotPermitted);
+        uint64_t wrapSk[2] = {static_cast<uint64_t>(static_cast<int64_t>(-6)), 7};
+        IOExternalMethodArguments wSk{wrapSk, 2, &wrapOut, 1, blob, sizeof(blob), nullptr, 0, key, sizeof(key)};
+        assert(btClient->externalMethod(10, &wSk) == kIOReturnNotPermitted);
+        IOExternalMethodArguments uSk{wrapSk, 2, nullptr, 0, key, sizeof(key), nullptr, 0, blob, 24};
+        assert(btClient->externalMethod(11, &uSk) == kIOReturnNotPermitted);
         for (uint32_t bagSel : {2u, 3u, 4u, 5u, 6u, 12u, 13u}) {
             IOExternalMethodArguments b{wrapIn, 1, &wrapOut, 1};
             assert(btClient->externalMethod(bagSel, &b) == kIOReturnNotPermitted);
@@ -423,8 +430,52 @@ int main()
         assert(secd->externalMethod(11, &u) == kIOReturnSuccess && u.structureOutputSize == n);
         assert(std::memcmp(recovered, large, n) == 0);
     }
-    for (int64_t badBag : {int64_t(-2), int64_t(-6), int64_t(-501), int64_t(1)}) {
-        uint64_t userWrap[2] = {static_cast<uint64_t>(badBag), 7}, genOut = 0, sysOut2 = 0, lockOut2 = 0;
+    // AKSHandle.systemKeychain (-6, both 64-bit sign-extended and 32-bit zero-extended) aliases the system bag
+    // for wrap/unwrap (securityd_system System.keychain), bagUuid, lockState, and cacheFlow; getSystem/generation stay rejected.
+    for (uint64_t skBag : {static_cast<uint64_t>(static_cast<int64_t>(-6)),
+                           static_cast<uint64_t>(static_cast<uint32_t>(-6))}) {
+        uint64_t skWrap[2] = {skBag, 7}, skOut = 0, skLock = 0, skSys = 0, skGen = 0;
+        uint8_t skBlob[64]{}, skBack[64]{}, skUuid[16]{};
+        IOExternalMethodArguments wSk{skWrap, 2, &skOut, 1, skBlob, sizeof(skBlob), nullptr, 0, plain40, sizeof(plain40)};
+        assert(secd->externalMethod(10, &wSk) == kIOReturnSuccess && wSk.structureOutputSize == 48 && skOut == 7);
+        assert(std::memcmp(skBlob, blob, 48) == 0 && hex(skBlob, 48) == kExpectedBlob);
+
+        IOExternalMethodArguments uSk{skWrap, 2, nullptr, 0, skBack, sizeof(skBack), nullptr, 0, blob, 48};
+        assert(secd->externalMethod(11, &uSk) == kIOReturnSuccess && uSk.structureOutputSize == 40);
+        assert(std::memcmp(skBack, plain40, 40) == 0);
+
+        IOExternalMethodArguments u0FromSk{wrapIn, 2, nullptr, 0, skBack, sizeof(skBack), nullptr, 0, skBlob, 48};
+        assert(secd->externalMethod(11, &u0FromSk) == kIOReturnSuccess && u0FromSk.structureOutputSize == 40);
+        assert(std::memcmp(skBack, plain40, 40) == 0);
+
+        skBlob[47] ^= 1;
+        IOExternalMethodArguments uBad{skWrap, 2, nullptr, 0, skBack, sizeof(skBack), nullptr, 0, skBlob, 48};
+        assert(secd->externalMethod(11, &uBad) == kAksError);
+
+        IOExternalMethodArguments idSk{&skBag, 1, nullptr, 0, skUuid, sizeof(skUuid)};
+        assert(secd->externalMethod(23, &idSk) == kIOReturnSuccess && hex(skUuid, 16) == kExpectedUuid);
+
+        IOExternalMethodArguments cfSk{&skBag, 1};
+        assert(secd->externalMethod(160, &cfSk) == kIOReturnSuccess);
+
+        IOExternalMethodArguments lkSk{&skBag, 1, &skLock, 1};
+        assert(secd->externalMethod(7, &lkSk) == kIOReturnSuccess && skLock == kUnlockedSinceBoot);
+
+        IOExternalMethodArguments sysSk{&skBag, 1, &skSys, 1};
+        assert(secd->externalMethod(14, &sysSk) == kAksError);
+        IOExternalMethodArguments genSk{skWrap, 2, &skGen, 1};
+        assert(secd->externalMethod(40, &genSk) == kAksError);
+    }
+    for (uint64_t badBag : {static_cast<uint64_t>(static_cast<int64_t>(-2)),
+                            static_cast<uint64_t>(static_cast<int64_t>(-4)),
+                            static_cast<uint64_t>(static_cast<int64_t>(-5)),
+                            static_cast<uint64_t>(static_cast<int64_t>(-7)),
+                            static_cast<uint64_t>(static_cast<int64_t>(-501)),
+                            uint64_t(1),
+                            uint64_t(0x00000001fffffffaULL),
+                            uint64_t(0x12345678fffffffaULL),
+                            uint64_t(0xffffffff00000000ULL)}) {
+        uint64_t userWrap[2] = {badBag, 7}, genOut = 0, sysOut2 = 0, lockOut2 = 0;
         IOExternalMethodArguments w{userWrap, 2, &wrapOut, 1, wrapped, sizeof(wrapped), nullptr, 0, plain40, sizeof(plain40)};
         assert(secd->externalMethod(10, &w) == kAksError);
         IOExternalMethodArguments u{userWrap, 2, nullptr, 0, back, sizeof(back), nullptr, 0, blob, 48};
@@ -587,6 +638,40 @@ int main()
         assert(aksd->externalMethod(4, &unl) == kIOReturnSuccess);
         assert(aksd->externalMethod(4, &unl) == kAksError);
         assert(aksd->externalMethod(14, &gsAfter) == kIOReturnSuccess && static_cast<int64_t>(outH) == -501);
+
+        // kSelSetSystem (5) accepts kSystemKeychainHandle (-6, sign/zero-ext) as system target on active staging handle,
+        // and rejects invalid handles / staging handles / inactive staging / non-kCapBags callers.
+        {
+            uint64_t skIn[2] = {1, static_cast<uint64_t>(static_cast<int64_t>(-6))};
+            IOExternalMethodArguments ssInactive{skIn, 2};
+            assert(aksd->externalMethod(5, &ssInactive) == kAksError);
+
+            uint64_t skH = 0;
+            IOExternalMethodArguments crSk{createIn, 6, &skH, 1};
+            assert(aksd->externalMethod(2, &crSk) == kIOReturnSuccess && skH == 1);
+            for (uint64_t skTarget : {static_cast<uint64_t>(static_cast<int64_t>(-6)),
+                                      static_cast<uint64_t>(static_cast<uint32_t>(-6))}) {
+                uint64_t okIn[2] = {skH, skTarget};
+                IOExternalMethodArguments ssOk{okIn, 2};
+                assert(aksd->externalMethod(5, &ssOk) == kIOReturnSuccess);
+            }
+            uint64_t badStage[2] = {static_cast<uint64_t>(static_cast<int64_t>(-6)), 0};
+            IOExternalMethodArguments ssBadStage{badStage, 2};
+            assert(aksd->externalMethod(5, &ssBadStage) == kAksError);
+            for (uint64_t badTarget : {static_cast<uint64_t>(static_cast<int64_t>(-2)),
+                                       static_cast<uint64_t>(static_cast<int64_t>(-4)),
+                                       static_cast<uint64_t>(static_cast<int64_t>(-5)),
+                                       static_cast<uint64_t>(static_cast<int64_t>(-7)),
+                                       uint64_t(0x00000001fffffffaULL)}) {
+                uint64_t badIn[2] = {skH, badTarget};
+                IOExternalMethodArguments ssBad{badIn, 2};
+                assert(aksd->externalMethod(5, &ssBad) == kAksError);
+            }
+            IOExternalMethodArguments secdDeny{skIn, 2};
+            assert(secd->externalMethod(5, &secdDeny) == kIOReturnNotPermitted);
+            IOExternalMethodArguments unlSk{&skH, 1};
+            assert(aksd->externalMethod(4, &unlSk) == kIOReturnSuccess);
+        }
 
         // Locking -501 gates secd501 wrap/unwrap; unlocking restores it.
         IOExternalMethodArguments lk{&h501, 1};
@@ -917,6 +1002,20 @@ int main()
         assert(lwClient->externalMethod(8u, &denyLock) == kIOReturnSuccess);
         assert(secdKb->externalMethod(11u, &uA) == kIOReturnNotPermitted);
 
+        // kSystemKeychainHandle (-6) in keybag mode uses RFC 3394 'UXKW', matches handle 0 lockState,
+        // and cannot bypass the passcode lock when locked.
+        {
+            uint64_t bNeg6 = static_cast<uint64_t>(static_cast<int64_t>(-6));
+            uint64_t classA6[2] = {bNeg6, 6};
+            uint64_t ls0 = 0, ls6 = 0;
+            IOExternalMethodArguments lsArgs0{&b0, 1, &ls0, 1};
+            IOExternalMethodArguments lsArgs6{&bNeg6, 1, &ls6, 1};
+            assert(secdKb->externalMethod(7u, &lsArgs0) == kIOReturnSuccess);
+            assert(secdKb->externalMethod(7u, &lsArgs6) == kIOReturnSuccess && ls6 == ls0);
+            IOExternalMethodArguments uA6{classA6, 2, nullptr, 0, kwBack, sizeof(kwBack), nullptr, 0, kwBlob, wA.structureOutputSize};
+            assert(secdKb->externalMethod(11u, &uA6) == kIOReturnNotPermitted);
+        }
+
         // sel 42 verify password (correct & wrong + per-user -501 returns kIOReturnNotFound).
         uint8_t packedGood[32]{};
         unixnu::aks_crypto::storeLe32(packedGood, static_cast<uint32_t>(std::strlen(pw)));
@@ -930,10 +1029,29 @@ int main()
         IOExternalMethodArguments vUser{v501, 5, nullptr, 0};
         assert(laClient->externalMethod(42u, &vUser) == kIOReturnNotFound);
 
-        // Unlock via sel 9 with passcode restores class A unwrap.
+        // Unlock via sel 9 with passcode restores class A unwrap (including -6 'UXKW' cross-alias).
         IOExternalMethodArguments uPass{nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, pw, static_cast<uint32_t>(std::strlen(pw))};
         assert(lwClient->externalMethod(9u, &uPass) == kIOReturnSuccess);
         assert(secdKb->externalMethod(11u, &uA) == kIOReturnSuccess && std::memcmp(kwBack, plain40, 40) == 0);
+        {
+            uint64_t bNeg6 = static_cast<uint64_t>(static_cast<int64_t>(-6));
+            uint64_t classA6[2] = {bNeg6, 6};
+            uint8_t kwBlob6[128]{};
+            uint64_t ls0 = 0, ls6 = 0;
+            IOExternalMethodArguments lsArgs0{&b0, 1, &ls0, 1};
+            IOExternalMethodArguments lsArgs6{&bNeg6, 1, &ls6, 1};
+            assert(secdKb->externalMethod(7u, &lsArgs0) == kIOReturnSuccess);
+            assert(secdKb->externalMethod(7u, &lsArgs6) == kIOReturnSuccess && ls6 == ls0);
+            IOExternalMethodArguments wA6{classA6, 2, &wOut, 1, kwBlob6, sizeof(kwBlob6), nullptr, 0, plain40, 40};
+            assert(secdKb->externalMethod(10u, &wA6) == kIOReturnSuccess);
+            assert(unixnu::aks_keybag::KeybagEngine::isKeybagBlob(kwBlob6, wA6.structureOutputSize));
+            IOExternalMethodArguments u0From6{classA, 2, nullptr, 0, kwBack, sizeof(kwBack), nullptr, 0, kwBlob6, wA6.structureOutputSize};
+            assert(secdKb->externalMethod(11u, &u0From6) == kIOReturnSuccess && u0From6.structureOutputSize == 40);
+            assert(std::memcmp(kwBack, plain40, 40) == 0);
+            IOExternalMethodArguments u6From0{classA6, 2, nullptr, 0, kwBack, sizeof(kwBack), nullptr, 0, kwBlob, wA.structureOutputSize};
+            assert(secdKb->externalMethod(11u, &u6From0) == kIOReturnSuccess && u6From0.structureOutputSize == 40);
+            assert(std::memcmp(kwBack, plain40, 40) == 0);
+        }
 
         // sel 84 (aks_fv_owners_exist / grant ownership / sidp status) + sel 74/76/78/85/142.
         uint8_t fvDer[256]{};
@@ -1080,6 +1198,150 @@ int main()
         gHostAks.sepVerifyFn = nullptr;
         gHostAks.sepQueryStateFn = nullptr;
         ca->release();
+        destroyService(svc);
+    }
+
+    // 13. Selector 9 (kSelUnlockDevice) also unlocks the account per-user keybag on success (erhai be95309b),
+    //     preventing 0xe00002bc in secd/ctkd/Keychain after login.
+    {
+        static uint8_t sLoginSlots[2][4096]{};
+        std::memset(sLoginSlots, 0, sizeof(sLoginSlots));
+        gHostAks.keybagEnabled = 1;
+        gHostAks.passcodeReset = 0;
+        gHostAks.nowSeconds = 9000;
+        gHostAks.writeSlotFn = [](uint32_t idx, const uint8_t data[4096]) -> bool {
+            if (idx > 1u) return false;
+            std::memcpy(sLoginSlots[idx], data, 4096u);
+            return true;
+        };
+        gHostAks.copyinFn = [](uint64_t uaddr, void *dst, size_t len) -> int {
+            if (!uaddr || !dst) return 14;
+            std::memcpy(dst, reinterpret_cast<const void *>(static_cast<uintptr_t>(uaddr)), len);
+            return 0;
+        };
+
+        assert(native_aks_keybag_load_slots(sLoginSlots[0], sLoginSlots[1]) == 0);
+        auto *svc = new AppleKeyStore;
+        assert(svc->start(nullptr));
+        IOUserClient *aksdLogin = openAs(svc, applekeystored, 0);
+        IOUserClient *lwRoot = openAs(svc, loginwindow, 0);
+        IOUserClient *lw501 = openAs(svc, loginwindow, 501);
+        IOUserClient *laNoScreen = openAs(svc, laRemote, 501);
+        IOUserClient *secd501L = openAs(svc, userSecd, 501);
+        IOUserClient *secd502L = openAs(svc, userSecd, 502);
+        IOUserClient *secdSys = openAs(svc, systemSecd, 0);
+
+        // Configure device passcode.
+        const char *pw = "login-pass-501";
+        const uint32_t pwLen = static_cast<uint32_t>(std::strlen(pw));
+        const char *wrongPw = "wrong-pass";
+        const uint32_t wrongLen = static_cast<uint32_t>(std::strlen(wrongPw));
+        uint64_t chgIn[12]{}, chgOut = 0;
+        chgIn[5] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pw));
+        chgIn[6] = pwLen;
+        IOExternalMethodArguments chgArgs{chgIn, 12, &chgOut, 1};
+        assert(secdSys->externalMethod(15u, &chgArgs) == kIOReturnSuccess);
+
+        // Register UID 501's bag and lock it (simulating applekeystored at login).
+        uint64_t createIn[6] = {1, 0, 0, 0, 0, 0}, staged = 0;
+        IOExternalMethodArguments cr{createIn, 6, &staged, 1};
+        assert(aksdLogin->externalMethod(2u, &cr) == kIOReturnSuccess && staged == 1);
+        uint64_t set501[2] = {staged, 501};
+        IOExternalMethodArguments ss{set501, 2};
+        assert(aksdLogin->externalMethod(5u, &ss) == kIOReturnSuccess);
+        IOExternalMethodArguments unl{&staged, 1};
+        assert(aksdLogin->externalMethod(4u, &unl) == kIOReturnSuccess);
+
+        uint64_t bag0 = 0, bagNeg3 = static_cast<uint64_t>(static_cast<int64_t>(-3));
+        uint64_t userWrap[2] = {h501, 7}, wOut = 0, lockSt = 0;
+        uint8_t uBlob[64]{};
+        auto lockBoth = [&]() {
+            IOExternalMethodArguments lkDev{&bag0, 1};
+            assert(lwRoot->externalMethod(8u, &lkDev) == kIOReturnSuccess);
+            IOExternalMethodArguments lk501{&h501, 1};
+            assert(aksdLogin->externalMethod(13u, &lk501) == kIOReturnSuccess);
+            IOExternalMethodArguments ls{&h501, 1, &lockSt, 1};
+            assert(aksdLogin->externalMethod(7u, &ls) == kIOReturnSuccess && lockSt == kLockedState);
+            IOExternalMethodArguments wBlocked{userWrap, 2, &wOut, 1, uBlob, sizeof(uBlob), nullptr, 0, plain40, 40};
+            assert(secd501L->externalMethod(10u, &wBlocked) == kAksError);
+        };
+        auto assert501Unlocked = [&]() {
+            IOExternalMethodArguments ls{&h501, 1, &lockSt, 1};
+            assert(aksdLogin->externalMethod(7u, &ls) == kIOReturnSuccess && lockSt == kUnlockedSinceBoot);
+            IOExternalMethodArguments wOk{userWrap, 2, &wOut, 1, uBlob, sizeof(uBlob), nullptr, 0, plain40, 40};
+            assert(secd501L->externalMethod(10u, &wOk) == kIOReturnSuccess && wOk.structureOutputSize == 48);
+        };
+        auto assert501Locked = [&]() {
+            IOExternalMethodArguments ls{&h501, 1, &lockSt, 1};
+            assert(aksdLogin->externalMethod(7u, &ls) == kIOReturnSuccess && lockSt == kLockedState);
+            IOExternalMethodArguments wBlocked{userWrap, 2, &wOut, 1, uBlob, sizeof(uBlob), nullptr, 0, plain40, 40};
+            assert(secd501L->externalMethod(10u, &wBlocked) == kAksError);
+        };
+
+        // 13a. Wrong password refuses device unlock and keeps -501 locked.
+        lockBoth();
+        IOExternalMethodArguments badUnlock{&h501, 1, nullptr, 0, nullptr, 0, nullptr, 0, wrongPw, wrongLen};
+        assert(lwRoot->externalMethod(9u, &badUnlock) == unixnu::aks_keybag::kStatusWrongPasscode);
+        assert501Locked();
+
+        // 13b. Unauthorized caller (no kCapScreenLock), cross-UID caller (UID 502), and invalid handles do NOT unlock -501.
+        IOExternalMethodArguments laUnlock{&h501, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, pwLen};
+        assert(laNoScreen->externalMethod(9u, &laUnlock) == kIOReturnSuccess);
+        assert501Locked();
+        lockBoth();
+        IOExternalMethodArguments crossUnlock{&h501, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, pwLen};
+        assert(secd502L->externalMethod(9u, &crossUnlock) == kIOReturnSuccess);
+        assert501Locked();
+        for (uint64_t badH : {static_cast<uint64_t>(static_cast<int64_t>(-2)),
+                              static_cast<uint64_t>(static_cast<int64_t>(-4)),
+                              static_cast<uint64_t>(static_cast<int64_t>(-7)),
+                              uint64_t(0x00000001fffffe0bULL)}) {
+            lockBoth();
+            IOExternalMethodArguments badHandleUnlock{&badH, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, pwLen};
+            assert(lwRoot->externalMethod(9u, &badHandleUnlock) == kIOReturnSuccess);
+            assert501Locked();
+        }
+
+        // 13c. Root loginwindow with explicit -501 handle (sign-extended and 32-bit zero-extended) unlocks -501.
+        for (uint64_t hTarget : {h501, static_cast<uint64_t>(static_cast<uint32_t>(-501))}) {
+            lockBoth();
+            IOExternalMethodArguments okUnlock{&hTarget, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, pwLen};
+            assert(lwRoot->externalMethod(9u, &okUnlock) == kIOReturnSuccess);
+            assert501Unlocked();
+        }
+
+        // 13d. UID-501 loginwindow with session handle -3 or 0 scalars unlocks -501.
+        lockBoth();
+        IOExternalMethodArguments okSession{&bagNeg3, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, pwLen};
+        assert(lw501->externalMethod(9u, &okSession) == kIOReturnSuccess);
+        assert501Unlocked();
+        lockBoth();
+        IOExternalMethodArguments okNoScalar{nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, pw, pwLen};
+        assert(lw501->externalMethod(9u, &okNoScalar) == kIOReturnSuccess);
+        assert501Unlocked();
+
+        // Reset keybag and verify soft screen-lock mode (aks-keybag=0, aks-screen-lock=1).
+        gHostAks.passcodeReset = 1;
+        assert(native_aks_keybag_load_slots(sLoginSlots[0], sLoginSlots[1]) == 0);
+        gHostAks.passcodeReset = 0;
+        gHostAks.keybagEnabled = 0;
+        gHostAks.softScreenLock = 1;
+
+        lockBoth();
+        IOExternalMethodArguments emptySoft{&h501, 1};
+        assert(secdSys->externalMethod(9u, &emptySoft) == kIOReturnNotPermitted);
+        assert501Locked();
+        IOExternalMethodArguments passSoft{&h501, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, pwLen};
+        assert(secdSys->externalMethod(9u, &passSoft) == kIOReturnSuccess);
+        assert501Unlocked();
+
+        aksdLogin->release();
+        lwRoot->release();
+        lw501->release();
+        laNoScreen->release();
+        secd501L->release();
+        secd502L->release();
+        secdSys->release();
         destroyService(svc);
     }
 

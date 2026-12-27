@@ -46,6 +46,7 @@ RETRY_DELAY="${MUYU_BOOT_HEALTHY_RETRY_DELAY:-5}"
 
 PGREP_BIN="${MUYU_PGREP:-/usr/bin/pgrep}"
 SYSCTL_BIN="${MUYU_SYSCTL:-/usr/sbin/sysctl}"
+IOREG_BIN="${MUYU_IOREG:-/usr/sbin/ioreg}"
 DATE_BIN="${MUYU_DATE:-/bin/date}"
 SLEEP_BIN="${MUYU_SLEEP:-/bin/sleep}"
 CONSOLE_DEV="${MUYU_BOOT_HEALTHY_CONSOLE:-/dev/console}"
@@ -57,7 +58,7 @@ log_msg() {
 
 log_console() {
     if [ -n "$CONSOLE_DEV" ] && [ -w "$CONSOLE_DEV" ]; then
-        printf 'muyu-boot-healthy: %s\n' "$1" > "$CONSOLE_DEV" 2>/dev/null || true
+        printf 'muyu-boot-healthy: %s\n' "$1" >> "$CONSOLE_DEV" 2>/dev/null || true
     fi
 }
 
@@ -197,6 +198,49 @@ get_windowserver_pid() {
     esac
 }
 
+check_data_store_persistence() {
+    if [ ! -x "$IOREG_BIN" ]; then
+        return 0
+    fi
+    ioreg_out="$("$IOREG_BIN" -r -c NativeRamBlock -d 1 2>/dev/null || true)"
+    if [ -z "$ioreg_out" ]; then
+        return 0
+    fi
+    ds_state="$(printf '%s\n' "$ioreg_out" | sed -n 's/.*"DataStoreState"[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    ds_direct="$(printf '%s\n' "$ioreg_out" | sed -n 's/.*"DataStoreDirect"[[:space:]]*=[[:space:]]*\([A-Za-z][A-Za-z]*\).*/\1/p' | head -n 1)"
+    ds_req="$(printf '%s\n' "$ioreg_out" | sed -n 's/.*"DataStoreRequiredBlocks"[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    ds_unavail="$(printf '%s\n' "$ioreg_out" | sed -n 's/.*"DataStoreUnavailable"[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+
+    is_volatile=0
+    case "$ds_direct" in
+        No|no|false|FALSE|False|0)
+            is_volatile=1
+            ;;
+    esac
+    case "$ds_state" in
+        4|5|7)
+            is_volatile=1
+            ;;
+    esac
+    if [ -n "$ds_unavail" ]; then
+        is_volatile=1
+    fi
+
+    if [ "$is_volatile" -eq 1 ]; then
+        warn_msg="WARNING: Data volume is VOLATILE (DataStoreDirect=${ds_direct:-unknown}, DataStoreState=${ds_state:-unknown}"
+        if [ -n "$ds_req" ]; then
+            warn_msg="${warn_msg}, required_blocks=${ds_req}"
+        fi
+        if [ -n "$ds_unavail" ]; then
+            warn_msg="${warn_msg}, reason=${ds_unavail}"
+        fi
+        warn_msg="${warn_msg}) — changes stay in RAM and are lost on reboot"
+        log_msg "$warn_msg"
+        log_console "$warn_msg"
+    fi
+    return 0
+}
+
 BOOT_SWITCH="$(find_boot_switch || true)"
 if [ -z "$BOOT_SWITCH" ]; then
     msg="boot-switch executable not found; refusing to clear boot-guard attempts"
@@ -206,6 +250,7 @@ if [ -z "$BOOT_SWITCH" ]; then
 fi
 
 log_msg "waiting for healthy desktop (min_uptime=${MIN_UPTIME}s stable_window=${STABLE_WINDOW}s timeout=${TIMEOUT_SEC}s max_ws_restarts=${MAX_WS_RESTARTS})"
+check_data_store_persistence
 
 elapsed=0
 stable_elapsed=0

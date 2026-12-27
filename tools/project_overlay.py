@@ -303,6 +303,24 @@ DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
         ),
     },
     {
+        "name": "nvram-persist",
+        "source_dir": "image/bringup",
+        "signed_macho": False,
+        "entries": (
+            {
+                "artifact": "nvram-persist/Library/Application Support/Muyu/bin/muyu-nvram-persist.sh",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/bin/muyu-nvram-persist.sh",
+                "mode": "0755",
+            },
+            {
+                "artifact": "nvram-persist/Library/LaunchDaemons/org.muyu.nvram-persist.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchDaemons/org.muyu.nvram-persist.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/LaunchDaemons/org.muyu.nvram-persist.plist",
+            },
+        ),
+    },
+    {
         "name": "PianoVideoService.bundle",
         "source_dir": "userland/video-service",
         "build_cmd": (
