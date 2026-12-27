@@ -903,6 +903,8 @@ private:
         goprelatch::Relatch relatch{};
         goprefresh::PeriodEstimator periodTracker{};
         gopcompose::SwapSyncTable swapSync{};
+        gopswap::SwapChainTimeline swapTimeline{};
+        gopswap::PresentFeedbackTracker presentFeedback{};
         uint64_t surfaceSyncElided = 0;
         uint64_t surfaceSyncTargeted = 0;
         uint64_t surfaceSyncHoldElided = 0;
@@ -943,8 +945,6 @@ private:
     static void vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq);
     static void vsyncAction(OSObject *, IOInterruptEventSource *, int);
     IOLock *fSwapWaitLock = nullptr;
-    gopswap::SwapChainTimeline fSwapTimeline{};
-    gopswap::PresentFeedbackTracker fPresentFeedback{};
     bool fSwapWaitStopping = false;
     uint32_t fSwapWaitActive = 0;
     uint32_t fSubmittingSwaps = 0;
@@ -1736,8 +1736,6 @@ bool NativeGopDisplay::start(IOService *provider)
     fCopyLock = IOLockAlloc();
     fSwapWaitLock = IOLockAlloc();
     fAnchorLock = IOLockAlloc();
-    fSwapTimeline.reset();
-    fPresentFeedback.reset();
     fSwapWaitStopping = false;
     fSwapWaitActive = 0;
     fSubmittingSwaps = 0;
@@ -1757,6 +1755,8 @@ bool NativeGopDisplay::start(IOService *provider)
     if (fPacing) {
         *fPacing = PacingAux{};
         fPacing->swapSync.reset();
+        fPacing->swapTimeline.reset();
+        fPacing->presentFeedback.reset();
         fPacing->relatch.init(effectiveRelatchMode, relatchPollAbs, relatchGuardAbs,
                               relatchMaxGuardAbs > relatchGuardAbs ? relatchMaxGuardAbs : relatchGuardAbs, oneMsAbs);
     }
@@ -2105,7 +2105,8 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
     if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
         IOLockLock(waitLock);
         fSwapWaitStopping = true;
-        thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
+        if (fPacing)
+            thread_wakeup(reinterpret_cast<event_t>(&fPacing->swapTimeline));
         IOLockUnlock(waitLock);
     }
     return kIOReturnSuccess;
@@ -2489,10 +2490,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                   "them, is not serving, or a cursor was on the panel: %llu); surface maps: %llu prepared read-only, %llu failed\n",
                   fFlips, fLosslessFlips, fUbwcFlips, fHwCursorFlips, fCursorFlipRequests, fHwCursorRefusals, fFlipCopies, fCursorForced,
                   fReadOnlyPrepares, fMapFailures);
-        if (!fExternal && (fPresentFeedback.hwLatchCount || fPresentFeedback.hwVsyncCount || fPresentFeedback.softFallbackCount))
+        if (!fExternal && fPacing && (fPacing->presentFeedback.hwLatchCount || fPacing->presentFeedback.hwVsyncCount || fPacing->presentFeedback.softFallbackCount))
             GOPSTATUS("present feedback: hw-latch %llu hw-vsync %llu fallback %llu clamped %llu\n",
-                      fPresentFeedback.hwLatchCount, fPresentFeedback.hwVsyncCount, fPresentFeedback.softFallbackCount,
-                      fPresentFeedback.clampedCount);
+                      fPacing->presentFeedback.hwLatchCount, fPacing->presentFeedback.hwVsyncCount, fPacing->presentFeedback.softFallbackCount,
+                      fPacing->presentFeedback.clampedCount);
         if (fCursorJobs)
             GOPSTATUS("cursor: %llu updates of its old and new rectangles, mean %llu us max %llu us, last at (%d, %d)\n", fCursorJobs,
                   fCursorNs / fCursorJobs / 1000, fCursorMaxNs / 1000, fCursorX, fCursorY);
@@ -2933,7 +2934,8 @@ void NativeGopDisplay::wakeSwapWaiters()
     if (!lock)
         return;
     IOLockLock(lock);
-    thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
+    if (fPacing)
+        thread_wakeup(reinterpret_cast<event_t>(&fPacing->swapTimeline));
     IOLockUnlock(lock);
 }
 
@@ -2944,7 +2946,8 @@ void NativeGopDisplay::stopSwapWaiters()
         return;
     IOLockLock(lock);
     fSwapWaitStopping = true;
-    thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
+    if (fPacing)
+        thread_wakeup(reinterpret_cast<event_t>(&fPacing->swapTimeline));
     while (fSwapWaitActive != 0)
         IOLockSleep(lock, &fSwapWaitActive, THREAD_UNINT);
     __atomic_store_n(&fSwapWaitLock, static_cast<IOLock *>(nullptr), __ATOMIC_RELEASE);
@@ -2961,9 +2964,9 @@ void NativeGopDisplay::reconcileIdle_gated()
         at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) || at<IOMFBSwapIORequest *>(this, kFenceQueueFirst))
         return;
     IOLockLock(lock);
-    if (fSubmittingSwaps == 0 && fSwapTimeline.outstandingCount) {
-        fSwapTimeline.reconcileIdleQueue();
-        thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
+    if (fPacing && fSubmittingSwaps == 0 && fPacing->swapTimeline.outstandingCount) {
+        fPacing->swapTimeline.reconcileIdleQueue();
+        thread_wakeup(reinterpret_cast<event_t>(&fPacing->swapTimeline));
     }
     IOLockUnlock(lock);
 }
@@ -2981,10 +2984,12 @@ void NativeGopDisplay::finishSwap(uint32_t swapID)
     if (latchAbs)
         absolutetime_to_nanoseconds(latchAbs, &latchNs);
     IOLockLock(lock);
-    fSwapTimeline.noteFinished(swapID, latchNs);
-    if (fPacing && swapID)
-        fPacing->swapSync.cancel(swapID);
-    thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
+    if (fPacing) {
+        fPacing->swapTimeline.noteFinished(swapID, latchNs);
+        if (swapID)
+            fPacing->swapSync.cancel(swapID);
+        thread_wakeup(reinterpret_cast<event_t>(&fPacing->swapTimeline));
+    }
     IOLockUnlock(lock);
 }
 
@@ -2997,8 +3002,10 @@ void NativeGopDisplay::recordVblankEdge(uint64_t edgeAbs, uint64_t hwSeq)
     if (edgeAbs)
         absolutetime_to_nanoseconds(edgeAbs, &tsNs);
     IOLockLock(lock);
-    fSwapTimeline.noteVblank(hwSeq, tsNs);
-    thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
+    if (fPacing) {
+        fPacing->swapTimeline.noteVblank(hwSeq, tsNs);
+        thread_wakeup(reinterpret_cast<event_t>(&fPacing->swapTimeline));
+    }
     IOLockUnlock(lock);
 }
 
@@ -3033,12 +3040,12 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
     bool unexpectedFailure = false;
     bool delegateOffline = false;
     IOLockLock(waitLock);
-    if (fSwapWaitStopping) {
+    if (fSwapWaitStopping || !fPacing) {
         IOLockUnlock(waitLock);
         return kIOReturnOffline;
     }
     ++fSwapWaitActive;
-    const uint64_t entryVblanks = fSwapTimeline.vblankCount;
+    const uint64_t entryVblanks = fPacing->swapTimeline.vblankCount;
     uint64_t deadlineAbs = 0;   // timeout 0: no deadline, matching IOMobileFramebufferLegacy::swap_wait_gated
     if (timeout)
         clock_interval_to_deadline(timeout, kMillisecondScale, &deadlineAbs);
@@ -3055,7 +3062,7 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
         const bool queueActive = anySwapQueueActive() || fSubmittingSwaps != 0;
         const bool deadlinePassed = deadlineAbs && mach_absolute_time() >= deadlineAbs;
         const gopswap::WaitDecision decision =
-            fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed);
+            fPacing->swapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed);
         if (decision.verdict == gopswap::WaitVerdict::CompleteNow) {
             fWaitReleased++;
             result = kIOReturnSuccess;
@@ -3074,7 +3081,7 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
         // at again every 5 s, matching the family's own sleep slice (swap_wait_gated: clock_interval_to_deadline(5000, kMillisecondScale)).
         uint64_t sliceAbs = 0;
         clock_interval_to_deadline(5000, kMillisecondScale, &sliceAbs);
-        const wait_result_t wr = assert_wait_deadline(reinterpret_cast<event_t>(&fSwapTimeline), THREAD_ABORTSAFE,
+        const wait_result_t wr = assert_wait_deadline(reinterpret_cast<event_t>(&fPacing->swapTimeline), THREAD_ABORTSAFE,
                                                       deadlineAbs && deadlineAbs < sliceAbs ? deadlineAbs : sliceAbs);
         IOLockUnlock(waitLock);
         wait_result_t blockRes = wr;
@@ -3143,12 +3150,14 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
     if (waitLock) {
         IOLockLock(waitLock);
         ++fSubmittingSwaps;
-        prevSubmitted = fSwapTimeline.submittedSwapID;
-        prevHadSubmitted = fSwapTimeline.hasSubmitted;
-        if (recSwapID) {
-            fSwapTimeline.noteSubmit(recSwapID);
-            if (fPacing && (submitHoldWatermark || submitFenced))
-                fPacing->swapSync.record(recSwapID, submitHoldWatermark, submitFenced, submitFence);
+        if (fPacing) {
+            prevSubmitted = fPacing->swapTimeline.submittedSwapID;
+            prevHadSubmitted = fPacing->swapTimeline.hasSubmitted;
+            if (recSwapID) {
+                fPacing->swapTimeline.noteSubmit(recSwapID);
+                if (submitHoldWatermark || submitFenced)
+                    fPacing->swapSync.record(recSwapID, submitHoldWatermark, submitFenced, submitFence);
+            }
         }
         IOLockUnlock(waitLock);
     }
@@ -3160,16 +3169,17 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
     if (waitLock) {
         IOLockLock(waitLock);
         --fSubmittingSwaps;
-        if (ret != kIOReturnSuccess) {
-            if (recSwapID) {
-                fSwapTimeline.rollbackSubmit(recSwapID, prevSubmitted, prevHadSubmitted);
-                if (fPacing)
+        if (fPacing) {
+            if (ret != kIOReturnSuccess) {
+                if (recSwapID) {
+                    fPacing->swapTimeline.rollbackSubmit(recSwapID, prevSubmitted, prevHadSubmitted);
                     fPacing->swapSync.cancel(recSwapID);
+                }
+            } else if (out && *out && *out != recSwapID) {
+                fPacing->swapTimeline.noteSubmit(*out);
             }
-        } else if (out && *out && *out != recSwapID) {
-            fSwapTimeline.noteSubmit(*out);
+            thread_wakeup(reinterpret_cast<event_t>(&fPacing->swapTimeline));
         }
-        thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
         IOLockUnlock(waitLock);
     }
     return ret;
@@ -6908,8 +6918,8 @@ IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInf
     fPendingRelbufAbs = 0;
     const uint64_t familyTime = at<uint64_t>(this, kSwapInfoTime);
     uint64_t reportTimeAbs = familyTime ? familyTime : nowAbs;
-    if (!fExternal) {
-        const auto res = fPresentFeedback.resolve(
+    if (!fExternal && fPacing) {
+        const auto res = fPacing->presentFeedback.resolve(
             pendingLatch, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), familyTime, nowAbs, effectivePeriodAbs(), fHwVsyncLive);
         reportTimeAbs = res.timestampAbs;
         at<uint64_t>(this, kSwapInfoTime) = reportTimeAbs;
