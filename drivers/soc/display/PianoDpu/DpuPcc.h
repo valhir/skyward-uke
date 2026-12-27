@@ -17,9 +17,8 @@
 //   set_gamma_table(IOMFBGammaTable *): taken to be 3 channels of (1 word + 256 32-bit entries), 0xc0c bytes, the iOS gamma table
 //     open-source night-light tools wrote (GammaThingy's data[j + 0x001/0x102/0x203]); fitted only with piano-dpu-pcc=2. Three
 //     ramps that are scaled copies of each other are a PCC diagonal exactly (scale of the brightest channel = 1.0).
-// The matrix is linear light (a display pipeline applies it between de-gamma and re-gamma); the PCC works on the encoded values. A
-// diagonal is exact there: d in linear light is d^(1/2.2) encoded, which encodeDiagonal applies (piano-dpu-pcc-encode=0: as sent).
-// Any other matrix is applied as sent (an approximation, logged). piano-dpu-pcc-negative defaults to 1 when piano-dpu-pcc >= 1
+// The matrix is linear light (a display pipeline applies it between de-gamma and re-gamma) and the PCC works on the encoded values:
+// encode() converts it (piano-dpu-pcc-encode=0: as sent). piano-dpu-pcc-negative defaults to 1 when piano-dpu-pcc >= 1
 // so negative terms keep 18-bit two's complement representation unless explicitly clamped with piano-dpu-pcc-negative=0.
 #pragma once
 #include "DpuSlices.h"
@@ -152,15 +151,22 @@ inline int32_t encodeGain(int32_t d)
   const uint32_t i = uint32_t(d) >> 8, f = uint32_t(d) & 0xffu;
   return int32_t(kEncode[i] + ((kEncode[i + 1] - kEncode[i]) * f + 128) / 256);
 }
-// The matrix for the encoded space: a diagonal exactly, anything else as it is (approximate = true unless it is the identity).
-inline Matrix encode(const Matrix &linear, bool *approximate)
+// A linear-light matrix for encoded values: each row scaled by encodeGain(w) / w, w its sum (Q16.16 integer math).
+// Exact for greys, and for every colour when the matrix is a diagonal; other colours are right to the first order around grey.
+// SM8635 DPU 10.0.1 live PCC register readback under True Tone / Night Shift: 待对照 muyu 实时 FDT/厂商模块核实.
+inline Matrix encode(const Matrix &linear)
 {
-  *approximate = false;
-  if (!isDiagonal(linear)) {
-    *approximate = !isIdentity(linear);
-    return linear;
+  Matrix r = linear;
+  for (auto &row : r.m) {
+    const int64_t w = int64_t(row[0]) + row[1] + row[2];
+    if (w <= 0 || w >= kOne) continue;   // black for every grey (<= 0) or already linear (>= 1.0): no gain scaling
+    const int64_t gain = encodeGain(int32_t(w));
+    for (int32_t &q : row) {
+      const int64_t scaled = int64_t(q) * gain;
+      q = int32_t((scaled + (scaled < 0 ? -w : w) / 2) / w);
+    }
   }
-  return diagonal(encodeGain(linear.m[0][0]), encodeGain(linear.m[1][1]), encodeGain(linear.m[2][2]));
+  return r;
 }
 
 // ------------------------------------------------------------------------------------------------------- the gamma table
@@ -357,14 +363,12 @@ class State {
       if ((set_ >> f) & 1u) r = multiply(slots_[f], r);
     return r;
   }
-  // What the PCC gets: the functions' product (encoded, unless encodeDiag is off) times the gamma diagonal.
-  Matrix pcc(bool encodeDiag, bool *approximate) const
+  // What the PCC gets: the functions' product (encoded, unless encodeLinear is off) times the gamma diagonal.
+  Matrix pcc(bool encodeLinear, bool *approximate) const
   {
     const Matrix l = linear();
-    Matrix e = l;
-    *approximate = !isIdentity(l);   // linear light applied to encoded values ...
-    if (encodeDiag) e = encode(l, approximate);   // ... except a diagonal, encoded exactly
-    return multiply(gamma_, e);
+    *approximate = encodeLinear ? !isDiagonal(l, 0) : !isIdentity(l);
+    return multiply(gamma_, encodeLinear ? encode(l) : l);
   }
   unsigned functions() const { return set_; }
 

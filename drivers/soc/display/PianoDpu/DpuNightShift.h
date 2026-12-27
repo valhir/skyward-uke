@@ -56,8 +56,10 @@ class NightShift {
 
   Matrix corrected(const Matrix &base = identity()) const
   {
-    // Each dot product has three terms with two inputs bounded by 4. Clamp to the PCC range after applying the gain.
-    Matrix m = multiply(base, matrix_, 48 * kOne);
+    // The base holds encoded values already. Encode macOS's linear-light matrix via row-sum Q16.16 gamma;
+    // the limit is above the PCC's range so the clamp to +-4.0 happens after applying the gain.
+    // SM8635 DPU 10.0.1 live PCC register readback under True Tone / Night Shift: 待对照 muyu 实时 FDT/厂商模块核实.
+    Matrix m = multiply(base, encode(matrix_), 48 * kOne);
     for (auto &row : m.m)
       for (int32_t &q : row) {
         const int64_t scaled = int64_t(q) * correction_;

@@ -80,8 +80,7 @@ struct LayerRoles {
         kind[i] = SlotKind(uint8_t(kind[i]) | kReady);
     }
     SwapLayers out;
-    out.x1 = in.x1;
-    out.y1 = in.y1;
+    out.cursor = in.cursor;
     unsigned pick = kNoSlot;
     if (baseSlot < kLayers && role(baseSlot) == SlotKind::base)
       pick = baseSlot;  // a second desktop stays pending until the active base's slot clears
@@ -116,8 +115,8 @@ struct LayerRoles {
       if (cursor != kNoSlot) {
         out.surface[1] = in.surface[cursor];
         if (cursor != 1 && (in.geometryMask >> cursor & 1)) {
-          out.x1 = in.destination[cursor].x;
-          out.y1 = in.destination[cursor].y;
+          out.cursor.source = in.source[cursor];
+          out.cursor.destination = in.destination[cursor];
         }
       }
     }

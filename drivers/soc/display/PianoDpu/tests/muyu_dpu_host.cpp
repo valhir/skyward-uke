@@ -3026,6 +3026,101 @@ static void testRefresh30HzAndPccUbwcCoexistence() {
   CHECK(flip::readCleanSkip(4u, [](const char *, uint32_t fb) { return fb; }));
   CHECK(!flip::readCleanSkip(4u, [](const char *n, uint32_t fb) { return !strcmp(n, "piano-dpu-clean-skip") ? 0u : fb; }));
   CHECK(!flip::readCleanSkip(3u, [](const char *, uint32_t fb) { return fb; }));
+
+  // Z59 (P1-4, ref erhai 80c0c3d9): row-sum Q16.16 integer gamma encoding for non-diagonal 3x3 PCC matrices.
+  {
+    auto s3132 = [](double v) -> uint64_t {
+      return uint64_t(int64_t(std::llround(v * double(1ull << 32))));
+    };
+    // Exact diagonal Night Shift matrix: 1.0 / 0.73 / 0.45 -> 1.0 / ~0.867 / ~0.696.
+    const pcc::Matrix diagEnc = pcc::encode(pcc::diagonal(pcc::kOne, pcc::fromMilli(730), pcc::fromMilli(450)));
+    CHECK(diagEnc.m[0][0] == pcc::kOne);
+    CHECK(std::abs(pcc::milli(diagEnc.m[1][1]) - 867) <= 1);
+    CHECK(std::abs(pcc::milli(diagEnc.m[2][2]) - 696) <= 1);
+    CHECK(pcc::same(pcc::encode(pcc::identity()), pcc::identity()));
+
+    // Near-unity Bradford matrix (|offdiag| <= kOne / 256): must NOT snap to diagonal and drop off-diagonals.
+    const pcc::Matrix tinyOff{{{pcc::kOne - pcc::fromMilli(3) - pcc::fromMilli(1), pcc::fromMilli(3), pcc::fromMilli(1)},
+                               {0, pcc::fromMilli(992), 0},
+                               {0, -pcc::fromMilli(1), pcc::fromMilli(986)}}};
+    const pcc::Matrix tinyEnc = pcc::encode(tinyOff);
+    CHECK(tinyEnc.m[0][1] == pcc::fromMilli(3));
+    CHECK(tinyEnc.m[0][0] + tinyEnc.m[0][1] + tinyEnc.m[0][2] == pcc::kOne);
+    CHECK(std::abs((tinyEnc.m[2][0] + tinyEnc.m[2][1] + tinyEnc.m[2][2]) - pcc::encodeGain(pcc::fromMilli(985))) <= 2);
+
+    // Grayscale (row sums = 1.0) passes through unchanged; warm grayscale keeps exact gamma-2.2 row sums.
+    const pcc::Matrix gray{{{pcc::fromMilli(213), pcc::fromMilli(715), pcc::fromMilli(72)},
+                            {pcc::fromMilli(213), pcc::fromMilli(715), pcc::fromMilli(72)},
+                            {pcc::fromMilli(213), pcc::fromMilli(715), pcc::fromMilli(72)}}};
+    CHECK(pcc::same(pcc::encode(gray), gray));
+    const pcc::Matrix warmGray = pcc::multiply(pcc::diagonal(pcc::kOne, pcc::fromMilli(700), pcc::fromMilli(400)), gray);
+    const pcc::Matrix warmGrayEnc = pcc::encode(warmGray);
+    CHECK(std::abs((warmGrayEnc.m[0][0] + warmGrayEnc.m[0][1] + warmGrayEnc.m[0][2]) - pcc::kOne) <= 2);
+    CHECK(std::abs((warmGrayEnc.m[1][0] + warmGrayEnc.m[1][1] + warmGrayEnc.m[1][2]) - pcc::encodeGain(pcc::fromMilli(700))) <= 2);
+    CHECK(std::abs((warmGrayEnc.m[2][0] + warmGrayEnc.m[2][1] + warmGrayEnc.m[2][2]) - pcc::encodeGain(pcc::fromMilli(400))) <= 2);
+
+    // Row with negative off-diagonal terms scales cleanly (no warm white-point crush or negative clamping).
+    const pcc::Matrix nearOneNeg{{{pcc::kOne, 0, 0},
+                                  {0, pcc::kOne, 0},
+                                  {-pcc::fromMilli(5), -pcc::fromMilli(15), pcc::fromMilli(990)}}};
+    const pcc::Matrix nearOneNegEnc = pcc::encode(nearOneNeg);
+    CHECK(std::abs((nearOneNegEnc.m[2][0] + nearOneNegEnc.m[2][1] + nearOneNegEnc.m[2][2]) - pcc::encodeGain(pcc::fromMilli(970))) <= 2);
+    CHECK(nearOneNegEnc.m[2][2] > pcc::kOne && nearOneNegEnc.m[2][2] < pcc::fromMilli(1010));
+
+    // Zero/negative row sum and >= 1.0 row sum boundary guards.
+    const pcc::Matrix zeroRow{{{0, 0, 0}, {-pcc::fromMilli(100), pcc::fromMilli(50), 0}, {pcc::kOne, pcc::kOne, 0}}};
+    CHECK(pcc::same(pcc::encode(zeroRow), zeroRow));
+
+    // State::pcc() reports approximate=true for non-diagonal when encoding is enabled, and bypasses encode when disabled.
+    pcc::State st;
+    CHECK(st.setMatrix(0u, nearOneNeg));
+    bool approxState = false;
+    const pcc::Matrix encM = st.pcc(true, &approxState);
+    CHECK(approxState && encM.m[2][2] == nearOneNegEnc.m[2][2]);
+    const pcc::Matrix rawM = st.pcc(false, &approxState);
+    CHECK(approxState && pcc::same(rawM, nearOneNeg));
+
+    // NightShift::corrected() encodes non-diagonal shear & scaled permutation matrices and preserves exact S3.15 words.
+    pcc::NightShift direct;
+    CHECK(direct.setMatrix(unity) == pcc::NightShift::Input::accepted);
+    const uint64_t shear[9] = {s3132(1), s3132(.25), s3132(.03125), s3132(-.25), s3132(.71875), s3132(.1875), 0, 0, s3132(.5)};
+    CHECK(direct.setMatrix(shear) == pcc::NightShift::Input::accepted);
+    const pcc::Matrix shearEnc = direct.corrected();
+    CHECK(shearEnc.m[0][1] == pcc::kOne / 4 && shearEnc.m[1][0] == -20616);
+    CHECK(shearEnc.m[1][1] == 59270 && shearEnc.m[0][2] == pcc::kOne / 32 && shearEnc.m[1][2] == 15462);
+    CHECK(shearEnc.m[2][2] == 47824);
+
+    // NightShift warm non-diagonal matrix + S3.15 PCC word verification (matches erhai 80c0c3d9).
+    pcc::NightShift warmNs;
+    const uint64_t warmNonDiag[9] = {
+      s3132(1.0), s3132(0.125), 0,
+      s3132(-0.25), s3132(0.75), 0,
+      0, 0, s3132(0.5),
+    };
+    CHECK(warmNs.setMatrix(unity) == pcc::NightShift::Input::accepted);
+    CHECK(warmNs.setMatrix(warmNonDiag) == pcc::NightShift::Input::accepted);
+    const pcc::Matrix warmEnc = warmNs.corrected();
+    CHECK(warmEnc.m[1][0] == -23912 && warmEnc.m[0][1] == pcc::kOne / 8 && warmEnc.m[2][2] == 47824);
+    const pcc::Words warmWords = pcc::pccWords(warmEnc, true);
+    CHECK(warmWords.w[0][0] == 0x8000u && warmWords.w[0][1] == 0x1000u);
+    CHECK(warmWords.w[1][0] == 0x3d14cu && warmWords.w[1][1] == 0x8c1cu && warmWords.w[2][2] == 0x5d68u);
+
+    // Brightness dimming after non-diagonal grayscale preserves proportional warm gray.
+    const uint64_t grayRaw[9] = {
+      s3132(0.2126), s3132(0.7152), s3132(0.0722),
+      s3132(0.2126), s3132(0.7152), s3132(0.0722),
+      s3132(0.2126), s3132(0.7152), s3132(0.0722),
+    };
+    const pcc::Matrix grayDec = pcc::decodeS3132(grayRaw, false).m;
+    CHECK(direct.setMatrix(grayRaw) == pcc::NightShift::Input::accepted);
+    direct.setCorrection(pcc::kOne / 2);
+    const pcc::Matrix dimmedGray = direct.corrected();
+    for (unsigned o = 0; o < 3; ++o)
+      for (unsigned c = 0; c < 3; ++c) {
+        CHECK(dimmedGray.m[o][c] == dimmedGray.m[0][c]);
+        CHECK(std::abs(dimmedGray.m[o][c] - grayDec.m[0][c] / 2) <= 1);
+      }
+  }
 }
 
 static void testPostWakeAndTransientUnderrunTolerance() {

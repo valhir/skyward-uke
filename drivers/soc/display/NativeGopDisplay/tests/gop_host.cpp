@@ -39,6 +39,7 @@
 #include <vector>
 #include "../CopyRows.h"
 #include "GopCompose.h"
+#include "GopScale.h"
 #include "GopLayerRoles.h"
 #include "GopFence.h"
 #include "GopFrameInfo.h"
@@ -486,33 +487,33 @@ static void testLayers()
   w = {};
   w.mask = 0x2;   // the cursor shows up at (100, 50)
   w.surface[1] = K;
-  w.x1 = 100;
-  w.y1 = 50;
+  w.cursor.destination.x = 100;
+  w.cursor.destination.y = 50;
   ch = applySwap(s, w);
-  CHECK(!ch.base && ch.overlay && ch.taken[1] == K && s.surface[0] == A && s.surface[1] == K && s.x1 == 100 && s.y1 == 50);
-  w.x1 = 110;   // it moves (same surface): a change, nothing taken or released
+  CHECK(!ch.base && ch.overlay && ch.taken[1] == K && s.surface[0] == A && s.surface[1] == K && s.cursor.destination.x == 100 && s.cursor.destination.y == 50);
+  w.cursor.destination.x = 110;   // it moves (same surface): a change, nothing taken or released
   ch = applySwap(s, w);
-  CHECK(ch.overlay && !ch.taken[1] && !ch.released[1] && s.x1 == 110);
+  CHECK(ch.overlay && !ch.taken[1] && !ch.released[1] && s.cursor.destination.x == 110);
   w = {};
   w.mask = 0x1;   // a new frame; the cursor stays where it is
   w.surface[0] = B;
   ch = applySwap(s, w);
-  CHECK(ch.base && !ch.overlay && ch.released[0] == A && ch.taken[0] == B && s.surface[1] == K && s.x1 == 110);
+  CHECK(ch.base && !ch.overlay && ch.released[0] == A && ch.taken[0] == B && s.surface[1] == K && s.cursor.destination.x == 110);
   w = {};
   w.mask = 0x3;   // a frame and the cursor hidden (typing): the position is not read
   w.surface[0] = C;
-  w.x1 = 9999;
+  w.cursor.destination.x = 9999;
   ch = applySwap(s, w);
-  CHECK(ch.base && ch.overlay && ch.released[0] == B && ch.released[1] == K && !s.surface[1] && s.x1 == 110);
+  CHECK(ch.base && ch.overlay && ch.released[0] == B && ch.released[1] == K && !s.surface[1] && s.cursor.destination.x == 110);
   w = {};
   w.mask = 0x2;   // hidden again: nothing changes
   ch = applySwap(s, w);
   CHECK(!ch.overlay && !ch.base && !ch.released[1]);
   w.surface[1] = K2;   // another cursor image
-  w.x1 = -30;
-  w.y1 = -40;
+  w.cursor.destination.x = -30;
+  w.cursor.destination.y = -40;
   ch = applySwap(s, w);
-  CHECK(ch.overlay && ch.taken[1] == K2 && s.x1 == -30 && s.y1 == -40);
+  CHECK(ch.overlay && ch.taken[1] == K2 && s.cursor.destination.x == -30 && s.cursor.destination.y == -40);
   w = {};
   w.mask = 0x5;   // the display goes to sleep: layers 0 and 2 off
   ch = applySwap(s, w);
@@ -760,9 +761,9 @@ static void testRefresh()
   w = {};
   w.mask = 2;
   w.surface[1] = &k;
-  w.x1 = 5;
+  w.cursor.destination.x = 5;
   job = pipe.swapJob(w, false, 0, false, &ch);
-  CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.x1 == 5 && pipe.refreshLeft == kRefreshTicks - 1);
+  CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.cursor.destination.x == 5 && pipe.refreshLeft == kRefreshTicks - 1);
   w = {};
   w.mask = 4;   // layer 2 only: no job
   job = pipe.swapJob(w, false, 0, false, &ch);
@@ -1241,8 +1242,8 @@ private:
     if (cursorX < -20 || cursorX > int(kW) + 4) cursorDx = -cursorDx;
     if (cursorY < -20 || cursorY > int(kH) + 4) cursorDy = -cursorDy;
     l.surface[1] = cursorVisible ? &surfaces[cfg.buffers + cursorImage] : nullptr;
-    l.x1 = cursorX;
-    l.y1 = cursorY;
+    l.cursor.destination.x = cursorX;
+    l.cursor.destination.y = cursorY;
     submit(l);
     at(now + 8000, [this] {wsCursor();});
   }
@@ -1260,8 +1261,8 @@ private:
     for (unsigned i = 0; i < kLayers; i++)
       if (current.layers.mask >> i & 1) shown.surface[i] = current.layers.surface[i];
     if (current.layers.mask & 2 && current.layers.surface[1]) {
-      shown.x1 = current.layers.x1;
-      shown.y1 = current.layers.y1;
+      shown.cursor.destination.x = current.layers.cursor.destination.x;
+      shown.cursor.destination.y = current.layers.cursor.destination.y;
     }
     hasCurrent = false;
   }
@@ -1382,8 +1383,8 @@ private:
     *cursor = j.overlay ? &surf(j.overlay) : nullptr;
     if (*cursor) {
       o.visible = true;
-      o.x = j.x1;
-      o.y = j.y1;
+      o.x = j.cursor.destination.x;
+      o.y = j.cursor.destination.y;
       const uint32_t words[6] = {2, 1, 12, 14, 3, 2};
       o.glyph = glyphRect(16, 16, words);
     }
@@ -1553,8 +1554,8 @@ private:
     Overlay o;
     if (cursor) {
       o.visible = true;
-      o.x = shown.x1;
-      o.y = shown.y1;
+      o.x = shown.cursor.destination.x;
+      o.y = shown.cursor.destination.y;
       const uint32_t words[6] = {2, 1, 12, 14, 3, 2};
       o.glyph = glyphRect(16, 16, words);
     }
@@ -2677,15 +2678,15 @@ static void testLayerRoles()
   s0.mask = 0x3u;
   s0.surface[0] = surfA;
   s0.surface[1] = curA;
-  s0.x1 = 120;
-  s0.y1 = 340;
+  s0.cursor.destination.x = 120;
+  s0.cursor.destination.y = 340;
   SlotKind k0[kLayers] = {
       slotKind(0, kFormatBGRALossless, W, H, W, H),
       slotKind(1, kFormatBGRA, 64, 64, W, H),
   };
   SwapLayers out0 = roles.resolve(s0, k0, &retained);
   CHECK((out0.mask & 3u) == 3u && out0.surface[0] == surfA && out0.surface[1] == curA);
-  CHECK(out0.x1 == 120 && out0.y1 == 340);
+  CHECK(out0.cursor.destination.x == 120 && out0.cursor.destination.y == 340);
   (void)applySwap(retained, out0);
 
   // 2. Detached swap: slot 0 cleared, slot 1 promoted '&BGA' desktop, slot 2 '420v' video.
@@ -2710,10 +2711,12 @@ static void testLayerRoles()
   s2.mask = 0x1u;
   s2.surface[0] = curA;
   s2.geometryMask = 0x1u;
-  s2.destination[0] = {500, 600, 64, 64};
+  s2.source[0] = {4, 2, 56, 56};
+  s2.destination[0] = {500, 600, 84, 84};
   SlotKind k2[kLayers] = {slotKind(0, kFormatBGRA, 64, 64, W, H)};
   SwapLayers out2 = roles.resolve(s2, k2, &retained);
-  CHECK((out2.mask & 2u) && out2.surface[1] == curA && out2.x1 == 500 && out2.y1 == 600);
+  CHECK((out2.mask & 2u) && out2.surface[1] == curA && out2.cursor.destination.x == 500 && out2.cursor.destination.y == 600);
+  CHECK((out2.cursor.source == Rect{4, 2, 56, 56}) && out2.cursor.destination.w == 84 && out2.cursor.destination.h == 84);
   (void)applySwap(retained, out2);
 
   // 4. Retained low-slot desktop promotion when active base slot clears without re-sending slot 0.
@@ -3711,7 +3714,7 @@ static void testZ53DefaultsAndAsyncCursorOvertake()
   sw1.mask = 3u;
   sw1.surface[0] = &sBase0;
   sw1.surface[1] = &sCur0;
-  sw1.x1 = 100; sw1.y1 = 100;
+  sw1.cursor.destination.x = 100; sw1.cursor.destination.y = 100;
   gopcompose::Job j1 = pipe.swapJob(sw1, false, 0, true, &ch);
   CHECK(j1.ordered && j1.kind == gopcompose::Job::kFull);
 
@@ -3732,7 +3735,7 @@ static void testZ53DefaultsAndAsyncCursorOvertake()
   gopcompose::SwapLayers sw3{};
   sw3.mask = 2u;
   sw3.surface[1] = &sCur1;
-  sw3.x1 = 1590; sw3.y1 = 400;
+  sw3.cursor.destination.x = 1590; sw3.cursor.destination.y = 400;
   gopcompose::Job j3 = pipe.swapJob(sw3, false, 0, true, &ch);
   CHECK(!j3.ordered && j3.kind == gopcompose::Job::kCursor);
   CHECK(gopcompose::offer(slot, j3, &disp) == gopcompose::Offer::Taken);
@@ -3740,7 +3743,7 @@ static void testZ53DefaultsAndAsyncCursorOvertake()
 
   const gopcompose::CursorTaken taken = gopcompose::takeCursor(slot, busy, active);
   CHECK(taken.show && !taken.shared && taken.dropped.overlay == &sCur0);
-  CHECK(active.overlay == &sCur1 && active.x1 == 1590 && active.y1 == 400);
+  CHECK(active.overlay == &sCur1 && active.cursor.destination.x == 1590 && active.cursor.destination.y == 400);
   CHECK(active.cursorContent == j3.content && active.newestContent() == j3.content);
   CHECK(!slot.busy && busy.cursor == j3.serial);
 
@@ -3922,6 +3925,80 @@ int main()
     CHECK(!resolveHwCursorMode(true, 1u, 0u));   // piano-dpu-cursor=0 / native-gop-display-hw-cursor=0 override
     CHECK(!resolveHwCursorMode(false, 1u, 1u));  // requires flip mode
     CHECK(!resolveHwCursorMode(true, 0u, 1u));   // respects native-gop-display-cursor=0
+  }
+  // Z59 (P1-4): Scaled HiDPI cursor geometry, premultiplied alpha scaling, hotspot alignment, and edge clipping.
+  {
+    const uint32_t kWhite = 0xffffffffu, kHalf = 0x80808080u;
+    std::vector<uint32_t> image(64 * 48, 0u);
+    const Rect box{12, 8, 21, 30};
+    for (int32_t y = box.y; y < box.bottom(); ++y)
+      for (int32_t x = box.x; x < box.right(); ++x)
+        image[size_t(y) * 64 + size_t(x)] = (y == box.y) ? kHalf : kWhite;
+    const RowSource source{reinterpret_cast<const uint8_t *>(image.data()), 64 * 4, 64, 48, kFormatBGRA};
+
+    // Fallback when destination size is empty: preserves origin and uses unscaled source size.
+    const BaseGeometry place = gopscale::cursorGeometry({{}, {300, -20, 0, 0}}, 64, 48);
+    CHECK(gopscale::sameSize(place) && place.source == panelRect(64, 48) &&
+          place.destination.x == 300 && place.destination.y == -20);
+    CHECK(gopscale::scaledGlyph({}, place).empty());
+
+    // Invalid source rect falls back to whole surface; oversized destination falls back to source size.
+    const BaseGeometry badSrc = gopscale::cursorGeometry({{-1, 0, 70, 48}, {10, 20, 96, 72}}, 64, 48);
+    CHECK(badSrc.source == panelRect(64, 48) && (badSrc.destination == Rect{10, 20, 96, 72}));
+    const BaseGeometry badDst = gopscale::cursorGeometry({{0, 0, 32, 24}, {10, 20, 70000, 24}}, 64, 48);
+    CHECK(gopscale::sameSize(badDst) && (badDst.destination == Rect{10, 20, 32, 24}));
+
+    // Scaled cursor across non-default HiDPI sizes (upscale/downscale/2x): premultiplied alpha preserved,
+    // cropped glyph matches full-surface scale, and hotspot lands at exact scaled panel coordinates.
+    const uint32_t extWords[6] = {12, 8, 21, 30, 15, 10};
+    int32_t hotX = 0, hotY = 0;
+    hotSpot(extWords, &hotX, &hotY);
+    CHECK(hotX == 15 && hotY == 10);
+    for (const Rect size : {Rect{0, 0, 85, 64}, Rect{0, 0, 57, 43}, Rect{0, 0, 128, 96}}) {
+      const BaseGeometry g = gopscale::cursorGeometry({panelRect(64, 48), size}, 64, 48);
+      CHECK(!gopscale::sameSize(g));
+      const Rect part = gopscale::scaledGlyph(box, g);
+      std::vector<uint32_t> rows(64 * 2), out(size_t(size.w) * size_t(size.h), 0u), whole(out.size(), 0u);
+      gopscale::scaleGlyph(out.data(), uint32_t(size.w), part, source, g, rows.data());
+      gopscale::scaleGlyph(whole.data(), uint32_t(size.w), panelRect(uint32_t(size.w), uint32_t(size.h)), source, g, rows.data());
+      double sum = 0.0;
+      for (int32_t y = 0; y < size.h; ++y)
+        for (int32_t x = 0; x < size.w; ++x) {
+          const uint32_t p = whole[size_t(y) * size_t(size.w) + size_t(x)], a = p >> 24;
+          const bool inside = x >= part.x && x < part.right() && y >= part.y && y < part.bottom();
+          CHECK(p == a * 0x01010101u);  // premultiplied alpha kept intact (never forced to 0xff)
+          CHECK(inside ? out[size_t(y - part.y) * size_t(size.w) + size_t(x - part.x)] == p : p == 0u);
+          sum += a / 255.0;
+        }
+      const double rx = size.w / 64.0, ry = size.h / 48.0;
+      const double area = (box.w * (box.h - 1) + box.w * 128.0 / 255.0) * rx * ry;
+      CHECK(sum > area * 0.98 && sum < area * 1.02);
+      CHECK(whole[size_t((box.y + box.h / 2) * ry) * size_t(size.w) + size_t((box.x + box.w / 2) * rx)] == kWhite);
+
+      // Verify panel-space clipped HW cursor coordinates remain within buffer & panel bounds.
+      Overlay scaledO;
+      scaledO.visible = true;
+      scaledO.x = -10 + part.x;
+      scaledO.y = -5 + part.y;
+      scaledO.glyph = {0, 0, part.w, part.h};
+      const Rect onP = overlayOnPanel(scaledO, 3200, 2136);
+      CHECK(!onP.empty());
+      const int32_t srcX = onP.x - scaledO.x, srcY = onP.y - scaledO.y;
+      CHECK(srcX >= 0 && srcY >= 0 && srcX + onP.w <= part.w && srcY + onP.h <= part.h);
+      CHECK(onP.x >= 0 && onP.y >= 0 && onP.right() <= 3200 && onP.bottom() <= 2136);
+
+      // Verify hotspot position relative to destination origin scales proportionally.
+      const double wantHotX = -10 + (hotX - g.source.x) * rx;
+      const double wantHotY = -5 + (hotY - g.source.y) * ry;
+      const double glyphLeft = scaledO.x;
+      const double glyphTop = scaledO.y;
+      CHECK(wantHotX >= glyphLeft && wantHotX <= glyphLeft + part.w);
+      CHECK(wantHotY >= glyphTop && wantHotY <= glyphTop + part.h);
+    }
+
+    // Verify 2-pixel source lerp keeps alpha for opaque frames (0xff) and blends translucent edges cleanly.
+    CHECK(gopscale::lerp(0xff102030u, 0xff506070u, 128) >> 24 == 0xffu);
+    CHECK((gopscale::lerp(0x00000000u, 0x80808080u, 128) >> 24) == 0x40u);
   }
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
