@@ -124,7 +124,7 @@
 | --- | --- | --- |
 | 盲抄 SM8750 `SoCCP` `0x1fda000` / `xo.lvl` / `BCM` / `PDC` 魔数导致总线挂死或静默重启 | **高** | 在 S1 核实前禁止硬编码并保持 `sleep-disabled = 1`；所有未核实常量显式保留“待核实”门禁 |
 | CX 折叠后 CPU vtimer 停止触发 Gunyah 看门狗咬死复位（无控制台取证） | **高** | 进入真实 CX 折叠测试前必须完成 S1 RTC alarm PDC 路由核实与 #2 补丁移植；测试期保留 `piano-reset-after` 与 `ramoops` 检查 |
-| SM8635 `SDAM2` 误写覆盖原厂 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76` 或未登记 NV cell | **高** | 保持 [MuyuSleep.h](../../drivers/common/policy/MuyuSleep.h) `sdamWritesAllowed = false`，严格遵循 [PRODUCTIZATION-PLAN.md](../PRODUCTIZATION-PLAN.md) 的值+反码对与回读校验契约 |
+| SM8635 `SDAM2` 误写覆盖原厂 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76` 或未登记 NV cell | **高** | 保持 [MuyuSleep.h](../../drivers/common/policy/MuyuSleep.h) `sdamWritesAllowed = false`，严格遵循 [PRODUCTIZATION-PLAN.md](../plans/PRODUCTIZATION-PLAN.md) 的值+反码对与回读校验契约 |
 | 遗漏启动链 `ACTIVE` TCS 中的 BCM 导致“子系统计数在动但 CX/DDR 永不折叠” | **中** | S2a 先打印启动链 TCS 快照；S2c 按 `cliffs` `cmd-db` 逐项撤回并对照 `DDR_STATS` |
 | `Wi-Fi` PCIe0 未有序执行 `PME_Turn_Off`/L2 即拉低 `WLAN_EN` 导致 DMA/总线悬挂或唤醒后链路失效 | **中** | 先行补齐对标 `46a19dd` 的有序下电序列与主机单测，并在 S3 与 BT 共享 rails 并发回归 |
 | 与 `muyu` 既有 `muyu-wave18..23` cpuidle 补丁及 `16 KiB` 混合页迁移（Stage M0→M5）叠加冲突 | **中** | 坚持单变量验证，先合入纯策略补丁 #6/#7 并通过主机测试；在 `4 KiB` 基线上跑通 S2/S3 后再评估 `16 KiB` 组合 |

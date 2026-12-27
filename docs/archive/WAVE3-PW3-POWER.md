@@ -59,19 +59,19 @@ Current `NativeGopDisplay/GopRefresh.h` reports a **fixed-rate** contract to mac
    - **Option A (Driver-transparent idle drop, recommended first)**: Keep `GopRefresh.h` fixed at `120 Hz` while `DpuIdleRefresh` transparently lengthens VFP on idle and snaps back to `120 Hz` on dirty frame/input/cursor — zero QuartzCore `displayRefreshStep` quirks, preserves `VblankPeriodTracker`'s 64-frame EMA at 120 Hz. Note: `VblankPeriodTracker::record()` must call `breakRun()` across rate transitions so dropped-rate frames are not averaged into the 120 Hz EMA.
    - **Option B (Explicit IOMFB VRR range)**: Extend `GopRefresh.h` with `vrrAttributes(minHz, maxHz, stepHz)` (`min = 1/120` or `1/144`, `max = 1/30` or `1/60`, `step = 0` or discrete interval) and make `fenceDeadlineAbs()` / `VblankPeriodTracker` rate-aware.
 
-Expected savings (from [POWER-BASELINE.md](../POWER-BASELINE.md)): `120 → 60 Hz` idle drop saves **~150–200 mW** directly plus lowers scanout DDR bandwidth floor; `60 → 30 Hz` adds incremental scanout/DPU/DDR savings (exact `mW` `TBD (pending CP3)`).
+Expected savings (from [POWER-BASELINE.md](../plans/POWER-BASELINE.md)): `120 → 60 Hz` idle drop saves **~150–200 mW** directly plus lowers scanout DDR bandwidth floor; `60 → 30 Hz` adds incremental scanout/DPU/DDR savings (exact `mW` `TBD (pending CP3)`).
 
 ---
 
 ## S2 — Frame-Deadline DVFS Power Measurement Plan (`V1` + Idea #1)
 
 No new kernel code is required in PW3 for S2; the mechanisms are already implemented **default-OFF** on `main`:
-- **Idea #1** ([docs/ideas/01-deadline-dvfs.md](../ideas/01-deadline-dvfs.md)): `machdep.muyu_cpu_deadline_dvfs` (default `0`, requires `machdep.muyu_cpu_governor=1`). Consumes XNU `work_interval_notify` (`SCHED_PERFCONTROL_CALLBACKS_VERSION_5`) to compute `remaining_work / remaining_time` CPU floors and **releases immediately** on `finish` (no `next_start`) or after `~4 ms` overrun grace.
+- **Idea #1** ([docs/ideas/01-deadline-dvfs.md](ideas/01-deadline-dvfs.md)): `machdep.muyu_cpu_deadline_dvfs` (default `0`, requires `machdep.muyu_cpu_governor=1`). Consumes XNU `work_interval_notify` (`SCHED_PERFCONTROL_CALLBACKS_VERSION_5`) to compute `remaining_work / remaining_time` CPU floors and **releases immediately** on `finish` (no `next_start`) or after `~4 ms` overrun grace.
 - **V1 `gpu-frame-dcvs`** ([docs/V1-SCHED-DVFS.md](V1-SCHED-DVFS.md)): `machdep.muyu_gpu_frame_dcvs` (default `0`, counter `machdep.muyu_gpu_frame_dcvs_hits`). Consumes the 56-byte `MuyuFrameDeadlineSnapshot` from `MuyuThermal` (or swap-deadline fallback) to set GPU OPP floors instead of holding peak OPP; `thermalLimit()` always wins last.
 - **V1 `edge-frame-role`** ([docs/V1-SCHED-DVFS.md](V1-SCHED-DVFS.md)): `machdep.muyu_edge_frame_role` (default `0`). Short-lease (~32 ms) clean-room uclamp/role floors (`Compositor`, `CaRender`, `AppMain`, `Background` pinned E with no floor lease).
 
 ### CP3 Power-Delta Measurement Matrix (Pure Battery, RAM Boot Only)
-Use identical brightness, `120 Hz`, ambient temp, and Wi-Fi state across **3 randomized AB/BA pairs** per configuration (see [POWER-BASELINE.md](../POWER-BASELINE.md)):
+Use identical brightness, `120 Hz`, ambient temp, and Wi-Fi state across **3 randomized AB/BA pairs** per configuration (see [POWER-BASELINE.md](../plans/POWER-BASELINE.md)):
 - **Commands**: `tools/powertop/muyu-powertop sample --duration 30 --interval 1 --json --output <tag>.json` + `ioreg -l -c MuyuThermal` + frame-trace capture.
 - **Workloads**:
   1. `idle-desktop` (30 s static desktop after 60 s settle)

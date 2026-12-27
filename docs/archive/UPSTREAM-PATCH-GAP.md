@@ -96,7 +96,7 @@
 
 ## 2. `26C62` 迁移 3 笔上游补丁审计
 
-> 注：本仓当前锁存底本仍为 `26C5035r`（见 [docs/PRODUCTIZATION-PLAN.md](../PRODUCTIZATION-PLAN.md#L171-L243)），本地无 `26C62` IPSW / `mac17j` / KDK。
+> 注：本仓当前锁存底本仍为 `26C5035r`（见 [docs/PRODUCTIZATION-PLAN.md](../plans/PRODUCTIZATION-PLAN.md#L171-L243)），本地无 `26C62` IPSW / `mac17j` / KDK。
 
 ### 2.1 总对照表
 
@@ -340,7 +340,7 @@ static void nm_v2_ws_drain_pending_submits_for_epoch(uint64_t epoch) {
 
 1. **第 1 批（零 ABI / 离线已过测）**：先合入 `PR #84` 独立草案中的 **A / B2 / C1 / C4a / C4b**（`draft-C1` 已适配 `muyu` 补丁 `0006`），**暂缓** `C3`（缺 C header/schema 与延迟清零 FFI），`B1`/`C2` 补齐最小 FFI 接线后另行验证。
 2. **第 2 批（独立补丁 `0009`）**：将本文 `nm_v2_ws_drain_pending_submits` 水线收窄单独作为 `0009-ws-drain-submitseq-watermark.patch`（配合 `NM_V2_WS_FULL_DRAIN=1` 紧急回退开关与 `fin_skip`/`fin_fb` 计数器），在 `host-mock` 新增 4 项单测（覆盖不变量 1–4，含无关队列并发忙碌、tail-chasing、未提交前驱、嵌套 `begin..finish`），再单独做纯 RAM 窗口 A/B 对比 `fin`（`912 us` → 目标值）与丢帧数。
-3. **第 3 批（固化分发）**：待 `0008` + `PR #84` + `0009` 实机收敛后，统一重编 bundle 并封入 **Project Overlay**（含全量 Mach-O `trustcache` 校验，见 [PRODUCTIZATION-PLAN.md](../PRODUCTIZATION-PLAN.md#L126-L168)），不再手动替换 `macos_data` 内旧二进制，避免 `SHNGSEED2` 种子哈希漂移与版本撕裂。
+3. **第 3 批（固化分发）**：待 `0008` + `PR #84` + `0009` 实机收敛后，统一重编 bundle 并封入 **Project Overlay**（含全量 Mach-O `trustcache` 校验，见 [PRODUCTIZATION-PLAN.md](../plans/PRODUCTIZATION-PLAN.md#L126-L168)），不再手动替换 `macos_data` 内旧二进制，避免 `SHNGSEED2` 种子哈希漂移与版本撕裂。
 
 ---
 

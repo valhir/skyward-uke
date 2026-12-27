@@ -15,7 +15,7 @@
 | 封包调度脚本 | [boot-hook.py](../../tools/boot-hook.py) | 已在树（`DEFAULT_AVBTOOL = REPO / 'tools/build-support/avbtool.py'`） | `parse_avb_footer()`（第 `254` 行）已用纯 Python 标准库实现 `AVBf`、`AVB0`、描述符表与 SHA-256/SHA-512 载荷摘要校验；`seal_boot_image()`（第 `749` 行）在封包阶段调用外部 `avbtool.py add_hash_footer` |
 | 纯 C 守卫与 AVB 校验器 | [muyu_guard.h](../../boot/stage0/muyu_guard.h)、[muyu_guard.c](../../boot/stage0/muyu_guard.c) | 主机原型（**未实机验证**，freestanding C11） | `muyu_avb_verify_image()` 严格校验 64 字节 `"AVBf"` 尾、`"AVB0"` 头、防溢出边界、8 字节对齐描述符表、唯一 `AvbHashDescriptor`（tag `2`）、`img_len == original_size`、`sha256`/`sha512` 常量时间摘要比较（`muyu_ct_memeq()`）及 `partition_name == "boot"`；头文件第 `20–21` 行明确标注缺失的 `avbtool.py` 为未来独立锁定审查项 |
 | 主机单元测试 | [test_muyu_guard.c](../../tests/boot/test_muyu_guard.c) | 主机测试（1103 行） | 自含 FIPS 180-4 SHA-256 回调，不依赖外部库或 `avbtool.py` |
-| 产品化规范 | [PRODUCTIZATION-PLAN.md](../PRODUCTIZATION-PLAN.md) | 设计规范 | 第 `1.1` / `1.3` / `4` 节要求补齐 `avbtool.py` 前须先核实 `muyu` 原厂 `boot_a` AVB 属性并完成合法来源与哈希锁定 |
+| 产品化规范 | [PRODUCTIZATION-PLAN.md](../plans/PRODUCTIZATION-PLAN.md) | 设计规范 | 第 `1.1` / `1.3` / `4` 节要求补齐 `avbtool.py` 前须先核实 `muyu` 原厂 `boot_a` AVB 属性并完成合法来源与哈希锁定 |
 
 > [!NOTE]
 > 既有代码细节待清理：[boot-hook.py](../../tools/boot-hook.py) 第 `763` 行 `salt_seed` 仍使用 `b'erhai-avb-salt\0boot\0'`。后续在 `muyu` 原厂 `boot_a` AVB 属性核实并接入锁定 `avbtool.py` 时，应一并评估是否迁移为 `muyu` 独立盐前缀并同步测试向量。
@@ -91,7 +91,7 @@ allowed_subcommands = ["add_hash_footer", "info_image", "verify_image"]
      1. [boot-hook.py](../../tools/boot-hook.py) 的 `parse_avb_footer()`；
      2. [muyu_guard.c](../../boot/stage0/muyu_guard.c) 的 `muyu_avb_verify_image()`（编译至主机测试二进制验证）；
      3. `avbtool.py verify_image` / `info_image`。
-   - 同时保留 [PRODUCTIZATION-PLAN.md](../PRODUCTIZATION-PLAN.md) 第 `1.3` 节定义的全部负例矩阵（截断、magic 篡改、越界、未按 8 字节对齐、重复 `AvbHashDescriptor`、1 比特翻转、非 `"boot"` 分区名）。
+   - 同时保留 [PRODUCTIZATION-PLAN.md](../plans/PRODUCTIZATION-PLAN.md) 第 `1.3` 节定义的全部负例矩阵（截断、magic 篡改、越界、未按 8 字节对齐、重复 `AvbHashDescriptor`、1 比特翻转、非 `"boot"` 分区名）。
 3. **运行期最小权限与失败闭环**：
    - [boot-hook.py](../../tools/boot-hook.py) 调用 `avbtool.py` 之前须校验 `avbtool` 路径为常规文件且 SHA-256 匹配锁文件（**防路径替换/投毒**）；
    - 使用固定参数列表 `subprocess.run([...], shell=False)`、原子临时文件 + `os.replace()`（已实现于 [boot-hook.py](../../tools/boot-hook.py) 第 `783–789` 行）；

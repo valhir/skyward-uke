@@ -149,7 +149,7 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
 
 - **显示与 GPU 基线**：`cursor=0, ubwc=2, copy=6, clean=2, flip-lossless=1` 下 100% 零拷贝 UBWC flip（`0` copied），拖窗 `78.2–86.3 fps`（6 s `FrameTrace` 双环 `avg 79.8 fps`、`479` 帧、`0` 回绕）；GPU 稳锁 `950 MHz`、`avg_busy 29.6%`、`gpu_render p50 0.98 ms`、`dpu_work p50 1.20 ms`、`tcap/pcap/ecap=0`；`s400 = CB_FSR FORMAT AArch64`（非 fault）；5 个假警报已排除，真实 `241` 丢失 VSync 主因为 `late_arrival_before_flpreq` `173`（`71.8%`）与 `dpu_work_clean` `63`（`26.1%`）。详见 [known-issues.md](docs/known-issues.md)。
 - **16 KiB 页表支持与策略**：实测 `MuyuTGran4=0`、`MuyuTGran64=0`、`MuyuTGran16=1`，SM8635 Gunyah EL1 原生支持 16 KiB 页表；已定位 3 处新 16K 硬阻断，采用“先冲 120 fps、后迁 16 KiB（Stage M0→M5）”策略（Stage M0 修复及离线 PR #84 均尚未实机验证）。详见 [MIXED-PAGES-AUDIT.md](docs/archive/MIXED-PAGES-AUDIT.md)。
-- **双真机 FDT 与动态内存前置项**：8 GB / 12 GB 实机 FDT 均确认 `ramoops_region` `0xa7000000`（`1+3 MiB`）、`splash_region` `0xe3940000`（`43 MiB`）、`pmk8550@0/sdam@7100` 原厂子节点 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76`、高空洞按 SKU 位移、12 GB 顶部 `1 MiB` `0xafff00000..0xb00000000` 保守保留；动态内存接入前置项含 `DARWIN_ADT_EXTRA_BYTES`（`256 -> 4096`）与 `finalize_outside()`。详见 [MUYU-DYNAMIC-MEMORY.md](docs/MUYU-DYNAMIC-MEMORY.md)。
+- **双真机 FDT 与动态内存前置项**：8 GB / 12 GB 实机 FDT 均确认 `ramoops_region` `0xa7000000`（`1+3 MiB`）、`splash_region` `0xe3940000`（`43 MiB`）、`pmk8550@0/sdam@7100` 原厂子节点 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76`、高空洞按 SKU 位移、12 GB 顶部 `1 MiB` `0xafff00000..0xb00000000` 保守保留；动态内存接入前置项含 `DARWIN_ADT_EXTRA_BYTES`（`256 -> 4096`）与 `finalize_outside()`。详见 [MUYU-DYNAMIC-MEMORY.md](docs/plans/MUYU-DYNAMIC-MEMORY.md)。
 - **`ctkahp` 与 Wi-Fi 观察**：`~/Desktop/persist-check.txt` 跨重启存活，`/chosen/unique-chip-id` 跨重启稳定且非零（`len=8`）；`apfs_keybag_init err=2` 仍见 `2–6` 次（`ctkahp`，因果尚未证实）；`AppleKeyStore` 实连含 `ctkd` 无 `dasd`/`ProactiveSupport`/`LockScreen.appex`；窗口 B 开机 Wi-Fi 未自动关联（手动后 `airportd runs=1, apple-set20`）；`NativeMetal V2 0008` 暂未重种入平板。脱敏只读取证命令见 [known-issues.md](docs/known-issues.md)。
 
 ### Wave F (`v-z27` / `winZ27-16k`) 与 `winZ28` 实测更新（2026-12-22，12 GB 持久化 16K 环境）
@@ -179,11 +179,11 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
 
 ## 关键文档与驱动
 
-- **入门与发布**：[构建](docs/BUILDING.md) · [纯 RAM 验证](docs/INSTALL.md) · [启动参数](docs/boot-args.md) · [已知问题](docs/known-issues.md) · [变更记录](CHANGELOG.md)
-- **专项记录**：[Wi-Fi 交接](docs/wifi/README.md) · [Wi-Fi 流程](docs/archive/wifi/WIFI-MUYU-FLOW.md) · [Wi-Fi 历史](docs/wifi/wifi-history.toml) · [NativeMetal V2](docs/GPU-NATIVEMETAL-V2.md)
+- **入门与发布**：[架构](docs/ARCHITECTURE.md) · [构建](docs/BUILDING.md) · [纯 RAM 验证](docs/INSTALL.md) · [引导链](docs/BOOT-CHAIN.md) · [启动参数](docs/boot-args.md) · [已知问题](docs/known-issues.md) · [变更记录](CHANGELOG.md)
+- **专项记录**：[图形栈](docs/GRAPHICS.md) · [NativeMetal V2](docs/plans/GPU-NATIVEMETAL-V2.md) · [Wi-Fi 交接](docs/wifi/README.md) · [Wi-Fi 流程](docs/archive/wifi/WIFI-MUYU-FLOW.md) · [Wi-Fi 历史](docs/wifi/wifi-history.toml) · [规划索引](docs/README.md#规划与专项文档docsplans)
 - **驱动**：[Wi-Fi](docs/drivers/soc/wifi/PianoWifi/README.md) · [蓝牙](docs/drivers/soc/bluetooth/README.md) · [显示/DPU](docs/drivers/soc/display/README.md) · [视频](docs/drivers/soc/video/PianoVideo/README.md) · [音频](docs/drivers/board/muyu/audio/README.md) · [触控](docs/drivers/board/muyu/touch/README.md) · [按键](docs/drivers/board/muyu/input/README.md) · [背光](docs/drivers/board/muyu/backlight/README.md) · [USB](docs/drivers/soc/usb/host/README.md) · [UFS](docs/drivers/soc/ufs/README.md) · [ADSP](docs/drivers/soc/adsp/README.md) · [电源/电池](docs/drivers/soc/power/README.md) · [温控](docs/drivers/soc/thermal/README.md) · [电源策略](docs/drivers/common/policy/README.md)
 
 ## 参考与合规
 
 - 参考项目：[yehua123-oos/UniXNU-muyu](https://github.com/yehua123-oos/UniXNU-muyu)（独立项目，镜像与验证结论需分别核对），以及 SM8750 / SM7675 / Project-Silicium 相关上游（详见 [NOTICE](NOTICE)）。
-- 仓库治理：[LICENSE](LICENSE) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+- 仓库治理：[LICENSE](LICENSE) · [LICENSES](LICENSES/) · [NOTICE](NOTICE) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)

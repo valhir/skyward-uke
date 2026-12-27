@@ -14,13 +14,13 @@
 
 ## 1. How `muyu` Currently Links Kexts
 
-From [`tools/build-support/collection.py`](../../tools/build-support/collection.py):
+From [`tools/build-support/collection.py`](../../../tools/build-support/collection.py):
 
 - All **25 native modules** (`ARMPlatformStandIn`, `NativeUfs`, `PianoDpu`, `NativeGopDisplay`, `MuyuGpu`, `PianoVideo`, `PianoWifi`, `Sm8750Bluetooth`, etc.) are **statically linked into a single monolithic `kernelcollection.bin`** via `k27/kc-build273-piano.py` + `k273/compact-kc-linkedit.py`.
 - Link-time invariants enforced by `collection.py`:
-  1. `sandbox_sysctlbyname_slot()` and `amfi_page_shift_slot()` perform **direct chained-pointer rebinding** inside `com.apple.security.sandbox` and AMFI ([L60-L76](../../tools/build-support/collection.py#L60-L76), [L226-L237](../../tools/build-support/collection.py#L226-L237)).
-  2. `readback()` verifies zero missing `OSBundleLibraries` and **zero overlapping VA segments** across all bundles ([L79-L99](../../tools/build-support/collection.py#L79-L99)).
-  3. As noted in [`docs/DISABLED-JOBS-AND-ECOSYSTEM-PLAN.md`](../DISABLED-JOBS-AND-ECOSYSTEM-PLAN.md#L145-L148), this repo does **not** yet have upstream's `collection.py:evict()` segment-relocation pass.
+  1. `sandbox_sysctlbyname_slot()` and `amfi_page_shift_slot()` perform **direct chained-pointer rebinding** inside `com.apple.security.sandbox` and AMFI ([L60-L76](../../../tools/build-support/collection.py#L60-L76), [L226-L237](../../../tools/build-support/collection.py#L226-L237)).
+  2. `readback()` verifies zero missing `OSBundleLibraries` and **zero overlapping VA segments** across all bundles ([L79-L99](../../../tools/build-support/collection.py#L79-L99)).
+  3. As noted in [`docs/DISABLED-JOBS-AND-ECOSYSTEM-PLAN.md`](../../plans/DISABLED-JOBS-AND-ECOSYSTEM-PLAN.md#L145-L148), this repo does **not** yet have upstream's `collection.py:evict()` segment-relocation pass.
 
 Every single-line change to a driver currently requires rebuilding and re-packing `kernelcollection.bin` + `BOOT.BIN` (and rebooting).
 
@@ -31,7 +31,7 @@ Every single-line change to a driver currently requires rebuilding and re-packin
 | **AuxKC (W6-3)** | Secondary prelinked Mach-O collection loaded at boot alongside immutable base KC (Apple `MH_FILESET` split) | **Strong** — reuses existing `fileset_kc` / `kc-build273-piano.py` logic; keeps chained-pointer rebinds in base KC | **Fast** — rebuild only board/dev kext slice, no full base KC relink | **Medium** (1–2 weeks) | **Low–Medium** (deterministic boot-time layout check) | **GO** |
 | **Runtime `kextload` / `kmutil`** | Userspace daemon triggers XNU `OSKext` dynamic Mach-O loading, symbol binding, and executable page allocation at runtime | **Poor** — requires live kernel KPI export table, `OSKext` loading path unblocked, AMFI/SIP/TXM-style signing bypass, RW→RX kernel page mapping on 4K/mixed16K EL1, and clean `IOService::stop()`/`terminate()` for unload | Very fast *if* it never panics | **High** (4–8+ weeks) | **High** (kernel memory fragmentation, dangling locks/IRQs, silent ABI drift with `26C5035r` base KC) | **NO-GO** |
 | **DriverKit (`.dext`)** | Userspace driver host (`IOUserServer`) communicating with kernel via Mach IPC | **Poor for SoC** — lacks arbitrary MMIO/GIC/SMMU/SCM/PMIC access without custom kernel entitlements & nub families; IPC overhead hurts DPU/GPU | Fast (userspace restart) | **High** (for SoC hardware); Low (for standard USB/HID class devices) | **Low** (sandboxed crashes) | **NO-GO** (SoC) / Defer (USB/HID) |
-| **KDK-free AuxKC prelink** | Compile kexts using extracted headers ([`kdk-headers.py`](../../tools/build-support/kdk-headers.py)) and prelink against base KC symbol map | **Strong** — matches our existing CI/container flow without needing Apple KDK installs | Fast (same as AuxKC) | **Low** (incremental on W6-3) | **Low** | **GO** (enables W6-3) |
+| **KDK-free AuxKC prelink** | Compile kexts using extracted headers ([`kdk-headers.py`](../../../tools/build-support/kdk-headers.py)) and prelink against base KC symbol map | **Strong** — matches our existing CI/container flow without needing Apple KDK installs | Fast (same as AuxKC) | **Low** (incremental on W6-3) | **Low** | **GO** (enables W6-3) |
 
 ## 3. Why Runtime `kextload` Is a NO-GO Right Now
 

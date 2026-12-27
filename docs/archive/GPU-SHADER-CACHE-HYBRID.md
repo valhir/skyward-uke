@@ -6,7 +6,7 @@ This document defines `muyu`'s merged two-tier shader cache architecture for `Na
 1. **Factory read-only cache (`air-cache.nmpack`)** — built at image-packaging time into the `project-image` APFS overlay for zero first-boot compile stalls.
 2. **Runtime incremental system cache (`/Library/GPUBundles/NativeAdrenoMetal.cache`)** — populated at runtime by `_windowserver` (uid `88`) and exposed read-only, non-executable to every sandboxed graphics process by [gpucache-system-shader-cache-view.patch](../../kernel/patches/xnu-12377.121.6/local/gpucache-system-shader-cache-view.patch).
 
-Background: [GPU-NATIVEMETAL-V2.md](../GPU-NATIVEMETAL-V2.md) §7 and [120FPS-MILESTONE.md](120FPS-MILESTONE.md).
+Background: [GPU-NATIVEMETAL-V2.md](../plans/GPU-NATIVEMETAL-V2.md) §7 and [120FPS-MILESTONE.md](120FPS-MILESTONE.md).
 
 ## Architecture Overview
 

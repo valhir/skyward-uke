@@ -36,4 +36,4 @@
 ## 遗留说明与长期 TODO
 
 - `macos_data` 上曾残留 12 月 19 日旧版 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`（`6ea8b447...`），会抢先遮蔽 `/System/Library/Extensions/`；验证期间已可逆移入 `/Library/GPUBundles/.legacy-dec19/`。
-- 长期 TODO：参考 `UniXNU-sheng` 的 `stage-priming-ios-cache.py` / `stage-quartzcore-ios-cached-image.py` 在主机侧从 seed `metallib` 离线编译生成 `air-cache.nmpack`（详见 [GPU-NATIVEMETAL-V2.md](../GPU-NATIVEMETAL-V2.md) 第 7 节）。
+- 长期 TODO：参考 `UniXNU-sheng` 的 `stage-priming-ios-cache.py` / `stage-quartzcore-ios-cached-image.py` 在主机侧从 seed `metallib` 离线编译生成 `air-cache.nmpack`（详见 [GPU-NATIVEMETAL-V2.md](../plans/GPU-NATIVEMETAL-V2.md) 第 7 节）。

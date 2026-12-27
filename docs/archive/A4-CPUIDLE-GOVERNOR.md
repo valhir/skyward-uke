@@ -44,7 +44,7 @@
 
 ## 2. 为什么 `winZ`（CP1）上 `l3-off` 是 `0.0%`
 
-依据 [POWER-BASELINE.md](../POWER-BASELINE.md) 的 `winZ` 实机基线（`Balanced` profile，`<tablet-ip>`）：
+依据 [POWER-BASELINE.md](../plans/POWER-BASELINE.md) 的 `winZ` 实机基线（`Balanced` profile，`<tablet-ip>`）：
 
 | 核簇 | `wfi` | `pc` | `rail-pc` | **`l3-off`** | 唤醒频率 |
 | :--- | :---: | :---: | :---: | :---: | :---: |

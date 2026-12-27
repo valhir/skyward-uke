@@ -3,7 +3,7 @@
 
 > **Status**: Design complete + **default-OFF** modular building blocks landed with ASan+UBSan host tests. Live flip wiring and hardware A/B promotion occur in CP3 after the verification gates listed below are closed on SM8635 (`muyu`).
 
-This document incorporates **Idea #7** ([`docs/ideas/07-hw-layer-composition.md`](../ideas/07-hw-layer-composition.md)) into the V3 DPU track for Xiaomi Pad 7 Pro (`muyu`, SM8635 `cliffs`, dual-DSI CSOT O81 `3200×2136`).
+This document incorporates **Idea #7** ([`docs/ideas/07-hw-layer-composition.md`](ideas/07-hw-layer-composition.md)) into the V3 DPU track for Xiaomi Pad 7 Pro (`muyu`, SM8635 `cliffs`, dual-DSI CSOT O81 `3200×2136`).
 
 ---
 

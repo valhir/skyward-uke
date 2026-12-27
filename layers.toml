@@ -320,6 +320,7 @@ globs = [
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "LICENSE",
+    "LICENSES/**",
     "NOTICE",
     "PROVENANCE.md",
     "README.md",
@@ -327,6 +328,7 @@ globs = [
     "VERSION",
     "layers.toml",
     "porting.toml",
+    ".gitattributes",
     ".gitignore",
 ]
 notes = "Repository tooling, CI checks, host tests, docs, and metadata."

@@ -39,6 +39,6 @@
 
 ## 构建与参考
 
-- 项目背景与验证边界见 [GPU Native Metal v2 路线](../../GPU-NATIVEMETAL-V2.md)。
+- 项目背景与验证边界见 [GPU Native Metal v2 路线](../../plans/GPU-NATIVEMETAL-V2.md)。
 - 构建脚本见 [`tools/build-native-metal-v2.py`](../../../tools/build-native-metal-v2.py)。
 - KMD 侧 `NativeAdrenoParamsDpuUbwcModeShift` (`bits 10..11`) 由 `drivers/soc/gpu/drivers/Adreno740/` 在 `NativeAdrenoMethodQuery` 前锁外刷新 `machdep.opd2404_dpu_ubwc_scanout` 并通过 `params->flags` 广播。

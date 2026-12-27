@@ -11,7 +11,7 @@
 
 ## 1. Current Local State (`boards/muyu/`)
 
-Checked local files in [`boards/muyu/`](../../boards/muyu/):
+Checked local files in [`boards/muyu/`](../../../boards/muyu/):
 - `muyu.dts` (39 lines): minimal reserved-memory + CPU E/P hints only.
 - `sm8635.dtsi` (102 lines): GICv3, CPUs, PSCI, disabled `ufshc@1d84000` anchor only.
 - `board.toml` (685 lines): manually verified subset of panel, backlight, UFS, touch, GPU, thermal, SPMI, input, Wi-Fi, USB, power, audio, video facts.
@@ -19,19 +19,19 @@ Checked local files in [`boards/muyu/`](../../boards/muyu/):
 
 ## 2. Unported / Incomplete Hardware Inventory on `muyu`
 
-Derived from [`docs/UPGRADE-PLAN.md`](../UPGRADE-PLAN.md), [`boards/muyu/board.toml`](../../boards/muyu/board.toml), and `drivers/soc/display/PianoDpu/`:
+Derived from [`docs/UPGRADE-PLAN.md`](../../plans/UPGRADE-PLAN.md), [`boards/muyu/board.toml`](../../../boards/muyu/board.toml), and `drivers/soc/display/PianoDpu/`:
 
 | Subsystem | Current Repo Status | Key Missing Hardware Facts |
 | --- | --- | --- |
-| **Panel CABC / Dimming DCS** | [`DpuPanel.h`](../../drivers/soc/display/PianoDpu/DpuPanel.h#L83) allowlists only `0x28/0x10/0x11/0x29` | Exact DCS sequences for `0x55` (CABC / content adaptive brightness), `0x51` (DBV brightness if used), `0x53` (control display / dimming), and whether CSOT O81 uses DCS dimming alongside KTZ8866 I2C backlight |
-| **Refresh-rate switch DCS & 7-mode table** | [`DpuModes.h`](../../drivers/soc/display/PianoDpu/DpuModes.h#L251-L252) returns `{}`; `dpu_board.py` has only 120/60/144 | Exact porch values (`hfp`, `vfp`) and any `qcom,mdss-dsi-timing-switch-command` DCS tables for `90 / 50 / 48 / 30 Hz` and `144 Hz` |
+| **Panel CABC / Dimming DCS** | [`DpuPanel.h`](../../../drivers/soc/display/PianoDpu/DpuPanel.h#L83) allowlists only `0x28/0x10/0x11/0x29` | Exact DCS sequences for `0x55` (CABC / content adaptive brightness), `0x51` (DBV brightness if used), `0x53` (control display / dimming), and whether CSOT O81 uses DCS dimming alongside KTZ8866 I2C backlight |
+| **Refresh-rate switch DCS & 7-mode table** | [`DpuModes.h`](../../../drivers/soc/display/PianoDpu/DpuModes.h#L251-L252) returns `{}`; `dpu_board.py` has only 120/60/144 | Exact porch values (`hfp`, `vfp`) and any `qcom,mdss-dsi-timing-switch-command` DCS tables for `90 / 50 / 48 / 30 Hz` and `144 Hz` |
 | **Sensors (`MuyuSensors` + `MuyuAuto`)** | Unported | ADSP SSC sensor roster, ALS/accel/gyro orientations, `persist` calibration keys |
 | **Camera (`PianoCamera`)** | Unported | Front/rear sensor compatible strings, CSI/CCI/I2C bases, clocks, regulators, reset/power GPIOs, MCLK |
 | **Stylus (Focus Pen / Digitizer)** | Unported | Pen charge/hall/BLE/I2C or Novatek NT36532E active-stylus protocol & report descriptors |
 | **Fingerprint sensor** | Unported | Side-button sensor vendor/SPI bus/IRQ/reset GPIO/trustzone dependency (confirm whether hardware path is accessible at EL1 or TEE-locked) |
-| **Keyboard cover & Hall sensor** | Probed as `IICKeyboard (XM_O81_V209-0729)`; Hall GPIO97 marked `TODO` ([`board.toml`](../../boards/muyu/board.toml#L431)) | Exact I2C bus/addr, IRQ/power GPIOs, Hall sensor GPIO vs `piano_pdc.h` |
-| **External DisplayPort (`PianoDp`)** | Stub header [`DpFake.h`](../../drivers/soc/display/PianoDp/DpFake.h) | QMP ComboPHY DP mode regs, AUX/HPD/SBU mux sequences for `sm8635` |
-| **Known conflicts to resolve** | [`UPGRADE-PLAN.md`](../UPGRADE-PLAN.md#L72) | `VIDEO_CC` `mvs0_shift`/`mvs0c_shift`: `0x8128/0x812c` (`board.toml`) vs `0x8144/0x8148` (`VideoHw.h`); `kDsiShadow` offsets in `DpuRefresh.h` |
+| **Keyboard cover & Hall sensor** | Probed as `IICKeyboard (XM_O81_V209-0729)`; Hall GPIO97 marked `TODO` ([`board.toml`](../../../boards/muyu/board.toml#L431)) | Exact I2C bus/addr, IRQ/power GPIOs, Hall sensor GPIO vs `piano_pdc.h` |
+| **External DisplayPort (`PianoDp`)** | Stub header [`DpFake.h`](../../../drivers/soc/display/PianoDp/DpFake.h) | QMP ComboPHY DP mode regs, AUX/HPD/SBU mux sequences for `sm8635` |
+| **Known conflicts to resolve** | [`UPGRADE-PLAN.md`](../../plans/UPGRADE-PLAN.md#L72) | `VIDEO_CC` `mvs0_shift`/`mvs0c_shift`: `0x8128/0x812c` (`board.toml`) vs `0x8144/0x8148` (`VideoHw.h`); `kDsiShadow` offsets in `DpuRefresh.h` |
 
 ## 3. Clean-Room Extraction Pipeline
 
@@ -53,7 +53,7 @@ flowchart LR
    - **Rule**: Never commit raw DTS dumps, vendor binaries, or GPL C snippets into `xiaomipad7pro-macos`.
 
 2. **Structured metadata extraction (scripted, non-copyrightable hardware facts)**
-   - Emit deterministic TOML/JSON schemas (matching [`boards/muyu/board.toml`](../../boards/muyu/board.toml) style):
+   - Emit deterministic TOML/JSON schemas (matching [`boards/muyu/board.toml`](../../../boards/muyu/board.toml) style):
      - `reg` base/size, `interrupts` (GIC SPI), `iommus` (SMMU stream IDs)
      - Clock/GDSC register names and offsets
      - GPIOs (pin number, active polarity, pull)
@@ -61,7 +61,7 @@ flowchart LR
    - Record provenance (repo URL, branch/tag/commit hash, file path) in metadata comments — zero GPL prose or code copied.
 
 3. **Compliance check**
-   - Pass extracted metadata through [`tools/privacy-scan.py`](../../tools/privacy-scan.py) (ensure no serials, MACs, calibration blobs, or firmware binaries leak).
+   - Pass extracted metadata through [`tools/privacy-scan.py`](../../../tools/privacy-scan.py) (ensure no serials, MACs, calibration blobs, or firmware binaries leak).
 
 4. **Validation via W7 DevProxy (live hardware truth)**
    - Cross-check extracted register bases, IDs, and read-only states against live `muyu` via the W7 DevProxy probe layer before enabling any write paths.

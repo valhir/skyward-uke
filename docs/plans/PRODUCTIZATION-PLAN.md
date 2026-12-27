@@ -7,7 +7,7 @@
 
 1. `Stage 0` + AVB 尾部 + PMIC `SDAM2` 启动守卫 + `BOOT.PREV.BIN` + `boot-healthy`；
 2. 只读 Project Overlay 映像与构建期全量 Mach-O trustcache 校验；
-3. `26C5035r` → `26C62` 的 [desktop-kc-keep.txt](../kernel/config/desktop-kc-keep.txt) 差异及升级前置条件。
+3. `26C5035r` → `26C62` 的 [desktop-kc-keep.txt](../../kernel/config/desktop-kc-keep.txt) 差异及升级前置条件。
 
 ---
 
@@ -16,21 +16,21 @@
 ### 1.1 红线与本仓现状
 
 - **红线边界**：`muyu` 的 `boot_a` 当前仍为原厂 Android 启动分区；任何尝试刷写 `boot_a`、改写 GPT 或写入 PMIC `SDAM2` 的动作，在完成实机证据审查和离线安全设计前一律禁止。
-- **严禁盲抄 SM8750 魔数**：仓库现存的 [handoff.h](../boot/stage0/handoff.h)、[BootHandoff.h](../firmware/boot-manager/BootHandoff.h)、[ErhaiBootBridge.c](../firmware/boot-manager/ErhaiBootBridge.c) 与 [ErhaiSdam.h](../firmware/boot-manager/ErhaiSdam.h) 源自 SM8750（`erhai`）基线。SM8635（`cliffs` / `muyu`）的 PMIC `SDAM2` PPID、可写偏移范围、原厂保留单元、DRAM 邮箱物理地址、`cont_splash` 窗口、按键位掩码及 Gunyah 看门狗 SMC 编号均**必须**对照 `muyu` 原厂实时 FDT / 厂商模块核实后方可填入 [board.toml](../boards/muyu/board.toml)。
+- **严禁盲抄 SM8750 魔数**：仓库现存的 [handoff.h](../../boot/stage0/handoff.h)、[BootHandoff.h](../../firmware/boot-manager/BootHandoff.h)、[ErhaiBootBridge.c](../../firmware/boot-manager/ErhaiBootBridge.c) 与 [ErhaiSdam.h](../../firmware/boot-manager/ErhaiSdam.h) 源自 SM8750（`erhai`）基线。SM8635（`cliffs` / `muyu`）的 PMIC `SDAM2` PPID、可写偏移范围、原厂保留单元、DRAM 邮箱物理地址、`cont_splash` 窗口、按键位掩码及 Gunyah 看门狗 SMC 编号均**必须**对照 `muyu` 原厂实时 FDT / 厂商模块核实后方可填入 [board.toml](../../boards/muyu/board.toml)。
 - **代码缺口盘点**：
-  - `boot/stage0/` 目前仅有 [handoff.h](../boot/stage0/handoff.h)，尚缺上游对应的 `stage0.c`、`stage0_fdt.h` 与构建 `Makefile`。
-  - [board.toml](../boards/muyu/board.toml) 已记录 `[spmi]`（`0x0c400000` / `0x0c42d000` / `0x0c440000` / `0x0c500000`），但 `[boot.uefi]` 中的 `sdam_ppid = 0x071`、`sdam_restart_offset = 0x48` 仍明确标注“待对照 muyu 实时 FDT/厂商模块核实”，且缺失 `[boot.stage0]` 配置节（`sdam_ppid`、`sdam_offset`、`sdam_stage_offset`、`mailbox_base`、`splash_base`、`splash_size`、`charger_args`、`recovery_args`）。
-  - [board.toml](../boards/muyu/board.toml) 的 `[sleep]` 注释预留了 `0x50..0x57`，`[usb.host]` 预留了 `trace_sdam_offset = 0x62`（`0x62..0x65`）；未来选定 8 字节 `sdam_offset` 与 2 字节 `sdam_stage_offset` 时必须避开 [boot-hook.py](../tools/boot-hook.py) 中 `SDAM_RESERVED` 以及 `muyu` 全部原厂 NV cell（尤其注意 `0x40..0x47` 紧邻 `0x48` 重启原因字节）。
-  - [boot-hook.py](../tools/boot-hook.py) 已实现 `parse_avb_footer()`（解析并校验 `AVBf`、`AVB0`、描述符表与 SHA-256/SHA-512 载荷摘要）及 `unhook_kernel()`，但其引用的 `tools/build-support/avbtool.py` 当前**不在**仓库 `tools/build-support/` 目录中，封包端工具链尚未补齐。
-  - [test_boot_manager.c](../firmware/boot-manager/tests/test_boot_manager.c) 已覆盖既有 `BootHandoff.h` 策略的部分主机测试，但尚未串联 `AVBf`/`AVB0` 校验负例与完整 `boot-healthy` 清零闭环的统一纯 C 状态机。
+  - `boot/stage0/` 目前仅有 [handoff.h](../../boot/stage0/handoff.h)，尚缺上游对应的 `stage0.c`、`stage0_fdt.h` 与构建 `Makefile`。
+  - [board.toml](../../boards/muyu/board.toml) 已记录 `[spmi]`（`0x0c400000` / `0x0c42d000` / `0x0c440000` / `0x0c500000`），但 `[boot.uefi]` 中的 `sdam_ppid = 0x071`、`sdam_restart_offset = 0x48` 仍明确标注“待对照 muyu 实时 FDT/厂商模块核实”，且缺失 `[boot.stage0]` 配置节（`sdam_ppid`、`sdam_offset`、`sdam_stage_offset`、`mailbox_base`、`splash_base`、`splash_size`、`charger_args`、`recovery_args`）。
+  - [board.toml](../../boards/muyu/board.toml) 的 `[sleep]` 注释预留了 `0x50..0x57`，`[usb.host]` 预留了 `trace_sdam_offset = 0x62`（`0x62..0x65`）；未来选定 8 字节 `sdam_offset` 与 2 字节 `sdam_stage_offset` 时必须避开 [boot-hook.py](../../tools/boot-hook.py) 中 `SDAM_RESERVED` 以及 `muyu` 全部原厂 NV cell（尤其注意 `0x40..0x47` 紧邻 `0x48` 重启原因字节）。
+  - [boot-hook.py](../../tools/boot-hook.py) 已实现 `parse_avb_footer()`（解析并校验 `AVBf`、`AVB0`、描述符表与 SHA-256/SHA-512 载荷摘要）及 `unhook_kernel()`，但其引用的 `tools/build-support/avbtool.py` 当前**不在**仓库 `tools/build-support/` 目录中，封包端工具链尚未补齐。
+  - [test_boot_manager.c](../../firmware/boot-manager/tests/test_boot_manager.c) 已覆盖既有 `BootHandoff.h` 策略的部分主机测试，但尚未串联 `AVBf`/`AVB0` 校验负例与完整 `boot-healthy` 清零闭环的统一纯 C 状态机。
 
 ### 1.2 既有 `Stage 0` 与 `SDAM2` 协议基线
 
-本仓 [handoff.h](../boot/stage0/handoff.h) 已冻结以下跨阶段数据布局（若后续 SM8635 核实无冲突则沿用，否则须递增 `STAGE0_RECORD_VERSION`）：
+本仓 [handoff.h](../../boot/stage0/handoff.h) 已冻结以下跨阶段数据布局（若后续 SM8635 核实无冲突则沿用，否则须递增 `STAGE0_RECORD_VERSION`）：
 
 | 对象 | 关键常量 / 布局 | 校验与原子性 |
 | --- | --- | --- |
-| `Stage 0` 参数块 | `struct stage0_meta`（272 字节，magic `"STAGE0-META-V1\0\0"`） | 构建期由 [boot-hook.py](../tools/boot-hook.py) 从板级配置回填；模板态全零 |
+| `Stage 0` 参数块 | `struct stage0_meta`（272 字节，magic `"STAGE0-META-V1\0\0"`） | 构建期由 [boot-hook.py](../../tools/boot-hook.py) 从板级配置回填；模板态全零 |
 | 同次启动 DRAM 邮箱 | `mailbox_base + 0x40`，`struct stage0_record`（64 字节，`magic = 0x4F48304547415453ULL`） | IEEE 802.3 CRC-32（多项式 `0xEDB88320`）覆盖字节 `0..59`；**先清 magic、写主体、最后写 magic**；消费方校验通过后立即清零 magic |
 | `SDAM2` 跨复位区 | 连续 8 字节（`+0..+1` request，`+2..+3` launcher，`+4..+5` `(boot_bin<<4)\|macos`，`+6..+7` linux） | **值 + 按位反码对**（`val ^ inv == 0xFF`）；写非零值先写反码字节，清零先写值字节 `0x00`，每次写入后必须读回核对 |
 | `SDAM2` 阶段标记 | 连续 2 字节（`+0` current，`+1` previous），取值为 `0xB1`~`0xB4` | 仅识别自有阶段字节；遇到非零外部字节拒绝覆盖 |
@@ -89,13 +89,13 @@ enum muyu_guard_action {
    - 若 `BOOT.BIN` 加载期失败（尚未进入 XNU）且 `has_prev == 1`：将 `boot_bin` 锁存至至少 `2`，切到 `MUYU_ACT_BOOT_PREV` 并递增 `macos`。
    - `boot_bin >= 2` 且 `has_prev == 1` 且 `macos < 4`：直接选 `MUYU_ACT_BOOT_PREV`（给予旧镜像最多 2 次独立机会）。
    - 无 `BOOT.PREV.BIN` 时，只要 `max(boot_bin, macos) >= 2` 即进入 `MUYU_ACT_PAUSE_MENU`；有 `BOOT.PREV.BIN` 时，`macos >= 4` 进入 `MUYU_ACT_PAUSE_MENU`。
-2. **Launcher 保护**：复用 [BootHandoff.h](../firmware/boot-manager/BootHandoff.h) 的 `boot_launcher_plan_for()` 与 `boot_launcher_timeout_outcome()`——第 1 次失败冷复位，第 2 次连续失败进入终端态（无 VBUS 或读取失败 → Fastboot；确认未插电 → 关机以防亏电）。
+2. **Launcher 保护**：复用 [BootHandoff.h](../../firmware/boot-manager/BootHandoff.h) 的 `boot_launcher_plan_for()` 与 `boot_launcher_timeout_outcome()`——第 1 次失败冷复位，第 2 次连续失败进入终端态（无 VBUS 或读取失败 → Fastboot；确认未插电 → 关机以防亏电）。
 3. **`boot-healthy` 清零契约**（对标上游 `org.erhai.boot-healthy`）：
    - 桌面进入 `LoginWindow` / `Aqua` 会话后由 LaunchDaemon 触发（`muyu` 命名建议 `org.muyu.boot-healthy`）。
    - 仅清零尝试计数（`launcher`、`boot_bin`、`macos`、`linux_os` → `0,0`），**不**干扰并发写入的一次性启动请求或外厂阶段标记。
    - 清零时同样执行“先写 `0x00` 值字节、再写 `0x00` 反码字节、回读核对”流程；若回读不一致则返回非零，严禁假报健康。
 4. **快照完整性校验**：`muyu_guard_snapshot` 校验须依次检查 `magic`、`version`、`reserved[0..6] == 0`、`flags` 未知位清零、各计数 `<= 15` 与 IEEE 802.3 CRC-32；任一失败视作无效记录并退回菜单安全态。
-5. **AVB 尾部完整性校验契约**（供 4-B 复刻纯 C 校验器并与 [boot-hook.py](../tools/boot-hook.py) 对拍）：
+5. **AVB 尾部完整性校验契约**（供 4-B 复刻纯 C 校验器并与 [boot-hook.py](../../tools/boot-hook.py) 对拍）：
    - 固定 64 字节尾部位于分区镜像末尾，`footer[0..3] == "AVBf"`（大端解析 `version_major`、`version_minor`、`orig_size`、`vbmeta_offset`、`vbmeta_size`）。
    - 边界检查：`0 < orig_size <= vbmeta_offset`，`256 <= vbmeta_size`，`vbmeta_offset + vbmeta_size <= image_size - 64`。
    - `vbmeta` 头前 4 字节为 `"AVB0"`；`256 + auth_size + aux_size <= vbmeta_size`；`desc_off`、`desc_size` 为 8 字节对齐且不越出 `aux_size`。
@@ -119,9 +119,9 @@ enum muyu_guard_action {
 
 本仓库现状对照：
 
-- [trust_gate.py](../image/trust_gate.py) 已具备 `--project-image` 扫描、`parts[2] == seed + project` 载荷绑定、`root_matches()` 跨平台（含 macOS VirtioFS SHA-256）一致性检查、`signable_records()` 排除表和版本 2 trustcache 构建能力。
-- **待修复残留**：[trust_gate.py](../image/trust_gate.py) 第 309 行 `uuid.uuid5` 命名空间字符串仍为 `'onepluspad-2pro-macos:'`，后续产品化应迁移至 `'xiaomipad7pro-macos:'`（须同步重签对应信任缓存，不在本文档阶段改动代码）。
-- [build-muyu-volumes.sh](../tools/build-muyu-volumes.sh) 目前仅组装 `root.img + scratch-data.img + apple.trustcache`，尚未接入 Project Overlay 打包、`project-links.sh` 重定位或 `org.muyu.boot-healthy.plist`。
+- [trust_gate.py](../../image/trust_gate.py) 已具备 `--project-image` 扫描、`parts[2] == seed + project` 载荷绑定、`root_matches()` 跨平台（含 macOS VirtioFS SHA-256）一致性检查、`signable_records()` 排除表和版本 2 trustcache 构建能力。
+- **待修复残留**：[trust_gate.py](../../image/trust_gate.py) 第 309 行 `uuid.uuid5` 命名空间字符串仍为 `'onepluspad-2pro-macos:'`，后续产品化应迁移至 `'xiaomipad7pro-macos:'`（须同步重签对应信任缓存，不在本文档阶段改动代码）。
+- [build-muyu-volumes.sh](../../tools/build-muyu-volumes.sh) 目前仅组装 `root.img + scratch-data.img + apple.trustcache`，尚未接入 Project Overlay 打包、`project-links.sh` 重定位或 `org.muyu.boot-healthy.plist`。
 
 ### 2.2 Overlay 目录布局与哈希锁
 
@@ -156,7 +156,7 @@ enum muyu_guard_action {
 
 ### 2.3 构建期全量 Mach-O trustcache 校验契约
 
-在既有 [macho_inventory.c](../image/macho_inventory.c)（`MACHINV1` 格式、`O_NOFOLLOW` 防符号链接穿透）与 [trust_gate.py](../image/trust_gate.py) 基础上，产品化构建门禁必须满足：
+在既有 [macho_inventory.c](../../image/macho_inventory.c)（`MACHINV1` 格式、`O_NOFOLLOW` 防符号链接穿透）与 [trust_gate.py](../../image/trust_gate.py) 基础上，产品化构建门禁必须满足：
 
 1. **全卷只读遍历**：一次性只读挂载并扫描 `OS`、`Preboot`（含 Cryptexes）、`Data` 空种子及 `Project` Overlay 全部常规文件中的 Thin/Fat Mach-O 切片，输出绑定 `root_sha256`、`seed_sha256`、`project_sha256` 的 `inventory.json`。
 2. **CDHash 选型与去重**：解析 `LC_CODE_SIGNATURE`（`0x1d`）→ SuperBlob（`0xfade0cc0`）→ CodeDirectory（`0xfade0c02`），按 XNU 优先级 `sha384(4) > sha256(2) > truncated-sha256(3) > sha1(1)` 截取前 20 字节，与 Apple 静态 `apple.trustcache` 求差集后生成版本 2 自定义层并置顶拼接。
@@ -171,11 +171,11 @@ enum muyu_guard_action {
 ## 3. `26C5035r` → `26C62` 的 `desktop-kc-keep.txt` 差异及升级前置条件
 
 > [!IMPORTANT]
-> 本仓库目前仅锁存 `26C5035r`（见 [apple.lock.toml](../pins/apple.lock.toml) 与 [kernel-build.lock.toml](../pins/kernel-build.lock.toml)），本地**没有** `26C62` IPSW、`kernelcache.release.mac17j`、OS 卷或匹配版本的 KDK。以下全部 `26C62` 差异均来自对上游 `onepluspad-2pro-macos`（提交 `5e80a46`、`90c912a`、`a8490c7`）的静态对照，**尚未在 `muyu` 完成构建或实机验证**。
+> 本仓库目前仅锁存 `26C5035r`（见 [apple.lock.toml](../../pins/apple.lock.toml) 与 [kernel-build.lock.toml](../../pins/kernel-build.lock.toml)），本地**没有** `26C62` IPSW、`kernelcache.release.mac17j`、OS 卷或匹配版本的 KDK。以下全部 `26C62` 差异均来自对上游 `onepluspad-2pro-macos`（提交 `5e80a46`、`90c912a`、`a8490c7`）的静态对照，**尚未在 `muyu` 完成构建或实机验证**。
 
 ### 3.1 `kernel/config/desktop-kc-keep.txt` 逐行 diff
 
-对比本仓 [desktop-kc-keep.txt](../kernel/config/desktop-kc-keep.txt)（33 行）与上游 `onepluspad-2pro-macos` 同名文件（36 行）：
+对比本仓 [desktop-kc-keep.txt](../../kernel/config/desktop-kc-keep.txt)（33 行）与上游 `onepluspad-2pro-macos` 同名文件（36 行）：
 
 ```diff
 --- kernel/config/desktop-kc-keep.txt (muyu, 33 lines)
@@ -203,7 +203,7 @@ enum muyu_guard_action {
    - `member`: 仍为 `"kernelcache.release.mac17j"`
    - `sha256`: `d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9` → `7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e`
 2. **Apple 恢复镜像成员锁（`pins/apple.lock.toml`）**：
-   - 上游将 13 个 IPSW 成员统一切换至 `26C62`（`UniversalMac_27.3_26C62_Restore.ipsw`）。本仓 [apple.lock.toml](../pins/apple.lock.toml) 当前仍指向 `26C5035r`（并保留 `26A434` 作为辅助来源）。
+   - 上游将 13 个 IPSW 成员统一切换至 `26C62`（`UniversalMac_27.3_26C62_Restore.ipsw`）。本仓 [apple.lock.toml](../../pins/apple.lock.toml) 当前仍指向 `26C5035r`（并保留 `26A434` 作为辅助来源）。
 3. **`[mac17j_segments]` 段偏移变化**（`__PRELINK_TEXT` 增 1 页、`__TEXT_EXEC` 增 2 页；上游称各段尺寸未变）：
 
 | 段名 | 本仓 `26C5035r` | 上游 `26C62` | 偏移增量 |
@@ -230,17 +230,17 @@ enum muyu_guard_action {
 
 若后续决策将 `muyu` 从 `26C5035r` 迁往 `26C62`（及同步评估是否采纳 `smbfs`/`nfs`/`autofs`），必须依次满足：
 
-1. **输入与锁文件备齐**：在本地准备合法取得的 `26C62` IPSW 成员并复算全部 SHA-256，同步更新 [apple.lock.toml](../pins/apple.lock.toml)、[kernel-build.lock.toml](../pins/kernel-build.lock.toml)（含 17 项 `[mac17j_segments]`）及 [build-muyu-volumes.sh](../tools/build-muyu-volumes.sh) 提示文案；新增主机一致性校验确保锁文件与所有 ABI JSON  fixture 指向同一 build 号。
-2. **依赖闭包核实（针对 3 项新增文件系统 kext）**：在 `26C62`（或当前 `26C5035r`）的 `mac17j` 底本内确认 `com.apple.kext.triggers` 与 `com.apple.kec.Compression` 可被完整解析，且在 `muyu` 的 4 KiB 页 EL1 XNU 内核下无未定义符号或页大小假设冲突，方可加入 [desktop-kc-keep.txt](../kernel/config/desktop-kc-keep.txt)。
-3. **xHCI ABI 重导出**：重新从 `26C62` `mac17j` 提取并替换 [abi-26C5035r-mac17j.json](../drivers/soc/usb/host/data/usb-xhci/abi-26C5035r-mac17j.json)，同步更新 [xhci-abi.py](../drivers/soc/usb/host/tooling/k27/xhci-abi.py) 与 [PianoXhciHost.cpp](../drivers/soc/usb/host/PianoXhciHost/PianoXhciHost.cpp) 引用，确认 `AppleUSBXHCI` 全部 vtable slot、PAC diversity、目标符号及实例大小与旧版一致或完成适配。
+1. **输入与锁文件备齐**：在本地准备合法取得的 `26C62` IPSW 成员并复算全部 SHA-256，同步更新 [apple.lock.toml](../../pins/apple.lock.toml)、[kernel-build.lock.toml](../../pins/kernel-build.lock.toml)（含 17 项 `[mac17j_segments]`）及 [build-muyu-volumes.sh](../../tools/build-muyu-volumes.sh) 提示文案；新增主机一致性校验确保锁文件与所有 ABI JSON  fixture 指向同一 build 号。
+2. **依赖闭包核实（针对 3 项新增文件系统 kext）**：在 `26C62`（或当前 `26C5035r`）的 `mac17j` 底本内确认 `com.apple.kext.triggers` 与 `com.apple.kec.Compression` 可被完整解析，且在 `muyu` 的 4 KiB 页 EL1 XNU 内核下无未定义符号或页大小假设冲突，方可加入 [desktop-kc-keep.txt](../../kernel/config/desktop-kc-keep.txt)。
+3. **xHCI ABI 重导出**：重新从 `26C62` `mac17j` 提取并替换 [abi-26C5035r-mac17j.json](../../drivers/soc/usb/host/data/usb-xhci/abi-26C5035r-mac17j.json)，同步更新 [xhci-abi.py](../../drivers/soc/usb/host/tooling/k27/xhci-abi.py) 与 [PianoXhciHost.cpp](../../drivers/soc/usb/host/PianoXhciHost/PianoXhciHost.cpp) 引用，确认 `AppleUSBXHCI` 全部 vtable slot、PAC diversity、目标符号及实例大小与旧版一致或完成适配。
 4. **Wi-Fi / 蓝牙 / 显示与私有布局逐项复核**：
-   - [WifiApple80211.h](../drivers/soc/wifi/PianoWifi/WifiApple80211.h)：复核 `IO80211` / `Skywalk` 类布局与扫描事件位契约（上游 `Sm8750AirLink` 对 10 个类做了地址重导）。
-   - [OriginalAESABI.h](../drivers/common/crypto/OriginalAESABI.h)：复核 `IOCryptoAccelerator` / `IOAESAccelerator` vtable 与尺寸。
-   - [DiagnosticDataReadOnly.cpp](../drivers/common/platform/DiagnosticDataReadOnly.cpp)：复核 MobileGestalt 等待的 IOService 类契约。
-   - [KeyStoreStandIn.cpp](../drivers/common/platform/KeyStoreStandIn.cpp) 与 [keystore.cpp](../drivers/common/platform/tests/keystore.cpp)：复核 `26C62` OS 卷中各守护进程的 keystore entitlements。
-   - [Sm8750Bluetooth.cpp](../drivers/soc/bluetooth/Sm8750Bluetooth.cpp)：复核 `IOServiceNameMatching` 契约。
-   - [NativeGopDisplay/UPSTREAM](../drivers/soc/display/NativeGopDisplay/UPSTREAM) 与自动生成的 `IOMobileFramebuffer` 声明：在 `26C62` 下重新生成并对拍差异。
-5. **KDK 与构建器兼容性**：本地 [kernel-build.lock.toml](../pins/kernel-build.lock.toml) 当前固定 `Kernel_Debug_Kit_26.5.2_build_25F84.dmg`，如升级 `26C62` 须确认 XNU 补丁栈（[collection.py](../tools/build-support/collection.py) 与 `kernel/patches/xnu-12377.121.6/`）在 `26C62` 语义下无回归。
+   - [WifiApple80211.h](../../drivers/soc/wifi/PianoWifi/WifiApple80211.h)：复核 `IO80211` / `Skywalk` 类布局与扫描事件位契约（上游 `Sm8750AirLink` 对 10 个类做了地址重导）。
+   - [OriginalAESABI.h](../../drivers/common/crypto/OriginalAESABI.h)：复核 `IOCryptoAccelerator` / `IOAESAccelerator` vtable 与尺寸。
+   - [DiagnosticDataReadOnly.cpp](../../drivers/common/platform/DiagnosticDataReadOnly.cpp)：复核 MobileGestalt 等待的 IOService 类契约。
+   - [KeyStoreStandIn.cpp](../../drivers/common/platform/KeyStoreStandIn.cpp) 与 [keystore.cpp](../../drivers/common/platform/tests/keystore.cpp)：复核 `26C62` OS 卷中各守护进程的 keystore entitlements。
+   - [Sm8750Bluetooth.cpp](../../drivers/soc/bluetooth/Sm8750Bluetooth.cpp)：复核 `IOServiceNameMatching` 契约。
+   - [NativeGopDisplay/UPSTREAM](../../drivers/soc/display/NativeGopDisplay/UPSTREAM) 与自动生成的 `IOMobileFramebuffer` 声明：在 `26C62` 下重新生成并对拍差异。
+5. **KDK 与构建器兼容性**：本地 [kernel-build.lock.toml](../../pins/kernel-build.lock.toml) 当前固定 `Kernel_Debug_Kit_26.5.2_build_25F84.dmg`，如升级 `26C62` 须确认 XNU 补丁栈（[collection.py](../../tools/build-support/collection.py) 与 `kernel/patches/xnu-12377.121.6/`）在 `26C62` 语义下无回归。
 6. **门禁与回归**：升级后必须通过 `tools/pr-check --full`、全量 Mach-O trustcache 构建期校验，并在**纯 RAM 临时启动**模式下完成基础桌面、UFS、显示、USB、Wi-Fi 与看门狗回归后方可考虑推广。
 
 ---
@@ -256,14 +256,14 @@ enum muyu_guard_action {
 | `Stage 0` 按键与启动模式 | `pmxr2230`/PON 按键 PPID、active-high/low 位与去抖时序；ABL `/chosen/bootargs` 中充电与 recovery token | 待核实 |
 | 看门狗 SMC | Gunyah 看门狗 PING SMC ID（上游 SM8750 使用 `0x86000007`）与默认超时阈值 | 待核实 |
 | 原厂 `boot_a` AVB 属性 | `muyu` `boot_a` 的 AVB 算法、rollback_index/location、props、分区名，以及 ABL 在缺失 AVB 尾部时是否拒绝 `fastboot boot` | 待核实 |
-| AVB 封包工具 | [boot-hook.py](../tools/boot-hook.py) 引用的 `tools/build-support/avbtool.py` 当前缺失，需明确合法来源与哈希锁定 | 缺失 |
-| 信任缓存命名空间 | [trust_gate.py](../image/trust_gate.py) 第 309 行 UUID 命名空间仍为 `onepluspad-2pro-macos:` | 待清理 |
+| AVB 封包工具 | [boot-hook.py](../../tools/boot-hook.py) 引用的 `tools/build-support/avbtool.py` 当前缺失，需明确合法来源与哈希锁定 | 缺失 |
+| 信任缓存命名空间 | [trust_gate.py](../../image/trust_gate.py) 第 309 行 UUID 命名空间仍为 `onepluspad-2pro-macos:` | 待清理 |
 
 ---
 
 ## 5. 与 `tools/pr-check` 统一门禁的衔接
 
-仓库已新增纯只读统一门禁脚本 [tools/pr-check](../tools/pr-check)（单测见 [test_pr_check.py](../tests/tools/test_pr_check.py)），用于在不修改工作区文件的前提下汇总规范与测试状态：
+仓库已新增纯只读统一门禁脚本 [tools/pr-check](../../tools/pr-check)（单测见 [test_pr_check.py](../../tests/tools/test_pr_check.py)），用于在不修改工作区文件的前提下汇总规范与测试状态：
 
 - `python3 -B tools/pr-check --list`（可搭配 `--quick` / `--full`）：仅打印阶段与命令，不执行。
 - `python3 -B tools/pr-check --quick`（默认）：串联 `git diff --check`、`privacy-scan.py`、`check-doc-links.py`、`gen-status.py --check`、`check-local-paths.py`、`check-licenses.py`、`check-repo-integrity.py`、`check-porting.py`、`check-patch-series.py`、`check-pins.py`，并显式将 `host-tests` 标记为 `SKIP`。

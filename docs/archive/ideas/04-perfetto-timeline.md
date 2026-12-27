@@ -10,13 +10,13 @@
 
 All required inputs already exist in the repository with documented, stable formats:
 
-1. **`ETR1` v1 binary rings (`cap.disp.bin`, `cap.gpu.bin`)** — defined in [`drivers/soc/frametrace/FrameTrace.h`](../../drivers/soc/frametrace/FrameTrace.h):
+1. **`ETR1` v1 binary rings (`cap.disp.bin`, `cap.gpu.bin`)** — defined in [`drivers/soc/frametrace/FrameTrace.h`](../../../drivers/soc/frametrace/FrameTrace.h):
    - 48-byte `ErhaiTraceHeader` (`<IIIIIIIIQQ`: magic `0x31525445`, version `1`, `entryBytes=24`, `capacity`, `on`, `numer`, `denom`, `reserved`, `next`, `now`).
    - 24-byte `ErhaiTraceEntry` slots (`<QIIII`: `t`, `kind`, `a`, `b`, `c`) indexed modulo `capacity`.
    - GPU kinds `1..11` (`GpuSubmit`, `GpuRetire`, `GpuFreq`, `GpuIrq`, `GpuRetireWork`, `GpuSubmitState`, `GpuDeadline`, `GpuIdleExit`, `GpuDisplayHold`, `GpuHwSpan`, `GpuCap`).
    - Display kinds `16..28` (`SwapSubmit`, `SwapProgram`, `FenceDone`, `FlipRequest`, `FlipDone`, `Shown`, `SwapStart`, `SwapWait`, `Vsync`, `Unfinished`, `CopyWake`, `ComposeDone`, `FlipWork`).
    - Real captures verified locally at `~/muyu-build/winV-cache-12g/bench/winV-drag-t30-r1/` (`16384` wrapped display events, `10753` GPU events, `1109` shown frames, `8` long frames).
-2. **`thermal-series.txt`** — produced by [`tools/bench/run-auto-drag.sh`](../../tools/bench/run-auto-drag.sh), whitespace-separated `key=value` lines carrying `ms`, `soc`, `cpu`, `gpu`, `band`, `gpuCap`, `load_mW`, `busy_pct`, `live_MHz`, `request_MHz`, `clamp_episodes`, `gov`.
+2. **`thermal-series.txt`** — produced by [`tools/bench/run-auto-drag.sh`](../../../tools/bench/run-auto-drag.sh), whitespace-separated `key=value` lines carrying `ms`, `soc`, `cpu`, `gpu`, `band`, `gpuCap`, `load_mW`, `busy_pct`, `live_MHz`, `request_MHz`, `clamp_episodes`, `gov`.
 3. **`ktrace` / `kdebug` text** — standard `timestamp` + class/subclass/code or free-form event lines (optional input for scheduler preemption and syscall stalls).
 4. **CoreAnimation / `os_signpost` text** — optional signpost interval lines (`begin`/`end`/`event` with timestamp, subsystem/name) to align WindowServer/AppKit frames with kernel `SwapSubmit`.
 
@@ -36,8 +36,8 @@ For each consecutive `Shown` interval `dt_ms` strictly exceeding `threshold_ms` 
 
 ## v1 Deliverable
 
-- Tool: [`tools/trace/to_perfetto.py`](../../tools/trace/to_perfetto.py)
-- Tests: [`tests/tools/test_to_perfetto.py`](../../tests/tools/test_to_perfetto.py)
+- Tool: [`tools/trace/to_perfetto.py`](../../../tools/trace/to_perfetto.py)
+- Tests: [`tests/tools/test_to_perfetto.py`](../../../tests/tools/test_to_perfetto.py)
 
 Usage:
 

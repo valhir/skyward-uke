@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # W6-3: AuxKC (`KCKindAuxiliary`) Feasibility Evaluation
 
-> **Verdict: NO-GO (Defer)** — Reverses the preliminary paper-only `GO` in [10-runtime-driver-loading.md](../ideas/10-runtime-driver-loading.md) after auditing the actual XNU `12377.121.6` source code, `kc-build.py` / `kc_native.py` linker, `DarwinLoader.c`, and all 25 native kext descriptors. Keep `tools/build --kext-fast` and W7 `MuyuDevProxy` as the iteration-speed strategy; do **not** split native kexts into AuxKC right now.
+> **Verdict: NO-GO (Defer)** — Reverses the preliminary paper-only `GO` in [10-runtime-driver-loading.md](ideas/10-runtime-driver-loading.md) after auditing the actual XNU `12377.121.6` source code, `kc-build.py` / `kc_native.py` linker, `DarwinLoader.c`, and all 25 native kext descriptors. Keep `tools/build --kext-fast` and W7 `MuyuDevProxy` as the iteration-speed strategy; do **not** split native kexts into AuxKC right now.
 
 ---
 

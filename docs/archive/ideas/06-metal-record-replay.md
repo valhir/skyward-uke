@@ -50,7 +50,7 @@ A single-frame `.nmcap` file is a deterministic, length-prefixed binary containe
 
 ## v1 Deliverable
 
-- Tool: [`tools/metal-replay/nmcap.py`](../../tools/metal-replay/nmcap.py)
+- Tool: [`tools/metal-replay/nmcap.py`](../../../tools/metal-replay/nmcap.py)
   - `pack` / `inspect` / `verify` for `.nmcap` containers
   - `diff-pixels` for RGBA8/BGRA8 framebuffer comparison (exact, max/mean diff, failing %, PSNR)
-- Tests: [`tests/tools/test_nmcap.py`](../../tests/tools/test_nmcap.py)
+- Tests: [`tests/tools/test_nmcap.py`](../../../tests/tools/test_nmcap.py)

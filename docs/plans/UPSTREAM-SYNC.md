@@ -1,6 +1,6 @@
 # 上游同步总览与分类（UPSTREAM-SYNC）
 
-本文记录 `xiaomipad7pro-macos`（muyu / SM8635）与六个上游仓库的 **blob-hash 分叉点**、三层归属（[`layers.toml`](../layers.toml)）以及上游PR/提交的分类评估。
+本文记录 `xiaomipad7pro-macos`（muyu / SM8635）与六个上游仓库的 **blob-hash 分叉点**、三层归属（[`layers.toml`](../../layers.toml)）以及上游PR/提交的分类评估。
 
 分类标签：
 - **已有**：当前仓库已包含完全相同或直接合入的改动
@@ -67,7 +67,7 @@
 
 ## 6. NativeMetal（`UniXNU/NativeMetal`）
 
-[`pins/native-metal-v2.lock.toml`](../pins/native-metal-v2.lock.toml) 已直接 pin 在上游 `main` 的 HEAD（`24d15979cf470f90b312c2c5db42f41a80638e0b`，含 PR #78/#79/#80/#81/#82/#84/#85/#87/#88），本地仅维护 `userland/native-metal-v2/patches/` 下 13 个针对 A735/muyu 的补丁。
+[`pins/native-metal-v2.lock.toml`](../../pins/native-metal-v2.lock.toml) 已直接 pin 在上游 `main` 的 HEAD（`24d15979cf470f90b312c2c5db42f41a80638e0b`，含 PR #78/#79/#80/#81/#82/#84/#85/#87/#88），本地仅维护 `userland/native-metal-v2/patches/` 下 13 个针对 A735/muyu 的补丁。
 
 | 补丁 / 上游 PR | 分类 | 说明 |
 | --- | --- | --- |
@@ -77,7 +77,7 @@
 
 ## 7. Ath12kWifi 与 QcaBluetooth（WCN7850 参考上游）
 
-详细逐模块对比见 [`docs/WIFI-BT-UPSTREAM.md`](archive/WIFI-BT-UPSTREAM.md)。两者均以 `role = "reference-only"` 登记于 [`layers.toml`](../layers.toml)，**不替换**本仓库现有 `PianoWifi` 与 `Sm8750Bluetooth` 基座。
+详细逐模块对比见 [`docs/WIFI-BT-UPSTREAM.md`](../archive/WIFI-BT-UPSTREAM.md)。两者均以 `role = "reference-only"` 登记于 [`layers.toml`](../../layers.toml)，**不替换**本仓库现有 `PianoWifi` 与 `Sm8750Bluetooth` 基座。
 
 | 上游 PR | 分类 | 说明 |
 | --- | --- | --- |

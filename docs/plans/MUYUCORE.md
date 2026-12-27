@@ -2,8 +2,8 @@
 # MuyuCore Configuration (`EFI/DARWIN/config.plist`)
 
 MuyuCore Step 1 gives Xiaomi Pad 7 Pro (`muyu`) an OpenCore-style XML `config.plist` read by
-`DarwinLoader` ([`boot/darwin/DarwinLoader.c`](../boot/darwin/DarwinLoader.c) and
-[`boot/darwin/muyu/MuyuCore.c`](../boot/darwin/muyu/MuyuCore.c)) directly from the ESP
+`DarwinLoader` ([`boot/darwin/DarwinLoader.c`](../../boot/darwin/DarwinLoader.c) and
+[`boot/darwin/muyu/MuyuCore.c`](../../boot/darwin/muyu/MuyuCore.c)) directly from the ESP
 (`EFI/DARWIN/config.plist`) before handing off to XNU. **No driver changes are required.**
 
 ## Boot Behavior & Fallback
@@ -182,7 +182,7 @@ the kernel collection. Read the active mask and summary on macOS with `sysctl ma
 | 7 | `0x0080` | `#174 xnuconfig-work-interval-counters` | Atomic counters in `work_interval_ctl` (`kern.work_interval_stats`) |
 | 8 | `0x0100` | `#168 xnuconfig-timebase-trap-count` | Slow-path trap counter (`machdep.timebase_traps`) |
 
-See [`docs/C1-WINZ2-DIFF-REPORT.md`](archive/C1-WINZ2-DIFF-REPORT.md) and `tools/effective-config-report.py`
+See [`docs/C1-WINZ2-DIFF-REPORT.md`](../archive/C1-WINZ2-DIFF-REPORT.md) and `tools/effective-config-report.py`
 for the full `winW` vs `winZ2` diff and `config.plist` binary-search plan.
 
 ## Companion Tools

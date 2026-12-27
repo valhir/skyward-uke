@@ -31,7 +31,7 @@ The 3-layer `UniXNU` schema v2 metadata model works cleanly on paper (verified o
 | `UniXNU-sheng` | `b33607a` | Thin device repo (Xiaomi Pad 6S Pro) | `board.toml` (416 lines), `feeds.toml`, `unixnu.lock`, `configs/sheng_macos_defconfig`, `patches/xnu-12377/` (27 patches) |
 | `xiaomipad7pro-macos` (`muyu`) | `bc380fa` | Self-contained monorepo (Xiaomi Pad 7 Pro, SM8635 `cliffs`) | `boards/muyu/{board.toml,sm8635.dtsi,muyu.dts}`, `drivers/{common,soc,board/muyu}/`, `kernel/patches/xnu-12377.121.6/`, `tools/build`, `pins/*.lock.toml`, `docs/unixnu-device-record-draft.toml` |
 
-> Note: `muyu`'s [pins/firmware.lock.toml](../../pins/firmware.lock.toml) currently pins `UniXNU` at `47657585ad2b357de7d544e7bd94057d0cef6c13` strictly as a source dependency for EDK2/DarwinBoot staging in `tools/build`, not for the `unixnu` CLI or XNU patch stack.
+> Note: `muyu`'s [pins/firmware.lock.toml](../../../pins/firmware.lock.toml) currently pins `UniXNU` at `47657585ad2b357de7d544e7bd94057d0cef6c13` strictly as a source dependency for EDK2/DarwinBoot staging in `tools/build`, not for the `unixnu` CLI or XNU patch stack.
 
 ### 1.2 Proposed 3-Layer Target Architecture
 
@@ -190,6 +190,6 @@ Should `UniXNU` add external component catalogs and offline builds **and** `muyu
 
 1. **Keep `xiaomipad7pro-macos` as the authoritative monorepo and Docker builder**; do **not** create `UniXNU-sm8635-common` yet.
 2. **Maintain clean internal 3-layer boundaries**: keep `drivers/common/` (portable), `drivers/soc/` (SM8635 `cliffs`), and `drivers/board/muyu/` (`muyu`-only) strictly separated so a future split remains mechanical.
-3. **Cherry-pick high-ROI upstream patches individually**: track `UniXNU` `profiles/os/macos-27.3-26C5035r/patches/xnu-12377/` (already audited in [UPSTREAM-PATCH-GAP.md](../archive/UPSTREAM-PATCH-GAP.md), e.g., `macos-swapin-io-priority.patch`).
+3. **Cherry-pick high-ROI upstream patches individually**: track `UniXNU` `profiles/os/macos-27.3-26C5035r/patches/xnu-12377/` (already audited in [UPSTREAM-PATCH-GAP.md](../UPSTREAM-PATCH-GAP.md), e.g., `macos-swapin-io-priority.patch`).
 4. **Keep `docs/unixnu-device-record-draft.toml` current** and submit it as an informational/registry record upstream only after `ram_closeout_accepted = true`.
 5. **Re-open this evaluation** once both triggers hold: (a) `muyu` completes pure-RAM closeout + 16 KiB hybrid boot + `s2idle` S1–S3, and (b) `UniXNU` ships external component catalog + offline build support.

@@ -29,13 +29,13 @@ Inspected local repositories and build artifacts:
      1. Enumerating all `.metallib` files from the macOS seed image into a `manifest.json`.
      2. Ensuring `mesa-host` is built at the exact pinned commit (`85fda3b36405bcaea8bffc64aa4f2651dc90770d`) with the same patches (`0011`/`0013` `-nospill2`) as `NativeAdrenoMetalV2.bundle`.
      3. Running `precompile_corpus.py --chip a735 --cache-dir <out> --fc-manifest <runtime-fc.json>`.
-     4. Packing with [`tools/pack-air-cache-overlay.py`](../../tools/pack-air-cache-overlay.py) (byte-identical format to `NativeMetal/cpp/air-to-nir/tools/pack_air_cache.py`).
+     4. Packing with [`tools/pack-air-cache-overlay.py`](../../../tools/pack-air-cache-overlay.py) (byte-identical format to `NativeMetal/cpp/air-to-nir/tools/pack_air_cache.py`).
      5. Diffing the host `air-cache.nmpack` against the device `air-cache.nmpack` using `nmpack_inspect.py diff`.
 
 ## v1 Deliverable
 
-- Tool: [`tools/shader-cache/nmpack_inspect.py`](../../tools/shader-cache/nmpack_inspect.py)
+- Tool: [`tools/shader-cache/nmpack_inspect.py`](../../../tools/shader-cache/nmpack_inspect.py)
   - `check-host`: checks `clang++`, `meson`, `ninja`, `bison`, `llvm-config`, and optional `--mesa-build` static libs.
   - `inspect <pack>`: validates `NMAIRPK1` / `NMAC` headers, sorted keys, entry size distribution, and SHA-256.
   - `diff <device.nmpack> <host.nmpack>`: exact byte-compare reporting `exact_match`, `payload_diff` (with first diverging byte offset), `device_only`, and `host_only`.
-- Tests: [`tests/tools/test_nmpack_inspect.py`](../../tests/tools/test_nmpack_inspect.py)
+- Tests: [`tests/tools/test_nmpack_inspect.py`](../../../tests/tools/test_nmpack_inspect.py)

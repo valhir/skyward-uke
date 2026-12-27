@@ -81,7 +81,7 @@
 - [tools/build](../../tools/build#L471)：`VM_COMPRESSION_LIMIT_4K = 655360`（2.5 GiB @ 4 KiB）；
 - [tools/boot-build-kc.py](../../tools/boot-build-kc.py#L20)：`BASE_ARGS` 同为 `vm_compression_limit=655360`；
 - [tools/check-page-assumptions.py](../../tools/check-page-assumptions.py#L123-L150)：硬性校验 `pages4 * 4096 == 5 * (1 << 29)`（2.5 GiB）且 `pages16 * 16384 == 2.5 GiB`；
-- [UPGRADE-PLAN.md](../UPGRADE-PLAN.md#L170)：记录历史 P0-2 已将旧默认 `1572864`（6 GiB @ 4 KiB）收紧至现行 `655360`（2.5 GiB @ 4 KiB，对齐 `UniXNU-sheng` 的 `163840 @ 16K`）。
+- [UPGRADE-PLAN.md](../plans/UPGRADE-PLAN.md#L170)：记录历史 P0-2 已将旧默认 `1572864`（6 GiB @ 4 KiB）收紧至现行 `655360`（2.5 GiB @ 4 KiB，对齐 `UniXNU-sheng` 的 `163840 @ 16K`）。
 
 | 场景 | 4 KiB 页数 | 总字节预算 | 等价 16 KiB 页数 | 未换算直接带入 16 KiB 后果 |
 |---|---:|---:|---:|---|

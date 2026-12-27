@@ -13,7 +13,7 @@ used. All SM8635 hardware facts still require “待对照 muyu 实时 FDT/厂�
 | 事项 | 权威来源 | 其他文档如何引用 |
 | --- | --- | --- |
 | 当前子系统等级、证据缺口和下一步 | [porting.toml](../../porting.toml) 的 `[[area]]` | [README](../../README.md) 的标记区由 `gen-status.py` 生成。历史观察限于原版本，星号沿用原等级。 |
-| 阶段目标和验收条件 | [UPGRADE-PLAN.md](../UPGRADE-PLAN.md) | 计划中的驱动盘点只作背景，当前等级回查台账。 |
+| 阶段目标和验收条件 | [UPGRADE-PLAN.md](../plans/UPGRADE-PLAN.md) | 计划中的驱动盘点只作背景，当前等级回查台账。 |
 | 当前阻塞项和验证边界 | [known-issues.md](../known-issues.md) | 运行时身份、固件来源与 APFS 验证等事项在此跟踪，细节链接至相关审计。 |
 | 板级配置值 | [board.toml](../../boards/muyu/board.toml) | 配置与消费者之间的差异及参考修复适用性由本文 `CONFIG-DRIFT-AUDIT.md` 记录。配置值本身不能证明硬件行为。 |
 | 补丁分类 | [CLASSIFICATION.toml](../../kernel/patches/xnu-12377.121.6/CLASSIFICATION.toml) 的 `patches` | 用 `python3 tools/gen-status.py --summary` 只读统计台账等级和 XNU `series` 补丁分类。单独应用的 `platform/` 补丁另见 `counts.platform`。 |

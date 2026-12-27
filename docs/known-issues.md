@@ -45,7 +45,7 @@
 ### 双真机 FDT 与 `ramoops` `1+3 MiB` 布局
 
 - 8 GB 与 12 GB 实机 FDT 均已确认：`ramoops_region` `0xa7000000`（`4 MiB` = `1 MiB pstore-console` + `3 MiB muyuPkg FD`）、`splash_region` `0xe3940000`（`43 MiB`）、`pmk8550@0/sdam@7100` 原厂子节点 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76`。
-- 高地址不可分配空洞确认按 SKU 位移；12 GB 顶部 `1 MiB` `0xafff00000..0xb00000000` 保守保留。动态内存设计及 `DARWIN_ADT_EXTRA_BYTES` / `finalize_outside()` 前置项见 [MUYU-DYNAMIC-MEMORY.md](MUYU-DYNAMIC-MEMORY.md)。
+- 高地址不可分配空洞确认按 SKU 位移；12 GB 顶部 `1 MiB` `0xafff00000..0xb00000000` 保守保留。动态内存设计及 `DARWIN_ADT_EXTRA_BYTES` / `finalize_outside()` 前置项见 [MUYU-DYNAMIC-MEMORY.md](plans/MUYU-DYNAMIC-MEMORY.md)。
 
 ### `ctkahp`、`apfs_keybag_init err=2` 与 Wi-Fi 观察
 
@@ -99,7 +99,7 @@ done
 - **当前最佳状态**：持久化 12 GB 线（`winW-final-12g`，tag `v-120fps-winW`）已完成方案 A（`/System/Library/Extensions/NativeAdrenoMetalV2.bundle`，已 `git revert 1367d95`）、368 项内置只读 `air-cache.nmpack` 与 `machdep.muyu_gpu_turbo_busy_pct=70` 默认化；拖窗 3 轮均值 **`118.589 fps`**（`0.691%` 长帧），`winV` TestUFO 稳态 **`118.497–120.000 fps`**（`950 MHz`，`band=0`）。详见 [120FPS-MILESTONE.md](archive/120FPS-MILESTONE.md)。
 - **已知限制**：
   1. **WindowServer 帧余量紧凑**：`SwapSub[N+1] - GpuRetire[N]` `p50 ≈ +7.2 ms`（`100.0%` 串行，GPU 约 `1.15 ms`），遇后台抢占 CPU 时易掉落一个 vsync。
-  2. **冷编译大着色器峰值高**：无缓存时 `fixed_frag_lph_cpf spec=Xghfc` 在 `ir3_spill::compute_next_distance()` 峰值达 `2.20 GiB / >38 s`（`WebKit.GPU` 达 `1.98 GiB / ~45 s`）。当前靠内置 368 项 `air-cache.nmpack` 规避；根治方案见 [GPU-NATIVEMETAL-V2.md](GPU-NATIVEMETAL-V2.md) 第 7 节。
+  2. **冷编译大着色器峰值高**：无缓存时 `fixed_frag_lph_cpf spec=Xghfc` 在 `ir3_spill::compute_next_distance()` 峰值达 `2.20 GiB / >38 s`（`WebKit.GPU` 达 `1.98 GiB / ~45 s`）。当前靠内置 368 项 `air-cache.nmpack` 规避；根治方案见 [GPU-NATIVEMETAL-V2.md](plans/GPU-NATIVEMETAL-V2.md) 第 7 节。
   3. **Spotlight 索引期间温度偏高**：开机后 `mds`/Spotlight 活跃期（`load1=65–122`）跑 TestUFO 时 `soc` 升至 **`79.6–83.6 °C`**（温控平滑切至 `band=1/2`，帧率约 `112.3 fps`）；索引空闲后回落至 `74.5–76.5 °C`（`band=0`）。
   4. **旧 `/Library/GPUBundles` 残留遮蔽**：旧版 `macos_data` 副本会抢先遮蔽方案 A；升级须运行 [retire-legacy-gpubundles.sh](../tools/retire-legacy-gpubundles.sh)。
   5. **`wimg_cache` 运行期 fail-safe 触发**：`winW` 实测期间 `machdep.piano_dpu_wimg_cache_stats` 记录 `hits=11804 misses=4 full_scans=14 spot_checks=47217 spot_mismatches=1 invalidations=3 latched_disabled=1`，安全网自动关停缓存并退回全扫（拖窗 `dpu_work_us` 从 `14 µs` 升至 `260–271 µs`，`99.7–102.2 fps`）。需后续排查漏触发 `generation` 递增的页表重映射路径。
