@@ -238,6 +238,12 @@ class AppleSmartBattery : public IOPMPowerSource {
 
     void markStale()
     {
+        // Ref: sqlsec/Snapdragon-Hackintosh 2a97348 (MIT) — withdraw stale current/time readings on disconnect.
+        setAmperage(0);
+        setTimeRemaining(static_cast<int>(muyupower::kTimeUnknown));
+        number64("InstantAmperage", 0);
+        number32("AvgTimeToEmpty", muyupower::kTimeUnknown);
+        number32("AvgTimeToFull", muyupower::kTimeUnknown);
         flag("TelemetryValid", false);
         publishAdapter({});
         publishTelemetry({});

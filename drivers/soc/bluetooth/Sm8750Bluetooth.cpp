@@ -862,8 +862,8 @@ class Sm8750Bluetooth : public IOService {
   bool startTransport();
   void transportResult();
   void drainShimRx();
-  void observeAndStripRx(Port &p);
-  void flushRx(Port &p);
+  bool observeAndStripRx(Port &p);
+  bool flushRx(Port &p);
   void wakePeerForTx(Port &p);
   void publishStatsIfDue(const Port &p);
   void pump();
@@ -1220,10 +1220,11 @@ void Sm8750Bluetooth::drainShimRx()
   });
 }
 
-void Sm8750Bluetooth::observeAndStripRx(Port &p)
+bool Sm8750Bluetooth::observeAndStripRx(Port &p)
 {
   for (unsigned pass = 0; pass < 8 && p.rawHave > fObserved; ++pass) {
     bool needWakeAck = false;
+    bool failed = false;
     const size_t kept = h4ObserveStripIbs(fRxDecoder, fIbs, gStream, fObserved, p.rawHave - fObserved, needWakeAck,
                                          [&](uint8_t type, const uint8_t *packet, size_t bytes) {
                                            ++fRxPackets;
@@ -1246,10 +1247,19 @@ void Sm8750Bluetooth::observeAndStripRx(Port &p)
                                              ++fLeReports;
                                            }
                                            if (type == kH4Sco) ++fScoRxPackets;
-                                           if (type == kH4Event) linkEvent(packet, bytes);
+                                           if (type == kH4Event) {
+                                             linkEvent(packet, bytes);
+                                             failed |= controllerFailed(packet, bytes);
+                                           }
                                          });
     p.rawHave = fObserved + kept;
     fObserved = p.rawHave;
+    if (failed || fRxDecoder.lost()) {
+      note("bt-path1: the controller %s; the radio goes down",
+           failed ? "says that it failed" : "sent what is no packet");
+      tearDownRadio(EIO);
+      return false;
+    }
     if (!needWakeAck) break;
     const uint8_t ack = kIbsWakeAck;
     const int wrc = portSend(p, &ack, 1, 100);
@@ -1260,12 +1270,13 @@ void Sm8750Bluetooth::observeAndStripRx(Port &p)
            fIbs.wakeInds, fIbs.wakeAcksRx, fIbs.wakeAcksSent);
     }
   }
+  return true;
 }
 
-void Sm8750Bluetooth::flushRx(Port &p)
+bool Sm8750Bluetooth::flushRx(Port &p)
 {
   drainShimRx();
-  observeAndStripRx(p);
+  if (!observeAndStripRx(p)) return false;
   while ((fObserved || fShim->rxFramer.evFlush) &&
          !(fShim->rxFramer.pos == 0 && !fShim->rxFramer.evFlush && fShim->rxAvailable())) {
     const bool evFlushBefore = fShim->rxFramer.evFlush;
@@ -1280,15 +1291,16 @@ void Sm8750Bluetooth::flushRx(Port &p)
       fObserved -= taken;
     }
     drainShimRx();
-    if (p.rawHave > fObserved) observeAndStripRx(p);
+    if (p.rawHave > fObserved && !observeAndStripRx(p)) return false;
   }
+  return true;
 }
 
 void Sm8750Bluetooth::wakePeerForTx(Port &p)
 {
   if (hwCancelled(nullptr)) return;
   (void)portPoll(p);
-  observeAndStripRx(p);
+  if (!observeAndStripRx(p)) return;
   if (!fIbs.peerAsleep) return;
   const uint8_t ind = kIbsWakeInd;
   if (portSend(p, &ind, 1, 50) != 0) {
@@ -1304,7 +1316,7 @@ void Sm8750Bluetooth::wakePeerForTx(Port &p)
   bool resent = false;
   while (fIbs.waitingAck && fIbs.peerAsleep && !hwCancelled(nullptr) && nowUs() < deadline) {
     (void)portPoll(p);
-    observeAndStripRx(p);
+    if (!observeAndStripRx(p)) return;
     if (!fIbs.waitingAck || !fIbs.peerAsleep) break;
     const uint64_t now = nowUs();
     if (!resent && now >= t0 + 10000) {
@@ -1410,10 +1422,10 @@ void Sm8750Bluetooth::pump()
   fShim->forceLeScanDedup = leDedup;
   fShim->synthesizeLeReadyEvents = (gArgs.synthLeReady != 0);
   fShim->hwMsbcOverHci = (gArgs.scoMode != 0);
-  flushRx(p);
+  if (!flushRx(p)) return;
   (void)portPoll(p);
   traceRx();
-  flushRx(p);
+  if (!flushRx(p)) return;
   if (!attached) {
     qbt_transport_finish_close();
   } else {
@@ -1443,13 +1455,11 @@ void Sm8750Bluetooth::pump()
              (unsigned long long)fShim->lastLeMaskFrom,
              (unsigned long long)fShim->lastLeMaskTo, lemask ? 1u : 0u);
       }
-      ++fTxPackets;
       const uint8_t txType = n > 0 ? fShim->txBuf[0] : 0;
       const uint8_t h0 = txType;
       const uint8_t h1 = n > 1 ? fShim->txBuf[1] : 0;
       const uint8_t h2 = n > 2 ? fShim->txBuf[2] : 0;
       const uint8_t h3 = n > 3 ? fShim->txBuf[3] : 0;
-      if (txType == kH4Sco) ++fScoTxPackets;
       if (txType == kH4Command && n >= 4) {
         const uint16_t op = le16(fShim->txBuf + 1);
         if (qbt_bt_trace_enabled && fTxPackets <= 24)
@@ -1467,58 +1477,52 @@ void Sm8750Bluetooth::pump()
         }
       }
       wakePeerForTx(p);
+      if (fBootError) return;
       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
       const int rc = portSend(p, fShim->txBuf, n, 1000);
-      fShim->consumeForwarded();
+      if (rc == kBtCancelled) break;  // unstarted frame stays queued for after sleep/wake
       if (!rc) fIbs.peerAsleep = false;
       if (qbt_bt_trace_enabled && !fFirstTx && !rc) {
         fFirstTx = true;
         note("bt-reset-phase: runtime UART first TX bytes=%u", n);
       }
       traceRx();
-      if (rc && rc != kBtCancelled) {
+      if (rc) {
         (void)portPoll(p);
-        observeAndStripRx(p);
-        const uint32_t ios = detail::seRd(p, kGeniIos);
-        const uint32_t geni = detail::seRd(p, kGeniStatus);
-        const uint32_t txSt = detail::seRd(p, kTxFifoStatus);
-        const uint32_t rxSt = detail::seRd(p, kRxFifoStatus);
-        fBootError = EIO;
-        note("bt-path1: H4 TX failed (%d); type=%02x len=%u hdr=%02x%02x%02x%02x ios=%08x(cts=%u,rx=%u) "
-             "geni=%08x txFifo=%08x rxFifo=%08x asleep=%u raw=%lu sco=%llu/%llu",
-             rc, txType, n, h0, h1, h2, h3, ios, (ios & kIosCts) != 0, (ios & kIosRx) != 0,
-             geni, txSt, rxSt, fIbs.peerAsleep ? 1u : 0u, (unsigned long)p.rawHave,
-             fScoTxPackets, fScoRxPackets);
-        if (p.rawHave > 0) {
-          char hex[64];
-          formatHex(gStream, p.rawHave, 16, hex, sizeof(hex));
-          note("bt-path1: H4 TX failed rxHead(%lu): %s", (unsigned long)p.rawHave, hex);
+        if (observeAndStripRx(p)) {
+          const uint32_t ios = detail::seRd(p, kGeniIos);
+          const uint32_t geni = detail::seRd(p, kGeniStatus);
+          const uint32_t txSt = detail::seRd(p, kTxFifoStatus);
+          const uint32_t rxSt = detail::seRd(p, kRxFifoStatus);
+          note("bt-path1: H4 TX failed (%d); type=%02x len=%u hdr=%02x%02x%02x%02x ios=%08x(cts=%u,rx=%u) "
+               "geni=%08x txFifo=%08x rxFifo=%08x asleep=%u raw=%lu sco=%llu/%llu",
+               rc, txType, n, h0, h1, h2, h3, ios, (ios & kIosCts) != 0, (ios & kIosRx) != 0,
+               geni, txSt, rxSt, fIbs.peerAsleep ? 1u : 0u, (unsigned long)p.rawHave,
+               fScoTxPackets, fScoRxPackets);
+          if (p.rawHave > 0) {
+            char hex[64];
+            formatHex(gStream, p.rawHave, 16, hex, sizeof(hex));
+            note("bt-path1: H4 TX failed rxHead(%lu): %s", (unsigned long)p.rawHave, hex);
+          }
+          tearDownRadio(EIO);
+        } else {
+          note("bt-path1: H4 TX failed (%d) after controller failure", rc);
         }
-        gB.port.txWait = nullptr;
-        gB.port.txWaitCtx = nullptr;
-        fUartIrq.mask(true);
-        safeOff(gB, gHw, bringupOptions(4, false));
-        gB.port.raw = nullptr;
-        gB.port.rawHave = 0;
-        fObserved = 0;
-        fRxDecoder.reset();
-        fIbs.reset();
-        fShim->resetController();
-        fSessionActive = false;
-        qbt_transport_power_result(false, EIO, nullptr, kOperBaud);
-        qbt_transport_finish_close();
-        setProperty("sm8750-bt-host-ready", false);
         return;
       }
+      ++fTxPackets;
+      if (txType == kH4Sco) ++fScoTxPackets;
+      fShim->consumeForwarded();
       (void)portPoll(p);
       traceRx();
-      flushRx(p);
+      if (!flushRx(p)) return;
     }
     if (fShim->coex.updatePending && !hwCancelled(nullptr)) {
       uint8_t coexCmd[kCoexSavedCmdMax];
       const size_t coexLen = fShim->coex.buildPendingUpdate(coexCmd, sizeof(coexCmd));
       if (coexLen > 0u) {
         wakePeerForTx(p);
+        if (fBootError) return;
         const int crc = portSend(p, coexCmd, uint32_t(coexLen), 1000);
         if (!crc) {
           fIbs.peerAsleep = false;
@@ -1532,7 +1536,7 @@ void Sm8750Bluetooth::pump()
         }
         (void)portPoll(p);
         traceRx();
-        flushRx(p);
+        if (!flushRx(p)) return;
       }
     }
     if (__atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE)) {

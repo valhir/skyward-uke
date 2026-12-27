@@ -43,4 +43,18 @@ GLINK_OBJ="$TMP_DIR/QcomGlink.o"
 "$CXX" "${CXXFLAGS[@]}" -I"$POWER_DIR" "$POWER_DIR/tests/adc5_auth_host.cpp" -o "$TMP_DIR/adc5_auth_host"
 "$TMP_DIR/adc5_auth_host"
 
-echo "6 Power C++ host tests PASSED"
+STUB_DIR="$TMP_DIR/iokit-stubs"
+mkdir -p "$STUB_DIR/IOKit/pwr_mgt" "$STUB_DIR/kern" "$STUB_DIR/libkern/c++"
+for hdr in \
+  IOKit/IOLib.h IOKit/IOService.h IOKit/pwr_mgt/IOPM.h \
+  IOKit/pwr_mgt/IOPMPowerSource.h IOKit/pwr_mgt/RootDomain.h \
+  kern/clock.h libkern/c++/OSArray.h libkern/c++/OSBoolean.h \
+  libkern/c++/OSDictionary.h libkern/c++/OSNumber.h \
+  libkern/c++/OSString.h libkern/c++/OSSymbol.h; do
+  : > "$STUB_DIR/$hdr"
+done
+"$CXX" "${CXXFLAGS[@]}" -I"$STUB_DIR" -I"$POWER_DIR" \
+  "$POWER_DIR/tests/power_source_host.cpp" -o "$TMP_DIR/power_source_host"
+"$TMP_DIR/power_source_host"
+
+echo "7 Power C++ host tests PASSED"

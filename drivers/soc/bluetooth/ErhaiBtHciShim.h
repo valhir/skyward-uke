@@ -37,6 +37,7 @@ struct ErhaiBtHciShim {
   // H4 wire frame bound: 1-byte H4 indicator + 4-byte ACL/ISO header + 2064-byte payload (1 + H4Decoder::kMax).
   static constexpr size_t kMaxRxFrameBytes = 5u + kTxBufBytes;
   static constexpr size_t kMaxLeHandles = 64;
+  static constexpr uint16_t kNoHandle = 0xffffu;
   static constexpr uint8_t kBcm4355ChipId = 0x85;
   static constexpr uint16_t kBcmOpCreateMultiAdvInst = 0xfd48u;
 
@@ -85,6 +86,7 @@ struct ErhaiBtHciShim {
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
+  uint16_t wbsHandle = kNoHandle;  // ACL handle whose voice link carries WBS/mSBC
   uint64_t advSetRandomMask = 0;
   uint16_t leHandles[kMaxLeHandles] = {};
   uint8_t leHandleReadySeen[kMaxLeHandles] = {};
@@ -123,6 +125,7 @@ struct ErhaiBtHciShim {
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     scoMtu = 0;
+    wbsHandle = kNoHandle;
     advSetRandomMask = 0;
     leHandleCount = 0;
     rxFramer.mapScoSetupStatus = 0;
@@ -234,6 +237,7 @@ struct ErhaiBtHciShim {
     out[54] = p[13]; out[55] = p[14];                      // Packet_Type
     out[56] = p[12];                                       // Retransmission_Effort
 
+    const uint16_t handle = isAccept ? kNoHandle : (uint16_t(orig[0]) | (uint16_t(orig[1] & 0x0fu) << 8));
     const uint16_t voice = uint16_t(p[10]) | (uint16_t(p[11]) << 8);
     const uint8_t airBits = uint8_t(voice & 0x03u);
     const uint8_t airCoding = airBits == 0u ? 0x02u : airBits == 1u ? 0x00u : airBits == 2u ? 0x01u : 0x03u;
@@ -246,8 +250,13 @@ struct ErhaiBtHciShim {
     const uint32_t rxBw = uint32_t(p[4]) | (uint32_t(p[5]) << 8) | (uint32_t(p[6]) << 16) | (uint32_t(p[7]) << 24);
     uint32_t inBw = txBw;
     uint32_t outBw = rxBw;
+    const bool wbsEnabledForLink = isAccept ? (wbsHandle != kNoHandle) : (wbsHandle == handle);
     if (airBits == 3u) {
-      if (hwMsbcOverHci && (voice & 0x03e0u) == 0x0060u) {
+      // Only translate 0x0063 (transparent air + 16-bit Linear PCM host) to mSBC on an explicit
+      // setup where WBS was enabled for this handle (0xfdd0 07 04 or 0xfd02); other links and
+      // accept commands keep 0x0063 transparent for host codecs (AAC-ELD, LC3).
+      // 待对照 muyu 实时 FDT/厂商模块核实 (confirm macOS 27.3 WCN7850 WBS enable opcode on SM8635).
+      if (hwMsbcOverHci && (voice & 0x03e0u) == 0x0060u && !isAccept && wbsHandle == handle) {
         // macOS requests WBS/mSBC on air with 16-bit 2's complement Linear PCM on the host (voice=0x0063):
         // configure on-chip hardware mSBC (0x05) <-> 16-bit Linear PCM (0x04) conversion over HCI (0x00).
         out[8] = 0x05u;
@@ -269,6 +278,22 @@ struct ErhaiBtHciShim {
         out[40] = 8u;
         out[42] = 8u;
       }
+    } else if (airBits == 0u && hwMsbcOverHci && (voice & 0x03e0u) == 0x0060u && wbsEnabledForLink) {
+      out[8] = 0x05u;
+      out[13] = 0x05u;
+      out[18] = 60u;
+      out[20] = 60u;
+      inBw = 32000u;
+      outBw = 32000u;
+      out[30] = 0x04u;
+      out[35] = 0x04u;
+      out[40] = 16u;
+      out[42] = 16u;
+      const uint8_t inMsbPos = uint8_t((voice >> 2) & 0x07u);
+      out[44] = 0x02u;
+      out[45] = 0x02u;
+      out[46] = inMsbPos;
+      out[47] = inMsbPos;
     } else {
       const uint8_t inCodeBits = uint8_t((voice >> 8) & 0x03u);
       const uint8_t inCoding = inCodeBits == 1u ? 0x00u : inCodeBits == 2u ? 0x01u : 0x04u;
@@ -479,6 +504,7 @@ struct ErhaiBtHciShim {
       if (f.hdr[1] == 0x05u || f.hdr[1] == 0x03u || f.hdr[1] == 0x2cu) {
         const uint16_t handle = uint16_t(f.hdr[4]) | (uint16_t(b & 0x0fu) << 8);
         self->removeLeHandle(handle);
+        if (f.hdr[1] == 0x05u && handle == self->wbsHandle) self->wbsHandle = kNoHandle;
       }
     } else if (f.hdr[0] == 0x04u && f.pos == 6) {
       if (f.hdr[1] == 0x0eu && f.hdr[2] == 0x44u && f.hdr[4] == 0x02u && f.hdr[5] == 0x10u && b == 0x00u)
@@ -723,7 +749,16 @@ struct ErhaiBtHciShim {
     return drained;
   }
 
-  bool handleVsc(uint16_t opcode, uint8_t plen)
+  // Enable or disable mSBC wide-band speech for the specified ACL handle.
+  void setWideBand(bool on, const uint8_t *le16Bytes)
+  {
+    if (!le16Bytes) return;
+    const uint16_t handle = uint16_t(le16Bytes[0]) | (uint16_t(le16Bytes[1] & 0x0fu) << 8);
+    if (on) wbsHandle = handle;
+    else if (wbsHandle == handle) wbsHandle = kNoHandle;
+  }
+
+  bool handleVsc(uint16_t opcode, uint8_t plen, const uint8_t *params = nullptr)
   {
     uint8_t ev[16] = {};
     size_t evLen = 0;
@@ -771,6 +806,30 @@ struct ErhaiBtHciShim {
       ev[7] = kBcm4355ChipId;
       ev[8] = 0x01u;
       evLen = 15u;
+      break;
+    case 0xfd02u:  // _BCM_WriteWBSEnable: enable (1 B), codec (2 B), connection handle (2 B)
+      if (plen == 5u && params) {
+        setWideBand(params[0] != 0u, params + 3);
+        ev[2] = 4u;
+        evLen = 7u;
+      } else {
+        ev[6] = 0x01u;
+        ev[2] = 4u;
+        evLen = 7u;
+      }
+      break;
+    case 0xfdd0u:  // SRS _SRS_WriteWBSEnable: sub (0x07, 0x04), enable (1 B), connection handle (2 B)
+      if (plen == 5u && params && params[0] == 0x07u && params[1] == 0x04u) {
+        setWideBand(params[2] != 0u, params + 3);
+        ev[2] = 6u;
+        ev[7] = 0x07u;
+        ev[8] = 0x04u;
+        evLen = 9u;
+      } else {
+        ev[6] = 0x01u;
+        ev[2] = 4u;
+        evLen = 7u;
+      }
       break;
     default:
       ev[6] = 0x01u;  // Unknown HCI Command
@@ -861,7 +920,7 @@ struct ErhaiBtHciShim {
           ++multiAdvRandCaptured;
         }
         if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
-          if (handleVsc(opcode, txBuf[3])) {
+          if (handleVsc(opcode, txBuf[3], txBuf + 4)) {
             txHave = 0;
             txNeed = 0;
             return 2;

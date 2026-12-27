@@ -516,24 +516,68 @@ static void testHfpScoVscRoutingAndFraming()
   };
   assert(rxOut == expectedCs);
 
-  // voice=0x0063 (macOS WBS PCM + air mSBC): hwMsbcOverHci=true maps to mSBC (0x05) <-> Linear PCM (0x04) at 32000 B/s;
-  // hwMsbcOverHci=false falls back to Transparent (0x03) <-> Transparent (0x03) at 8000 B/s.
+  // voice=0x0063 (transparent air + 16-bit Linear PCM host):
+  //   - without WBS enabled on this handle: stays Transparent (0x03) for host codecs (AAC-ELD, LC3).
+  //   - with WBS enabled on handle 0x0002 (0xfdd0 07 04 or 0xfd02) and hwMsbcOverHci=true: maps to mSBC (0x05) <-> PCM (0x04) at 32000 B/s.
+  //   - on another handle (0x0004) or in accept (0x0429): stays Transparent (0x03).
+  //   - with hwMsbcOverHci=false even on WBS handle: stays Transparent (0x03).
+  //   - Disconnect (0x05) on handle 0x0002 clears wbsHandle.
   std::vector<uint8_t> legacyWbsPcm = legacyMsbc;
   legacyWbsPcm[4 + 12] = 0x63;
   legacyWbsPcm[4 + 13] = 0x00;
 
+  std::vector<uint8_t> legacyWbsPcmOther = legacyWbsPcm;
+  legacyWbsPcmOther[4 + 0] = 0x04;
+
+  std::vector<uint8_t> legacyCvsdH2 = legacyCvsd;
+  legacyCvsdH2[4 + 0] = 0x02;
+
+  std::vector<uint8_t> legacyAcceptWbsPcm = legacyAccept;
+  legacyAcceptWbsPcm[4 + 16] = 0x63;
+  legacyAcceptWbsPcm[4 + 17] = 0x00;
+
+  // Before WBS enable: 0x0063 stays Transparent.
   toCtrl.clear();
+  toHost.clear();
   shim.hwMsbcOverHci = true;
   txIn.push(legacyWbsPcm.data(), legacyWbsPcm.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
-  assert(toCtrl.size() == 1u);
-  const auto &w = toCtrl[0];
-  assert(w[4 + 10] == 0x05 && w[4 + 15] == 0x05 && w[4 + 20] == 60 && w[4 + 22] == 60);
-  assert(w[4 + 24] == 0x00 && w[4 + 25] == 0x7d && w[4 + 28] == 0x00 && w[4 + 29] == 0x7d);  // 32000 B/s
-  assert(w[4 + 32] == 0x04 && w[4 + 37] == 0x04 && w[4 + 42] == 16 && w[4 + 44] == 16);
-  assert(w[4 + 46] == 0x02 && w[4 + 47] == 0x02 && w[4 + 48] == 0x00 && w[4 + 49] == 0x00);
-  assert(w[4 + 50] == 0x00 && w[4 + 51] == 0x00 && w[4 + 52] == 0x00 && w[4 + 53] == 0x00);
+  assert(toCtrl.size() == 1u && toCtrl[0][4 + 10] == 0x03 && toCtrl[0][4 + 32] == 0x03);
+  assert(toCtrl[0][4 + 24] == 0x40 && toCtrl[0][4 + 25] == 0x1f && toCtrl[0][4 + 42] == 8);
 
+  // Enable WBS on handle 0x0002 via SRS 0xfdd0 sub 0x07 0x04.
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0xd0, 0xfd, 0x05, 0x07, 0x04, 0x01, 0x02, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x07, 0x04}));
+  assert(shim.wbsHandle == 0x0002u);
+
+  // Now 0x0063 and 0x0060 on handle 0x0002 map to mSBC <-> 16-bit Linear PCM at 32000 B/s.
+  toCtrl.clear();
+  txIn.push(legacyWbsPcm.data(), legacyWbsPcm.size());
+  txIn.push(legacyCvsdH2.data(), legacyCvsdH2.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u);
+  for (const auto &w : toCtrl) {
+    assert(w[4 + 10] == 0x05 && w[4 + 15] == 0x05 && w[4 + 20] == 60 && w[4 + 22] == 60);
+    assert(w[4 + 24] == 0x00 && w[4 + 25] == 0x7d && w[4 + 28] == 0x00 && w[4 + 29] == 0x7d);  // 32000 B/s
+    assert(w[4 + 32] == 0x04 && w[4 + 37] == 0x04 && w[4 + 42] == 16 && w[4 + 44] == 16);
+    assert(w[4 + 46] == 0x02 && w[4 + 47] == 0x02 && w[4 + 48] == 0x00 && w[4 + 49] == 0x00);
+    assert(w[4 + 50] == 0x00 && w[4 + 51] == 0x00 && w[4 + 52] == 0x00 && w[4 + 53] == 0x00);
+  }
+
+  // On another handle (0x0004) or on accept (0x0429), 0x0063 stays Transparent (AAC-ELD / LC3 safe).
+  toCtrl.clear();
+  txIn.push(legacyWbsPcmOther.data(), legacyWbsPcmOther.size());
+  txIn.push(legacyAcceptWbsPcm.data(), legacyAcceptWbsPcm.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u);
+  assert(toCtrl[0][4 + 10] == 0x03 && toCtrl[0][4 + 15] == 0x03 && toCtrl[0][4 + 32] == 0x03 && toCtrl[0][4 + 37] == 0x03);
+  assert(toCtrl[1][4 + 14] == 0x03 && toCtrl[1][4 + 19] == 0x03 && toCtrl[1][4 + 36] == 0x03 && toCtrl[1][4 + 41] == 0x03);
+
+  // hwMsbcOverHci=false falls back to Transparent even on WBS handle.
   toCtrl.clear();
   shim.hwMsbcOverHci = false;
   txIn.push(legacyWbsPcm.data(), legacyWbsPcm.size());
@@ -543,9 +587,28 @@ static void testHfpScoVscRoutingAndFraming()
   assert(wt[4 + 10] == 0x03 && wt[4 + 15] == 0x03 && wt[4 + 32] == 0x03 && wt[4 + 37] == 0x03);
   assert(wt[4 + 24] == 0x40 && wt[4 + 25] == 0x1f && wt[4 + 42] == 8 && wt[4 + 50] == 0x00);
 
-  // Non-Linear voice setting (voice=0x0163: mu-law input) stays Transparent (0x03) even when hwMsbcOverHci=true,
+  // Disconnect on handle 0x0002 clears wbsHandle.
+  const uint8_t disc02[] = {0x04, 0x05, 0x04, 0x00, 0x02, 0x00, 0x13};
+  shim.forwardRealRx(disc02, sizeof(disc02), [](const uint8_t *, size_t n) { return n; });
+  assert(shim.wbsHandle == ErhaiBtHciShim::kNoHandle);
+
+  // Broadcom 0xfd02 also enables WBS on handle 0x0002.
+  shim.hwMsbcOverHci = true;
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0x02, 0xfd, 0x05, 0x01, 0x02, 0x00, 0x02, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty() && (toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x02, 0xfd, 0x00}));
+  assert(shim.wbsHandle == 0x0002u);
+  txIn.push(legacyWbsPcm.data(), legacyWbsPcm.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][4 + 10] == 0x05 && toCtrl[0][4 + 32] == 0x04);
+
+  // Non-Linear voice setting (voice=0x0163: mu-law input) stays Transparent (0x03) even when WBS enabled + hwMsbcOverHci=true,
   // and CVSD 16-bit Linear PCM with txBw=0xffffffff avoids 32-bit multiplication overflow.
   shim.resetController();
+  txIn.push({0x01, 0x02, 0xfd, 0x05, 0x01, 0x02, 0x00, 0x02, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
   std::vector<uint8_t> nonLinearWbs = legacyWbsPcm;
   nonLinearWbs[4 + 13] = 0x01;
   std::vector<uint8_t> maxBwCvsd = legacyCvsd;
@@ -1118,6 +1181,23 @@ static void testMultiAdv0xfd48RandomAddrCaptureAndVscIntercept()
   assert(shim.multiAdvRandCaptured == 1u);
 }
 
+static void testConnectionSubratingIsNotOffered()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  const uint8_t features[15] = {
+      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  };
+  std::vector<uint8_t> host;
+  shim.forwardRealRx(features, sizeof(features),
+                     [&](const uint8_t *p, size_t n) { host.insert(host.end(), p, p + n); return n; });
+  std::vector<uint8_t> want(features, features + sizeof(features));
+  want[11] = 0xdf;  // bit 37 (0x20 in byte 4 of LE features) cleared
+  assert(host == want);
+  assert(shim.hasLeFeatures && shim.leFeatures[4] == 0xdfu);
+}
+
 }  // namespace
 
 int main()
@@ -1127,6 +1207,7 @@ int main()
   testOversizedUnknownDropAndA2dpReassembly();
   testHfpScoVscRoutingAndFraming();
   testLeAclPacketBoundarySanitization();
+  testConnectionSubratingIsNotOffered();
   testLeEventMaskAndLinkReadySynthesis();
   testShimCountersAndLeEviction();
   testLeScanDedupOverride();

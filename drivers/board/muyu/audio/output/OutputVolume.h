@@ -5,12 +5,16 @@
 #include <stdint.h>
 
 /* Built-in speaker output shares one -42..0 dB linear-in-dB curve between
- * the IOAudio2 range map published to the HAL (0.42 dB/step, transfer
- * function 0) and the PCM gain applied in MuyuPlayback. Raw 0 is
- * exact silence; raw 1..100 maps -41.58..0 dB as Q15 (32767 = 0 dB). */
+ * the IOAudio2 range map published to the HAL (0.42 dB/step) and the PCM gain
+ * applied in MuyuPlayback. Raw 0 is exact silence; raw 1..100 maps -41.58..0 dB
+ * as Q15 (32767 = 0 dB). */
 #define ERHAI_OUTPUT_VOLUME_FLOOR_DB (-42)
 #define ERHAI_OUTPUT_VOLUME_STEPS 100
 #define ERHAI_OUTPUT_VOLUME_Q15_ONE 32767
+/* kAudioLevelControlTranferFunction2Over1: the slider is the square of the raw value,
+ * so half of the slider maps to raw ~71 (-12.2 dB on this -42..0 dB curve vs -21.0 dB linear-in-dB).
+ * 待对照 muyu 实时 FDT/厂商模块核实 (exact Xiaomi Pad 7 Pro Android speaker curve midpoint). */
+#define ERHAI_OUTPUT_VOLUME_TRANSFER 5
 
 static inline int32_t erhai_output_volume_q15(int percent)
 {
@@ -36,7 +40,9 @@ static inline int32_t erhai_output_volume_q15(int percent)
 
 static inline int16_t erhai_output_scale_sample(int16_t sample, int32_t gain_q15)
 {
-    return (int16_t)(((int32_t)sample * gain_q15) / ERHAI_OUTPUT_VOLUME_Q15_ONE);
+    const int32_t product = (int32_t)sample * gain_q15;
+    const int32_t half = ERHAI_OUTPUT_VOLUME_Q15_ONE / 2;
+    return (int16_t)((product + (product < 0 ? -half : half)) / ERHAI_OUTPUT_VOLUME_Q15_ONE);
 }
 
 #ifdef __cplusplus
@@ -64,7 +70,7 @@ static bool erhai_output_level_dictionary(Dictionary *d, uint32_t value, SetNumb
     map->release();
     number(d, "minimum value", 0, 32);
     number(d, "maximum value", ERHAI_OUTPUT_VOLUME_STEPS, 32);
-    number(d, "transfer function", 0, 32);
+    number(d, "transfer function", ERHAI_OUTPUT_VOLUME_TRANSFER, 32);
     number(d, "left value", value, 32);
     number(d, "center value", value, 32);
     number(d, "right value", value, 32);

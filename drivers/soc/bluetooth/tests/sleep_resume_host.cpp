@@ -657,10 +657,27 @@ static void testVoteLockTimeoutNoLocklessMutation()
   CHECK(b.g(kGccQup2Vote) == 0u && gB.uart.added == 0u && vctx.unlocks == 1);
 }
 
+static void testFrameBegunBeforeSleepIsSentWhole()
+{
+  SleepBoard b;
+  Hw hw = hwFor(b);
+  gB = Bringup{};
+  CHECK(bringUp(gB, hw, level4Options(), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  static unsigned polls;
+  polls = 0;
+  hw.cancelled = [](void *) { return polls++ != 0; };   // sleep arrives after the first FIFO check
+  const uint8_t frame[4 + 250] = {0x01, 0x00, 0xfc, 250};
+  const uint64_t before = gB.port.txBytes;
+  CHECK(portSend(gB.port, frame, sizeof frame, 1000) == kBtOk && gB.port.txBytes == before + sizeof frame);
+  // When sleep is already pending before the frame begins, nothing is sent.
+  CHECK(portSend(gB.port, frame, sizeof frame, 1000) == kBtCancelled && gB.port.txBytes == before + sizeof frame);
+}
+
 int main()
 {
   testTtyBlockingWriteAndSelect();
   testSleepModeSelection();
+  testFrameBegunBeforeSleepIsSentWhole();
   testUartSuspendResumePreservesControllerAndState();
   testSleepOffReleaseAndWakeRetry();
   testVoteLockTimeoutNoLocklessMutation();
