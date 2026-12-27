@@ -10,6 +10,7 @@
 
 @implementation AdrenoCommandBuffer {
     AdrenoDevice *__unsafe_unretained _device;
+    AdrenoQueue *__unsafe_unretained _queuePtr;        // Z57b: avoids self.commandQueue ObjC call
     uint64_t _value;                                   // of the queue, once this is done; zero until it is submitted
     bool _clientHandles;                               // it has scheduled handlers of the client's
 }
@@ -17,6 +18,7 @@
 - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained {
     if (!(self = [super initWithQueue:queue retainedReferences:retained])) return nil;
     _device = device;
+    _queuePtr = queue;
     _recording = std::make_unique<Recording>(device);
     return self;
 }
@@ -28,35 +30,12 @@
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setProtectionOptions:(NSUInteger)options {}
 
-// ---- MUYU intra-CB render pass merging (Z57: zero-alloc RenderPass/PassPart pooling)
+// ---- MUYU intra-CB render pass merging (Z57b: cross-frame RenderPass/PassPart pooling on AdrenoQueue)
 
-- (std::unique_ptr<RenderPass>)takePass {
-    if (!_freePasses.empty()) {
-        std::unique_ptr<RenderPass> pass = std::move(_freePasses.back());
-        _freePasses.pop_back();
-        return pass;
-    }
-    return std::make_unique<RenderPass>();
-}
-
-- (std::unique_ptr<PassPart>)takePart {
-    if (!_freeParts.empty()) {
-        std::unique_ptr<PassPart> part = std::move(_freeParts.back());
-        _freeParts.pop_back();
-        return part;
-    }
-    return std::make_unique<PassPart>();
-}
-
-- (void)returnPass:(std::unique_ptr<RenderPass>)pass {
-    if (pass && _freePasses.size() < 8) _freePasses.push_back(std::move(pass));
-}
-
-- (void)returnPart:(std::unique_ptr<PassPart>)part {
-    if (!part) return;
-    part->reset();
-    if (_freeParts.size() < 16) _freeParts.push_back(std::move(part));
-}
+- (std::unique_ptr<RenderPass>)takePass { return [_queuePtr takePass]; }
+- (std::unique_ptr<PassPart>)takePart { return [_queuePtr takePart]; }
+- (void)returnPass:(std::unique_ptr<RenderPass>)pass { [_queuePtr returnPass:std::move(pass)]; }
+- (void)returnPart:(std::unique_ptr<PassPart>)part { [_queuePtr returnPart:std::move(part)]; }
 
 - (void)submitPass:(std::unique_ptr<RenderPass>)pass part:(std::unique_ptr<PassPart>)part {
     if (_recording->failure() || !pass || !part) {
@@ -67,7 +46,7 @@
         [self returnPass:std::move(_pendingPass)];
         return;
     }
-    const bool hasIndirect = [(AdrenoQueue *)self.commandQueue hasResidencySets];
+    const bool hasIndirect = [_queuePtr hasResidencySets];
     const std::span<const std::unique_ptr<PassPart>> nextSpan(&part, 1);
     if (_pendingPass && _pendingPass->canMergeWith(*pass, _pendingParts, nextSpan, hasIndirect)) {
         _pendingPass->mergeWith(*pass);
@@ -126,10 +105,9 @@
 }
 - (void)finishWithError:(NSError *)error {
     [self waitUntilScheduled];                         // whose handlers may be running elsewhere
-    _pendingPass.reset();
+    for (auto &p : _pendingParts) [_queuePtr returnPart:std::move(p)];
     _pendingParts.clear();
-    _freePasses.clear();
-    _freeParts.clear();
+    [_queuePtr returnPass:std::move(_pendingPass)];
     const auto [start, end] = _recording->finish(!error);
     [(AdrenoQueue *)self.commandQueue commandBufferDidComplete:self startTime:start completionTime:end error:_recording->failure() ?: error];
 }

@@ -28,3 +28,4 @@
 0026-nir-deref-vec3-f16-word.patch
 0027-tu-wait-for-me-preemption.patch
 0028-tu-lazy-patchpoints-ctx.patch
+0029-tu-lazy-patchpoints-dyn-rendering.patch

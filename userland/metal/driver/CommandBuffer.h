@@ -18,8 +18,6 @@ struct PassPart;
     std::unique_ptr<Recording> _recording;
     std::unique_ptr<RenderPass> _pendingPass;          // Z57: inline pending pass state (no PendingPass heap alloc)
     std::vector<std::unique_ptr<PassPart>> _pendingParts;
-    std::vector<std::unique_ptr<RenderPass>> _freePasses;
-    std::vector<std::unique_ptr<PassPart>> _freeParts; // Z57: keeps HazardTable _index/_entries capacities warm
     std::unique_ptr<Draws> _pooledDraws;               // Z56: reused across passes in a CB (skips 7.7 KiB alloc/zero)
     pthread_t _Nullable _waiter;                       // who commits this and does not go on before it is scheduled
 }

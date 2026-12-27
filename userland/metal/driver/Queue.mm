@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "Queue.h"
 #import "CommandBuffer.h"
+#import "RenderPass.h"
 
 #include <mach/mach_time.h>
+#include <os/lock.h>
+#include <vector>
 
 @implementation AdrenoQueue {
     AdrenoDevice *__unsafe_unretained _device;
@@ -11,11 +14,15 @@
     dispatch_queue_t _handlers;                        // for scheduled handlers, once a client has some
     std::atomic<uint32_t> _handling;                   // command buffers that are there
     NSUInteger _priority, _backgroundPriority;
+    os_unfair_lock _poolLock;                          // Z57b: cross-frame RenderPass/PassPart pool
+    std::vector<std::unique_ptr<RenderPass>> _freePasses;
+    std::vector<std::unique_ptr<PassPart>> _freeParts;
 }
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLCommandQueueDescriptor *)descriptor {
     if (!(self = [super initWithDevice:device descriptor:descriptor]) || !(_submissions = Submissions::make(device))) return nil;
     _device = device;
+    _poolLock = OS_UNFAIR_LOCK_INIT;
     _priority = 1;                                     // where the system's own queues start
     _backgroundPriority = 2;
     return self;
@@ -56,6 +63,43 @@
 }
 - (void)waitForValue:(uint64_t)value { _submissions->wait(value); }
 - (bool)hasResidencySets { return _submissions->hasResidencySets(); }
+
+- (std::unique_ptr<RenderPass>)takePass {
+    os_unfair_lock_lock(&_poolLock);
+    std::unique_ptr<RenderPass> pass;
+    if (!_freePasses.empty()) {
+        pass = std::move(_freePasses.back());
+        _freePasses.pop_back();
+    }
+    os_unfair_lock_unlock(&_poolLock);
+    return pass ? std::move(pass) : std::make_unique<RenderPass>();
+}
+
+- (std::unique_ptr<PassPart>)takePart {
+    os_unfair_lock_lock(&_poolLock);
+    std::unique_ptr<PassPart> part;
+    if (!_freeParts.empty()) {
+        part = std::move(_freeParts.back());
+        _freeParts.pop_back();
+    }
+    os_unfair_lock_unlock(&_poolLock);
+    return part ? std::move(part) : std::make_unique<PassPart>();
+}
+
+- (void)returnPass:(std::unique_ptr<RenderPass>)pass {
+    if (!pass) return;
+    os_unfair_lock_lock(&_poolLock);
+    if (_freePasses.size() < 8) _freePasses.push_back(std::move(pass));
+    os_unfair_lock_unlock(&_poolLock);
+}
+
+- (void)returnPart:(std::unique_ptr<PassPart>)part {
+    if (!part) return;
+    part->reset();                                     // releases all __strong refs, keeps HazardTable capacity warm
+    os_unfair_lock_lock(&_poolLock);
+    if (_freeParts.size() < 16) _freeParts.push_back(std::move(part));
+    os_unfair_lock_unlock(&_poolLock);
+}
 
 - (void)tellScheduled:(AdrenoCommandBuffer *)commandBuffer since:(uint64_t)start error:(NSError *)error {
     const uint64_t end = mach_absolute_time();
