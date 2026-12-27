@@ -3,6 +3,7 @@
 // LPI SoundWire mux, VA/TX/RX macro clocks, SoundWire v2 enumeration, and TX decimators.
 #include <IOKit/IOService.h>
 #include "CaptureHardware.h"
+#include "SoundWire.h"
 // GPL-2.0 capture/Wcd9395.cpp decoupled from MuyuAudioBackend build (待对照 muyu 实时 FDT/厂商模块核实).
 #include "MuyuMicBoard.h"
 #include "../../input/SpmiObserver.h"
