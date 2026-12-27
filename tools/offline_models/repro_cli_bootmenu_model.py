@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Declaration-only CLI and boot choices. SM8635 待对照 muyu 实时 FDT/厂商模块核实。"""
 
 from dataclasses import dataclass

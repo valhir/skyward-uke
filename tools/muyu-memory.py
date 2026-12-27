@@ -149,8 +149,7 @@ def physical_layout(banks, hlos, reserved, *, sku_top_reserve):
     )
 
 
-# TODO(unblock tools/boot-build-kc.py:313): keep default 'auto' temporarily because
-# tools/boot-build-kc.py has unrelated uncommitted edits and calls memory['load'](args.memory_map).
+# Keep default 'auto' until all callers pass an explicit sku_top_reserve policy.
 def load(path, *, sku_top_reserve="auto"):
     if not path or not Path(path).is_file():
         raise ValueError('Provide --memory-map from tools/muyu-memory.py --fdt TARGET.dtb --output muyu-memory.json')

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Synthetic Wi-Fi and Bluetooth policy. Ring sizing, radio timing, identity,
 firmware capabilities and shared power on SM8635 待对照 muyu 实时 FDT/厂商模块核实。
 """

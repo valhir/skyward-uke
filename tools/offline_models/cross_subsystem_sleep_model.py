@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Synthetic P2A-16 sleep handoff and thermal votes. 硬件参数待对照 muyu 实时 FDT/厂商模块核实。"""
 if __package__:
     from .sleep_model import SleepModel, Part

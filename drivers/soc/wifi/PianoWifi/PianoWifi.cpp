@@ -120,7 +120,7 @@ static_assert(pianowifi::kWifiSmmuCbGranule == pianowifi::kWifiIommuGranule,
 #include "WifiSurvey.h"
 #include "WifiWlfw.h"
 #define PIANO_WCN_RAILS_KERNEL
-#include <PianoWcnRails.h>   // the PMU's six rails, shared with PianoBluetooth (docs/drivers/bluetooth.md section 7)
+#include <PianoWcnRails.h>   // the PMU's six rails, shared with PianoBluetooth (docs/drivers/soc/bluetooth/README.md section 7)
 
 using namespace pianowifi;
 

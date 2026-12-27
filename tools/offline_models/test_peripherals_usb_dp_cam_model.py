@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Synthetic E01-E13. SM8635 lane, privacy and transfer behavior 待对照 muyu 实时 FDT/厂商模块核实。"""
 import unittest
 

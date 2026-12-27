@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Synthetic DPU safety contracts. 寄存器语义、物理地址范围与真实 MM0 带宽授权待对照 muyu 实时 FDT/厂商模块核实。"""
 
 from dataclasses import dataclass

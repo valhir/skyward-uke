@@ -5,7 +5,7 @@
 // repeater are read by the kext through the SPMI observer channel, package/PianoPower/SpmiObserver.h, whose only store is the
 // channel's read command; their decoders are here.)
 //
-// What is read, and the rule for each (docs/drivers/usb-host.md section 8):
+// What is read, and the rule for each (docs/drivers/soc/usb/host/README.md section 8):
 //   always      the GCC USB power domains and branch clocks, and TCSR clock references
 //   core on     (USB30 GDSC on, master, cfg_noc and aggre AXI clocks running: PianoDwc3's rule) the DWC3 globals (GCTL with
 //               PRTCAPDIR, GSTS, GUSB2PHYCFG, GUSB3PIPECTL, ...), the device-mode DCTL/DSTS and the QSCRATCH glue words; the eight
@@ -369,7 +369,7 @@ inline Orientation orientation(const TypecView &v, const Qmp &q)
 inline const char *orientationName(unsigned o) { return o == 1 ? "normal" : o == 2 ? "reverse" : "-"; }
 
 // ---------------------------------------------------------------------------------------------------------- role policy
-// The controller has one role at a time (docs/drivers/usb-host.md section 6.2). This is the decision a role manager would take
+// The controller has one role at a time (docs/drivers/soc/usb/host/README.md section 6.2). This is the decision a role manager would take
 // from what is known; level 1 only logs it. UCSI's partner type wins when the DSP's port manager answered (docks: the power role
 // and the data role differ after a PD data-role swap); else the PMIC's terminations.
 enum class Role : uint8_t { none, device, host };

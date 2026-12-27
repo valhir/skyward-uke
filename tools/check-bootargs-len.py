@@ -24,6 +24,7 @@ DEFAULT_TARGETS = (
     ROOT / "boards/muyu/profiles/archive/winZ29-16k-safe.plist",
     ROOT / "boards/muyu/profiles/winZ39-16k-daily-quiet.plist",
     ROOT / "boards/muyu/profiles/winZ40-16k-daily-quiet.plist",
+    ROOT / "boards/muyu/profiles/winZ53-16k-daily-quiet.plist",
 )
 
 

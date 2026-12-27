@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The controller hand-off between PianoDwc3 (device mode, the debug channel) and PianoUsbHost (host mode), docs/drivers/usb-host.md H3.
+// The controller hand-off between PianoDwc3 (device mode, the debug channel) and PianoUsbHost (host mode), docs/drivers/soc/usb/host/README.md H3.
 // Default off: only with piano-usb-handoff=1 does PianoDwc3 answer the platform function below; without it the controller is
 // PianoDwc3's for the whole boot, as before. Shared by both kexts (PianoUsbHost includes it from package/PianoDwc3); no link
 // dependency: PianoUsbHost finds the registered PianoDwc3 service by class and calls

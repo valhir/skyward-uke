@@ -17,6 +17,10 @@ BSD-2-Clause-Patent
   drivers/soc/usb/host/PianoXhciHost
   drivers/soc/video/PianoVideo/vt
   drivers/soc/wifi/PianoWifi
+  drivers/soc/wifi/PianoAirLink, abi/26C5035r-mac17j.json, tooling/awdl-abi.py, include/PianoWifiRadio.h
+  drivers/board/muyu/sensors
+  userland/wifi-services/piano-wifi-supplicant
+  userland/native-metal-v2 (build glue; patches licensed per .license sidecars)
   drivers/soc/gpu/gpu_abi.h, GpuFrame.h
   drivers/common/include/SurfacePixels.h
   pins/mesa.lock.toml, metal-compiler.lock.toml
@@ -53,8 +57,25 @@ MIT
   drivers/soc/usb/host/PianoUsbHost/HubResume.h
   drivers/soc/usb/host/PianoUsbHost/tests/hub_resume_host.cpp
 
-GPL-2.0-only
-  drivers/board/muyu/audio/capture/Wcd9395.cpp
+GPL-2.0-only / GPL-2.0-or-later
+  drivers/board/muyu/audio/capture/Wcd9395.cpp (decoupled from MuyuAudioBackend in Wave C1)
+  image/apfs_vm.py
+  image/packed_ramdisk.py (see image/packed_ramdisk.py.license)
+  image/patches/apfsprogs-root-owner.patch
+  image/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch
+  image/patches/linux-apfs-rw-archive-flags.patch
+  image/patches/linux-apfs-rw-user-data-block-counters.patch
+  Note on Python packaging boundary: the following BSD-2-Clause-Patent build scripts
+  currently import image/apfs_vm.py and/or image/packed_ramdisk.py in-process:
+  image/apfs_macos.py, image/build_volumes.py, image/trust_gate.py,
+  tools/pack-air-cache-overlay.py, tools/project_overlay.py, tools/stage-metal-seed.py.
+  These scripts are host-side build/packaging helpers only and are never linked into XNU or kexts.
+
+OFL-1.1 (embedded font glyph data)
+  firmware/boot-manager/generated/PickerAssets.h
+
+Bundled pure-Python wheel (BSD-2-Clause / MIT; check wheel METADATA)
+  tools/build-support/openstep_parser-2.0.3-py3-none-any.whl
 
 BSD-3-Clause
   drivers/board/muyu/audio/AudioGpr.h, AmpBus.h, MuyuAudio.h

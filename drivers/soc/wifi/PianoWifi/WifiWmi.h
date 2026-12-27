@@ -1362,7 +1362,7 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
   return &entry;
 }
 
-// 2026-11-23 (private/host-checks/20261123-wifi-rejoin/ANALYSIS.md): the list forgets. Before it, a network stayed in the list,
+// 2026-11-23: the list forgets. Before it, a network stayed in the list,
 // and in every SCAN_RESULT airportd read (stamped with the time of the read), long after it was gone: a hotspot switched off
 // was offered to auto-join again and again, every join of it failed, and the list's 32 places filled for good. A full scan
 // begins a round (scanRoundBegin); at its end scanExpire removes every entry not heard in the last `keep` rounds (two:

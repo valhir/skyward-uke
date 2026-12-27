@@ -94,7 +94,11 @@ def check(legacy_risk=False):
     if (len(mesa_series) != len(mesa_files) or set(mesa_series) != mesa_files or
             [(mesa_folder / p).relative_to(ROOT).as_posix() for p in mesa_series] != mesa_pinned):
         raise ValueError("Mesa ir3 series, disk and pins must agree in order")
-    print(f"XNU {len(series)}, platform {len(PLATFORM)}, NativeMetal {len(metal)}, Mesa ir3 {len(mesa_series)} patches checked")
+    turnip_mesa = ROOT / "userland/metal/mesa"
+    turnip_series, turnip_files = inventory(turnip_mesa)
+    if len(turnip_series) != len(turnip_files) or set(turnip_series) != turnip_files:
+        raise ValueError("TurnipMetal Mesa series and disk patches must agree")
+    print(f"XNU {len(series)}, platform {len(PLATFORM)}, NativeMetal {len(metal)}, Mesa ir3 {len(mesa_series)}, TurnipMesa {len(turnip_series)} patches checked")
     if legacy_risk:
         print(*risk_summary(series, index["patches"]), sep="\n")
         print("分类仅用于风险筛查，依赖见 docs/PATCH-CLEANUP-PLAN.md。待对照 muyu 实时 FDT/厂商模块核实")

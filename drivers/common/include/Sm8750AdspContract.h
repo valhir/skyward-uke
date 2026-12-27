@@ -124,7 +124,7 @@ uint32_t sm8750_adsp_quiet(void);
 /* The charger domain's state (as in the health): 0 unknown, 0x1fffffff up, ...; *ups (optional) its transitions to up. */
 uint32_t sm8750_qrtr_charger_pd(uint32_t *ups);
 
-/* ---- USB-C port events (read only; package/PianoPower/PortEvents.c, docs/drivers/displayport.md D2) ----
+/* ---- USB-C port events (read only; package/PianoPower/PortEvents.c, docs/drivers/soc/display/PianoDp/README.md D2) ----
  * The DSP's port notifications (PMIC GLINK owner 0x800c, opcode 0x16: the Type-C/PD state machine's attach, orientation, mux, alt
  * mode SVID, DP pin assignment and HPD), as PianoPower receives them on PMIC_RTR_ADSP_APPS at level 2 after it enabled them. PianoPower
  * does not decode them and stays their only owner: it acknowledges every one (the firmware holds its state machine until then); a

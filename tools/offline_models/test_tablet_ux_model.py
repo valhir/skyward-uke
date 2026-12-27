@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """U01–U16, host-only. SM8635 input and SSC assumptions 待对照 muyu 实时 FDT/厂商模块核实。"""
 import unittest
 from tablet_ux_model import Calibration, Capability, Cover, KeyboardSession, Sensors, Startup

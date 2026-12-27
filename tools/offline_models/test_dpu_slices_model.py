@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """D01-D12 synthetic cases. 寄存器语义与真实 MM0 带宽授权待对照 muyu 实时 FDT/厂商模块核实。"""
 
 import unittest

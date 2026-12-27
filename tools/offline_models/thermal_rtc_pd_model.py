@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """host-only policy replay. Candidate thresholds and sources 待对照 muyu 实时 FDT/厂商模块核实。"""
 from dataclasses import dataclass
 from math import isfinite

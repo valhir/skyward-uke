@@ -1,7 +1,7 @@
 #!/bin/bash
 # Host tests of package/include's shared protocols: Sm8750ScmLock.h (the kernel-wide secure-call lock, docs/scm-lock.md),
-# PianoWcnRails.h (the WCN7860 PMU's rails shared by Wi-Fi and Bluetooth, docs/drivers/bluetooth.md §7.1) and Sm8750MmVotes.h (the
-# MXC/MMCX/MM1 votes shared by video and camera, docs/drivers/camera.md §4.3.1) and Sm8750Spmi.h (the SPMI transaction lock every
+# PianoWcnRails.h (the WCN7860 PMU's rails shared by Wi-Fi and Bluetooth, docs/drivers/soc/bluetooth/README.md §7.1) and Sm8750MmVotes.h (the
+# MXC/MMCX/MM1 votes shared by video and camera, docs/drivers/soc/camera/README.md §4.3.1) and Sm8750Spmi.h (the SPMI transaction lock every
 # kext that drives the PMIC arbiter shares, docs/spmi-lock.md: its test runs PianoWifi's, PianoPower's, PianoInput's, PianoThermal's
 # and PianoTorch's own accessors at once on a model of the arbiter). The build scripts of PianoA830, PianoPower, PianoVideo,
 # PianoCamera, PianoBluetooth and PianoWifi run it before their own tests (one full image build runs it several times already).

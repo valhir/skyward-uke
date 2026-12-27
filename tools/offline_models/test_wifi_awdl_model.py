@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Synthetic W01–W12 and Boot 87/88. SM8635 待对照 muyu 实时 FDT/厂商模块核实。"""
 import unittest
 from dataclasses import replace

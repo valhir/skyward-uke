@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Synthetic tests for V3 and Metal. SM8635 hardware 待对照 muyu 实时 FDT/厂商模块核实。"""
 from hashlib import sha256
 import unittest

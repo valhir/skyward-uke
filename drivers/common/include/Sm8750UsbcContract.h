@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The DSP's UCSI owner for one client kext (PianoUsbHost's UCSI client, docs/drivers/usb-host.md H4): an extension of Sm8750AdspContract.h.
+/* The DSP's UCSI owner for one client kext (PianoUsbHost's UCSI client, docs/drivers/soc/usb/host/README.md H4): an extension of Sm8750AdspContract.h.
  * The DSP's charger firmware serves three owners on PianoPower's GLINK channel PMIC_RTR_ADSP_APPS (not on the IPC router, so a QRTR port
  * cannot reach them): the charger 0x800a (PianoPower's own), the USB Type-C connector interface (UCSI) 0x800b, and the USB-C port
  * notifications 0x800c (PianoPower enables and acknowledges them; a client watches them through Sm8750AdspContract.h's port events,

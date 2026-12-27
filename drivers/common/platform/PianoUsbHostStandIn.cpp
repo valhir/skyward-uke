@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Stand-in for seven Apple SoC kexts Apple's USB host stack reaches through its libraries (scripts/kc-build.py "stands_in_for";
-// docs/drivers/usb-host.md section 5.2): IOUSBHostFamily -> AppleSMC -> RTBuddy / AppleA7IOP / AppleARMPMU /
+// docs/drivers/soc/usb/host/README.md section 5.2): IOUSBHostFamily -> AppleSMC -> RTBuddy / AppleA7IOP / AppleARMPMU /
 // AppleEmbeddedTempSensor, IOAccessoryManager -> AppleOnboardSerial, and IOSlowAdaptiveClockingFamily. They drive Apple's own SoC
 // blocks (the SMC, its RTKit coprocessor, the PMU, the serial ports), which piano does not have. The link report (kc-build27-piano.py
 // with the stack kept, "stand-ins lack:") names what the kept kexts reference in these seven: two metaclasses, by pointer only (no

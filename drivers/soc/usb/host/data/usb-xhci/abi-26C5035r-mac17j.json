@@ -9,7 +9,7 @@
   "fixture_source": "UniXNU-sheng (unixnu-research/UniXNU-sheng, main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af): scripts/usb-xhci-26C5035r.json",
   "fixture_sha256": "c6d7ad3855b213b794b11f5a6efc4922cc957cf6285e000ad69dac7ab661946b",
   "fixture_licence": "BSD-2-Clause-Patent (UniXNU contributors)",
-  "checked": "every slot target, PAC diversity and the instance size re-derived from the kernel collection above (tooling/k27/xhci-abi.py check-kc, which reads the collection's chained fixups): 427/427 slots equal, instance size 0xf88; the offline analysis is private/host-checks/20261114-xhci/REPORT.md",
+  "checked": "every slot target, PAC diversity and the instance size re-derived from the kernel collection above (tooling/k27/xhci-abi.py check-kc, which reads the collection's chained fixups): 427/427 slots equal, instance size 0xf88",
   "date": "2026-11-14"
  },
  "collection_slide": "0x1f000000000",

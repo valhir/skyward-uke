@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host-only V3 and Metal contracts. SM8635 DMA, clocks and fences 待对照 muyu 实时 FDT/厂商模块核实。"""
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -238,6 +239,8 @@ def verify_native_metal():
         lock = tomllib.loads((root / "pins/native-metal-v2.lock.toml").read_text("utf-8"))
         contents = {}
         for path in (root / PREFIX).iterdir():
+            if path.name.endswith(".patch.license"):
+                continue
             if path.is_symlink() or not path.is_file() or (
                     path.name != "series" and path.suffix != ".patch"):
                 return False

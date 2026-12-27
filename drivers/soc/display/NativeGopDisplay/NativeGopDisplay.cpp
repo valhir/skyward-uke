@@ -20,7 +20,7 @@
 // opt-in ADT's own node), not with boot-arg native-gop-display=0, and not when an /arm-io/virtio-gpu exists (a virtual machine's
 // ADT, where another display driver owns the nub); the refusal strings below still name the VM-era display kext of that case. One
 // display is published either way, unless PianoDp's D6 probe is armed (piano-dp=1 with piano-dp-fake=S or piano-dp-fake-boot=1,
-// package/PianoDp/DpFake.h, docs/drivers/displayport.md D6): then the nub reports two display ports and a second instance of this
+// package/PianoDp/DpFake.h, docs/drivers/soc/display/PianoDp/README.md D6): then the nub reports two display ports and a second instance of this
 // class, matched by the personality NativeGopDisplayExternal, is a test display backed by a RAM surface, disconnected until its plug
 // schedule connects it, that touches no hardware. Without those arguments its probe refuses silently and nothing of it runs.
 //
@@ -970,7 +970,7 @@ private:
     // swapped before its work was done (a GPU) is shown complete once it finishes. Only while the family keeps it on screen (it does
     // not hand a surface on a layer back to WindowServer); a frame whose fence wait saw the GPU done needs only the last.
     unsigned fSwapInfoRead, fSwapInfoWrite;
-    // D6 (docs/drivers/displayport.md, package/PianoDp/DpFake.h): the second instance, matched by the personality whose
+    // D6 (docs/drivers/soc/display/PianoDp/README.md, package/PianoDp/DpFake.h): the second instance, matched by the personality whose
     // NativeGopDisplayRole is "piano-dp-fake". It has no framebuffer: a RAM surface stands in (its copies and thumbnails go there,
     // nothing scans it out), none of the panel's callouts run (backlight, PianoDpu), and it starts disconnected until the plug
     // schedule connects it (connected from the start with piano-dp-fake-boot=1). Its VBL timer stops while it is disconnected.

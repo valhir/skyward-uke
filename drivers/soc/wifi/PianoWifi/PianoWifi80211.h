@@ -6,7 +6,7 @@
 //
 // What it adds, all of it public KPI or the families' own exported functions (no Apple class is subclassed, nothing is added to
 // the collection):
-//   - the identity airportd's enumeration and SystemConfiguration look for (private/host-checks/20261114-io80211/REPORT.md section
+//   - the identity airportd's enumeration and SystemConfiguration look for ( section
 //     4): the controller's class chain carries the name IO80211Controller (a class of ours by that name, between PianoWifiEthernet
 //     and this one: IO80211Family is not in our native collection, so the name is free; IOKit matching and IOObjectConformsTo
 //     compare class names), the interface carries IO80211InterfaceRole = "Infrastructure", and its ifnet the Wi-Fi subfamily

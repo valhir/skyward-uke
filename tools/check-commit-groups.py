@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compare the RAM review checklist with the current worktree, read-only."""
 import argparse
 from collections import Counter

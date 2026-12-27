@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """One-shot suspend transactions on a virtual millisecond clock, host-only.
 
 All budgets and wake sources are candidates. 待对照 muyu 实时 FDT/厂商模块核实。

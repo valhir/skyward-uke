@@ -6,7 +6,7 @@
 //                    domains and clocks, the DWC3 role (GCTL.PRTCAPDIR), PHY and glue words, the xHCI capability words (only with
 //                    the core powered and clocked), the xHCI operational/port words and extended capabilities (only in host/OTG
 //                    mode), the QMP PHY's Type-C mux and PCS words (only with its power domain and clocks on), and the role the
-//                    policy of docs/drivers/usb-host.md section 6 would choose
+//                    policy of docs/drivers/soc/usb/host/README.md section 6 would choose
 //   piano-usbhost=2  the same, then a watch: the Type-C state, the core's role and the PHY's mux re-read every
 //                    piano-usbhost-period ms for piano-usbhost-watch s; a line for every change (plug, unplug, orientation)
 // Levels 1 and 2 write nothing: every MMIO access is a load (UsbHostSurvey.h has no store); the only store is the SPMI observer
@@ -154,7 +154,7 @@ void readArgs()
   gArgs.irq = bootArg("piano-usbhost-irq", 1) != 0;
   gArgs.ir12 = bootArg("piano-usbhost-ir12", standalone::defaultIr12Poll(true) ? 1u : 0u) != 0;
   // piano-usbhost-a2=1 (level 6): the controller class is our own PianoXhciHost (path A2: five overrides of the collection's
-  // AppleUSBXHCI, docs/drivers/usb-host.md §5.4), linked only into a PIANO_USBHOST_A2=1 collection. 0: Apple's class itself (A1).
+  // AppleUSBXHCI, docs/drivers/soc/usb/host/README.md §5.4), linked only into a PIANO_USBHOST_A2=1 collection. 0: Apple's class itself (A1).
   const uint32_t effectiveLevel = (gArgs.level >= 1 && gArgs.level <= 6) ? gArgs.level : 2;
   gArgs.probe = bootArg("piano-usbhost-probe", standalone::defaultHostProbe(true, effectiveLevel) ? 1u : 0u) != 0;
   gArgs.a2 = bootArg("piano-usbhost-a2", standalone::defaultUseA2(true) ? 1u : 0u) != 0;
@@ -1263,7 +1263,7 @@ PianoUsbHostNub *makeNub()
     nub->setDeviceMemory(ranges);
     nub->setName("usb-host0");
     nub->setProperty("bus-number", zero);
-    nub->setProperty("piano-usbhost-nub", "DWC3 usb@a600000 xHCI window, SPI 133 (docs/drivers/usb-host.md H6)");
+    nub->setProperty("piano-usbhost-nub", "DWC3 usb@a600000 xHCI window, SPI 133 (docs/drivers/soc/usb/host/README.md H6)");
     ok = nub->attach(IOService::getPlatform());
   }
   OSSafeReleaseNULL(ranges);
@@ -1436,7 +1436,7 @@ void traceBoot(IOService *self)
 }
 
 // The controller class level 6 attaches to the nub: Apple's own (path A1) or our three-override subclass (path A2,
-// piano-usbhost-a2=1; docs/drivers/usb-host.md §5.4), each with the kext that defines it.
+// piano-usbhost-a2=1; docs/drivers/soc/usb/host/README.md §5.4), each with the kext that defines it.
 const char *controllerClass() { return gArgs.a2 ? "PianoXhciHost" : "AppleUSBXHCI"; }
 const char *controllerKext() { return gArgs.a2 ? "com.unixnu.driver.PianoXhciHost" : "com.apple.driver.usb.AppleUSBXHCI"; }
 
@@ -3065,7 +3065,7 @@ bool PianoUsbHost::start(IOService *provider)
   const uint32_t asked = gArgs.level;
   gArgs.level = runLevel(asked);
   if (gArgs.level != asked)
-    note("piano-usbhost=%u: levels 1 to 6 exist (docs/drivers/usb-host.md section 8); running 2", asked);
+    note("piano-usbhost=%u: levels 1 to 6 exist (docs/drivers/soc/usb/host/README.md section 8); running 2", asked);
   const uint32_t usb = bootArg("piano-usb", 2);
   const bool powerWaitsForHost = asked >= 5 && asked <= 6 && usb < 2;
   if (gArgs.level >= 5 && usb >= 2) {

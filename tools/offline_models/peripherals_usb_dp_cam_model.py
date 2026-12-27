@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline E01-E13. SM8635 DP lanes, camera and USB DMA 待对照 muyu 实时 FDT/厂商模块核实。"""
 
 verification_level = "host-only"

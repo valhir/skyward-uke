@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoUsbHost levels 3 and 4 (docs/drivers/usb-host.md H3/H4): what the port's witnesses say together, and the role switch between
+// PianoUsbHost levels 3 and 4 (docs/drivers/soc/usb/host/README.md H3/H4): what the port's witnesses say together, and the role switch between
 // PianoDwc3's device mode and our host mode. Portable, no I/O (host tests in tests/ucsi_host.cpp).
 //   witnesses  UCSI's GET_CONNECTOR_STATUS (UcsiClient.h: connected, partner type, power direction, the 2.x orientation bit), the
 //              DSP's port notification (owner 0x800c: orientation and mux state), optional GPIO (unused on muyu, read at each

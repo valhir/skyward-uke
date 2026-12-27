@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """T05–T07 and P2A-16. 时序及硬件参数待对照 muyu 实时 FDT/厂商模块核实。"""
 import unittest
 

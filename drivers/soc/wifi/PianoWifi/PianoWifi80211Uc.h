@@ -7,11 +7,11 @@
 // but its corewifi/WiFiManager half never built its per-interface object (`wdutil`: Interface Name (null); CoreWLAN's scan empty),
 // and over a whole boot the only client of our service was the family's own `IOEthernetInterface`. The user-space IO80211 library
 // prefers `IOServiceOpen` on the service it finds by `IOInterfaceName` and falls back to the ioctls for *that* bind; the
-// per-interface object may not fall back (inferred, private/host-checks/20261114-flash/wm2-diag.md section 5 Rank 1). So this
+// per-interface object may not fall back. So this
 // offers a client to open and answers the two selectors that bind needs, and logs **everything** that opens us: that one boot
 // tells whether adoption is bind-gated.
 //
-// The selectors come from the host analysis of 27.3's IO80211 (private/host-checks/20261114-io80211/REPORT.md section 2.1 and
+// The selectors come from the host analysis of 27.3's IO80211 ( section 2.1 and
 // docs/drivers/wifi-menu.md section 5.7): 0 an apple80211 request in a 0x3c30-byte structure, 1 `useIOUCWhenPossible`,
 // 7 DriverKit support, 5 "use the event pipe", 6 the same as 0 with a 0x3c030-byte structure. No Apple code is used: the request
 // numbers and the two field offsets are data, and the answers are our own (WifiApple80211.h).

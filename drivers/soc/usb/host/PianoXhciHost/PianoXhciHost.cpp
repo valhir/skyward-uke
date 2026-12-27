@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoXhciHost: the smallest subclass of this kernel collection's generic Apple xHCI driver that a Qualcomm DWC3 controller needs
-// (path **A2** of docs/drivers/usb-host.md §5.4; the owner approved the binary analysis behind it on 2026-11-14). It adds no
+// (path **A2** of docs/drivers/soc/usb/host/README.md §5.4; the owner approved the binary analysis behind it on 2026-11-14). It adds no
 // instance field and six behavioural overrides of the 427 virtual slots:
 //
 //   slot 260  the highest power state a power domain allows: off (0), once, when the domain comes back from a system sleep while
@@ -10,7 +10,7 @@
 //   slot 292  the desired/default power state: always on (3) for a bounded host session. Once the root ports exist, Apple's family
 //             leaves the controller's power to them, and an idle port would let it fall to off; what wakes it on Apple's hardware
 //             is the Type-C transport's cable report, which this provider does not have. Our role manager only creates this
-//             controller while a peripheral is on the cable (docs/drivers/usb-host.md §6.1).
+//             controller while a peripheral is on the cable (docs/drivers/soc/usb/host/README.md §6.1).
 //   slot 395  the primary interrupt: the original primary handler, then OSBitOrAtomic(1, isochronousWork()) +
 //             isochronousInterrupt(nullptr, 0). Only interrupter 0 is wired to GIC SPI 133 on this SoC, so with route-ir0
 //             isochronous transfer events arrive on interrupter 0 and require an explicit drain to finish UAC1/UAC2 requests.
@@ -19,7 +19,7 @@
 //             CCS&&PED port is asked to enter PLS=3) so hubs and peripherals do not stall in U3 without Apple Type-C wake plumbing.
 //   slot 421  the 64-bit register write: the high half first, then the low half, each followed by a barrier - Linux's
 //             `write-64-hi-lo-quirk`, which every DWC3 host carries. The base class of this collection reaches a **4-byte** write
-//             helper for 64-bit registers (private/host-checks/20261114-xhci/REPORT.md §1), so a ring above 4 GiB would be latched
+//             helper for 64-bit registers, so a ring above 4 GiB would be latched
 //             with half an address without this override; the read/modify/write accessors dispatch through slots 419 and 421, so
 //             they are fixed by the same two.
 //

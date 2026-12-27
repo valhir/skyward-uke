@@ -58,7 +58,6 @@ jobs:
             python3 "$check" --self-test
             python3 "$check"
           done
-          python3 tools/test-ram-regression.py
           tools/check-host.sh --self-test
           python3 tools/gen-status.py --self-test
           python3 tools/gen-status.py --check

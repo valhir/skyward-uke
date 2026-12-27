@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The two 64-bit register accesses a DWC3 xHCI needs, as the only behaviour PianoXhciHost adds to Apple's generic xHCI driver
-// (docs/drivers/usb-host.md §5.4, path A2). Templated on a register file so that the same code runs in the kext and in the host
+// (docs/drivers/soc/usb/host/README.md §5.4, path A2). Templated on a register file so that the same code runs in the kext and in the host
 // test (tests/reg64_host.cpp): REGS is anything with
 //
 //   uint32_t load(uint64_t offset);  void store(uint64_t offset, uint32_t value);  void barrier();
@@ -8,7 +8,7 @@
 // Why: every DWC3 host carries Linux's `write-64-hi-lo-quirk` (xhci-plat.c / host.c; Project-SunUEFI saw the same order in
 // Xiaomi's stock kernel): a 64-bit xHCI register is two 32-bit accesses and the **high half must be stored first**, so that the
 // controller latches the whole address when the low half arrives. The base class of this collection reaches an 8-byte read helper
-// for the 64-bit read, but only a 4-byte write helper for the 64-bit write (private/host-checks/20261114-xhci/REPORT.md §1), so
+// for the 64-bit read, but only a 4-byte write helper for the 64-bit write, so
 // the write override is what makes rings above 4 GiB work at all, and the read override makes the pair symmetric (the base read
 // would be one 8-byte access, which this controller does not promise to answer as one).
 //

@@ -42,7 +42,7 @@ def _missing_quoted_headers(path, include_dirs):
 
 
 def discover():
-    dirs = sorted(p for root in ("boot", "drivers", "firmware", "userland")
+    dirs = sorted(p for root in ("boot", "drivers", "firmware", "userland", "tools")
                   for p in Path(root).rglob("tests") if p.is_dir())
     runners = [p for d in dirs for p in d.iterdir()
                if p.name in ("run-host-tests.sh", "run_host_tests.py", "run.sh")]
@@ -52,8 +52,14 @@ def discover():
         if any(p.parent.parent in d.parents for p in runners):
             continue
         for p in sorted(d.iterdir()):
-            if p.suffix in (".cpp", ".c", ".py") and p not in _NON_STANDALONE_TESTS:
+            if p.suffix in (".cpp", ".cc", ".c", ".py") and p not in _NON_STANDALONE_TESTS:
                 yield p
+    extra_standalone = [
+        Path("drivers/board/muyu/audio/output/output_volume_host.cpp"),
+    ]
+    for p in extra_standalone:
+        if p.is_file():
+            yield p
     micns_build = Path("userland/audio-mic-ns/build.sh")
     if micns_build.is_file():
         yield micns_build
