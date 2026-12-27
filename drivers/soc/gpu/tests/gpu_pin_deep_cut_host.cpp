@@ -350,7 +350,7 @@ TestEnv *TestEnv::gActive = nullptr;
 static void checkCond(bool cond, const char *msg, int line)
 {
     if (!cond) {
-        fprintf(stderr, "FAIL z49_pin_deep_cut_host line %d: %s\n", line, msg);
+        fprintf(stderr, "FAIL gpu_pin_deep_cut_host line %d: %s\n", line, msg);
         exit(1);
     }
 }
@@ -827,6 +827,6 @@ int main()
     testSmmuGranularityAndReserveHints();
     testConcurrentRetinaPinningAndReclaim();
     resetHostCalls();
-    printf("z49_pin_deep_cut_host: PASS (all 4 groups)\n");
+    printf("gpu_pin_deep_cut_host: PASS (all 4 groups)\n");
     return 0;
 }

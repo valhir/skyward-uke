@@ -684,6 +684,6 @@ int main()
     /* Compile-time sanity check on GL broker open types referenced in NativeAdrenoPublish.cpp. */
     CHECK(uint32_t(NativeAdrenoGlSurfaceOpenType0) != uint32_t(GpuOpenType));
     CHECK(uint32_t(NativeAdrenoGlSurfaceOpenType2) != uint32_t(GpuOpenType));
-    printf("z44_kmd_dcvs_host: PASS (all 10 groups)\n");
+    printf("gpu_kmd_dcvs_host: PASS (all 10 groups)\n");
     return 0;
 }

@@ -242,6 +242,6 @@ int main() {
     testA7xxRegistersAndHeaders();
     testDrawCommandsLayoutAndPrefetchCompat();
     testSourceInvariants();
-    std::printf("PASS: test_z61_icb_a735_packets (4 A7XX regs, 17+ odd-parity PM4 headers, DrawCommands layout, SP_FS_PREFETCH, Mesa 0031, ICB env gates)\n");
+    std::printf("PASS: test_metal_icb_a735_packets (4 A7XX regs, 17+ odd-parity PM4 headers, DrawCommands layout, SP_FS_PREFETCH, Mesa 0031, ICB env gates)\n");
     return 0;
 }

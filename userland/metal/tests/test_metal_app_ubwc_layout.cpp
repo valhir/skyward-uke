@@ -141,6 +141,6 @@ void testPluginSourceNoPersistentPoison() {
 int main() {
     testUbwcLayoutParityAndBounds();
     testPluginSourceNoPersistentPoison();
-    std::printf("PASS: test_z47_app_ubwc_layout (UBWC4 bounds, SurfacePixels parity, Plugin non-persistent policy)\n");
+    std::printf("PASS: test_metal_app_ubwc_layout (UBWC4 bounds, SurfacePixels parity, Plugin non-persistent policy)\n");
     return 0;
 }

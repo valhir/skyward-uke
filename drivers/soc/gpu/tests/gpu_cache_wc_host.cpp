@@ -164,7 +164,7 @@ static void resetCounters()
 static void checkEq(bool cond, const char *msg, int line)
 {
     if (!cond) {
-        fprintf(stderr, "FAIL z45_gpu_cache_host line %d: %s\n", line, msg);
+        fprintf(stderr, "FAIL gpu_cache_wc_host line %d: %s\n", line, msg);
         exit(1);
     }
 }
@@ -309,6 +309,6 @@ int main()
     testGeneralDedupPath();
     testGpuMemoryWireZeroChurn();
     testBatchedReassert64Pages();
-    printf("z45_gpu_cache_host: PASS (all 4 groups)\n");
+    printf("gpu_cache_wc_host: PASS (all 4 groups)\n");
     return 0;
 }

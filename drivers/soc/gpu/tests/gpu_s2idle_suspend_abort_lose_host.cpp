@@ -591,6 +591,6 @@ int main()
     testDrainSpinThenSleepPacing();
     for (A830Call *c : gCalls) delete c;
     gCalls.clear();
-    puts("z49b_s2idle_suspend_abort_lose_host: PASS (4 tests)");
+    puts("gpu_s2idle_suspend_abort_lose_host: PASS (4 tests)");
     return 0;
 }

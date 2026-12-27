@@ -109,12 +109,12 @@ int main(int argc, char **argv) {
 
 def main() -> int:
     if sys.platform != "darwin":
-        print("SKIP: test_z47_plugin_prefs requires macOS CoreFoundation/Foundation")
+        print("SKIP: test_metal_plugin_prefs requires macOS CoreFoundation/Foundation")
         return 0
-    with tempfile.TemporaryDirectory(prefix="z47_plugin_prefs_") as td:
+    with tempfile.TemporaryDirectory(prefix="metal_plugin_prefs_") as td:
         td_path = Path(td)
         src = td_path / "harness.mm"
-        exe = td_path / "z47_plugin_prefs_harness"
+        exe = td_path / "metal_plugin_prefs_harness"
         src.write_text(OBJCXX_HARNESS, encoding="utf-8")
         subprocess.check_call([
             "clang++", "-std=c++20", "-Wall", "-Wextra", "-Werror",
@@ -135,7 +135,7 @@ def main() -> int:
         subprocess.check_call([str(exe), "legacy_poison"], env=base_env)
         subprocess.check_call([str(exe), "heal_poison"], env=ubwc_env)
         subprocess.check_call([str(exe), "verify_unpoisoned"], env=ubwc_env)
-    print("PASS: test_z47_plugin_prefs (volatile NSArgumentDomain, zero cfprefsd poison, legacy heal)")
+    print("PASS: test_metal_plugin_prefs (volatile NSArgumentDomain, zero cfprefsd poison, legacy heal)")
     return 0
 
 

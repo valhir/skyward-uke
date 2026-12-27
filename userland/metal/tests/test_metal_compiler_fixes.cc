@@ -315,6 +315,6 @@ int main() {
         CHECK(st.maxTotalThreads > 0 && st.maxTotalThreads <= shader::mostThreads);
     }
 
-    std::printf("PASS: test_z53_compiler_fixes (C1_quadBallot128, C3_sat_round, C13_clone_and_retry, SP_FS_PREFETCH_uniform)\n");
+    std::printf("PASS: test_metal_compiler_fixes (C1_quadBallot128, C3_sat_round, C13_clone_and_retry, SP_FS_PREFETCH_uniform)\n");
     return 0;
 }

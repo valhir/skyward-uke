@@ -343,6 +343,6 @@ int main() {
     testP0RuntimeCompatFixes();
     testCountersAndA7xxTimestampOffset();
     testMetal4OpenGLAndA735Identity();
-    std::printf("PASS: test_z54_metal4_gl_cl_umd (MultiSegUAF, Wire16/17, HazardsReadUnits, P0Fixes, PR767/A7XX, Metal4/GL/A735)\n");
+    std::printf("PASS: test_metal_4_gl_cl_umd (MultiSegUAF, Wire16/17, HazardsReadUnits, P0Fixes, PR767/A7XX, Metal4/GL/A735)\n");
     return 0;
 }

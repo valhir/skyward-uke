@@ -277,6 +277,6 @@ int main() {
         CHECK(fsStage.directTextures == 1 && fsStage.directSamplers == 1);
     }
 
-    std::printf("PASS: test_z45_compiler_directslot (provenance_pack=set1, provenance_split=set1, argbuf=set0, vertex_rec=set0, bad_stride=set0, e2e_argbuf=0, e2e_direct=1, spill_rollback_ok)\n");
+    std::printf("PASS: test_metal_compiler_directslot (provenance_pack=set1, provenance_split=set1, argbuf=set0, vertex_rec=set0, bad_stride=set0, e2e_argbuf=0, e2e_direct=1, spill_rollback_ok)\n");
     return 0;
 }

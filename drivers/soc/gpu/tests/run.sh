@@ -40,7 +40,7 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/drivers/Adreno740" \
   -I "$GPU_DIR/kits/AdrenoPM4" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z44_kmd_dcvs_host.cpp" \
+  "$TESTS_DIR/gpu_kmd_dcvs_host.cpp" \
   "$GPU_DIR/core/GpuDevice.cpp" \
   "$GPU_DIR/core/GpuResidency.cpp" \
   "$GPU_DIR/core/GpuScheduler.cpp" \
@@ -52,8 +52,8 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/ArmSmmu4KPaged.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z44_kmd_dcvs_host"
-"$TMP/z44_kmd_dcvs_host"
+  -o "$TMP/gpu_kmd_dcvs_host"
+"$TMP/gpu_kmd_dcvs_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
   -DMUYU_GPU_CORE_HOST_TEST=1 \
@@ -65,7 +65,7 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/drivers/Adreno740" \
   -I "$GPU_DIR/kits/AdrenoPM4" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z45_kmd_host.cpp" \
+  "$TESTS_DIR/gpu_preempt_sched_l2block_host.cpp" \
   "$GPU_DIR/core/GpuDevice.cpp" \
   "$GPU_DIR/core/GpuResidency.cpp" \
   "$GPU_DIR/core/GpuScheduler.cpp" \
@@ -77,8 +77,8 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/ArmSmmu4KPaged.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z45_kmd_host"
-"$TMP/z45_kmd_host"
+  -o "$TMP/gpu_preempt_sched_l2block_host"
+"$TMP/gpu_preempt_sched_l2block_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
   -DMUYU_GPU_CORE_HOST_TEST=1 \
@@ -86,11 +86,11 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/macos/tests/stubs_mem" \
   -I "$GPU_DIR" \
   -I "$GPU_DIR/core" \
-  "$TESTS_DIR/z45_gpu_cache_host.cpp" \
+  "$TESTS_DIR/gpu_cache_wc_host.cpp" \
   "$GPU_DIR/core/GpuCache.cpp" \
   "$GPU_DIR/core/GpuMemory.cpp" \
-  -o "$TMP/z45_gpu_cache_host"
-"$TMP/z45_gpu_cache_host"
+  -o "$TMP/gpu_cache_wc_host"
+"$TMP/gpu_cache_wc_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
   -DMUYU_GPU_CORE_HOST_TEST=1 \
@@ -99,15 +99,15 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR" \
   -I "$GPU_DIR/core" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z46_sandbox_pin_host.cpp" \
+  "$TESTS_DIR/gpu_sandbox_pin_host.cpp" \
   "$GPU_DIR/core/GpuCache.cpp" \
   "$GPU_DIR/core/GpuMemory.cpp" \
   "$GPU_DIR/core/GpuSpace.cpp" \
   "$TMP/ArmSmmu4KPaged.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z46_sandbox_pin_host"
-"$TMP/z46_sandbox_pin_host"
+  -o "$TMP/gpu_sandbox_pin_host"
+"$TMP/gpu_sandbox_pin_host"
 
 "$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
@@ -121,12 +121,12 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/package" \
   -I "$GPU_DIR/drivers/Adreno740" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z46_suspend_smmu_host.cpp" \
+  "$TESTS_DIR/gpu_suspend_smmu_host.cpp" \
   "$TMP/ArmSmmu4KStreams.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z46_suspend_smmu_host"
-"$TMP/z46_suspend_smmu_host"
+  -o "$TMP/gpu_suspend_smmu_host"
+"$TMP/gpu_suspend_smmu_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
   -DMUYU_GPU_CORE_HOST_TEST=1 \
@@ -138,7 +138,7 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/drivers/Adreno740" \
   -I "$GPU_DIR/kits/AdrenoPM4" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z47_surface_pin_host.cpp" \
+  "$TESTS_DIR/gpu_surface_pin_host.cpp" \
   "$GPU_DIR/core/GpuDevice.cpp" \
   "$GPU_DIR/core/GpuResidency.cpp" \
   "$GPU_DIR/core/GpuScheduler.cpp" \
@@ -150,8 +150,8 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/ArmSmmu4KPaged.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z47_surface_pin_host"
-"$TMP/z47_surface_pin_host"
+  -o "$TMP/gpu_surface_pin_host"
+"$TMP/gpu_surface_pin_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
   -DMUYU_GPU_CORE_HOST_TEST=1 \
@@ -163,7 +163,7 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/drivers/Adreno740" \
   -I "$GPU_DIR/kits/AdrenoPM4" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z49_pin_deep_cut_host.cpp" \
+  "$TESTS_DIR/gpu_pin_deep_cut_host.cpp" \
   "$GPU_DIR/core/GpuDevice.cpp" \
   "$GPU_DIR/core/GpuResidency.cpp" \
   "$GPU_DIR/core/GpuScheduler.cpp" \
@@ -175,8 +175,8 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/ArmSmmu4KPaged.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z49_pin_deep_cut_host"
-"$TMP/z49_pin_deep_cut_host"
+  -o "$TMP/gpu_pin_deep_cut_host"
+"$TMP/gpu_pin_deep_cut_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
   -DMUYU_GPU_CORE_HOST_TEST=1 \
@@ -188,7 +188,7 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/drivers/Adreno740" \
   -I "$GPU_DIR/kits/AdrenoPM4" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z49b_s2idle_suspend_abort_lose_host.cpp" \
+  "$TESTS_DIR/gpu_s2idle_suspend_abort_lose_host.cpp" \
   "$GPU_DIR/core/GpuDevice.cpp" \
   "$GPU_DIR/core/GpuResidency.cpp" \
   "$GPU_DIR/core/GpuScheduler.cpp" \
@@ -200,8 +200,8 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/ArmSmmu4KPaged.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z49b_s2idle_suspend_abort_lose_host"
-"$TMP/z49b_s2idle_suspend_abort_lose_host"
+  -o "$TMP/gpu_s2idle_suspend_abort_lose_host"
+"$TMP/gpu_s2idle_suspend_abort_lose_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
   -DMUYU_GPU_CORE_HOST_TEST=1 \
@@ -213,7 +213,7 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/drivers/Adreno740" \
   -I "$GPU_DIR/kits/AdrenoPM4" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z50_pin_counters_host.cpp" \
+  "$TESTS_DIR/gpu_pin_counters_host.cpp" \
   "$GPU_DIR/core/GpuDevice.cpp" \
   "$GPU_DIR/core/GpuResidency.cpp" \
   "$GPU_DIR/core/GpuScheduler.cpp" \
@@ -225,8 +225,8 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/ArmSmmu4KPaged.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z50_pin_counters_host"
-"$TMP/z50_pin_counters_host"
+  -o "$TMP/gpu_pin_counters_host"
+"$TMP/gpu_pin_counters_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
   -DMUYU_GPU_CORE_HOST_TEST=1 \
@@ -238,7 +238,7 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/drivers/Adreno740" \
   -I "$GPU_DIR/kits/AdrenoPM4" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z50b_map285_noncontig_tables_host.cpp" \
+  "$TESTS_DIR/gpu_noncontig_tables_host.cpp" \
   "$GPU_DIR/core/GpuDevice.cpp" \
   "$GPU_DIR/core/GpuResidency.cpp" \
   "$GPU_DIR/core/GpuScheduler.cpp" \
@@ -250,8 +250,8 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/ArmSmmu4KPaged.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z50b_map285_noncontig_tables_host"
-"$TMP/z50b_map285_noncontig_tables_host"
+  -o "$TMP/gpu_noncontig_tables_host"
+"$TMP/gpu_noncontig_tables_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" -pthread \
   -DMUYU_GPU_CORE_HOST_TEST=1 \
@@ -264,7 +264,7 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$GPU_DIR/drivers/Adreno740" \
   -I "$GPU_DIR/kits/AdrenoPM4" \
   -I "$GPU_DIR/kits/ArmSmmu4K" \
-  "$TESTS_DIR/z54_kmd_isolation_sched_host.cpp" \
+  "$TESTS_DIR/gpu_kmd_isolation_sched_host.cpp" \
   "$GPU_DIR/core/GpuDevice.cpp" \
   "$GPU_DIR/core/GpuResidency.cpp" \
   "$GPU_DIR/core/GpuScheduler.cpp" \
@@ -276,5 +276,5 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/ArmSmmu4KPaged.o" \
   "$TMP/ArmSmmu4KProgram.o" \
   "$TMP/ArmSmmu4KContext.o" \
-  -o "$TMP/z54_kmd_isolation_sched_host"
-"$TMP/z54_kmd_isolation_sched_host"
+  -o "$TMP/gpu_kmd_isolation_sched_host"
+"$TMP/gpu_kmd_isolation_sched_host"

@@ -147,6 +147,6 @@ int main() {
         assert(!vol3dUnaligned.directSingleCall);
     }
 
-    std::printf("PASS: test_z49b_tiling_formats\n");
+    std::printf("PASS: test_metal_tiling_formats\n");
     return 0;
 }

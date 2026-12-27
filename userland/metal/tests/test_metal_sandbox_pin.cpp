@@ -106,6 +106,6 @@ void testWebKitGpuSilentSelectors() {
 int main() {
     testRetinaSurfaceWorkingSet();
     testWebKitGpuSilentSelectors();
-    std::printf("PASS: test_z46_sandbox_pin (retina_lru=128/256MiB/4s, silent_selectors_10_14_15)\n");
+    std::printf("PASS: test_metal_sandbox_pin (retina_lru=128/256MiB/4s, silent_selectors_10_14_15)\n");
     return 0;
 }

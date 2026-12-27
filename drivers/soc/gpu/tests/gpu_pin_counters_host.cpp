@@ -118,7 +118,7 @@ bool GpuPagesUncached(const GpuSpan *, size_t) { return false; }
 static void checkCond(bool cond, const char *msg, int line)
 {
     if (!cond) {
-        fprintf(stderr, "FAIL z50_pin_counters_host line %d: %s\n", line, msg);
+        fprintf(stderr, "FAIL gpu_pin_counters_host line %d: %s\n", line, msg);
         exit(1);
     }
 }
@@ -854,6 +854,6 @@ int main()
     testSmmuGranularityCounters();
     testFormattingAndConcurrentStress();
     resetHostCalls();
-    printf("PASS: z50_pin_counters_host (seen-id ring, new/repin_id/repin_ptr, phase buckets, 4k/64k/2m granularity, pin_stats fmt + MT stress)\n");
+    printf("PASS: gpu_pin_counters_host (seen-id ring, new/repin_id/repin_ptr, phase buckets, 4k/64k/2m granularity, pin_stats fmt + MT stress)\n");
     return 0;
 }

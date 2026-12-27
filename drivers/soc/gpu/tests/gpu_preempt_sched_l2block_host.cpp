@@ -147,7 +147,7 @@ IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t, size_t len, I
 static void checkEq(bool cond, const char *msg, int line)
 {
     if (!cond) {
-        fprintf(stderr, "FAIL z45_kmd_host line %d: %s\n", line, msg);
+        fprintf(stderr, "FAIL gpu_preempt_sched_l2block_host line %d: %s\n", line, msg);
         exit(1);
     }
 }
@@ -1058,6 +1058,6 @@ int main()
     testPrioritySchedulerDualRing();
     testSmmuL2BlockMappingsAndGpuSpace();
     for (A830Call *c : gCalls) delete c;
-    printf("z45_kmd_host: PASS (all 4 groups)\n");
+    printf("gpu_preempt_sched_l2block_host: PASS (all 4 groups)\n");
     return 0;
 }

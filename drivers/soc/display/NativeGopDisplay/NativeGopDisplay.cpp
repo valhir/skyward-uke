@@ -60,8 +60,8 @@
 #include "GopDensity.h"
 #include "GopFence.h"
 #include "GopPanelPower.h"
-#include "../PianoBacklight/PianoBacklightClient.h"
-#include "../PianoTouch/PianoTouchClient.h"
+#include "../common/PianoBacklightClient.h"
+#include "../common/PianoTouchClient.h"
 #include "GopRefresh.h"                        // the fixed refresh contract (native-gop-display-120=1; tests/gop_host.cpp)
 #include "GopRelatch.h"                        // pre-row-0 late GPU fence relatch (native-gop-display-relatch=1; tests/gop_host.cpp)
 #include "GopEarlyDone.h"                      // frame arrival/late-frame histogram + opt-in adaptive early_done

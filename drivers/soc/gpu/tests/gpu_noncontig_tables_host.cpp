@@ -118,7 +118,7 @@ bool GpuPagesUncached(const GpuSpan *, size_t) { return false; }
 static void checkCond(bool cond, const char *msg, int line)
 {
     if (!cond) {
-        fprintf(stderr, "FAIL z50b_map285_noncontig_tables_host line %d: %s\n", line, msg);
+        fprintf(stderr, "FAIL gpu_noncontig_tables_host line %d: %s\n", line, msg);
         exit(1);
     }
 }
@@ -754,6 +754,6 @@ int main()
     testRecycledSurfaceIdAndImmediateColdTeardown();
     testConcurrentMultiWorkerGrowStress();
     resetHostCalls();
-    printf("PASS: z50b_map285_noncontig_tables_host (noncontig grow, 0x 285ms stalls, O(logN) tableCpu, 4K lookup, recycled ID, 4-worker MT stress)\n");
+    printf("PASS: gpu_noncontig_tables_host (noncontig grow, 0x 285ms stalls, O(logN) tableCpu, 4K lookup, recycled ID, 4-worker MT stress)\n");
     return 0;
 }

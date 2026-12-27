@@ -192,7 +192,7 @@ static void resetCounters()
 static void checkEq(bool cond, const char *msg, int line)
 {
     if (!cond) {
-        fprintf(stderr, "FAIL z46_sandbox_pin_host line %d: %s\n", line, msg);
+        fprintf(stderr, "FAIL gpu_sandbox_pin_host line %d: %s\n", line, msg);
         exit(1);
     }
 }
@@ -436,6 +436,6 @@ int main()
     testGpuCache16KStepping();
     testGpuSpaceMapAndBlockHint();
     testTurnipSilentSelectors();
-    printf("z46_sandbox_pin_host: PASS (all 3 groups)\n");
+    printf("gpu_sandbox_pin_host: PASS (all 3 groups)\n");
     return 0;
 }

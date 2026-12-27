@@ -235,6 +235,6 @@ int main() {
     testTurnipSmmuCollapseReattach(false);
     testTurnipSmmuCollapseReattach(true);
     testTurnipPowerGateResumeIfpcReset();
-    puts("ALL z46_suspend_smmu_host tests passed");
+    puts("ALL gpu_suspend_smmu_host tests passed");
     return 0;
 }

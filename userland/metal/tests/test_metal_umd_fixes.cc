@@ -381,6 +381,6 @@ int main() {
     testB9HostTransfer();
     testSourceInvariants();
     testZ59Fixes();
-    std::printf("PASS: test_z53_umd_fixes (B1, B2, B3-UMD, B9, C2, C14, C16, C22, Prewarm, Z59)\n");
+    std::printf("PASS: test_metal_umd_fixes (B1, B2, B3-UMD, B9, C2, C14, C16, C22, Prewarm, Z59)\n");
     return 0;
 }

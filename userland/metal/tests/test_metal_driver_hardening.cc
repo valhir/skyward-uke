@@ -425,6 +425,6 @@ int main() {
     testMultiSegmentPartialRefusalRetirement();
     testCodedVariantsDedup();
     testAppUbwcSurfaceLayout();
-    std::printf("PASS: test_z45_driver_hardening (SurfaceLRU, RenderPassMerge, MultiSegRefusal, CodedVariantsDedup, AppUBWC)\n");
+    std::printf("PASS: test_metal_driver_hardening (SurfaceLRU, RenderPassMerge, MultiSegRefusal, CodedVariantsDedup, AppUBWC)\n");
     return 0;
 }

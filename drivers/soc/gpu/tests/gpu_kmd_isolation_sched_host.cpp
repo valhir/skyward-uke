@@ -174,7 +174,7 @@ IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t, size_t len, I
 static void checkEq(bool cond, const char *msg, int line)
 {
     if (!cond) {
-        fprintf(stderr, "FAIL z54_kmd_isolation_sched_host line %d: %s\n", line, msg);
+        fprintf(stderr, "FAIL gpu_kmd_isolation_sched_host line %d: %s\n", line, msg);
         exit(1);
     }
 }
@@ -1311,7 +1311,7 @@ static void testCoreCountMaxMhzLpmVoteAndGccLock()
 
 int main()
 {
-    printf("z54_kmd_isolation_sched_host:\n");
+    printf("gpu_kmd_isolation_sched_host:\n");
     testQueueHangIsolationAndWaitCount();
     testDeferredExitAndTickNopProbe();
     testDesktopWindowAndExactWait();
@@ -1320,6 +1320,6 @@ int main()
     testNullZeroPageGuardAndPowerGuards();
     testGpuWindowsAndSelectors();
     testCoreCountMaxMhzLpmVoteAndGccLock();
-    printf("z54_kmd_isolation_sched_host: PASS (all 8 groups)\n");
+    printf("gpu_kmd_isolation_sched_host: PASS (all 8 groups)\n");
     return 0;
 }
