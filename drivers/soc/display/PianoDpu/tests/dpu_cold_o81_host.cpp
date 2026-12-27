@@ -63,7 +63,12 @@ struct MockIo {
   uint32_t vbifHaltDeassertCount = 0;
   uint32_t ctlFlushDrainPolls = 0;     // non-zero: CTL0 FLUSH stays pending for N reads before draining
   bool forceCtlFlushStuck = false;     // keep CTL0 FLUSH non-zero after abort/rollback to verify latch check
+  bool requireCtlStartToLatch = false; // require CTL_START=1 after CTL_SW_RESET before CTL_FLUSH clears
+  uint32_t ctlRollbackLatchDelayUs = 0; // simulate slow post-rollback first-frame latch (e.g. 65 ms at 30 Hz VRR)
+  uint64_t ctlFlushIntfStartUs = 0;
   uint64_t ctlDspp0FlushWriteIdx = 0;
+  uint64_t ctlStartWriteIdx = 0;
+  uint32_t ctlStartVal = 0;
   uint32_t intfEnRestartCount[2] = {};
   bool forceRscDropFail = false;
   bool forceVddioOffFail = false;
@@ -134,6 +139,8 @@ struct MockIo {
     }
     if (pa == slices::ctlReg(0u, kCtlFlush) && ctlSwResetSeen && !forceCtlFlushStuck &&
         ((regs[slices::intfReg(1u, kIntfEn)] & 1u) || (regs[slices::intfReg(2u, kIntfEn)] & 1u))) {
+      if (requireCtlStartToLatch && ctlStartWriteIdx <= lastCtlFlushWriteIdx) return regs[pa];
+      if (ctlRollbackLatchDelayUs && (us - ctlFlushIntfStartUs) < ctlRollbackLatchDelayUs) return regs[pa];
       regs[pa] = 0u;
       return 0u;
     }
@@ -197,6 +204,10 @@ struct MockIo {
     }
     ++writeSeq;
     if (pa == slices::ctlReg(0u, kCtlFlush)) lastCtlFlushWriteIdx = writeSeq;
+    if (pa == slices::ctlReg(0u, kCtlStart)) {
+      ctlStartWriteIdx = writeSeq;
+      ctlStartVal = v;
+    }
     if (pa == slices::ctlReg(0u, kCtlDspp0Flush)) ctlDspp0FlushWriteIdx = writeSeq;
     if (pa == slices::ctlReg(0u, kCtlSwReset) && (v & 1u)) {
       ctlSwResetSeen = true;
@@ -224,6 +235,7 @@ struct MockIo {
           intfStopOrder[i] = writeSeq;
           if (i == 0u) intf1DisableUs = us;
         } else {
+          if (i == 0u) ctlFlushIntfStartUs = us;
           ++intfEnRestartCount[i];
         }
       }
@@ -1517,14 +1529,16 @@ void testZ47VbifHaltRecoveryAndCleanRollback()
     }
     CHECK(io.ctlDspp0FlushWriteIdx > io.lastCtlSwResetWriteIdx);
     CHECK(io.lastCtlFlushWriteIdx > io.ctlDspp0FlushWriteIdx);
+    CHECK(io.ctlStartWriteIdx > io.lastCtlFlushWriteIdx && io.ctlStartVal == 1u);
     CHECK(io.regs[slices::ctlReg(0u, kCtlFlush)] == 0u);
     CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 1u && io.regs[slices::intfReg(2u, kIntfEn)] == 1u);
     // Single controlled INTF restart inside powerOffWithRollback() (no duplicate restart).
     CHECK(io.intfEnRestartCount[0] == 1u && io.intfEnRestartCount[1] == 1u);
-    CHECK(io.intfEnWriteIdx[0] > io.lastCtlFlushWriteIdx && io.intfEnWriteIdx[1] > io.lastCtlFlushWriteIdx);
+    CHECK(io.intfEnWriteIdx[0] > io.ctlStartWriteIdx && io.intfEnWriteIdx[1] > io.ctlStartWriteIdx);
   }
 
-  // 3b. VBIF halt failure where CTL_FLUSH fails to latch after rollback MUST report rollbackOk=false.
+  // 3b. VBIF halt failure where CTL_FLUSH fails to latch after rollback MUST report rollbackOk=false
+  //     and populate compact rollback register diagnostics.
   {
     const ColdConfig cfg = makeTestCfg();
     MockIo io;
@@ -1541,6 +1555,33 @@ void testZ47VbifHaltRecoveryAndCleanRollback()
     const Report off = powerOffWithRollback(io, cfg, snap);
     CHECK(!off.ok && off.rollbackAttempted && !off.rollbackOk);
     CHECK(off.failed && strcmp(off.failed, "CTL did not latch after rollback") == 0);
+    CHECK(off.diag.rollbackCtlCaptured && off.diag.rollbackCtlIndex == 0u);
+    CHECK(off.diag.rollbackCtlFlush != 0u && off.diag.rollbackTimeoutUs == kCtlRollbackLatchTimeoutUs);
+    char diag[512] = {};
+    CHECK(formatRollbackDiag(off, diag, sizeof diag) > 0u);
+    CHECK(strstr(diag, "ctl=0(") != nullptr && strstr(diag, "vbif(") != nullptr);
+  }
+
+  // 3c. Post-CTL_SW_RESET rollback requiring CTL_START=1 and taking 65 ms (30 Hz VRR) to latch
+  //     must succeed cleanly within the 100 ms latch window.
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    io.forceVbifHaltTimeout = true;
+    io.requireCtlStartToLatch = true;
+    io.ctlRollbackLatchDelayUs = 65000u;
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(!off.ok && off.rollbackAttempted && off.rollbackOk && off.fallbackToLight);
+    CHECK(io.ctlStartWriteIdx > io.lastCtlFlushWriteIdx && io.ctlStartVal == 1u);
+    CHECK(io.regs[slices::ctlReg(0u, kCtlFlush)] == 0u);
   }
 
   // 4. stopIntfsBeforeCold drains pending CTL_FLUSH before disabling INTF1/2.

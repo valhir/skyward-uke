@@ -238,6 +238,7 @@ constexpr uint32_t kVbifHaltInitialUs = 20000u;   // 20 ms initial AXI drain bef
 constexpr uint32_t kVbifHaltRetryUs = 50000u;     // 50 ms post-CTL-reset AXI drain (matches SDE MAX_XIN_HALT_TIMEOUT)
 constexpr uint32_t kCtlSwResetTimeoutUs = 2000u;  // 2 ms CTL soft-reset self-clear bound (matches DpuPanel.h)
 constexpr uint32_t kCtlResetSettleUs = 100u;      // 100 us post-CTL-reset AXI drop window before re-asserting halt
+constexpr uint32_t kCtlRollbackLatchTimeoutUs = 100000u;  // 100 ms post-rollback latch wait (covers 3 frames at 30 Hz VRR)
 constexpr uint32_t kColdFrameDrainUs = 40000u;    // 40 ms bounded VBlank/frame-edge drain (covers 30 Hz VRR)
 constexpr uint32_t vbifWord(unsigned i)
 {
@@ -685,6 +686,13 @@ struct DiagSnapshot {
   uint32_t dsiStatus0[2] = {}, dsiLaneStatus[2] = {}, dsiAckErr[2] = {};
   bool dcs0aAttempted = false, dcs0aOk = false;
   uint32_t dcs0aVal = 0;
+  bool rollbackCtlCaptured = false;
+  uint8_t rollbackCtlIndex = 0;
+  uint32_t rollbackCtlFlush = 0, rollbackCtlStart = 0, rollbackCtlTop = 0;
+  uint32_t rollbackCtlIntfActive = 0, rollbackCtlIntfMaster = 0, rollbackCtlIntfFlush = 0;
+  uint32_t rollbackVbifHalt0 = 0, rollbackVbifHalt1 = 0, rollbackVbifHalt1Abort = 0;
+  uint32_t rollbackTimeoutUs = 0;
+  uint32_t rollbackFrame0[2] = {}, rollbackFrame1[2] = {};
 };
 
 struct Dsi01d4Probe {
@@ -848,6 +856,29 @@ inline size_t formatDiagSummary(const Report &r, char *out, size_t cap)
       d.pllSnapPerfOpt[1], d.pllGotPerfOpt[1], d.pllSnapStatusOne[1], d.pllGotStatusOne[1],
       d.pinCfg[0], d.pinIo[0], d.pinCfg[1], d.pinIo[1], d.pinCfg[2], d.pinIo[2],
       d.dcs0aAttempted ? (d.dcs0aOk ? "ok" : "err") : "skip");
+  if (n <= 0) {
+    out[0] = '\0';
+    return 0u;
+  }
+  return size_t(n) < cap ? size_t(n) : cap - 1u;
+}
+
+inline size_t formatRollbackDiag(const Report &r, char *out, size_t cap)
+{
+  if (!out || cap == 0u) return 0u;
+  out[0] = '\0';
+  const DiagSnapshot &d = r.diag;
+  if (!d.rollbackCtlCaptured && !r.vbifRetryUsed) return 0u;
+  const int n = snprintf(
+      out, cap,
+      "ctl=%u(fl=%x,st=%x,top=%x,ia=%x,im=%x,if=%x) "
+      "i1(f=%u->%u,st=%x,en=%x) i2(f=%u->%u,st=%x,en=%x) "
+      "vbif(h0=%x,h1=%x,ab=%x) to=%uus",
+      unsigned(d.rollbackCtlIndex), d.rollbackCtlFlush, d.rollbackCtlStart, d.rollbackCtlTop,
+      d.rollbackCtlIntfActive, d.rollbackCtlIntfMaster, d.rollbackCtlIntfFlush,
+      d.rollbackFrame0[0], d.rollbackFrame1[0], d.intfStatus[0], d.intfEn[0],
+      d.rollbackFrame0[1], d.rollbackFrame1[1], d.intfStatus[1], d.intfEn[1],
+      d.rollbackVbifHalt0, d.rollbackVbifHalt1, d.rollbackVbifHalt1Abort, d.rollbackTimeoutUs);
   if (n <= 0) {
     out[0] = '\0';
     return 0u;
@@ -1126,14 +1157,22 @@ bool reflushActiveCtlsAfterAbort(Io &io, const Snapshot &s)
     }
     ok &= io.wr(b + kCtlIntfFlush, intf);
     ok &= io.wr(b + kCtlFlush, flush);
+    // Pulse CTL_START after CTL_SW_RESET (matching DpuPanel.h submitPanelRoute()) so an
+    // active video-mode DPU 10.0.1 CTL arms and latches CTL_FLUSH once INTF1/2 restart.
+    ok &= io.wr(b + kCtlStart, 1u);
   }
   return ok;
 }
 
 template <class Io>
-bool verifyCtlFlushLatchedAfterAbort(Io &io, const Snapshot &s, uint32_t timeoutUs = 50000u)
+bool verifyCtlFlushLatchedAfterAbort(Io &io, const Snapshot &s, uint32_t timeoutUs = kCtlRollbackLatchTimeoutUs,
+                                     DiagSnapshot *diag = nullptr)
 {
   if (!((s.intfEn[0] & 1u) || (s.intfEn[1] & 1u))) return true;
+  uint32_t frame0[2] = {};
+  if (diag) {
+    for (unsigned i = 0; i < 2u; ++i) frame0[i] = io.rd(slices::intfReg(i + 1u, kIntfFrameCount));
+  }
   auto dpuWordOf = [&](uint64_t pa) -> uint32_t {
     for (unsigned k = 0; k < kDpu.n; ++k)
       if (kMdss + kDpu.off[k] == pa) return s.dpu[k];
@@ -1143,10 +1182,33 @@ bool verifyCtlFlushLatchedAfterAbort(Io &io, const Snapshot &s, uint32_t timeout
     const uint64_t b = kMdp + kCtlBase + kCtlStride * c;
     if (!dpuWordOf(b + kCtlIntfActive)) continue;
     uint32_t elapsed = 0u;
-    while (io.rd(b + kCtlFlush) != 0u) {
-      if (elapsed >= timeoutUs) return false;
+    uint32_t pending = io.rd(b + kCtlFlush);
+    while (pending != 0u) {
+      if (elapsed >= timeoutUs) {
+        if (diag) {
+          diag->rollbackCtlCaptured = true;
+          diag->rollbackCtlIndex = uint8_t(c);
+          diag->rollbackCtlFlush = pending;
+          diag->rollbackCtlStart = io.rd(b + kCtlStart);
+          diag->rollbackCtlTop = io.rd(b + kCtlTop);
+          diag->rollbackCtlIntfActive = io.rd(b + kCtlIntfActive);
+          diag->rollbackCtlIntfMaster = io.rd(b + kCtlIntfMaster);
+          diag->rollbackCtlIntfFlush = io.rd(b + kCtlIntfFlush);
+          diag->rollbackVbifHalt0 = io.rd(kVbif + kVbifAxiHalt0);
+          diag->rollbackVbifHalt1 = io.rd(kVbif + kVbifAxiHalt1);
+          diag->rollbackTimeoutUs = timeoutUs;
+          for (unsigned i = 0; i < 2u; ++i) {
+            diag->rollbackFrame0[i] = frame0[i];
+            diag->rollbackFrame1[i] = io.rd(slices::intfReg(i + 1u, kIntfFrameCount));
+            diag->intfStatus[i] = io.rd(slices::intfReg(i + 1u, kIntfStatus));
+            diag->intfEn[i] = io.rd(slices::intfReg(i + 1u, kIntfEn));
+          }
+        }
+        return false;
+      }
       io.delayUs(100u);
       elapsed += 100u;
+      pending = io.rd(b + kCtlFlush);
     }
   }
   return true;
@@ -1710,6 +1772,7 @@ struct Run {
     }
     if (!halted) {
       // Never leave VBIF AXI halt asserted on abort; restore VBIF clock control before rollback.
+      r.diag.rollbackVbifHalt1Abort = io.rd(kVbif + kVbifAxiHalt1);
       wr(kVbif + kVbifAxiHalt0, 0u);
       wr(kVbif + kVbifClkOn, s.vbifClkOn);
       return fail("VBIF AXI port did not halt");
@@ -1901,7 +1964,8 @@ Report powerOffWithRollback(Io &io, const ColdConfig &cfg, const Snapshot &s)
     } else if (!restartIntfsAfterAbort(io, s.intfEn)) {
       off.rollbackOk = false;
       off.failed = "INTF restart after rollback failed";
-    } else if (off.ctlResetAttempted && !verifyCtlFlushLatchedAfterAbort(io, s)) {
+    } else if (off.ctlResetAttempted &&
+               !verifyCtlFlushLatchedAfterAbort(io, s, kCtlRollbackLatchTimeoutUs, &off.diag)) {
       off.rollbackOk = false;
       off.failed = "CTL did not latch after rollback";
     }

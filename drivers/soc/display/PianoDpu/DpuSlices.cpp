@@ -1004,11 +1004,12 @@ bool panelSleep()
                           ? gColdRt.lastError
                           : (off.failed && off.failed[0]) ? off.failed : gColdRt.lastError;
     gColdMismatchBuf[0] = '\0';
+    cold::formatRollbackDiag(off, gColdDiagBuf, sizeof gColdDiagBuf);
     if ((off.rollbackAttempted && !off.rollbackOk) || !restartOk) {
-      note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, drained=%u, vbifRetry=%u, ctlReset=%u, rollback=%u/%u, mmcxBusy=%u, stores=%u, refused=%u)",
+      note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, drained=%u, vbifRetry=%u, ctlReset=%u, rollback=%u/%u, mmcxBusy=%u, stores=%u, refused=%u, diag=[%s])",
            off.step, why ? why : "?", off.reached, off.lastDcs, off.dcsWhy, unsigned(frameDrained),
            unsigned(off.vbifRetryUsed), unsigned(off.ctlResetAttempted), unsigned(off.rollbackAttempted),
-           unsigned(off.rollbackOk), unsigned(gColdRt.lastMmcxBusy), off.stores, off.refused);
+           unsigned(off.rollbackOk), unsigned(gColdRt.lastMmcxBusy), off.stores, off.refused, gColdDiagBuf);
       gPanelBroken = true;
       gScanoutActive = false;
       flipPanelEnd(true);
@@ -1023,11 +1024,11 @@ bool panelSleep()
     // ColdFallbackTracker::kDefaultTransientThreshold, while immediately falling back to Level 1 light
     // sleep for this sleep cycle so s2idle/sleep completes cleanly.
     const bool permanent = gColdFallback.recordFailure(/*fatal=*/false, gColdRt.lastMmcxBusy);
-    note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, drained=%u, vbifRetry=%u, ctlReset=%u, rollback=%u/%u, mmcxBusy=%u, transient=%u/%u, permanent=%u, stores=%u, refused=%u); falling back to level 1 light sleep for this cycle",
+    note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, drained=%u, vbifRetry=%u, ctlReset=%u, rollback=%u/%u, mmcxBusy=%u, transient=%u/%u, permanent=%u, stores=%u, refused=%u, diag=[%s]); falling back to level 1 light sleep for this cycle",
          off.step, why ? why : "?", off.reached, off.lastDcs, off.dcsWhy, unsigned(frameDrained),
          unsigned(off.vbifRetryUsed), unsigned(off.ctlResetAttempted), unsigned(off.rollbackAttempted),
          unsigned(off.rollbackOk), unsigned(gColdRt.lastMmcxBusy), gColdFallback.consecutiveTransients,
-         gColdFallback.threshold, unsigned(permanent), off.stores, off.refused);
+         gColdFallback.threshold, unsigned(permanent), off.stores, off.refused, gColdDiagBuf);
     gColdLastBusy = gColdRt.lastMmcxBusy;
     coldFailFallback(why ? why : "cold sleep failed", permanent);
     if (gColdRt.lastMmcxBusy) {
