@@ -1951,6 +1951,45 @@ static void testVig2xQseedScaling() {
     CHECK(um.mmio[vig1 + kSrcXy] == kPanelWidth / 2);
     CHECK(um.mmio[vig0 + 0xa04] == 0u);
     CHECK(um.mmio[vig1 + 0xa04] == 0u);
+
+    // Step D: Scaled UBWC4 flip (Z59b HiDPI 1422x949@2x = 2844x1898): must succeed, keep QSEED pixel-ext + BWC_EN,
+    // and preserve QSEED split-pipe kSrcXy instead of overwriting with unscaled ps.originX (1600).
+    int suSurf = 23, suMem = 33;
+    PianoDpuFlipRequest suReq{};
+    suReq.size = sizeof(suReq);
+    suReq.version = kPianoDpuFlipVersion;
+    suReq.surface = &suSurf;
+    suReq.memory = &suMem;
+    suReq.flags = kPianoDpuFlipFlagUbwc4;
+    suReq.format = flip::kFourccBgra;
+    suReq.planes = 2;
+    suReq.width = 2844u;
+    suReq.height = 1898u;
+    suReq.sourceWidth = 2844u;
+    suReq.sourceHeight = 1898u;
+    suReq.rowBytes = 11520u;
+    suReq.metaRowBytes = uint32_t(flip::alignUp64((2844u + 15u) / 16u, 64));
+    suReq.metaOffset = 0u;
+    suReq.offset = 0x100000u;
+    CHECK(fu.request(suReq, true) == kPianoDpuFlipShown);
+    scale::Axis expUsL, expUsR;
+    CHECK(scale::axis(2844u, kPanelWidth, 0, kPanelWidth / 2, expUsL, scale::kHalfSupportH));
+    CHECK(scale::axis(2844u, kPanelWidth, kPanelWidth / 2, kPanelWidth / 2, expUsR, scale::kHalfSupportH));
+    CHECK(um.mmio[vig0 + kSrcXy] == expUsL.first);
+    CHECK(um.mmio[vig1 + kSrcXy] == expUsR.first);
+    CHECK((um.mmio[vig0 + kOpMode] & ((1u << 31) | flip::kOpModeBwcEn)) == ((1u << 31) | flip::kOpModeBwcEn));
+    CHECK((um.mmio[vig1 + kOpMode] & ((1u << 31) | flip::kOpModeBwcEn)) == ((1u << 31) | flip::kOpModeBwcEn));
+    CHECK(um.mmio[vig0 + 0xa04] == scale::kOpModeBilinearOpaque);
+    CHECK(um.mmio[vig1 + 0xa04] == scale::kOpModeBilinearOpaque);
+
+    // Step E: Transition scaled UBWC4 -> unscaled native UBWC4: QSEED disabled, boot kOpMode | BWC_EN and originX restored.
+    CHECK(fu.request(uReq, true) == kPianoDpuFlipShown);
+    CHECK(um.mmio[vig0 + kSrcXy] == 0u);
+    CHECK(um.mmio[vig1 + kSrcXy] == kPanelWidth / 2);
+    CHECK(um.mmio[vig0 + kOpMode] == (0x80000000u | flip::kOpModeBwcEn));
+    CHECK(um.mmio[vig1 + kOpMode] == (0x80000000u | flip::kOpModeBwcEn));
+    CHECK(um.mmio[vig0 + 0xa04] == 0u);
+    CHECK(um.mmio[vig1 + 0xa04] == 0u);
   }
 
   // 3. Mismatched QSEED version on ViG pipe must fail closed (scaleReady = false).

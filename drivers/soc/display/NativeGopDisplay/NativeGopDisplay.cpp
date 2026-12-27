@@ -4481,9 +4481,23 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             fFlips++;
             if (base)
                 setFlippedSurface(base, geometry, (request.flags & kPianoDpuFlipFlagUbwc4) != 0);
-            if (flipScaled)
+            if (flipScaled) {
+                if (fHardwareScaledFrames < 8)
+                    GOPLOG("scaled flip OK: %llux%llu src(%d,%d %dx%d) dst(%d,%d %dx%d) ubwc=%u cur=%u\n",
+                           request.width, request.height,
+                           geometry.source.x, geometry.source.y, geometry.source.w, geometry.source.h,
+                           geometry.destination.x, geometry.destination.y, geometry.destination.w, geometry.destination.h,
+                           (request.flags & kPianoDpuFlipFlagUbwc4) ? 1u : 0u,
+                           (request.flags & kPianoDpuFlipFlagCursorPresent) ? 1u : 0u);
                 setProperty("frames-dpu-scaled", ++fHardwareScaledFrames, 64);
+            }
         } else if (flipScaled) {
+            if (fHardwareScaleRefusals < 8)
+                GOPLOG("scaled flip REFUSED: %llux%llu src(%d,%d %dx%d) dst(%d,%d %dx%d) res=%u flags=%#x\n",
+                       request.width, request.height,
+                       geometry.source.x, geometry.source.y, geometry.source.w, geometry.source.h,
+                       geometry.destination.x, geometry.destination.y, geometry.destination.w, geometry.destination.h,
+                       request.result, request.flags);
             setProperty("hardware-scale-refusals", ++fHardwareScaleRefusals, 64);
         }
     }
@@ -4529,10 +4543,19 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         static unsigned unsafeComposeSkips;
         if (unsafeComposeSkips++ < 8 || unsafeComposeSkips % 100 == 0)
             GOPLOG("CPU composition skipped: base may be UBWC compressed (format %#x planes %u companion/reuse=%u flags=%#x); "
-                   "no CPU read or write was attempted (action=%u bootBackOk=%u holdSlot=%u)\n",
+                   "no CPU read or write was attempted (action=%u bootBackOk=%u holdSlot=%u) "
+                   "[tryFlip=%u scaled=%u flipScaled=%u kind=%u ref=%u jflip=%u pflip=%u hwCur=%u cur=%dx%d "
+                   "src=%d,%d %dx%d dst=%d,%d %dx%d whole=%dx%d res=%u base=%u fSurf=%u]\n",
                    ioSurfacePixelFormat(composeBase), ioSurfacePlaneCount(composeBase),
                    (composeBase == fFlippedSurface && fFlippedUbwc) || composeBaseUbwc, request.flags,
-                   unsigned(skipAction), unsigned(bootBackOk), unsigned(holdSlot && *holdSlot));
+                   unsigned(skipAction), unsigned(bootBackOk), unsigned(holdSlot && *holdSlot),
+                   unsigned(plan.tryFlip), unsigned(scaled), unsigned(flipScaled),
+                   unsigned(job.kind), unsigned(job.refresh), unsigned(job.flip),
+                   unsigned(fPanel.flipped), unsigned(fHwCursorMode), onPanel.w, onPanel.h,
+                   geometry.source.x, geometry.source.y, geometry.source.w, geometry.source.h,
+                   geometry.destination.x, geometry.destination.y, geometry.destination.w, geometry.destination.h,
+                   whole.w, whole.h, request.result,
+                   unsigned(base != nullptr), unsigned(fFlippedSurface != nullptr));
         gopcompose::abortedJob(fPanel, plan, onPanel);
         return;
     }

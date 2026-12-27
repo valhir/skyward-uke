@@ -23,6 +23,10 @@ inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_
   if ((format == kFormatBGRA || format == kFormatBGRALossless) && width > 0 && height > 0 && width <= 512 &&
       height <= 512)
     return SlotKind::cursor;
+  // Scaled HiDPI desktops (e.g. 2844x1898 -> 3200x2136) do not equal native panel dimensions;
+  // treat them as SlotKind::base so LayerRoles does not clear layer 0 to nullptr and freeze scanout.
+  if (rgb && width > 0 && height > 0 && (width > 512 || height > 512) && width <= 8192 && height <= 8192)
+    return SlotKind::base;
   return SlotKind::other;
 }
 

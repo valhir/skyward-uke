@@ -1417,10 +1417,14 @@ void PianoWifi80211::syncLinkQualityLocked(bool enabled, bool authorized, int32_
   if (quality == fLinkQuality) return;
   ifnet_t ifp = fNetif ? fNetif->getIfnet() : nullptr;
   if (!ifp) return;
-  if (ifnet_set_link_quality(ifp, quality) == 0) {
+  const errno_t err = ifnet_set_link_quality(ifp, quality);
+  if (err == 0) {
     fLinkQuality = quality;
     note80211("%s: en0 link quality -> %d (power=%u, auth=%u, rssi=%d)", fIfName, int(quality), enabled ? 1u : 0u,
               authorized ? 1u : 0u, int(rssiDbm));
+  } else {
+    note80211("%s: ifnet_set_link_quality(%d) failed: err=%d (power=%u, auth=%u, rssi=%d)", fIfName, int(quality),
+              int(err), enabled ? 1u : 0u, authorized ? 1u : 0u, int(rssiDbm));
   }
 }
 
@@ -1443,7 +1447,7 @@ void PianoWifi80211::postLqmIfDue()
   const uint64_t nowMs = nowNs / 1000000ull;
   IOLockLock(fLock);
   const bool power = fState && fState->power;
-  const bool authorized = fState && fState->assoc.authorized;
+  const bool authorized = fState && fState->association.authorized;
   const uint64_t elapsed = fLqmLastPostMs && nowMs >= fLqmLastPostMs ? nowMs - fLqmLastPostMs : UINT64_MAX;
   const int32_t dRssi = raw.rssi_dbm >= fLqmLastRssi ? raw.rssi_dbm - fLqmLastRssi : fLqmLastRssi - raw.rssi_dbm;
   const uint8_t dCca = raw.cca_percent >= fLqmLastCca ? raw.cca_percent - fLqmLastCca : fLqmLastCca - raw.cca_percent;

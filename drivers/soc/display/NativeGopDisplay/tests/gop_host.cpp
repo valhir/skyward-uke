@@ -2689,6 +2689,13 @@ static void testLayerRoles()
   CHECK(out0.cursor.destination.x == 120 && out0.cursor.destination.y == 340);
   (void)applySwap(retained, out0);
 
+  // 1b. Scaled HiDPI desktop (2844x1898 -> 3200x2136): must classify as base, never cleared as other.
+  CHECK(slotKind(0, kFormatBGRALossless, 2844, 1898, W, H) == SlotKind::base);
+  CHECK(slotKind(0, kFormatBGRA, 2560, 1708, W, H) == SlotKind::base);
+  CHECK(slotKind(0, kFormatBGRA, 640, 480, W, H) == SlotKind::base);
+  CHECK(slotKind(1, kFormatBGRA, 512, 512, W, H) == SlotKind::cursor);
+  CHECK(slotKind(2, fourcc('4', '2', '0', 'v'), 2844, 1898, W, H) == SlotKind::other);
+
   // 2. Detached swap: slot 0 cleared, slot 1 promoted '&BGA' desktop, slot 2 '420v' video.
   SwapLayers s1{};
   s1.mask = 0x7u;

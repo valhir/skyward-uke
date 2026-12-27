@@ -889,19 +889,26 @@ class Flipper {
         const uint64_t b = kMdp + kPipes[ps.pipe].base;
         const uint32_t clear = t.surface && path.alpha ? kFormatAlphaEnable : 0;
         if (t.ubwc) {
-          if (scaleReady && (scaleChanged || forceRestore))
-            scale::restore(hw, b, scaling[i]);
+          const bool scaled = scaleReady && isScaled(t);
+          if (scaleReady && (scaleChanged || forceRestore)) {
+            if (scaled)
+              scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
+            else
+              scale::restore(hw, b, scaling[i]);
+          }
           const uint32_t fetchCfg = (ps.fetchConfig ? (ps.fetchConfig & ~(7u << 18)) : kFetchConfigReset) | (kMdssUbwcHbbCode << 18);
           hw.wr(b + kFetchConfig, fetchCfg);
           hw.wr(b + kSrc0Addr, t.base);
           hw.wr(b + kSrc2Addr, t.metaBase);
-          hw.wr(b + kSrcXy, ((t.sourceY + ps.originY) << 16) | (t.sourceX + ps.originX));
+          if (!scaled)
+            hw.wr(b + kSrcXy, ((t.sourceY + ps.originY) << 16) | (t.sourceX + ps.originX));
           hw.wr(b + kYStride0, (ps.ystride0 & 0xffff0000u) | (t.stride & 0xffffu));
           hw.wr(b + kYStride1, (ps.ystride1 & 0xffff0000u) | (t.metaStride & 0xffffu));
           hw.wr(b + kUbwcStatic, kUbwcStaticRgb4);
           hw.wr(b + kSrcFormat, (ps.format[0] & ~(clear | (3u << 30))) | (2u << 30));
           hw.wr(b + kUnpack, kUbwcUnpackRgba);
-          hw.wr(b + kOpMode, ps.opMode | kOpModeBwcEn);
+          // Keep QSEED pixel-extension (bit 31) with MDSS_MDP_OP_BWC_EN when scaled; verify live on SM8635 (待对照 muyu 实时 FDT/厂商模块核实).
+          hw.wr(b + kOpMode, ps.opMode | (scaled ? (1u << 31) : 0u) | kOpModeBwcEn);
           hw.wr(b + kUbwcError, kUbwcErrorClear);
         } else {
           if (restoreLinear) {
@@ -1736,7 +1743,7 @@ class Flipper {
     }
     const uint32_t sw = r.sourceWidth ? r.sourceWidth : kPanelWidth, sh = r.sourceHeight ? r.sourceHeight : kPanelHeight;
     if (sw != kPanelWidth || sh != kPanelHeight || r.sourceX || r.sourceY) {
-      if (need.ubwc || !scaleReady) return refuse(r, kPianoDpuFlipSize);
+      if (!scaleReady) return refuse(r, kPianoDpuFlipSize);
       for (unsigned i = 0; i < path.count; ++i)
         if (!scale::supported(scaling[i], sw, sh, kPanelWidth, kPanelHeight)) return refuse(r, kPianoDpuFlipSize);
     }
