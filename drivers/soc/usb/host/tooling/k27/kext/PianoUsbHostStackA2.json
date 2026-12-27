@@ -4,7 +4,7 @@
   "bundle": "com.unixnu.driver.PianoUsbHostStackA2",
   "version": "1.0.0",
   "comment": [
-    "Path A2's stack (docs/drivers/soc/usb/host/README.md section 5.4): the libraries bring the collection's xHCI, host family, hub, composite,",
+    "Path A2's stack: the libraries bring the collection's xHCI, host family, hub, composite,",
     "HID, mass-storage (+ the SCSI block-commands device: IOSCSIPeripheralDeviceType00, without which a stick stops at its",
     "IOSCSIPeripheralDeviceNub and no IOMedia appears) and USB-Ethernet drivers. The kernel's IOUSBHostHIDDevice has only a",
     "boot-keyboard personality (deferred until the IOKit daemon is up) and the generic IOHIDEventDriver personalities live in codeless",

@@ -120,7 +120,7 @@ static_assert(pianowifi::kWifiSmmuCbGranule == pianowifi::kWifiIommuGranule,
 #include "WifiSurvey.h"
 #include "WifiWlfw.h"
 #define PIANO_WCN_RAILS_KERNEL
-#include <PianoWcnRails.h>   // the PMU's six rails, shared with PianoBluetooth (docs/drivers/soc/bluetooth/README.md section 7)
+#include <PianoWcnRails.h>   // the PMU's six rails, shared with PianoBluetooth
 
 using namespace pianowifi;
 
@@ -11324,7 +11324,7 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   stage(rc ? -504 : 504, rc ? "level 5 stopped before the firmware was ready" : "level 5: the firmware is ready");
   note("level 5: %s; %s", rc ? "the firmware did not become ready" : "the firmware is ready",
        rc ? "the ladder ends here"
-          : gArgs.level < 6 ? "the copy engine, the transport and the scan are level 6 (docs/drivers/wifi.md section 13)"
+          : gArgs.level < 6 ? "the copy engine, the transport and the scan are level 6"
                             : "level 6 follows: the copy engine, the transport and a passive scan");
   if (rc) {
     e.failed = true;
@@ -11365,8 +11365,8 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   note("level 6: %s; %s", rc ? "the scan did not finish" : "the scan is done",
        rc ? "the ladder ends here"
           : gArgs.level >= 7 && gLink.step == kLinkHandOff
-              ? "level 7 joins on its virtual device (docs/drivers/wifi.md section 13.3)"
-              : "association, keys and the data path are levels 7 and 8 (docs/drivers/wifi.md section 13)");
+              ? "level 7 joins on its virtual device"
+              : "association, keys and the data path are levels 7 and 8");
   if (rc) {
     e.failed = true;
     return kPassEnd;

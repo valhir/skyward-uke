@@ -6,7 +6,7 @@
 #   deploy   Atomically replace EFI/DARWIN/BOOT.BIN (full or --delta 4 KB gzipped patch; optional config.plist) on ESP
 #   delta    Generate, inspect, or verify a 4 KB gzipped binary delta patch (host helper via delta.py)
 #   health   Collect uptime, loadavg, kernel/boot version, memsize, WindowServer, thermal, power, /chosen/muyucore-applied, Wi-Fi
-#   bench    Run tools/bench/run.sh (remote) or run-auto-drag.sh (local) and emit JSON summary
+#   bench    Run tools/lab/bench/run.sh (remote) or run-auto-drag.sh (local) and emit JSON summary
 #   soak     Configurable soak loop with periodic health/dpu_us/PID/temp checks (aborts if SoC >= 80 C)
 #   power    Sample load_mW, battery V/I, SoC temp, and CPU residency/busy_pct
 #   ui-smoke    Capture screen and run Vision OCR (ocr-frames.swift) to verify desktop, Dock, and menu bar

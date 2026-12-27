@@ -734,7 +734,7 @@ bool PianoDpu::start(IOService *provider)
   note("start: piano-dpu=%u smmu=%u measure=%u ms delay=%u repeat=%u samples=%u (MDSS %#llx, DPU %#llx, DSI %#llx/%#llx)", gArgs.level,
        gArgs.smmu, gArgs.measure, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kMdss, (unsigned long long)kMdp,
        (unsigned long long)kDsi[0], (unsigned long long)kDsi[1]);
-  if (gArgs.level > 2) note("piano-dpu=%u: levels 1 and 2 exist (docs/drivers/dpu.md section 8); running level 2", gArgs.level);
+  if (gArgs.level > 2) note("piano-dpu=%u: levels 1 and 2 exist; running level 2", gArgs.level);
   if (gArgs.ahbVote)
     note("level 1: loads only, but piano-dpu-ahb-vote=%u: GCC_DISP_AHB_CBCR (GCC %#x) %s, under the GCC vote lock, before the survey%s",
          gArgs.ahbVote, kGccDispAhb, gArgs.ahbVote >= 2 ? "enable set and hw gating off if not so" : "enable set if clear",
@@ -955,7 +955,7 @@ void PianoDpu::run()
       reportDispccProbe();
     }
   } else {
-    stage(2, "MDSS, DPU and DSI skipped: the gate is closed (docs/drivers/dpu.md section 8: the next step)");
+    stage(2, "MDSS, DPU and DSI skipped: the gate is closed");
   }
   SmmuSurvey m;
   if (gArgs.smmu) {

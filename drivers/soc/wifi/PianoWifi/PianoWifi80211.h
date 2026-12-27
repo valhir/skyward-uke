@@ -106,7 +106,7 @@ class PianoWifi80211 : public PianoWifiEthernet {
   uint32_t fEventCodesLogged = 0;
   uint32_t fPolledGeneration = 0, fPolledResult = 0;
   volatile uint32_t fCallsArmed = 0, fCallsInside = 0;   // thread calls armed / inside their callback (review F4)
-  uint32_t fUcMode = 0;            // kUc*: the user-client switches (docs/drivers/wifi-menu.md section 7)
+  uint32_t fUcMode = 0;            // kUc*: the user-client switches
   uint64_t fUcOpens = 0, fUcRefused = 0, fUcSelectors = 0;   // newUserClient calls answered / refused, selectors served
   uint32_t fUcClients = 0;         // clients alive now
   uint32_t fUcActive = 0;          // requests that may still use fWifi
@@ -324,7 +324,7 @@ bool registerAcceptSysctl(PianoWifi80211 *self)
   gA80211Oid.oid_name = "piano_wifi_a80211";
   gA80211Oid.oid_handler = PianoWifi80211::sysctlAccept;
   gA80211Oid.oid_fmt = "I";
-  gA80211Oid.oid_descr = "PianoWifi80211's accept mode for apple80211 requests without a layout (docs/drivers/wifi-menu.md 6)";
+  gA80211Oid.oid_descr = "PianoWifi80211's accept mode for apple80211 requests without a layout";
   gA80211Oid.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gA80211Oid);
   bzero(&gA80211UcOid, sizeof gA80211UcOid);
@@ -334,7 +334,7 @@ bool registerAcceptSysctl(PianoWifi80211 *self)
   gA80211UcOid.oid_name = "piano_wifi_a80211_uc";
   gA80211UcOid.oid_handler = PianoWifi80211::sysctlUc;
   gA80211UcOid.oid_fmt = "I";
-  gA80211UcOid.oid_descr = "PianoWifi80211's user-client switches (docs/drivers/wifi-menu.md section 7)";
+  gA80211UcOid.oid_descr = "PianoWifi80211's user-client switches";
   gA80211UcOid.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gA80211UcOid);
   bzero(&gA80211ShengOid, sizeof gA80211ShengOid);
@@ -344,7 +344,7 @@ bool registerAcceptSysctl(PianoWifi80211 *self)
   gA80211ShengOid.oid_name = "piano_wifi_sheng";
   gA80211ShengOid.oid_handler = PianoWifi80211::sysctlSheng;
   gA80211ShengOid.oid_fmt = "I";
-  gA80211ShengOid.oid_descr = "PianoWifi80211's UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9)";
+  gA80211ShengOid.oid_descr = "PianoWifi80211's UniXNU-sheng binding bits";
   gA80211ShengOid.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gA80211ShengOid);
   bzero(&gA80211GapsOid, sizeof gA80211GapsOid);

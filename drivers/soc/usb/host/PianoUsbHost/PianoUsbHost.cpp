@@ -1263,7 +1263,7 @@ PianoUsbHostNub *makeNub()
     nub->setDeviceMemory(ranges);
     nub->setName("usb-host0");
     nub->setProperty("bus-number", zero);
-    nub->setProperty("piano-usbhost-nub", "DWC3 usb@a600000 xHCI window, SPI 133 (docs/drivers/soc/usb/host/README.md H6)");
+    nub->setProperty("piano-usbhost-nub", "DWC3 usb@a600000 xHCI window, SPI 133");
     ok = nub->attach(IOService::getPlatform());
   }
   OSSafeReleaseNULL(ranges);
@@ -3065,7 +3065,7 @@ bool PianoUsbHost::start(IOService *provider)
   const uint32_t asked = gArgs.level;
   gArgs.level = runLevel(asked);
   if (gArgs.level != asked)
-    note("piano-usbhost=%u: levels 1 to 6 exist (docs/drivers/soc/usb/host/README.md section 8); running 2", asked);
+    note("piano-usbhost=%u: levels 1 to 6 exist; running 2", asked);
   const uint32_t usb = bootArg("piano-usb", 2);
   const bool powerWaitsForHost = asked >= 5 && asked <= 6 && usb < 2;
   if (gArgs.level >= 5 && usb >= 2) {

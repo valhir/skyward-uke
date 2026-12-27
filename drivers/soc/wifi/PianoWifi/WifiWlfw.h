@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoWifi level 5: the WLAN firmware's QMI service (WLFW, service 69 version 1 instance 1 on this chip family) as one portable
 // client the owner steps, with a simulated firmware in the host tests (tests/qmi_host.cpp). New code for this repository: the
-// message identifiers, the tag of every field and the order the firmware expects them in are facts of the service (docs/drivers/
-// wifi.md section 12 has the table of every message with its tags), and the Linux driver of this chip was read for those facts
-// only — no code, comment or table of it is here.
+// message identifiers, the tag of every field and the order the firmware expects them in are facts of the service,
+// and the Linux driver of this chip was read for those facts only — no code, comment or table of it is here.
 //
 // The exchange, in the order the firmware wants it (each step waits for its answer; a step that fails ends level 5 where it is):
 //   502 capability of the radio    request 0x0057, empty            -> how many radios, the board identifier (optional: a failure

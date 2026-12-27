@@ -1498,7 +1498,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.level == 4) registerCleanThreadsSysctl(&gHw.cleanThreads, &cfg.cleanThreads);
   if (cfg.level == 4) registerV3GateSysctls(&cfg);
   if (cfg.level == 4 && (cfg.cursorEnabled || cfg.cursorLab)) registerCursorControlSysctls(&cfg);
-  stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
+  stage(6, "B1b: zero-copy flips");
   note("B1b: piano-dpu-flip=%u irq=%u clean=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u clean-threads=%u cadence=%u s cursor=%u ubwc=%u cursor-diag=%u cursor-rewrite-ctl=%u cursor-copy-qos=%u cursor-full-clean=%u cursor-blend=%s cursor-warmup=%u cursor-lab=%u",
        cfg.level, cfg.irq, cfg.clean, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cleanThreads, cfg.cadenceS,
        cfg.cursorEnabled, cfg.ubwcEnabled, cfg.cursorDiagnostics, cfg.cursorRewriteCtl, cfg.cursorCopyQos, cfg.cursorFullClean,

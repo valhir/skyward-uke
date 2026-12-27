@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Compile and run ASan + UBSan host unit tests for MuyuDevProxy and tools/devproxy.
+# Compile and run ASan + UBSan host unit tests for MuyuDevProxy and tools/lab/devproxy.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
