@@ -40,6 +40,7 @@
 #include <sys/sockio.h>   // SIOCGIFMEDIA
 #include <sys/sysctl.h>
 #include "WifiApple80211.h"
+#include "PianoWifiRadio.h"
 #include "WifiScanCacheNotify.h"
 #include "WifiScanPolicy.h"
 #include "PianoWifiUcTransport.h"
@@ -61,13 +62,7 @@ extern "C" bool piano_netif_set_flags(IONetworkInterface *netif, unsigned short 
 #define EJUSTRETURN (-2)   // sys/errno.h's kernel-private value: handled, the caller returns 0 and nothing after runs
 #endif
 
-// The class name airportd's launch match and SystemConfiguration's Wi-Fi test look for. Nothing but the name.
-class IO80211Controller : public PianoWifiEthernet {
-  OSDeclareDefaultStructors(IO80211Controller)
-};
-OSDefineMetaClassAndStructors(IO80211Controller, PianoWifiEthernet)
-
-class PianoWifi80211 : public IO80211Controller {
+class PianoWifi80211 : public PianoWifiEthernet {
   OSDeclareDefaultStructors(PianoWifi80211)
 
   using State = pianowifi::a80211::State;
@@ -251,7 +246,7 @@ class PianoWifi80211 : public IO80211Controller {
 
 #include "PianoWifi80211Uc.h"
 
-OSDefineMetaClassAndStructors(PianoWifi80211, IO80211Controller)
+OSDefineMetaClassAndStructors(PianoWifi80211, PianoWifiEthernet)
 
 namespace {
 const pianowifi::a80211::Identity kIdentity = {"PianoWifi 1.0 (apple80211 M1)", "Qualcomm WCN7850", "PianoWifi"};
@@ -394,14 +389,14 @@ IOService *PianoWifi80211::probe(IOService *provider, SInt32 *score)
 {
   uint32_t on = 1;
   if (PE_parse_boot_argn("piano-wifi-apple80211", &on, sizeof on) && !on) return nullptr;
-  return IO80211Controller::probe(provider, score);
+  return PianoWifiEthernet::probe(provider, score);
 }
 
 // Inside PianoWifiEthernet::start's attachInterface, before the interface is registered (and so before the network stack
 // attaches it): the subfamily and the role, which the network stack and airportd read once.
 bool PianoWifi80211::configureInterface(IONetworkInterface *netif)
 {
-  if (!IO80211Controller::configureInterface(netif)) return false;
+  if (!PianoWifiEthernet::configureInterface(netif)) return false;
   fNetif = netif;
   IOLockLock(fLock);
   ++fTraceConfig;
@@ -474,7 +469,7 @@ bool PianoWifi80211::start(IOService *provider)
   // synchronous registration in PianoWifiEthernet::start.
   if (fState->sheng & (kShengInterfaceBinding | kShengInterfaceUc)) uc |= kUcOffer | kUcControllerName | kUcOverride | kUcOverrideIf;
   fUcMode = uc;
-  if (!IO80211Controller::start(provider)) return false;   // PianoWifiEthernet: the interface, its data path, the link down
+  if (!PianoWifiEthernet::start(provider)) return false;   // PianoWifiEthernet: the interface, its data path, the link down
   IOEthernetAddress mac = {};
   getHardwareAddress(&mac);
   for (unsigned i = 0; i < 6; ++i) fState->mac[i] = mac.bytes[i];
@@ -562,7 +557,7 @@ void PianoWifi80211::attachStep()
   registerService();
   fRegistered = true;
   setProperty("piano-wifi-apple80211-answering", fIfName);   // the BSD name; the airportd starter waits for this key
-  note80211("%s: the controller is registered (class chain PianoWifi80211 < IO80211Controller < PianoWifiEthernet): airportd's "
+  note80211("%s: the controller is registered (class chain PianoWifi80211 < PianoWifiEthernet): airportd's "
             "IOKit match may fire", fIfName);
   // Publish initial OFF link quality so SystemConfiguration/apsd start from a known metric.
   syncLinkQuality(false, false, 0);
@@ -717,6 +712,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   }
   if (scanSet && type == kScanReq) scanReqInfo(rq, io, directed, scanType);
   fState->nowNs = nowNs;
+  fState->awdlEnabled = piano_wifi_airlink_available() != 0;
   Answer a = handle(*fState, kIdentity, set, rq, io, fScratch);
   const uint32_t generation = fState->association.generation, result = fState->association.result;
   const bool traceJoin = !set && type == kAssociateResult && !a.error && generation &&
@@ -787,6 +783,10 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       if (!a.powerOn) cancelScanCacheUpdated();
     }
     syncAssociation(true, powerSetAccepted);
+  }
+  if (a.effects & kDoVirtualIfCreate) {
+    a.error = piano_wifi_airlink_request_create(fIfName, a.virtualIfMac, a.virtualIfRole);
+    note80211("%s: PianoWifiVirtualIfCreateV1 SET94 role=%u -> %d", fIfName, unsigned(a.virtualIfRole), a.error);
   }
   IOLockLock(fLock);
   const bool first = fSeen->first(type, set, length, a.error);
@@ -1267,7 +1267,7 @@ void PianoWifi80211::noteIdentity(const char *why)
   }
   char ifOverride[48] = "(absent)";
   if (fNetif) text(fNetif, "IOClassNameOverride", ifOverride, sizeof ifOverride);
-  note80211("identity (%s): controller class PianoWifi80211 < IO80211Controller, IOClassNameOverride %s; interface class %s, "
+  note80211("identity (%s): controller class PianoWifi80211 < PianoWifiEthernet, IOClassNameOverride %s; interface class %s, "
             "IOClassNameOverride %s, IO80211InterfaceRole %s, IOInterfaceName %s, IOInterfaceNamePrefix %s, IOInterfaceUnit %d; "
             "BSD %s", why, override, ifClass, ifOverride, role, name, prefix, unit, fIfName[0] ? fIfName : "(none yet)");
 }
@@ -1679,7 +1679,7 @@ IOReturn PianoWifi80211::newUserClient(task_t owningTask, void *security, UInt32
     IOLockUnlock(fLock);
     noteUserClient("refused (no client offered: mode 0x1 is off)", owningTask, uint32_t(type), 0);
     noteUcFailure("newUserClient offer is disabled", nullptr, ~0u, 0, 0, ~0u, 0, nullptr, 0, kIOReturnUnsupported);
-    return IO80211Controller::newUserClient(owningTask, security, type, properties, handler);
+    return PianoWifiEthernet::newUserClient(owningTask, security, type, properties, handler);
   }
   if (type != 0) {
     IOLockLock(fLock);
@@ -2212,7 +2212,7 @@ void PianoWifi80211::stop(IOService *provider)
     IOSleep(1);
   }
   OSSafeReleaseNULL(fWifi);
-  IO80211Controller::stop(provider);
+  PianoWifiEthernet::stop(provider);
 }
 
 void PianoWifi80211::free()
@@ -2233,5 +2233,5 @@ void PianoWifi80211::free()
   fSyncLock = nullptr;
   if (fLock) IOLockFree(fLock);
   fLock = nullptr;
-  IO80211Controller::free();
+  PianoWifiEthernet::free();
 }

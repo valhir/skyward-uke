@@ -643,6 +643,45 @@ def wifi_drivers(selected=None):
             includes,
             descriptor=wifi_root / 'PianoWifiEthernet.json',
         )
+    if selected is None or 'PianoAirLink' in selected:
+        awdl_abi = wifi_root / 'tooling/awdl-abi.py'
+        airlink = wifi_root / 'PianoAirLink'
+        airlink_gen = gen_dir / 'airlink-abi'
+        base_kc = INPUTS / 'desktop_collection.bin'
+        suffix = profile_paths(PAGE_PROFILE)['suffix']
+        kernel_macho = WORK / f'out/k27{suffix}/kernel.macho'
+        objcopy = '/usr/lib/llvm-21/bin/llvm-objcopy'
+        dispatch_remap = '__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase3Ev=__ZN15OSMetaClassBase8DispatchE5IORPC'
+        run(sys.executable, awdl_abi, 'check-kc', base_kc)
+        run(sys.executable, awdl_abi, 'header', '--out', airlink_gen)
+        airlink_includes = [airlink_gen, airlink, wifi_root / 'include', INCLUDE]
+        compile_driver(
+            'PianoAirLink',
+            [airlink / 'PianoAirLinkController.cpp', airlink / 'PianoAirLinkInterface.cpp',
+             airlink / 'PianoAirLinkInfra.cpp', airlink / 'PianoSkywalkQueues.cpp'],
+            airlink_includes,
+            descriptor=wifi_root / 'PianoAirLink.json',
+        )
+        airlink_objs = OUTPUT / 'PianoAirLink'
+        for name in ('PianoAirLinkController.o', 'PianoAirLinkInterface.o',
+                     'PianoAirLinkInfra.o', 'PianoSkywalkQueues.o'):
+            obj = airlink_objs / name
+            remapped = obj.with_suffix('.26C5035r.o')
+            run(objcopy, f'--redefine-sym={dispatch_remap}', obj, remapped)
+            remapped.replace(obj)
+        run(sys.executable, awdl_abi, 'check-object', '--class', 'PianoAirLinkController',
+            airlink_objs / 'PianoAirLinkController.o')
+        run(sys.executable, awdl_abi, 'check-object', '--class', 'PianoAirLinkInterface',
+            airlink_objs / 'PianoAirLinkInterface.o')
+        run(sys.executable, awdl_abi, 'check-object', '--class', 'PianoAirLinkInfra',
+            airlink_objs / 'PianoAirLinkInfra.o')
+        run(sys.executable, awdl_abi, 'check-imports',
+            '--descriptor', wifi_root / 'PianoAirLink.json',
+            '--kernel', kernel_macho, base_kc,
+            airlink_objs / 'PianoAirLinkController.o',
+            airlink_objs / 'PianoAirLinkInterface.o',
+            airlink_objs / 'PianoAirLinkInfra.o',
+            airlink_objs / 'PianoSkywalkQueues.o')
 
 
 def bluetooth_driver():
@@ -816,7 +855,7 @@ MVP_KEXTS = (
     'Sm8750Policy', 'MuyuDevProxy', 'ErhaiBootMailbox', 'MuyuThermal', 'MuyuGpu',
     'PianoVideo', 'MuyuAdspCore', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost',
     'MuyuAudioBackend', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost',
-    'PianoWifi', 'PianoWifiEthernet', 'Sm8750Bluetooth',
+    'PianoWifi', 'PianoWifiEthernet', 'PianoAirLink', 'Sm8750Bluetooth',
 )
 
 
@@ -870,7 +909,7 @@ def mvp_group(persistent=False, kexts=None):
         power_driver()
     if selected is None or any(k in selected for k in ('PianoDwc3', 'PianoUsbHost', 'PianoXhciHost', 'PianoUsbHostStackA2')):
         usb_host_drivers(selected)
-    if selected is None or 'PianoWifi' in selected or 'PianoWifiEthernet' in selected:
+    if selected is None or 'PianoWifi' in selected or 'PianoWifiEthernet' in selected or 'PianoAirLink' in selected:
         wifi_drivers(selected)
     if selected is None or 'Sm8750Bluetooth' in selected:
         bluetooth_driver()

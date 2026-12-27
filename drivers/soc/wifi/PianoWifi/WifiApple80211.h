@@ -44,7 +44,7 @@ enum : int32_t {
   kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kStatusDevName = 23, kSupportedChannels = 27, kLocale = 28,
   kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kRadioInfo = 54,
   kGuardInterval = 55, kMcs = 57, kRsnConf = 77,
-  kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177, kChannelsInfo = 207,
+  kPmkCache = 83, kScanReqMultiple = 86, kScanCacheClear = 90, kVirtualIfCreate = 94, kVirtualIfRole = 96, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177, kChannelsInfo = 207,
   kHwSupportedChannels = 254, kNss = 353, kScanControl = 360, kCurPmk = 376, kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
   kSuspendInterface = 606, kAggressiveEdca = 607,
 };
@@ -88,6 +88,7 @@ inline const char *requestName(int32_t type)
   case kPmkCache: return "PMK_CACHE";
   case kScanReqMultiple: return "SCAN_REQ_MULTIPLE";
   case kScanCacheClear: return "SCANCACHE_CLEAR";
+  case kVirtualIfCreate: return "VIRTUAL_IF_CREATE";
   case kVirtualIfRole: return "VIRTUAL_IF_ROLE";
   case kCurrentNetwork: return "CURRENT_NETWORK";
   case kLinkChangedEventData: return "LINK_CHANGED_EVENT_DATA";
@@ -372,12 +373,18 @@ constexpr uint8_t kCapTkip = 1;      // RSN group cipher 2 (TKIP), confirmed in 
 constexpr uint8_t kCapWpa = 13;      // WPA fallback gate, inferred from handle+0x59 bit 5.
 constexpr uint8_t kCapWpa2 = 14;     // RSN/WPA2 gate, confirmed from handle+0x59 bit 6.
 constexpr uint8_t kCapDirectedScan = 22; // Directed / hidden SSID probe scan capability (fixes -3903).
+constexpr uint8_t kCapDualBand = 29;     // Dual-band radio capability (2.4 GHz + 5 GHz).
+constexpr uint8_t kCapAwdl = 32;         // Advertised only when PianoAirLink has registered VIRTUAL_IF_CREATE.
 constexpr uint8_t kCapMfp = 48;      // 802.11w MFP capable, confirmed from handle+0x5e bit 0.
 constexpr uint8_t kCapMfpRequired = 49; // 802.11w MFP required, confirmed from handle+0x5e bit 1.
 constexpr uint8_t kCapWpa3Sae = 75;  // WPA3-SAE (AKM 8), confirmed from handle+0x61 bit 3.
 constexpr uint8_t kCapBits[] = {
-    kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapDirectedScan, kCapMfp, kCapMfpRequired, kCapWpa3Sae,
+    kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapDirectedScan, kCapDualBand,
+    kCapMfp, kCapMfpRequired, kCapWpa3Sae,
 };
+// VIRTUAL_IF_CREATE (IOC 94): 32 bytes {u32 version (0 or 1), u8 mac[6], u16 rsv, u32 role (6=AWDL), char name[16]}.
+constexpr uint32_t kVirtualIfCreateBytes = 32;
+constexpr uint32_t kVirtualIfRoleAwdl = 6;
 constexpr uint32_t kCapBytes = 23;
 constexpr int kErrPowerOff = 82;      // EPWROFF on Darwin: "device power is off"
 constexpr int kErrNotAssociated = 2;  // ENOENT (sheng's answer for what needs an association)
@@ -786,6 +793,7 @@ struct State {
   uint32_t acceptedUnknown = 0;   // requests answered only because of `accept`
   uint32_t sheng = 0;             // kSheng*: the UniXNU-sheng binding bits above (a runtime switch)
   uint64_t nowNs = 0;             // the request's time (mach_continuous_time in ns): the scan records' TIMESTAMP
+  bool awdlEnabled = false;       // true when PianoAirLink has registered a VIRTUAL_IF_CREATE handler
 };
 
 // A successful SET19 must notify even when it repeats the boot-on state:
@@ -842,6 +850,7 @@ enum : uint32_t {
   kDoDisassociate = 0x8,   // ask the radio worker to tear down and suppress retry
   kDoRefreshScan = 0x4,    // (asked before the handler runs for SCAN_REQ: the kext refreshes the snapshot first)
   kDoSetCountry = 0x10,    // SET 51 for another country: the kext has the firmware set Answer::country (its answer is the error)
+  kDoVirtualIfCreate = 0x20, // SET 94 for role=6 (AWDL): hand off (virtualIfMac, virtualIfRole) to PianoAirLink
 };
 
 struct Answer {
@@ -862,6 +871,8 @@ struct Answer {
   bool associationHeaderValid = false;
   piano_wifi_profile associationProfileData = {};
   char country[3] = {};            // kDoSetCountry: the country asked for
+  uint32_t virtualIfRole = 0;      // kDoVirtualIfCreate: requested virtual interface role
+  uint8_t virtualIfMac[6] = {};    // kDoVirtualIfCreate: requested MAC address
 };
 
 // The user-space copies (copyin/copyout in the kext, memcpy in the host test); each returns 0 or an errno.
@@ -1206,6 +1217,27 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       // and report the real link through the following gets/events.
       a.error = 0;
       return a;
+    case kVirtualIfCreate: {
+      if (!s.awdlEnabled) {
+        a.error = kErrUnsupported;
+        return a;
+      }
+      uint8_t req[kVirtualIfCreateBytes] = {};
+      if (rq.length < kVirtualIfCreateBytes) { a.error = kErrInval; return a; }
+      if ((a.error = copyIn(rq, io, req, sizeof req))) return a;
+      const uint32_t ver = uint32_t(req[0]) | (uint32_t(req[1]) << 8) | (uint32_t(req[2]) << 16) | (uint32_t(req[3]) << 24);
+      const uint32_t role = uint32_t(req[12]) | (uint32_t(req[13]) << 8) | (uint32_t(req[14]) << 16) | (uint32_t(req[15]) << 24);
+      uint8_t macOr = 0;
+      for (unsigned i = 0; i < 6; ++i) macOr |= req[4 + i];
+      if (ver > 1u || role != kVirtualIfRoleAwdl || macOr == 0u) {
+        a.error = kErrInval;
+        return a;
+      }
+      a.virtualIfRole = role;
+      for (unsigned i = 0; i < 6; ++i) a.virtualIfMac[i] = req[4 + i];
+      a.effects |= kDoVirtualIfCreate;
+      return a;
+    }
     case kInfraEnumerated:
       if (s.accept & kAcceptInfraEnumerated) {
         a.accepted = true;
@@ -1236,6 +1268,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
   }
   case kCardCapabilities: {
     for (uint8_t b : kCapBits) scratch[b / 8] |= uint8_t(1u << (b % 8));
+    if (s.awdlEnabled) scratch[kCapAwdl / 8] |= uint8_t(1u << (kCapAwdl % 8));
     // sheng bit 0x4: their bitmap adds 46 — "the end of a scan is reported by the scan-done event. The framework's scan
     // (IO80211 26C5035r, Apple80211Scan) waits for that event, up to 20 s, only with this bit; without it the results are
     // read the moment the request returns, before the radio scanned" (WifiNet.cpp:646-651). Our scan-done is posted after

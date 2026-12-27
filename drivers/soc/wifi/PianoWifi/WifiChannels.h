@@ -378,7 +378,7 @@ inline unsigned ipcrPollRing(Ipcr &p, MhiContexts &contexts, const MhiIo &io, un
   if (ring >= kMhiEventRings || !contexts.va || !p.erdb) return 0;
   uint8_t *ctx = mhiEventCtx(contexts, ring);
   const uint64_t base = get64(ctx + 12), length = get64(ctx + 20), rp = get64(ctx + 28);
-  dmaRmb();   // order event-ring element and DMA RX payload loads after observing the device's rp update
+  ipcrdetail::dmaRmb();   // order event-ring element and DMA RX payload loads after observing the device's rp update
   if (!length || rp < base || rp >= base + length || (rp - base) % kMhiElement) {
     if (rp != base) ++p.dropped;
     return 0;

@@ -68,11 +68,11 @@ struct HttPeerMap {
   uint8_t mac[6] = {};
   bool unmapped = false, hasSearch = false;
 };
-constexpr unsigned kHttPeerMapsKept = 4;
+constexpr unsigned kHttPeerMapsKept = 16;
 
 struct HttRx {
   HttRing ring[kHttMaxRings];
-  HttPeerMap peer[kHttPeerMapsKept];   // the last four peer maps and unmaps, the newest at (peerEvents - 1) % 4
+  HttPeerMap peer[kHttPeerMapsKept];   // the last kHttPeerMapsKept peer maps/unmaps, newest at (peerEvents - 1) % kHttPeerMapsKept
   uint32_t peerEvents = 0, peerUnmaps = 0;
   // the buffers: the refill ring's, then each status ring's
   uint64_t refillBus[kRxRefillEntries] = {};
@@ -84,6 +84,7 @@ struct HttRx {
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
   uint32_t rbm = kRxBufRbmFw;
+  bool errDstOwnedByDp = false;   // AWDL receives: the non-monitor destination ring is the data path's (dpAwdlRx)
   // what the firmware said, and the counters for the log
   bool versionSeen = false;
   uint32_t versionMajor = 0, versionMinor = 0;
@@ -478,6 +479,10 @@ inline uint32_t httRefillFlush(HttRx &rx, bool *deferred = nullptr)
     const uint16_t cookie = rx.returned[rx.returnFirst];
     rx.returnFirst = (rx.returnFirst + 1) % kRxRefillEntries;
     rx.held[cookie] = false;
+    if (rx.errDstOwnedByDp && rx.refillVa[cookie]) {
+      put32(rx.refillVa[cookie] + kRxDescInfo14, 0u);
+      put32(rx.refillVa[cookie] + kRxDescMpduInfo4, 0u);
+    }
     putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[cookie], rx.rbm, cookie);
     r.ours = (r.ours + 1) % r.entries;
   }
@@ -540,7 +545,7 @@ inline void httTurn(HttRx &rx)
   }
   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
     HttRing &errors = rx.ring[httErrDstIndex(radio)];
-    if (!errors.announced) continue;
+    if (!errors.announced || (radio == 0u && rx.errDstOwnedByDp)) continue;
     const uint32_t head = slotOf(errors, load(errors.head));
     if (head != errors.ours) {
       rx.errorsSeen += (head + errors.entries - errors.ours) % errors.entries;

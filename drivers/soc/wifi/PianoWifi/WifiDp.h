@@ -48,11 +48,48 @@ constexpr uint32_t kDpLinkDescBytes = 128;
 // An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
 // a word, the PN (16), then six MSDU details of 16 bytes each, each starting with its buffer's address info (cookie in 31:12 of
 // its second word). 32 + 6 * 16 = 128 (layout facts as ath12k's hal_rx_msdu_link; no code taken).
-constexpr uint32_t kDpLinkNextAt = 4, kDpLinkMsduAt = 32, kDpLinkMsduBytes = 16, kDpMsdusPerLink = 6;
+constexpr uint32_t kDpLinkNextAt = 4, kDpLinkMsduAt = 32, kDpLinkMsduBytes = 16, kDpLinkMsduInfoAt = 8, kDpMsdusPerLink = 6;
 static_assert(kDpLinkMsduAt + kDpMsdusPerLink * kDpLinkMsduBytes == kDpLinkDescBytes, "MSDU link descriptor layout");
 constexpr uint32_t kDpMaxLinkChain = kDpSw2WbmEntries - 1u;   // longest link chain one SW2WBM0 batch returns
 constexpr uint32_t kDpDot11HdrBytes = 24u, kDpCcmpHdrBytes = 8u;
 constexpr uint32_t kDpFrameMax = 1600;   // an 802.3 frame of en0 (1514 and a VLAN tag, rounded)
+constexpr uint32_t kDpReasmBytes = 8192u, kDpReasmMaxBufs = 5u;
+
+// An A-MSDU's rx_mpdu_start, from its first MSDU (non-first subframes leave it unpopulated).
+struct DpMpduMeta {
+  uint16_t peerId = 0xffffu;
+  uint16_t fctrl = 0;
+  uint8_t tid = 0;
+  bool toDs = false;
+  bool fromDs = false;
+  bool encrypted = false;
+  bool addrValid = false;
+  uint8_t addr1[6] = {};
+  uint8_t addr2[6] = {};
+  uint8_t addr3[6] = {};
+};
+
+// Descriptor metadata for AWDL classification and fail-closed en0 isolation.
+struct DpRxMeta {
+  uint16_t peerId = 0xffffu;
+  uint16_t fctrl = 0;
+  uint32_t peerMeta = 0;
+  uint32_t decap = 0;
+  uint32_t csumValid = 0;
+  uint8_t tid = 0;
+  bool first = false;
+  bool last = false;
+  bool toDs = false;
+  bool fromDs = false;
+  bool encrypted = false;
+  bool mcbc = false;
+  bool addrValid = false;
+  bool fromErrDst = false;
+  uint8_t addr1[6] = {};
+  uint8_t addr2[6] = {};
+  uint8_t addr3[6] = {};
+  uint64_t ppduTs = 0;
+};
 
 // piano-wifi-l8=N, level 8's switches (each the A/B of a default): bit 0 the receive buffers return to software ring 1 (the
 // refill ring's manager; off: the firmware's own, as levels 6 and 7 have it), bit 1 the receive ring selection sent for both
@@ -95,6 +132,10 @@ struct DpStats {
   uint32_t rxPushReasonFiltered = 0;
   uint32_t excLinks = 0, excBufRecycled = 0, excBufOther = 0, excLinkForeign = 0;   // the exception ring's buffers taken back
   uint32_t excLinksReturned = 0, excLinksRelMsdu = 0, excSw2WbmFull = 0;
+  uint32_t errDstEntries = 0, errDstLinks = 0, errDstBufRecycled = 0, errDstDelivered = 0, errDstForeign = 0;
+  uint32_t errDstCoalesced = 0, errDstCoalesceDrop = 0;
+  uint32_t lastErrDstPush = 0, lastErrDstCode = 0, lastErrDstDecap = 0, lastErrDstInfo13 = 0, lastErrDstLen = 0,
+           lastErrDstFc = 0;
   uint32_t relBadDescType = 0, relBadSource = 0, relBadRbm = 0;
   // hardware cookie conversion: the REO entries' converted value against the cookie, the converted releases and completions
   uint32_t ccReoMatch = 0, ccReoZero = 0, ccReoMismatch = 0, relCcConverted = 0, relCcBadVa = 0, txCcConverted = 0;
@@ -169,6 +210,8 @@ struct Dp {
   RxPostHistory rxHistory;
   bool rxInContinuation[kDpReoDstRings] = {};
   bool rxAmsduActive[kDpReoDstRings] = {};
+  DpMpduMeta rxAmsduMpdu[kDpReoDstRings] = {};
+  uint8_t errDstReasm[kDpReasmBytes] = {};
   uint32_t txStaged = 0;
   bool coherentActive = false;
   void *syncCtx = nullptr;
@@ -839,11 +882,20 @@ inline void dpTxPutBank(Dp *dp, uint32_t bank)
   if (dp->bank == bank) dp->txReady = false;
 }
 
-inline void dpTxStop(Dp &dp) { dp.txReady = false; }
+inline void dpTxStop(Dp &dp)
+{
+  dp.txReady = false;
+  for (unsigned i = 0; i < kDpReoDstRings; ++i) {
+    dp.rxInContinuation[i] = false;
+    dp.rxAmsduActive[i] = false;
+    dp.rxAmsduMpdu[i] = DpMpduMeta{};
+  }
+}
 
 // Only the existing 18-word configuration can be sent. The Kiwi layouts are for host replay until
 // the remaining HTT fields have been checked. Never pair a Kiwi parser with the old command.
-inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t radio, RxLayout layout = RxLayout::Port)
+inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t radio, RxLayout layout = RxLayout::Port,
+                                    bool awdlRx = false)
 {
   using namespace dpdetail;
   const uint32_t bytes = kHttRxSelectionWords * 4;
@@ -853,7 +905,7 @@ inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t rad
                     kHttRxSelRxMon);
   put32(at + 4, kRxBufferBytes & 0xffffu);
   put32(at + 4 * 4, kHttRxSelCtrlBar);
-  put32(at + 4 * 5, kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull);
+  put32(at + 4 * 5, kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull | (awdlRx ? kHttRxSelDataAwdl : 0u));
   put32(at + 4 * 6, kHttRxSelTlvs);
   put32(at + 4 * 7, rxOffsetWord(layout));
   put32(at + 4 * 8, (kRxDescMpduStartTag & 0xffffu) << 16);
@@ -864,7 +916,8 @@ inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t rad
 // Explicit opt-in 28-word (112 B) Kiwi monitor-1.0 HTT 0x0c diagnostic builder (piano-wifi-l6rxsel=2/3).
 // Encodes statically audited stock Kiwi words W0..W11, W16=0, W20=0 and zero-initializes unwritten
 // monitor-1.0 tail words (W12..W15, W17..W19, W21..W27) solely for controlled A/B experiments.
-inline uint32_t httBuildRxSelectionKiwi(uint8_t *at, uint32_t capacity, uint32_t radio, bool mode4 = false)
+inline uint32_t httBuildRxSelectionKiwi(uint8_t *at, uint32_t capacity, uint32_t radio, bool mode4 = false,
+                                        bool awdlRx = false)
 {
   using namespace dpdetail;
   const uint32_t bytes = kHttRxSelectionKiwiWords * 4;
@@ -875,7 +928,8 @@ inline uint32_t httBuildRxSelectionKiwi(uint8_t *at, uint32_t capacity, uint32_t
                     kHttRxSelDropThreshValid);
   put32(at + 4, kRxBufferBytes & 0xffffu);
   put32(at + 4 * 4, kHttRxSelCtrlBar);
-  put32(at + 4 * 5, kHttRxSelDataUcast);
+  // 待对照 muyu 实时 FDT/厂商模块核实: confirm WCN7850 Kiwi112 HTT 0x0c word 5 MD/MO bits route AWDL frames to errDst.
+  put32(at + 4 * 5, kHttRxSelDataUcast | (awdlRx ? kHttRxSelDataAwdl : 0u));
   put32(at + 4 * 6, kHttRxSelTlvs);
   put32(at + 4 * 7, rxOffsetWord(layout));
   put32(at + 4 * 8, (kRxDescMpduStartTag & 0xffffu) << 16);
@@ -901,7 +955,7 @@ inline uint32_t httBuildRxSelectionMonStatusKiwi(uint8_t *at, uint32_t capacity,
 
 // OpenBSD qwz WCN7850 17-word (68 B) HTT 0x0c selection: 400 B packet offset, 272 B header offset,
 // BAR + MCAST/UCAST/NULL, no RX_MON flag and no drop-threshold word (piano-wifi-l6rxsel=4).
-inline uint32_t httBuildRxSelectionQwz(uint8_t *at, uint32_t capacity, uint32_t radio)
+inline uint32_t httBuildRxSelectionQwz(uint8_t *at, uint32_t capacity, uint32_t radio, bool awdlRx = false)
 {
   using namespace dpdetail;
   const uint32_t bytes = kHttRxSelectionQwzWords * 4;
@@ -910,7 +964,7 @@ inline uint32_t httBuildRxSelectionQwz(uint8_t *at, uint32_t capacity, uint32_t 
   put32(at + 0, kHttMsgRxRingSelectionCfg | ((radio + 1) & 0xffu) << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid);
   put32(at + 4, kRxBufferBytes & 0xffffu);
   put32(at + 4 * 4, kHttRxSelCtrlBar);
-  put32(at + 4 * 5, kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull);
+  put32(at + 4 * 5, kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull | (awdlRx ? kHttRxSelDataAwdl : 0u));
   put32(at + 4 * 6, kHttRxSelTlvs);
   put32(at + 4 * 7, rxOffsetWord(RxLayout::Port));
   put32(at + 4 * 8, (kRxDescMpduStartTag & 0xffffu) << 16);
@@ -918,13 +972,14 @@ inline uint32_t httBuildRxSelectionQwz(uint8_t *at, uint32_t capacity, uint32_t 
   return bytes;
 }
 
-inline uint32_t httBuildRxSelectionForMode(uint8_t *at, uint32_t capacity, uint32_t radio, HttRxSelMode mode)
+inline uint32_t httBuildRxSelectionForMode(uint8_t *at, uint32_t capacity, uint32_t radio, HttRxSelMode mode,
+                                           bool awdlRx = false)
 {
   switch (mode) {
-  case HttRxSelMode::Port72: return httBuildRxSelection(at, capacity, radio, RxLayout::Port);
-  case HttRxSelMode::Kiwi112: return httBuildRxSelectionKiwi(at, capacity, radio, false);
-  case HttRxSelMode::KiwiMode4: return httBuildRxSelectionKiwi(at, capacity, radio, true);
-  case HttRxSelMode::Qwz68: return httBuildRxSelectionQwz(at, capacity, radio);
+  case HttRxSelMode::Port72: return httBuildRxSelection(at, capacity, radio, RxLayout::Port, awdlRx);
+  case HttRxSelMode::Kiwi112: return httBuildRxSelectionKiwi(at, capacity, radio, false, awdlRx);
+  case HttRxSelMode::KiwiMode4: return httBuildRxSelectionKiwi(at, capacity, radio, true, awdlRx);
+  case HttRxSelMode::Qwz68: return httBuildRxSelectionQwz(at, capacity, radio, awdlRx);
   default: return 0;
   }
 }
@@ -1060,7 +1115,41 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
 }
 
 // What a received frame is to the owner: 0 an 802.3 frame for en0, 1 an EAPOL frame (for the 802.1X path).
-enum DpRxKind : uint32_t { kDpRxEthernet = 0, kDpRxEapol = 1 };
+enum DpRxKind : uint32_t { kDpRxEthernet = 0, kDpRxEapol = 1, kDpRxOther = 2 };
+
+// Fail-closed en0 isolation check while AWDL receives.
+inline bool dpAllowEn0Frame(DpRxKind kind, const DpRxMeta &meta, bool staLive, bool staRsn, const uint8_t bssid[6],
+                            const uint8_t selfMac[6], bool strictFilter)
+{
+  if (kind == kDpRxOther) return false;
+  if (!strictFilter) return true;
+  if (!staLive || !meta.addrValid || !meta.fromDs || meta.toDs) return false;
+  for (unsigned i = 0; i < 6u; ++i)
+    if (meta.addr2[i] != bssid[i]) return false;
+  bool dstUs = (meta.addr1[0] & 0x01u) != 0u;
+  if (!dstUs) {
+    dstUs = true;
+    for (unsigned i = 0; i < 6u; ++i)
+      if (meta.addr1[i] != selfMac[i]) {
+        dstUs = false;
+        break;
+      }
+  }
+  if (!dstUs) return false;
+  if (staRsn && kind != kDpRxEapol && !meta.encrypted) return false;
+  return true;
+}
+
+inline void dpAwdlRx(Dp &dp, bool on)
+{
+  if (dp.rx && dp.rx->errDstOwnedByDp != on) {
+    dp.rx->errDstOwnedByDp = on;
+    for (unsigned i = 0; i < kDpReoDstRings; ++i) {
+      dp.rxAmsduActive[i] = false;
+      dp.rxAmsduMpdu[i] = DpMpduMeta{};
+    }
+  }
+}
 
 namespace dpdetail {
 enum class RxClaim { Invalid, Duplicate, Held };
@@ -1155,7 +1244,7 @@ inline void syncRxForCpu(Dp &dp, const uint8_t *va)
 
 template <class Deliver>
 inline bool deliverBufferEx(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, bool allowAmsdu,
-                            Deliver &deliver, bool alreadySynced = false)
+                            Deliver &deliver, bool alreadySynced = false, const uint8_t **outVa = nullptr)
 {
   if (!alreadySynced) syncRxForCpu(dp, va);
   const uint32_t info14 = get32(va + kRxDescInfo14), info13 = get32(va + kRxDescInfo13);
@@ -1202,6 +1291,7 @@ inline bool deliverBufferEx(Dp &dp, const uint8_t *va, bool first, bool last, bo
       dp.st.lastEapolLength = length;
     }
     deliver(eapol ? kDpRxEapol : kDpRxEthernet, frame, length, csumValid);
+    if (outVa) *outVa = va;
     return true;
   }
   return false;
@@ -1215,6 +1305,17 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
 }
 }  // namespace dpdetail
 
+inline bool errDstPendingEarly(const Dp &dp)
+{
+  if (!dp.rx || !dp.rx->errDstOwnedByDp) return false;
+  const HttRing &errors = dp.rx->ring[kHttErrDst];
+  if (!errors.announced) return false;
+  if (httdetail::slotOf(errors, httdetail::load(errors.head)) == errors.ours) return false;
+  const uint8_t *e = errors.va + errors.ours * errors.entryWords * 4;
+  const uint32_t need = dpdetail::countOwnedLinkChain(dp, e);
+  return need == 0 || dpdetail::srcFree(dp.sw2wbm) >= need;
+}
+
 // Recheck hardware ring heads and deferred refill credit before sleeping,
 // matching ath12k/pci.c ath12k_pci_ext_grp_napi_poll (work_done < budget).
 inline bool dpTrafficPending(const Dp &dp)
@@ -1224,15 +1325,120 @@ inline bool dpTrafficPending(const Dp &dp)
   for (const CeRing &r : dp.reoExtra)
     if (dpdetail::pending(r)) return true;
   return dpdetail::pending(dp.txComp) || dpdetail::pending(dp.reoExc) ||
-         dpdetail::pending(dp.rel3) || (dp.rx && dp.rx->returnCount && httRefillFree(*dp.rx));
+         dpdetail::pending(dp.rel3) || (dp.rx && dp.rx->returnCount && httRefillFree(*dp.rx)) ||
+         errDstPendingEarly(dp);
 }
 
 // One turn: the transmit completions, the received MSDUs (each delivered and its buffer posted again), the release rings'
 // buffers posted again, the exception ring passed over. `deliver(kind, frame, length)` gets each frame; the frame lives in the
 // receive buffer only until deliver returns. Returns how many entries were seen.
 // Checksum-aware poll variant: `deliver(kind, frame, length, csumValid)` receives verified PIANO_WIFI_CSUM_* flags.
-template <class Deliver>
-inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
+namespace dpdetail {
+inline uint32_t decapOf(const uint8_t *va) { return (get32(va + kRxDescInfo11) >> kRxDescDecapShift) & kRxDescDecapMask; }
+
+inline void extractRxMeta(DpRxMeta &meta, const uint8_t *mpduVa, const uint8_t *endVa, bool first, bool last,
+                          bool kiwiLayout = false)
+{
+  const uint32_t info5 = get16(endVa + kRxDescInfo5), info13 = get32(endVa + kRxDescInfo13);
+  const uint32_t mpduInfo2 = get32(mpduVa + kRxDescMpduInfo2);
+  const uint32_t mpduInfo4 = get32(mpduVa + kRxDescMpduInfo4);
+  meta.peerId = uint16_t(get16(mpduVa + kRxDescPeerId));
+  meta.peerMeta = get32(endVa + kRxDescPeerMeta);
+  meta.decap = decapOf(endVa);
+  meta.tid = uint8_t((mpduInfo2 >> kRxDescTidShift) & kRxDescTidMask);
+  meta.first = first;
+  meta.last = last;
+  meta.mcbc = (info13 & kRxDescMcbc) != 0;
+  meta.fctrl = uint16_t(get16(mpduVa + kRxDescMpduFctrl));
+  bool a1nz = false, a2nz = false;
+  for (unsigned i = 0; i < 6; ++i) {
+    meta.addr1[i] = mpduVa[kRxDescMpduAddr1 + i];
+    meta.addr2[i] = mpduVa[kRxDescMpduAddr2 + i];
+    meta.addr3[i] = mpduVa[kRxDescMpduAddr3 + i];
+    a1nz = a1nz || meta.addr1[i] != 0;
+    a2nz = a2nz || meta.addr2[i] != 0;
+  }
+  if (kiwiLayout) {
+    // Live Z66c/Z66d WCN7850 Kiwi112 sample verified fctrl=208 (0x4288), addr1=212, addr2=218, addr3=224,
+    // sw_peer_id=196 (0x02df), while offset 184 reads 0x00000002 (not QCC2072's mpdu_info4 valid bits).
+    // 待对照 muyu 实时 FDT/厂商模块核实: confirm exact WCN7850 mpdu_start valid-bit dword.
+    meta.toDs = ((info5 & kRxDescInfo5ToDs) != 0) || ((meta.fctrl & 0x0100u) != 0);
+    meta.fromDs = ((info5 & kRxDescInfo5FromDs) != 0) || ((meta.fctrl & 0x0200u) != 0);
+    meta.encrypted = (meta.fctrl & 0x4000u) != 0;
+    meta.addrValid = (meta.fctrl & 0x000cu) == 0x0008u && a1nz && a2nz;
+  } else {
+    meta.toDs = ((info5 & kRxDescInfo5ToDs) != 0) || ((mpduInfo4 & kRxMpduToDs) != 0);
+    meta.fromDs = ((info5 & kRxDescInfo5FromDs) != 0) || ((mpduInfo4 & kRxMpduFromDs) != 0);
+    meta.encrypted = (mpduInfo4 & kRxMpduEncrypted) != 0;
+    meta.addrValid = (mpduInfo4 & kRxMpduCoreAddrValid) == kRxMpduCoreAddrValid;
+  }
+  meta.ppduTs = uint64_t(get32(endVa + kRxDescPpduTsLo)) | (uint64_t(get32(endVa + kRxDescPpduTsHi)) << 32);
+}
+
+inline void captureMpduMeta(DpMpduMeta &out, const DpRxMeta &meta)
+{
+  out.peerId = meta.peerId;
+  out.fctrl = meta.fctrl;
+  out.tid = meta.tid;
+  out.toDs = meta.toDs;
+  out.fromDs = meta.fromDs;
+  out.encrypted = meta.encrypted;
+  out.addrValid = meta.addrValid;
+  for (unsigned i = 0; i < 6; ++i) {
+    out.addr1[i] = meta.addr1[i];
+    out.addr2[i] = meta.addr2[i];
+    out.addr3[i] = meta.addr3[i];
+  }
+}
+
+inline void extractRxMetaWithMpdu(DpRxMeta &meta, const DpMpduMeta &mpdu, const uint8_t *endVa, bool first, bool last)
+{
+  const uint32_t info5 = get16(endVa + kRxDescInfo5), info13 = get32(endVa + kRxDescInfo13);
+  meta.peerId = mpdu.peerId;
+  meta.peerMeta = get32(endVa + kRxDescPeerMeta);
+  meta.decap = decapOf(endVa);
+  meta.tid = mpdu.tid;
+  meta.first = first;
+  meta.last = last;
+  meta.toDs = mpdu.toDs || ((info5 & kRxDescInfo5ToDs) != 0);
+  meta.fromDs = mpdu.fromDs;
+  meta.encrypted = mpdu.encrypted;
+  meta.mcbc = (info13 & kRxDescMcbc) != 0;
+  meta.addrValid = mpdu.addrValid;
+  meta.fctrl = mpdu.fctrl;
+  for (unsigned i = 0; i < 6; ++i) {
+    meta.addr1[i] = mpdu.addr1[i];
+    meta.addr2[i] = mpdu.addr2[i];
+    meta.addr3[i] = mpdu.addr3[i];
+  }
+  meta.ppduTs = uint64_t(get32(endVa + kRxDescPpduTsLo)) | (uint64_t(get32(endVa + kRxDescPpduTsHi)) << 32);
+}
+
+template <class DeliverEx>
+inline bool deliverOther(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, bool relaxCrypto,
+                         bool fromErrDst, DeliverEx &deliverEx)
+{
+  syncRxForCpu(dp, va);
+  const uint32_t info14 = get32(va + kRxDescInfo14), info13 = get32(va + kRxDescInfo13);
+  const uint32_t info5 = get16(va + kRxDescInfo5);
+  const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
+  const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
+  const uint32_t decap = decapOf(va);
+  const uint32_t errors = relaxCrypto ? kRxDescErrors & ~((1u << 29) | (1u << 28)) : kRxDescErrors;
+  const uint32_t minLen = (decap == kRxDecapNativeWifi || decap == kRxDecapRaw) ? 24u : 14u;
+  const uint32_t pktOff = rxPacketOffset(dp.rxLayout);
+  if (!(info14 & kRxDescMsduDone) || (info13 & errors) || (info13 & kRxDescNullData) || continuation) return false;
+  if (length < minLen || pktOff + pad + length > kRxBufferBytes) return false;
+  DpRxMeta meta;
+  extractRxMeta(meta, va, va, first, last, dp.rxLayout == RxLayout::Kiwi);
+  meta.fromErrDst = fromErrDst;
+  deliverEx(kDpRxOther, meta, va + pktOff + pad, length);
+  return true;
+}
+}  // namespace dpdetail
+
+template <bool WithMeta, class Deliver>
+inline uint32_t dpPollCore(Dp &dp, const ChipIo &io, Deliver deliver, bool allowNonEth = false)
 {
   using namespace dpdetail;
   uint32_t seen = 0;
@@ -1301,28 +1507,64 @@ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
       const bool wasInCont = dp.rxInContinuation[index];
       const bool inCont = wasInCont || cont;
       dp.rxInContinuation[index] = cont;
-      if (first && !wasInCont) dp.rxAmsduActive[index] = false;
+      if (first && !wasInCont) {
+        dp.rxAmsduActive[index] = false;
+        dp.rxAmsduMpdu[index] = DpMpduMeta{};
+      }
       const uint32_t pushReason = (info0 >> kDpReoPushShift) & 0x3u;
       if (pushReason != kDpReoPushRoutingInstruction) {
         dp.rxAmsduActive[index] = false;
         ++dp.st.rxPushReasonFiltered;
         continue;
       }
+      const uint8_t *va = dp.rx->refillVa[cookie];
+      if constexpr (WithMeta) {
+        if (allowNonEth && va && dpdetail::decapOf(va) != kRxDecapEthernet) {
+          dp.rxAmsduActive[index] = false;
+          dp.rxAmsduMpdu[index] = DpMpduMeta{};
+          if (!inCont) dpdetail::deliverOther(dp, va, first, last, false, false, false, deliver);
+          continue;
+        }
+      }
       if (inCont) {
         dp.rxAmsduActive[index] = false;
+        dp.rxAmsduMpdu[index] = DpMpduMeta{};
         ++dp.st.rxMultiBuf;
         ++dp.st.rxMulti;
         continue;
       }
       if (!first && !dp.rxAmsduActive[index]) {
         dp.rxAmsduActive[index] = false;
+        dp.rxAmsduMpdu[index] = DpMpduMeta{};
         ++dp.st.rxAmsduDrop;
         ++dp.st.rxMulti;
         continue;
       }
-      const uint8_t *va = dp.rx->refillVa[cookie];
-      const bool delivered = va && deliverBufferEx(dp, va, first, last, false, true, deliver);
+      bool delivered = false;
+      if (va) {
+        if constexpr (WithMeta) {
+          if (!first && !dp.rxAmsduMpdu[index].addrValid) {
+            delivered = false;
+          } else {
+            auto deliverMeta = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+              DpRxMeta meta;
+              if (!first) {
+                extractRxMetaWithMpdu(meta, dp.rxAmsduMpdu[index], va, first, last);
+              } else {
+                extractRxMeta(meta, va, va, first, last, dp.rxLayout == RxLayout::Kiwi);
+                if (!last) captureMpduMeta(dp.rxAmsduMpdu[index], meta);
+              }
+              meta.csumValid = csumValid;
+              deliver(DpRxKind(kind), meta, frame, length);
+            };
+            delivered = deliverBufferEx(dp, va, first, last, false, true, deliverMeta);
+          }
+        } else {
+          delivered = deliverBufferEx(dp, va, first, last, false, true, deliver);
+        }
+      }
       dp.rxAmsduActive[index] = delivered && !last;
+      if (!dp.rxAmsduActive[index]) dp.rxAmsduMpdu[index] = DpMpduMeta{};
     }
     publishTail(dp, io, r);
   }
@@ -1481,9 +1723,29 @@ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
       if (ours && rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
         const uint32_t info5 = get16(va + kRxDescInfo5);
-        if (deliverBufferEx(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, false, deliver,
-                            /*alreadySynced=*/true))
-          ++dp.st.relDelivered;
+        const bool isFirst = (info5 & kRxDescFirstMsdu) != 0;
+        const bool isLast = (info5 & kRxDescLastMsdu) != 0;
+        bool relOk = false;
+        if constexpr (WithMeta) {
+          auto deliverRelMeta = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+            DpRxMeta meta;
+            extractRxMeta(meta, va, va, isFirst, isLast, dp.rxLayout == RxLayout::Kiwi);
+            meta.csumValid = csumValid;
+            deliver(DpRxKind(kind), meta, frame, length);
+          };
+          relOk = deliverBufferEx(dp, va, isFirst, isLast, false, false, deliverRelMeta, /*alreadySynced=*/true);
+        } else {
+          relOk = deliverBufferEx(dp, va, isFirst, isLast, false, false, deliver, /*alreadySynced=*/true);
+        }
+        if (relOk) ++dp.st.relDelivered;
+      } else if constexpr (WithMeta) {
+        if (ours && allowNonEth && rec.source == kDpRelSrcRxdma && rec.rxdmaPush <= 1u && rx->refillVa[cookie]) {
+          const uint8_t *va = rx->refillVa[cookie];
+          const uint32_t info5 = get16(va + kRxDescInfo5);
+          const bool isFirst = (info5 & kRxDescFirstMsdu) != 0;
+          const bool isLast = (info5 & kRxDescLastMsdu) != 0;
+          dpdetail::deliverOther(dp, va, isFirst, isLast, !isFirst && !isLast, true, false, deliver);
+        }
       }
       if (ours)
         ++dp.st.relRecycled;
@@ -1505,10 +1767,253 @@ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
 }
 
 template <class Deliver>
+inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
+{
+  return dpPollCore<false>(dp, io, deliver);
+}
+
+template <class Deliver>
 inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
 {
   auto wrap = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t) { deliver(kind, frame, length); };
   return dpPollEx(dp, io, wrap);
+}
+
+namespace dpdetail {
+inline bool errDstPending(const Dp &dp)
+{
+  if (!dp.rx || !dp.rx->errDstOwnedByDp) return false;
+  const HttRing &errors = dp.rx->ring[kHttErrDst];
+  if (!errors.announced) return false;
+  if (httdetail::slotOf(errors, httdetail::load(errors.head)) == errors.ours) return false;
+  const uint8_t *e = errors.va + errors.ours * errors.entryWords * 4;
+  const uint32_t need = dpdetail::countOwnedLinkChain(dp, e);
+  return need == 0 || dpdetail::srcFree(dp.sw2wbm) >= need;
+}
+
+template <class DeliverEx>
+inline bool deliverCoalescedEx(Dp &dp, const uint8_t *const *vas, uint32_t count, bool first, bool last, DeliverEx &deliver)
+{
+  if (!vas || count < 2u || count > kDpReasmMaxBufs) return false;
+  const uint8_t *lastVa = vas[count - 1u];
+  if (!lastVa) return false;
+  syncRxForCpu(dp, lastVa);
+  const uint32_t info14 = get32(lastVa + kRxDescInfo14), info13 = get32(lastVa + kRxDescInfo13);
+  const uint32_t info5 = get16(lastVa + kRxDescInfo5);
+  const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
+  const uint32_t totalLen = get32(lastVa + kRxDescInfo10) & kRxDescMsduLenMask;
+  const uint32_t decap = decapOf(lastVa);
+  constexpr uint32_t kRxDescAwdlRejectErrors = kRxDescErrors & ~((1u << 29) | (1u << 28));
+  const uint32_t minLen = (decap == kRxDecapNativeWifi || decap == kRxDecapRaw) ? 24u : 14u;
+  const uint32_t pktOff = rxPacketOffset(dp.rxLayout);
+  if (!(info14 & kRxDescMsduDone) || (info13 & kRxDescAwdlRejectErrors) || (info13 & kRxDescNullData)) return false;
+  if (totalLen < minLen || totalLen > kDpReasmBytes || pktOff + pad >= kRxBufferBytes) return false;
+  const uint32_t firstCap = kRxBufferBytes - pktOff - pad;
+  const uint32_t contCap = kRxBufferBytes - pktOff;
+  uint32_t rem = totalLen, outOff = 0u;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!vas[i]) return false;
+    if (i + 1u < count) syncRxForCpu(dp, vas[i]);
+    const uint32_t hdrOff = (i == 0u) ? (pktOff + pad) : pktOff;
+    const uint32_t cap = (i == 0u) ? firstCap : contCap;
+    const uint32_t take = (i + 1u < count) ? cap : rem;
+    if ((i + 1u < count && rem <= cap) || take == 0u || take > cap) return false;
+    __builtin_memcpy(dp.errDstReasm + outOff, vas[i] + hdrOff, take);
+    outOff += take;
+    rem -= take;
+  }
+  if (rem != 0u || outOff != totalLen) return false;
+  DpRxMeta meta;
+  extractRxMeta(meta, vas[0], lastVa, first, last, dp.rxLayout == RxLayout::Kiwi);
+  meta.fromErrDst = true;
+  deliver(kDpRxOther, meta, dp.errDstReasm, totalLen);
+  return true;
+}
+}  // namespace dpdetail
+
+// AWDL-aware poll: drains normal REO/TX/rel3 rings via dpPollEx (enforcing en0 metadata
+// extraction) plus HTT_RXDMA_NON_MONITOR_DEST when dpAwdlRx(dp, true) is active.
+template <class DeliverEx>
+inline uint32_t dpPollAwdl(Dp &dp, const ChipIo &io, DeliverEx deliverEx, bool allowNonEth)
+{
+  using namespace dpdetail;
+  if (!dp.programmed) return 0;
+  uint32_t seen = dpPollCore<true>(dp, io, deliverEx, allowNonEth);
+  if (dp.rx && dp.rx->errDstOwnedByDp && dp.rx->ring[kHttErrDst].announced) {
+    HttRx *rx = dp.rx;
+    HttRing &errors = rx->ring[kHttErrDst];
+    const uint32_t head = httdetail::slotOf(errors, httdetail::load(errors.head));
+    const uint32_t available = (head + errors.entries - errors.ours) % errors.entries;
+    const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
+    uint32_t sw2wbmRoom = srcFree(dp.sw2wbm);
+    bool moved = false, sw2wbmMoved = false;
+    bool amsduOk = false;
+    DpMpduMeta errAmsduMpdu{};
+    auto resetErrAmsdu = [&]() {
+      amsduOk = false;
+      errAmsduMpdu = DpMpduMeta{};
+    };
+    auto en0FromErrDst = [&](const uint8_t *va, bool isFirst, bool isLast) -> bool {
+      if (!isFirst && !errAmsduMpdu.addrValid) return false;
+      auto deliverMeta = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+        DpRxMeta meta;
+        if (!isFirst) {
+          extractRxMetaWithMpdu(meta, errAmsduMpdu, va, isFirst, isLast);
+        } else {
+          extractRxMeta(meta, va, va, isFirst, isLast, dp.rxLayout == RxLayout::Kiwi);
+          if (!isLast) captureMpduMeta(errAmsduMpdu, meta);
+        }
+        meta.fromErrDst = true;
+        meta.csumValid = csumValid;
+        deliverEx(DpRxKind(kind), meta, frame, length);
+      };
+      return deliverBufferEx(dp, va, isFirst, isLast, false, true, deliverMeta);
+    };
+    auto maybeDeliver = [&](const uint8_t *va, uint32_t rxdmaPush, uint32_t rxdmaErr, bool fatalErr, bool isFirst,
+                            bool isLast, bool cont) {
+      if (isFirst) resetErrAmsdu();
+      if (fatalErr || !va) {
+        resetErrAmsdu();
+        return;
+      }
+      const uint32_t info5 = get16(va + kRxDescInfo5);
+      const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
+      const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
+      const uint32_t decap = decapOf(va);
+      const bool cleanEth = rxdmaPush == kDpEntrPushRouting && rxdmaErr == 0u && decap == kRxDecapEthernet;
+      if (!allowNonEth && !cleanEth) {
+        resetErrAmsdu();
+        return;
+      }
+      const uint32_t pktOff = rxPacketOffset(dp.rxLayout);
+      dp.st.lastErrDstPush = rxdmaPush;
+      dp.st.lastErrDstCode = rxdmaErr;
+      dp.st.lastErrDstDecap = decap;
+      dp.st.lastErrDstInfo13 = get32(va + kRxDescInfo13);
+      dp.st.lastErrDstLen = length;
+      dp.st.lastErrDstFc = (length >= 2u && pktOff + pad + 2u <= kRxBufferBytes) ? get16(va + pktOff + pad)
+                                                                                 : get16(va + kRxDescMpduFctrl);
+      bool delivered = false;
+      if (cleanEth) {
+        if (!cont && (isFirst || amsduOk)) delivered = en0FromErrDst(va, isFirst, isLast);
+        amsduOk = delivered && !isLast;
+        if (!amsduOk) errAmsduMpdu = DpMpduMeta{};
+      } else {
+        resetErrAmsdu();
+        delivered = deliverOther(dp, va, isFirst, isLast, cont, true, true, deliverEx);
+      }
+      if (delivered) ++dp.st.errDstDelivered;
+    };
+    for (uint32_t i = 0; i < budget; ++i) {
+      const uint8_t *e = errors.va + errors.ours * errors.entryWords * 4;
+      const uint32_t ownedChain = countOwnedLinkChain(dp, e);
+      if (ownedChain > sw2wbmRoom) {
+        ++dp.st.excSw2WbmFull;
+        break;
+      }
+      const uint32_t info1 = get32(e + kDpEntrInfo1At);
+      const uint32_t rxdmaPush = info1 & kDpEntrRxdmaPushMask;
+      const uint32_t rxdmaErr = (info1 >> kDpEntrRxdmaErrShift) & kDpEntrRxdmaErrMask;
+      const bool fatalErr = (rxdmaPush > kDpEntrPushRouting) ||
+                            (rxdmaPush == kDpEntrPushErrDetected && ((1u << rxdmaErr) & kDpRxdmaFatalErrMask) != 0);
+      errors.ours = (errors.ours + 1) % errors.entries;
+      moved = true;
+      ++seen;
+      ++rx->errorsSeen;
+      ++dp.st.errDstEntries;
+      if (ownedChain) {
+        uint32_t curLo = get32(e + 0), curHi = get32(e + 4);
+        const uint8_t *contVas[kDpReasmMaxBufs] = {};
+        uint32_t contCount = 0;
+        bool contFirst = false, contPoisoned = false;
+        for (uint32_t hop = 0; hop < ownedChain; ++hop) {
+          const uint32_t index = curHi >> 12;
+          const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+          const uint32_t nextLo = get32(link + kDpLinkNextAt + 0);
+          const uint32_t nextHi = get32(link + kDpLinkNextAt + 4);
+          ++dp.st.errDstLinks;
+          for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+            const uint8_t *det = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+            const uint64_t bus = addrOf(det);
+            if (!bus) continue;
+            const uint32_t cookie = cookieOf(det);
+            const uint32_t msduInfo0 = get32(det + kDpLinkMsduInfoAt);
+            const bool ours = cookie + 1 < kRxRefillEntries && bus == rx->refillBus[cookie];
+            const bool cont = (msduInfo0 & kDpMsduContinuation) != 0;
+            if (ours && rx->refillVa[cookie]) {
+              const uint8_t *va = rx->refillVa[cookie];
+              const uint32_t info5 = get16(va + kRxDescInfo5);
+              const bool isFirst = ((info5 & kRxDescFirstMsdu) != 0) || ((msduInfo0 & kDpMsduFirst) != 0);
+              const bool isLast = ((info5 & kRxDescLastMsdu) != 0) || ((msduInfo0 & kDpMsduLast) != 0);
+              if (cont) {
+                resetErrAmsdu();
+                if (contCount == 0u) contFirst = isFirst;
+                if (!contPoisoned && contCount + 1u < kDpReasmMaxBufs) contVas[contCount++] = va;
+                else contPoisoned = true;
+              } else if (contCount > 0u || contPoisoned) {
+                resetErrAmsdu();
+                if (!contPoisoned && allowNonEth && !fatalErr && contCount < kDpReasmMaxBufs) {
+                  contVas[contCount++] = va;
+                  if (deliverCoalescedEx(dp, contVas, contCount, contFirst, isLast, deliverEx)) {
+                    ++dp.st.errDstCoalesced;
+                    dp.st.errDstDelivered += contCount;
+                  } else {
+                    ++dp.st.errDstCoalesceDrop;
+                  }
+                } else if (allowNonEth) {
+                  ++dp.st.errDstCoalesceDrop;
+                }
+                contCount = 0u;
+                contFirst = false;
+                contPoisoned = false;
+              } else {
+                maybeDeliver(va, rxdmaPush, rxdmaErr, fatalErr, isFirst, isLast, false);
+              }
+            } else if (cont) {
+              resetErrAmsdu();
+              contPoisoned = true;
+            } else {
+              resetErrAmsdu();
+            }
+            if (httRefillReturn(*rx, cookie, bus)) ++dp.st.errDstBufRecycled;
+            else ++dp.st.excBufOther;
+          }
+          returnLinkDescAddr(dp, curLo, curHi, kDpWbmRelBmActPutInIdle);
+          ++dp.st.excLinksReturned;
+          --sw2wbmRoom;
+          sw2wbmMoved = true;
+          curLo = nextLo;
+          curHi = nextHi;
+        }
+        if ((contCount > 0u || contPoisoned) && allowNonEth) ++dp.st.errDstCoalesceDrop;
+      } else {
+        const uint64_t bus = addrOf(e);
+        const uint32_t cookie = cookieOf(e);
+        if (cookie + 1 < kRxRefillEntries && bus == rx->refillBus[cookie]) {
+          if (rx->refillVa[cookie]) {
+            const uint8_t *va = rx->refillVa[cookie];
+            const uint32_t info5 = get16(va + kRxDescInfo5);
+            const bool isFirst = (info5 & kRxDescFirstMsdu) != 0;
+            const bool isLast = (info5 & kRxDescLastMsdu) != 0;
+            maybeDeliver(va, rxdmaPush, rxdmaErr, fatalErr, isFirst, isLast, !isFirst && !isLast);
+          }
+          if (httRefillReturn(*rx, cookie, bus)) ++dp.st.errDstBufRecycled;
+        } else if (bus) {
+          ++dp.st.errDstForeign;
+        }
+      }
+    }
+    if (sw2wbmMoved) {
+      dmaWmb();
+      write(dp, io, dp.sw2wbm.shadowReg ? dp.sw2wbm.shadowReg : dp.sw2wbm.r2, dp.sw2wbm.ours * dp.sw2wbm.words);
+    }
+    if (moved) {
+      dmaMb();
+      httdetail::store(errors.tail, errors.ours * errors.entryWords);
+    }
+    if (rx->returnCount) (void)httRefillFlush(*rx);
+  }
+  return seen;
 }
 
 // Read-only UMAC RXDMA 88-word BAR0 control snapshot (piano-wifi-rxdmadiag, matching Android Candidate C / D1 CTL_SPEC).

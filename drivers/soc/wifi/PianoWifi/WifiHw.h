@@ -953,11 +953,11 @@ constexpr uint32_t kWmiStatsEventWords = 11, kWmiPdevStatsWords = 44, kWmiPdevSt
 // command or event (the group in bits 23:12, the first of a group is 1), the tags are positions in the firmware's tag list. No
 // code, comment or table of that tree is here.
 enum WmiStaCommand : uint32_t {
-  kWmiCmdVdevStart = 0x05003, kWmiCmdVdevUp = 0x05005, kWmiCmdVdevStop = 0x05006, kWmiCmdVdevDown = 0x05007,
-  kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009, kWmiCmdVdevSetCustomAggrSize = 0x05019,
-  kWmiCmdVdevNssChainParams = 0x05021, kWmiCmdPeerCreate = 0x06001, kWmiCmdPeerDelete = 0x06002,
-  kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005, kWmiCmdMgmtTxSend = 0x07008,
-  kWmiCmdStaPowersaveMode = 0x09001, kWmiCmdDfsPhyerrOffloadEn = 0x0a005,
+  kWmiCmdVdevStart = 0x05003, kWmiCmdVdevRestart = 0x05004, kWmiCmdVdevUp = 0x05005, kWmiCmdVdevStop = 0x05006,
+  kWmiCmdVdevDown = 0x05007, kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009,
+  kWmiCmdVdevSetCustomAggrSize = 0x05019, kWmiCmdVdevNssChainParams = 0x05021, kWmiCmdPeerCreate = 0x06001,
+  kWmiCmdPeerDelete = 0x06002, kWmiCmdPeerFlushTids = 0x06003, kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005,
+  kWmiCmdMgmtTxSend = 0x07008, kWmiCmdStaPowersaveMode = 0x09001, kWmiCmdDfsPhyerrOffloadEn = 0x0a005,
 };
 enum WmiStaEvent : uint32_t {
   kWmiEvtVdevStartResp = 0x05001, kWmiEvtVdevStopped = 0x05002, kWmiEvtVdevInstallKeyComplete = 0x05003,
@@ -968,7 +968,7 @@ enum WmiStaTag : uint32_t {
   kWmiTagVdevStartRespEvent = 0x028, kWmiTagVdevStoppedEvent = 0x029, kWmiTagPeerStaKickoutEvent = 0x02b,
   kWmiTagScanChanListCmd = 0x04f, kWmiTagVdevStartCmd = 0x058, kWmiTagVdevUpCmd = 0x05c, kWmiTagVdevStopCmd = 0x05d,
   kWmiTagVdevInstallKeyCompleteEvent = 0x02a, kWmiTagVdevDownCmd = 0x05e, kWmiTagVdevSetParamCmd = 0x05f,
-  kWmiTagVdevInstallKeyCmd = 0x060, kWmiTagPeerCreateCmd = 0x061, kWmiTagPeerDeleteCmd = 0x062,
+  kWmiTagVdevInstallKeyCmd = 0x060, kWmiTagPeerCreateCmd = 0x061, kWmiTagPeerDeleteCmd = 0x062, kWmiTagPeerFlushTidsCmd = 0x063,
   kWmiTagPeerSetParamCmd = 0x064, kWmiTagPeerAssocCmd = 0x065, kWmiTagVhtRateSet = 0x066, kWmiTagStaPowersaveModeCmd = 0x06c,
   kWmiTagMgmtTxSendCmd = 0x1a6, kWmiTagMgmtTxComplEvent = 0x1a7, kWmiTagPeerAssocConfEvent = 0x1b2,
   kWmiTagMgmtTxBundle = 0x228, kWmiTagTxSendParams = 0x284,
@@ -1329,12 +1329,36 @@ constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoE
 constexpr uint32_t kDpReoPushErrDetected = 0u, kDpReoPushRoutingInstruction = 1u;
 // HAL_REO_ENTR_RING_PUSH_REASON_ERR_DETECTED / RXDMA_ECODE_DECRYPT_ERR (ref: erhai 9ecc7cc8).
 // 待对照 muyu 实时 FDT/厂商模块核实: confirm WCN7850 RXDMA decrypt error code 3 on device.
-constexpr uint32_t kDpEntrPushErrDetected = 0u, kDpRxdmaErrDecrypt = 3u;
+constexpr uint32_t kDpEntrInfo1At = 24u, kDpEntrRxdmaPushMask = 0x3u, kDpEntrRxdmaErrShift = 2u,
+                   kDpEntrRxdmaErrMask = 0x1fu;
+constexpr uint32_t kDpEntrPushErrDetected = 0u, kDpEntrPushRouting = 1u, kDpEntrPushRxFlush = 2u, kDpRxdmaErrDecrypt = 3u;
+constexpr uint32_t kDpRxdmaFatalErrMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 7) | (1u << 8) |
+                                          (1u << 9) | (1u << 13);
 // WCN7850 receive descriptor (400 bytes with the optional 128-byte packet header block):
-// offsets verified by clang offsetof against mainline ath12k wifi7/hal_rx_desc.h.
-constexpr uint32_t kRxDescBytes = 400, kRxDescInfo5 = 50, kRxDescInfo10 = 80, kRxDescInfo11 = 84, kRxDescInfo13 = 128,
-                   kRxDescInfo14 = 132, kRxDescMpduInfo2 = 180, kRxDescPeerId = 194;
+// core offsets verified by clang offsetof against mainline ath12k wifi7/hal_rx_desc.h.
+// AWDL extra metadata offsets below are derived from WCN7850 (+4 msdu_end, peer_id=194) and remain
+// 待对照 muyu 实时 FDT/厂商模块核实 until confirmed on live WCN7850 RX descriptors in Z66b.
+constexpr uint32_t kRxDescBytes = 400, kRxDescInfo5 = 50, kRxDescInfo10 = 80, kRxDescInfo11 = 84,
+                   kRxDescPeerMeta = 92, kRxDescPpduTsHi = 104, kRxDescPpduTsLo = 112,
+                   kRxDescInfo13 = 128, kRxDescInfo14 = 132,
+                   kRxDescMpduInfo2 = 180, kRxDescMpduInfo4 = 184, kRxDescPeerId = 196,
+                   kRxDescMpduInfo6 = 204, kRxDescMpduFctrl = 208,
+                   kRxDescMpduAddr1 = 212, kRxDescMpduAddr2 = 218, kRxDescMpduAddr3 = 224;
 constexpr uint32_t kRxDescMsduEndTag = 0, kRxDescMpduStartTag = 144, kRxDescPktHdr = 272;
+constexpr uint32_t kRxDescInfo5ToDs = 1u << 2, kRxDescInfo5FromDs = 1u << 14;
+constexpr uint32_t kRxDescAmsduParserErr = 1u << 15, kRxDescMpduAmsduPresent = 1u << 30;
+constexpr uint32_t kRxMpduFctrlValid = 1u << 0, kRxMpduAddr1Valid = 1u << 2, kRxMpduAddr2Valid = 1u << 3,
+                   kRxMpduAddr3Valid = 1u << 4, kRxMpduFromDs = 1u << 16, kRxMpduToDs = 1u << 17,
+                   kRxMpduEncrypted = 1u << 18;
+constexpr uint32_t kRxMpduCoreAddrValid = kRxMpduFctrlValid | kRxMpduAddr1Valid | kRxMpduAddr2Valid | kRxMpduAddr3Valid;
+constexpr uint32_t kWmiVdevParamBmissCountMax = 0x11u, kWmiVdevParamBmissFirstBcnt = 0x12u, kWmiVdevParamBmissFinalBcnt = 0x13u,
+                   kWmiVdevParamDropUnencry = 0x2fu;
+constexpr uint32_t kWmiPeerFlushTidsWords = 4u;
+constexpr uint32_t kWmiMgmtTxStatusDiscard = 1u, kWmiMgmtTxStatusNoAck = 3u;
+constexpr uint32_t kHttRxSelDataMdMcast = 1u << 19, kHttRxSelDataMoMcast = 1u << 20,
+                   kHttRxSelDataMdUcast = 1u << 22, kHttRxSelDataMoUcast = 1u << 23;
+constexpr uint32_t kHttRxSelDataAwdl =
+    kHttRxSelDataMdMcast | kHttRxSelDataMoMcast | kHttRxSelDataMdUcast | kHttRxSelDataMoUcast;
 // Kiwi's HAL returns two sizes. Its BE caller only selects the longer one for callback result 4.
 // Both Kiwi branches clear the header offset in word 7. Keep the existing port as the device default.
 enum class RxLayout : uint8_t { Port, Kiwi, KiwiMode4 };

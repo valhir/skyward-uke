@@ -682,15 +682,15 @@ struct WmiVdevNss {
 };
 
 // The fixed structure is eleven words, followed by one stream entry per band.
-inline uint32_t wmiBuildVdevCreate(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *mac,
-                                   uint32_t pdevId, WmiVdevNss nss)
+inline uint32_t wmiBuildVdevCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, uint32_t type,
+                                        uint32_t subtype, const uint8_t *mac, uint32_t pdevId, WmiVdevNss nss)
 {
   wmiBegin(w, buffer, capacity, kWmiCmdVdevCreate);
   uint8_t *cmd = wmiStruct(w, kWmiTagVdevCreateCmd, 11);
   if (cmd) {
     wmiPut(cmd, 0, vdevId);
-    wmiPut(cmd, 1, kWmiVdevTypeStation);
-    wmiPut(cmd, 2, kWmiVdevSubtypeNone);
+    wmiPut(cmd, 1, type);
+    wmiPut(cmd, 2, subtype);
     for (unsigned i = 0; i < 6; ++i) cmd[3 * 4 + i] = mac ? mac[i] : 0;
     wmiPut(cmd, 5, kWmiBandCount);
     wmiPut(cmd, 6, pdevId);
@@ -711,6 +711,12 @@ inline uint32_t wmiBuildVdevCreate(WmiWriter &w, uint8_t *buffer, uint32_t capac
     }
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // trailing MLO links array (empty for non-MLO vdev_create_add_mlo_params)
   return wmiEnd(w);
+}
+
+inline uint32_t wmiBuildVdevCreate(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *mac,
+                                   uint32_t pdevId, WmiVdevNss nss)
+{
+  return wmiBuildVdevCreateTyped(w, buffer, capacity, vdevId, kWmiVdevTypeStation, kWmiVdevSubtypeNone, mac, pdevId, nss);
 }
 
 inline uint32_t wmiBuildVdevDelete(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId)
@@ -875,7 +881,7 @@ inline uint32_t wmiBuildStopScan(WmiWriter &w, uint8_t *buffer, uint32_t capacit
 
 // ----------------------------------------------------------------------------- 606: the scan's events and its results
 struct WmiScanEvent {
-  uint32_t type = 0, reason = 0, freq = 0, requestorId = 0, scanId = 0, vdevId = 0;
+  uint32_t type = 0, reason = 0, freq = 0, requestorId = 0, scanId = 0, vdevId = 0, tsfTimestamp = 0;
 };
 
 inline bool wmiParseScanEvent(WmiScanEvent &out, const uint8_t *payload, uint32_t length)
@@ -889,6 +895,7 @@ inline bool wmiParseScanEvent(WmiScanEvent &out, const uint8_t *payload, uint32_
   out.requestorId = wmiGet(ev, 3);
   out.scanId = wmiGet(ev, 4);
   out.vdevId = wmiGet(ev, 5);
+  out.tsfTimestamp = size >= 4 * 7 ? wmiGet(ev, 6) : 0;
   return true;
 }
 
@@ -1000,6 +1007,9 @@ struct ScanList {
 
 struct WmiMgmtRx {
   uint32_t channel = 0, snr = 0, rate = 0, phyMode = 0, bytes = 0, status = 0, flags = 0, freq = 0;
+  uint32_t tsfDelta = 0, pdevId = 0;
+  uint64_t rxTsf = 0;
+  bool hasTsf = false;
   int32_t rssi = 0;          // the header's own word, kept for the log
   int32_t signalDbm = 0;     // the signal-to-noise ratio plus the noise floor: what a list shows
   const uint8_t *frame = nullptr;
@@ -1019,6 +1029,15 @@ inline bool wmiParseMgmtRx(WmiMgmtRx &out, const uint8_t *payload, uint32_t leng
   out.status = wmiGet(hdr, 5);
   out.flags = wmiGet(hdr, 10);
   out.rssi = int32_t(wmiGet(hdr, 11));
+  out.tsfDelta = size >= 4 * 13 ? wmiGet(hdr, 12) : 0;
+  if (size >= 4 * 15) {
+    out.rxTsf = uint64_t(wmiGet(hdr, 13)) | (uint64_t(wmiGet(hdr, 14)) << 32);
+    out.hasTsf = true;
+  } else {
+    out.rxTsf = 0;
+    out.hasTsf = false;
+  }
+  out.pdevId = size >= 4 * 16 ? wmiGet(hdr, 15) : 0;
   out.freq = size >= 4 * 17 ? wmiGet(hdr, 16) : 0;
   out.signalDbm = int32_t(out.snr) + kNoiseFloorDbm;
   uint32_t frameBytes = 0;
