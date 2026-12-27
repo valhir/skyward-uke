@@ -30,7 +30,7 @@ CHAINED_PTR_TARGET_MASK = 0x3fffffff
 CHAINED_PTR_WINDOW = 1 << 30
 
 
-def profile_paths(page_profile='4k'):
+def profile_paths(page_profile='mixed16k'):
     if page_profile == '4k':
         suffix = ''
     elif page_profile == 'mixed16k':
@@ -1251,7 +1251,7 @@ def verify_bluetooth_stack(path, bluetooth, standin):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--persistent-data', action='store_true')
-    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='4k')
+    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='mixed16k')
     args = parser.parse_args(argv)
     tools = Path('/project/tools')
     persistent = args.persistent_data

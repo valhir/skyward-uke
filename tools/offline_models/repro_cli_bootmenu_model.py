@@ -9,8 +9,8 @@ import re
 
 verification_level = "host-only"
 STAGES = ("check-host", "fetch-inputs", "build", "verify")
-DEFAULTS = dict(board="muyu", mode="ram-only", page_profile="4k", offline=True,
-                plan_only=True, vm_compression_limit=655360, target="ram")
+DEFAULTS = dict(board="muyu", mode="ram-only", page_profile="mixed16k", offline=True,
+                plan_only=True, vm_compression_limit=163840, target="ram")
 RAM = dict(data_persist=0, piano_nvram_log=0, esp_mounted=False, reboot_count=0,
            sdam_writes=0, rtc_writes=0, verification_level=verification_level)
 ARTIFACTS = ("boot", "kc", "kernel", "metal", "volume")

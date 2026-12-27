@@ -147,7 +147,7 @@ def display_abi_version():
     return hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
 
 
-def ensure_display_abi(output, inputs, *, need_header=True, page_profile='4k'):
+def ensure_display_abi(output, inputs, *, need_header=True, page_profile='mixed16k'):
     suffix = profile_suffix(page_profile)
     directory = output / 'driver-inputs'
     directory.mkdir(exist_ok=True)
@@ -183,7 +183,7 @@ def ensure_display_abi(output, inputs, *, need_header=True, page_profile='4k'):
         if digest(target) != member['sha256']:
             sys.exit(f'Wrong {member["file"]} digest. Supply the pinned input at {local}')
     image = container_image()
-    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    profile_args = ['--page-profile', page_profile]
     in_container(output, inputs, image, 'drivers.py', '--prepare-only', *profile_args)
     stamp.write_text(key)
 
@@ -285,7 +285,7 @@ def firmware(output, inputs, board_config=REPO / 'boards/muyu/board.toml', memor
 
 # --- Kernel -------------------------------------------------------------------
 
-def profile_suffix(page_profile='4k'):
+def profile_suffix(page_profile='mixed16k'):
     if page_profile == '4k':
         return ''
     if page_profile == 'mixed16k':
@@ -340,7 +340,7 @@ def clean_profile_kernel_outputs(sources, page_profile):
         shutil.rmtree(sources / f'k27/x12377{suffix}', ignore_errors=True)
 
 
-def kernel_version(page_profile='4k'):
+def kernel_version(page_profile='mixed16k'):
     if page_profile not in PAGE_PROFILES:
         raise ValueError(f'Unknown page profile: {page_profile!r}')
     root = REPO / 'kernel/patches/xnu-12377.121.6'
@@ -365,7 +365,7 @@ def kernel_version(page_profile='4k'):
     return state.hexdigest()
 
 
-def kernel_toolchain_version(page_profile='4k'):
+def kernel_toolchain_version(page_profile='mixed16k'):
     if page_profile not in PAGE_PROFILES:
         raise ValueError(f'Unknown page profile: {page_profile!r}')
     meta = {k: PIN[k] for k in ('builder', 'armcpu', 'container', 'cltools', 'sdk', 'kdk')}
@@ -384,7 +384,7 @@ def kernel_toolchain_version(page_profile='4k'):
     return state.hexdigest()
 
 
-def build_kernel_fresh(output, inputs, *, replace=False, page_profile='4k'):
+def build_kernel_fresh(output, inputs, *, replace=False, page_profile='mixed16k'):
     suffix = profile_suffix(page_profile)
     other_profile = 'mixed16k' if page_profile == '4k' else '4k'
     kver = kernel_version(page_profile)
@@ -440,7 +440,7 @@ def build_kernel_fresh(output, inputs, *, replace=False, page_profile='4k'):
         stage_file(PIN[name], inputs, downloads / PIN[name]['filename'])
 
     image = container_image()
-    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    profile_args = ['--page-profile', page_profile]
     in_container(output, inputs, image, 'kernel.py', *profile_args)
     kdir = sources / f'out/k27{suffix}'
     kdir.mkdir(parents=True, exist_ok=True)
@@ -480,7 +480,7 @@ def refresh_iig_mtimes(builder_dir, changed=()):
     return touched
 
 
-def ensure_kernel(output, inputs, page_profile='4k'):
+def ensure_kernel(output, inputs, page_profile='mixed16k'):
     suffix = profile_suffix(page_profile)
     other_profile = 'mixed16k' if page_profile == '4k' else '4k'
     kdir = output / f'builder/out/k27{suffix}'
@@ -606,7 +606,7 @@ def _container_to_host_build_path(output, raw_path):
     return Path(text)
 
 
-def _verify_cached_kexts(output, *, page_profile='4k', persistent=False, rebuild_kexts=()):
+def _verify_cached_kexts(output, *, page_profile='mixed16k', persistent=False, rebuild_kexts=()):
     """Verify kernel.macho, XNU compile recipes, and unmodified cached kext objects exist in output."""
     suffix = profile_suffix(page_profile)
     kernel = output / f'builder/out/k27{suffix}/kernel.macho'
@@ -668,7 +668,7 @@ def stage_vendor_inputs(output, inputs):
     return vfw_dst, staged
 
 
-def mvp_drivers_version(vendor, persistent=False, page_profile='4k'):
+def mvp_drivers_version(vendor, persistent=False, page_profile='mixed16k'):
     key_data = [persistent, PIN['container'], PIN['mac_sdk']]
     if page_profile != '4k':
         key_data.append(page_profile)
@@ -690,7 +690,7 @@ def mvp_drivers_version(vendor, persistent=False, page_profile='4k'):
     return state.hexdigest()
 
 
-def collection(output, inputs, persistent=False, page_profile='4k'):
+def collection(output, inputs, persistent=False, page_profile='mixed16k'):
     ensure_kernel(output, inputs, page_profile=page_profile)
     ensure_mac_sdk(output, inputs)
     vfw_dst, staged = stage_vendor_inputs(output, inputs)
@@ -704,7 +704,7 @@ def collection(output, inputs, persistent=False, page_profile='4k'):
                               (REPO / 'tools/muyu-audio-acf.py').read_bytes()).hexdigest()
     suffix = profile_suffix(page_profile)
     kexts_dir = f'persistent-kexts{suffix}' if persistent else f'native-kexts{suffix}'
-    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    profile_args = ['--page-profile', page_profile]
     dstamp = output / kexts_dir / 'mvp.sha256'
     if not (dstamp.is_file() and dstamp.read_text() == dver):
         in_container(output, inputs, image, 'drivers.py', '--mvp-rw' if persistent else '--mvp-ro', *profile_args)
@@ -714,7 +714,7 @@ def collection(output, inputs, persistent=False, page_profile='4k'):
     in_container(output, inputs, image, 'collection.py', *mode, *profile_args)
 
 
-def collection_kext_fast(output, inputs, *, persistent=False, page_profile='4k', kext_base=None, kext_names=None):
+def collection_kext_fast(output, inputs, *, persistent=False, page_profile='mixed16k', kext_base=None, kext_names=None):
     """Recompile only affected kext(s) against cached kernel.macho and relink the kernel collection."""
     selected, scope_desc = detect_kext_fast_targets(kext_base=kext_base, kext_names=kext_names)
     _verify_cached_kexts(output, page_profile=page_profile, persistent=persistent, rebuild_kexts=selected)
@@ -737,7 +737,7 @@ def collection_kext_fast(output, inputs, *, persistent=False, page_profile='4k',
         )
 
     image = container_image()
-    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    profile_args = ['--page-profile', page_profile]
     if selected:
         print(f'kext-fast: rebuilding {len(selected)} kext(s) ({scope_desc}): {", ".join(selected)}')
         kext_args = [f'--kext={name}' for name in selected]
@@ -750,7 +750,7 @@ def collection_kext_fast(output, inputs, *, persistent=False, page_profile='4k',
     return selected, scope_desc
 
 
-def collection_kernel_fast(output, inputs, *, persistent=False, page_profile='4k'):
+def collection_kernel_fast(output, inputs, *, persistent=False, page_profile='mixed16k'):
     """Incrementally recompile XNU kernel in Docker, reuse already-built kexts, and relink the KC."""
     _verify_cached_kexts(output, page_profile=page_profile, persistent=persistent, rebuild_kexts=())
     ensure_kernel(output, inputs, page_profile=page_profile)
@@ -764,7 +764,7 @@ def collection_kernel_fast(output, inputs, *, persistent=False, page_profile='4k
         ensure_display_abi(output, inputs, need_header=True, page_profile=page_profile)
 
     image = container_image()
-    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    profile_args = ['--page-profile', page_profile]
     mode = ['--persistent-data'] if persistent else []
     print(f'kernel-fast: incremental XNU kernel rebuilt; reusing cached kexts for {page_profile} KC relink')
     in_container(output, inputs, image, 'collection.py', *mode, *profile_args)
@@ -854,7 +854,7 @@ def merge_boot_args(args, extra):
     return ' '.join(tokens)
 
 
-def build_boot_args(console, console_size, *, reset_after=60, persistent=False, seeded=False, boot_args=(), profile='bringup', page_profile='4k', project_image=False, boot_recipe=None):
+def build_boot_args(console, console_size, *, reset_after=60, persistent=False, seeded=False, boot_args=(), profile='bringup', page_profile='mixed16k', project_image=False, boot_recipe=None):
     """Assemble default kernel boot-args with explicit --boot-arg overrides taking precedence."""
     if page_profile == '4k':
         vm_limit = VM_COMPRESSION_LIMIT_4K
@@ -1052,7 +1052,7 @@ def verify_packed_boot_memory(bundle_path, dtb_path, memory_map):
 
 
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
-              data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='4k',
+              data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='mixed16k',
               project_image=None, project_trustcache=None, root_image=None, trust_inventory=None, boot_recipe=None,
               allow_live_fdt=False, write_manifest=True, model_identity=None, root_model=None, display_gamut=None,
               memory_mode=None):
@@ -1197,7 +1197,7 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
 # --- Native Metal V2 ----------------------------------------------------------
 
 
-def native_metal_v2(output, inputs, page_profile='4k', codesign_pagesize=None):
+def native_metal_v2(output, inputs, page_profile='mixed16k', codesign_pagesize=None):
     if sys.platform != 'darwin':
         raise SystemExit('native-metal-v2 target currently requires a macOS host with Xcode/Clang')
     if codesign_pagesize is None:
@@ -1316,8 +1316,8 @@ def main():
                         help='allow packing an ABL-injected live FDT as --dtb (emits a warning)')
     parser.add_argument('--profile', choices=('bringup', 'daily'), default='bringup',
                         help='daily removes diagnostic defaults and automatic reset (unverified on device)')
-    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='4k',
-                        help='CPU page translation profile (default: 4k)')
+    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='mixed16k',
+                        help='CPU page translation profile (default: mixed16k)')
     parser.add_argument('--reset-after', type=int, default=None, help='auto-reset timeout in seconds (default: 60, or recipe value)')
     parser.add_argument('--persistent-data', action='store_true')
     parser.add_argument('--esp', action='store_true', help='build UfsEspDxe UEFI + separate EFI/DARWIN/BOOT.BIN')
@@ -1533,7 +1533,7 @@ def main():
     elif args.target == 't1':
         ensure_kernel(output, inputs, page_profile=args.page_profile)
         ensure_mac_sdk(output, inputs)
-        profile_args = ['--page-profile', args.page_profile] if args.page_profile != '4k' else []
+        profile_args = ['--page-profile', args.page_profile]
         in_container(output, inputs, container_image(), 'drivers.py', '--t1', *profile_args)
     elif args.target == 'collection':
         if args.kernel_fast:

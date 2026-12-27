@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Architecture
 
-`xiaomipad7pro-macos` targets **Xiaomi Pad 7 Pro (`muyu`, Qualcomm SM8635 / `cliffs`, Adreno 735)** running macOS 27.3 / XNU `12377.121.6` (default **4K** page size). Unverified SM8635 hardware details remain marked `待对照 muyu 实时 FDT/厂商模块核实`.
+`xiaomipad7pro-macos` targets **Xiaomi Pad 7 Pro (`muyu`, Qualcomm SM8635 / `cliffs`, Adreno 735)** running macOS 27.3 / XNU `12377.121.6` (default **`mixed16k` / 16 KiB** CPU page size with 4 KiB peripheral SMMU/DMA granules; `--page-profile 4k` remains available as an explicit fallback). Unverified SM8635 hardware details remain marked `待对照 muyu 实时 FDT/厂商模块核实`.
 
 ## Three-Layer Ownership (`layers.toml`)
 

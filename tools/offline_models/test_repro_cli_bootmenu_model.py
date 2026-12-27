@@ -49,7 +49,7 @@ class ReproTests(unittest.TestCase):
         self.reject(inputs=self.args["inputs"] | {"t1-kext": fingerprint("extra")})
 
     def test_R04_options(self):
-        for key, value in (("page_profile", "mixed16k"), ("vm_compression_limit", 1),
+        for key, value in (("page_profile", "4k"), ("vm_compression_limit", 1),
                            ("mode", "persistent"), ("offline", 1), ("data_persist", 1)):
             self.reject(options=[(key, value)])
         self.reject(options=[("board", "muyu")] * 2)

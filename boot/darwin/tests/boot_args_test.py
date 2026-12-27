@@ -24,17 +24,20 @@ class BootArgsBudgetTest(unittest.TestCase):
         from unixnu.devicetree import typed_properties
         cls.typed_properties = staticmethod(typed_properties)
 
-    def test_vm_compression_limit_matches_2_5_gib_4k_baseline(self):
-        limit = self.build_mod["VM_COMPRESSION_LIMIT_4K"]
-        self.assertEqual(limit, 655360)
-        self.assertEqual(limit * 4096, 5 * 512 * 1024 * 1024)  # 2.5 GiB at 4 KiB pages
+    def test_vm_compression_limit_matches_2_5_gib_16k_default_and_4k_baseline(self):
+        limit_4k = self.build_mod["VM_COMPRESSION_LIMIT_4K"]
+        limit_16k = self.build_mod["VM_COMPRESSION_LIMIT_16K"]
+        self.assertEqual(limit_4k, 655360)
+        self.assertEqual(limit_4k * 4096, 5 * 512 * 1024 * 1024)  # 2.5 GiB at 4 KiB pages
+        self.assertEqual(limit_16k, 163840)
+        self.assertEqual(limit_16k * 16384, 5 * 512 * 1024 * 1024)  # 2.5 GiB at 16 KiB pages
         kc_tokens = self.kc_mod["BASE_ARGS"].split()
-        self.assertIn(f"vm_compression_limit={limit}", kc_tokens)
+        self.assertIn(f"vm_compression_limit={limit_16k}", kc_tokens)
 
     def test_seeded_and_unseeded_defaults(self):
         build_boot_args = self.build_mod["build_boot_args"]
         unseeded = build_boot_args(0xA7000000, 0x100000, reset_after=60, seeded=False).split()
-        self.assertIn("vm_compression_limit=655360", unseeded)
+        self.assertIn("vm_compression_limit=163840", unseeded)
         self.assertIn("piano-reset-after=60", unseeded)
         self.assertNotIn("piano-wifi-iova=1", unseeded)
 
@@ -157,7 +160,9 @@ class BootArgsBudgetTest(unittest.TestCase):
         self.assertEqual(self.build_mod["VM_COMPRESSION_LIMIT_16K"], 163840)
         self.assertEqual(self.build_mod["VM_COMPRESSION_LIMIT_16K"] * 16384, 5 * 512 * 1024 * 1024)
         default_line = build_boot_args(0xA7000000, 0x100000, reset_after=600, seeded=True)
+        line_16k = build_boot_args(0xA7000000, 0x100000, reset_after=600, seeded=True, page_profile="mixed16k")
         line_4k = build_boot_args(0xA7000000, 0x100000, reset_after=600, seeded=True, page_profile="4k")
+        self.assertEqual(default_line, line_16k)
         self.assertEqual(default_line, line_4k)
         self.assertIn("vm_compressor=4", line_4k.split())
         self.assertIn("vm_compressor_validation=0", line_4k.split())

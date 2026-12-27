@@ -283,11 +283,11 @@ echo "BOOT_IMG=$out/boot.img"
 ```
 
 ### 按机型与场景调整 `--boot-arg`
-- **默认基线（12 GB，`bringup`）**：上例默认附带 `vm_compression_limit=655360`（4K 页下 2.5 GiB）、`data-volatile-mib=3072`、`data-volatile-reserve-mib=512`、`piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1 piano-wifi-iova=1`。
-- **8 GB 运存机型**：不要修改仓库默认 4K 基线，在 `tools/build boot` 命令行追加以下覆写以降低 OOM 风险（完整说明见 [README.md](../README.md#8-gb-内存机型说明)）：
+- **默认基线（12 GB，`bringup`）**：上例默认附带 `vm_compression_limit=163840`（`mixed16k` 16K 页下 2.5 GiB；`--page-profile 4k` 下为 `655360`）、`data-volatile-mib=3072`、`data-volatile-reserve-mib=512`、`piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1 piano-wifi-iova=1`。
+- **8 GB 运存机型**：不要修改仓库默认 16K 基线，在 `tools/build boot` 命令行追加以下覆写以降低 OOM 风险（完整说明见 [README.md](../README.md#8-gb-内存机型说明)）：
   ```bash
   --boot-arg data-volatile-mib=1536 --boot-arg data-volatile-reserve-mib=256 \
-  --boot-arg vm_compression_limit=393216 --boot-arg piano-video=0 \
+  --boot-arg vm_compression_limit=98304 --boot-arg piano-video=0 \
   --boot-arg 'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*'
   ```
 - **不要开启的项目**：首次验证不要加 `--profile daily`（会移除 `-v` 和自动复位）、不要加 `piano-sleep=1`（板级默认 `sleep-disabled = 1`，仍有已知自醒与灰屏问题）、不要加 `--persistent-data` 或 `--esp`。

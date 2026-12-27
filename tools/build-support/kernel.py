@@ -104,7 +104,7 @@ def build_headers():
         X / 'kdk', env=dict(os.environ, TMPDIR=str(tmp)))
 
 
-def profile_paths(page_profile='4k'):
+def profile_paths(page_profile='mixed16k'):
     if page_profile == '4k':
         suffix = ''
     elif page_profile == 'mixed16k':
@@ -137,7 +137,7 @@ def platform_kexts_root(obj_name='native-obj'):
     return X / ('native-kexts-16k' if obj_name == 'native-16k-obj' else 'native-kexts')
 
 
-def prepare_kernel_command(page_profile='4k'):
+def prepare_kernel_command(page_profile='mixed16k'):
     paths = profile_paths(page_profile)
     src_dir = WORK / 'k27/x12377'
     if page_profile == '4k':
@@ -185,7 +185,7 @@ def prepare_kernel_command(page_profile='4k'):
     return ['bash', wrapper_script]
 
 
-def refresh_fakeroot_headers(page_profile='4k'):
+def refresh_fakeroot_headers(page_profile='mixed16k'):
     paths = profile_paths(page_profile)
     gunyah_mk()
     hdrs_obj = paths['hdrs_obj']
@@ -269,7 +269,7 @@ def compile_platform_object(name, source, obj_name='native-obj'):
     print(f'{name}: 1 object(s) in {out}')
 
 
-def build_kernel(incremental=False, page_profile='4k'):
+def build_kernel(incremental=False, page_profile='mixed16k'):
     paths = profile_paths(page_profile)
     output = paths['output']
     output.mkdir(parents=True, exist_ok=True)
@@ -373,7 +373,7 @@ if __name__ == '__main__':
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument('--incremental', action='store_true')
         parser.add_argument('--refresh-headers', action='store_true')
-        parser.add_argument('--page-profile', choices=('4k', 'mixed16k'), default='4k')
+        parser.add_argument('--page-profile', choices=('4k', 'mixed16k'), default='mixed16k')
         args = parser.parse_args()
         if not args.incremental:
             build_tools()

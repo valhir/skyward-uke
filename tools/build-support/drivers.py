@@ -23,7 +23,7 @@ K273 = PROJECT / 'tools/k273'
 DRIVERS = PROJECT / 'drivers'
 ADSP = DRIVERS / 'soc/adsp'
 PAGE_PROFILES = ('4k', 'mixed16k')
-PAGE_PROFILE = '4k'
+PAGE_PROFILE = 'mixed16k'
 OUTPUT = Path('/build/native-kexts')
 INCLUDE = OUTPUT / 'include'
 PERSISTENT_OUTPUT = Path('/build/persistent-kexts')
@@ -32,7 +32,7 @@ GLUE = K27 / 'NativeKextGlue.cpp'
 os.environ['PIANO_K27_TREE'] = str(WORK)
 
 
-def profile_paths(page_profile='4k'):
+def profile_paths(page_profile='mixed16k'):
     if page_profile == '4k':
         suffix = ''
     elif page_profile == 'mixed16k':
@@ -56,7 +56,7 @@ def profile_paths(page_profile='4k'):
     }
 
 
-def configure_profile(page_profile='4k'):
+def configure_profile(page_profile='mixed16k'):
     global PAGE_PROFILE, OUTPUT, INCLUDE, PERSISTENT_OUTPUT
     paths = profile_paths(page_profile)
     PAGE_PROFILE = page_profile
@@ -921,7 +921,7 @@ def main(argv=None):
     mode.add_argument('--t1', action='store_true')
     mode.add_argument('--mvp-ro', action='store_true')
     mode.add_argument('--mvp-rw', action='store_true')
-    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='4k')
+    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='mixed16k')
     parser.add_argument('--kext', action='append', default=[],
                         help='Only compile named MVP kext(s) (repeatable or comma-separated)')
     args = parser.parse_args(argv)

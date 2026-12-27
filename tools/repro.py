@@ -73,7 +73,7 @@ def manifest(overrides, stage=None, dry_run=False):
     result = {
         "evidence": "host-only", "dry_run": not run_checks,
         "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-        "lock_sha256": locks, "page_profile": "4k", "data_persist": 0, "piano_nvram_log": 0,
+        "lock_sha256": locks, "page_profile": "mixed16k", "data_persist": 0, "piano_nvram_log": 0,
         "mount_esp": False, "seeded": True, "profile": "bringup",
         "board_adt_defaults": board["adt"]["defaults"]["u32"], **preview,
         "stages": list(STAGES) if stage is None else [stage],

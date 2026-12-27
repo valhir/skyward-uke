@@ -88,18 +88,18 @@ class KextFastBuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             _make_fake_cached_output(out, persistent=True)
-            ns["_verify_cached_kexts"](out, persistent=True, rebuild_kexts=["MuyuBacklight"])
+            ns["_verify_cached_kexts"](out, page_profile="4k", persistent=True, rebuild_kexts=["MuyuBacklight"])
 
             # Missing an unmodified kext .o fails closed unless it is in rebuild_kexts.
             (out / "native-kexts/MuyuGpu/MuyuGpu.o").unlink()
             with self.assertRaises(SystemExit):
-                ns["_verify_cached_kexts"](out, persistent=True, rebuild_kexts=["MuyuBacklight"])
-            ns["_verify_cached_kexts"](out, persistent=True, rebuild_kexts=["MuyuBacklight", "MuyuGpu"])
+                ns["_verify_cached_kexts"](out, page_profile="4k", persistent=True, rebuild_kexts=["MuyuBacklight"])
+            ns["_verify_cached_kexts"](out, page_profile="4k", persistent=True, rebuild_kexts=["MuyuBacklight", "MuyuGpu"])
 
             # Missing kernel.macho always fails closed.
             (out / "builder/out/k27/kernel.macho").unlink()
             with self.assertRaises(SystemExit):
-                ns["_verify_cached_kexts"](out, persistent=True, rebuild_kexts=["MuyuBacklight", "MuyuGpu"])
+                ns["_verify_cached_kexts"](out, page_profile="4k", persistent=True, rebuild_kexts=["MuyuBacklight", "MuyuGpu"])
 
     def test_collection_kext_fast_skips_kernel_and_rebuilds_only_selected_kext(self) -> None:
         ns = runpy.run_path(str(BUILD_PATH))
@@ -127,13 +127,13 @@ class KextFastBuildTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 selected, _ = ns["collection_kext_fast"](
-                    out, inputs, persistent=True, kext_names=["MuyuBacklight"],
+                    out, inputs, persistent=True, page_profile="4k", kext_names=["MuyuBacklight"],
                 )
 
             self.assertEqual(selected, ["MuyuBacklight"])
             self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[0][3:], ("drivers.py", "--mvp-rw", "--kext=MuyuBacklight"))
-            self.assertEqual(calls[1][3:], ("collection.py", "--persistent-data"))
+            self.assertEqual(calls[0][3:], ("drivers.py", "--mvp-rw", "--page-profile", "4k", "--kext=MuyuBacklight"))
+            self.assertEqual(calls[1][3:], ("collection.py", "--persistent-data", "--page-profile", "4k"))
 
     def test_cli_validation_rejects_invalid_kext_fast_combinations(self) -> None:
         ns = runpy.run_path(str(BUILD_PATH))

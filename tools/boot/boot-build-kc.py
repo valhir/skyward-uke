@@ -19,7 +19,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 BOARD = ROOT / "boards/muyu"
 ADT = ROOT / "boot/adt"
-BASE_ARGS = "-v pstore-console=0xa7000000 pstore-console-size=0x100000 vm_compression_limit=655360"
+BASE_ARGS = "-v pstore-console=0xa7000000 pstore-console-size=0x100000 vm_compression_limit=163840"
 PLACEHOLDER_ECID = "0000000000000001"
 
 

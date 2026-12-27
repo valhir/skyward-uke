@@ -126,7 +126,7 @@ def check_budget(build, packer):
     if type(pages4) is not int or pages4 * 4096 != budget or type(pages16) is not int or pages16 * 16384 != budget:
         raise ValueError(f"vm_compression_limit: expected 2.5 GiB, got {pages4}@4K, {pages16}@16K")
     prefix = "vm_compression_limit="
-    if not isinstance(base, str) or [s for s in base.split() if s.startswith(prefix)] != [prefix + str(pages4)]:
+    if not isinstance(base, str) or [s for s in base.split() if s.startswith(prefix)] != [prefix + str(pages16)]:
         raise ValueError("tools/boot/boot-build-kc.py BASE_ARGS disagrees with tools/build")
     # Check the live page-profile selector and default assignments, not dead f-strings.
     functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_boot_args"]
@@ -243,7 +243,7 @@ class Tests(unittest.TestCase):
         build = (
             "VM_COMPRESSION_LIMIT_4K = 655360\n"
             "VM_COMPRESSION_LIMIT_16K = 163840\n"
-            "def build_boot_args(seeded, page_profile='4k'):\n"
+            "def build_boot_args(seeded, page_profile='mixed16k'):\n"
             "    if page_profile == '4k':\n"
             "        vm_limit = VM_COMPRESSION_LIMIT_4K\n"
             "    elif page_profile == 'mixed16k':\n"
@@ -252,14 +252,14 @@ class Tests(unittest.TestCase):
             "        raise ValueError(f'Unknown page profile: {page_profile!r}')\n"
             "    if seeded:\n" + template + "    else:\n" + template
         )
-        base = "BASE_ARGS = '-v vm_compression_limit=655360'"
+        base = "BASE_ARGS = '-v vm_compression_limit=163840'"
         check_budget(build, base)
         for bad_build, bad_base in (
             (build.replace("655360", "655361"), base),
             (build.replace("163840", "655360"), base),
             (build.replace("vm_limit = VM_COMPRESSION_LIMIT_4K", "vm_limit = VM_COMPRESSION_LIMIT_16K"), base),
             (build.replace("    else:\n        raise ValueError(f'Unknown page profile: {page_profile!r}')\n", ""), base),
-            (build, base.replace("655360", "1")),
+            (build, base.replace("163840", "1")),
             (build.replace("={", "=0{"), base),
             (build.replace("if seeded", "if False"), base),
             (build.replace("    if seeded:\n" + template + "    else:\n", "    if seeded:\n" + template), base),

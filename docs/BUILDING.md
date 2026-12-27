@@ -12,7 +12,7 @@ python3 tools/repro.py verify
 python3 tools/repro.py --self-test
 ```
 
-清单记录 Git SHA、锁文件摘要和合并后的启动参数。规划器在构建默认值上显式映射板级 GPU 显示配置，再应用允许的命令行覆盖。ADT 默认值单列。清单固定为 `host-only`、4K、`data-persist=0`、`piano-nvram-log=0`，拒绝 ESP 和持久写入。实机证据按[纯 RAM 验收清单](archive/RAM-CLOSEOUT.md)另行记录。
+清单记录 Git SHA、锁文件摘要和合并后的启动参数。规划器在构建默认值上显式映射板级 GPU 显示配置，再应用允许的命令行覆盖。ADT 默认值单列。清单固定为 `host-only`、`mixed16k`（16 KiB）、`data-persist=0`、`piano-nvram-log=0`，拒绝 ESP 和持久写入。实机证据按[纯 RAM 验收清单](archive/RAM-CLOSEOUT.md)另行记录。
 
 ## 构建环境与示例
 

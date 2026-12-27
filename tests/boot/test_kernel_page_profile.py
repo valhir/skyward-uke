@@ -275,7 +275,7 @@ class DriversAndCollectionIsolationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ns["profile_paths"]("64k")
 
-        # CLI configures module globals dynamically; default stays 4k.
+        # CLI configures module globals dynamically; default is mixed16k.
         calls = []
         ns["sdk_headers"] = lambda: calls.append(("sdk_headers", ns["OUTPUT"], ns["PERSISTENT_OUTPUT"]))
         ns["display_abi"] = lambda: calls.append(("display_abi", ns["OUTPUT"]))
@@ -283,10 +283,10 @@ class DriversAndCollectionIsolationTest(unittest.TestCase):
         ns["mvp_group"] = lambda persistent=False: calls.append(("mvp_group", persistent, ns["OUTPUT"], ns["PERSISTENT_OUTPUT"]))
 
         ns["main"](["--prepare-only"])
-        self.assertEqual(ns["PAGE_PROFILE"], "4k")
+        self.assertEqual(ns["PAGE_PROFILE"], "mixed16k")
         self.assertEqual(calls[-2:], [
-            ("sdk_headers", Path("/build/native-kexts"), Path("/build/persistent-kexts")),
-            ("display_abi", Path("/build/native-kexts")),
+            ("sdk_headers", Path("/build/native-kexts-16k"), Path("/build/persistent-kexts-16k")),
+            ("display_abi", Path("/build/native-kexts-16k")),
         ])
 
         ns["main"](["--mvp-rw", "--page-profile", "mixed16k"])
@@ -378,8 +378,10 @@ class DriversAndCollectionIsolationTest(unittest.TestCase):
                 },
             )
             for argv, expected in (
-                ([], [Path("/build/native-kexts/ARMPlatformStandIn.json"), Path("/build/native-kexts/NativeUfs.json")]),
-                (["--persistent-data"], [Path("/build/native-kexts/ARMPlatformStandIn.json"), Path("/build/persistent-kexts/NativeUfs.json")]),
+                ([], [Path("/build/native-kexts-16k/ARMPlatformStandIn.json"), Path("/build/native-kexts-16k/NativeUfs.json")]),
+                (["--persistent-data"], [Path("/build/native-kexts-16k/ARMPlatformStandIn.json"), Path("/build/persistent-kexts-16k/NativeUfs.json")]),
+                (["--page-profile", "4k"], [Path("/build/native-kexts/ARMPlatformStandIn.json"), Path("/build/native-kexts/NativeUfs.json")]),
+                (["--persistent-data", "--page-profile", "4k"], [Path("/build/native-kexts/ARMPlatformStandIn.json"), Path("/build/persistent-kexts/NativeUfs.json")]),
                 (["--page-profile", "mixed16k"], [Path("/build/native-kexts-16k/ARMPlatformStandIn.json"), Path("/build/native-kexts-16k/NativeUfs.json")]),
                 (["--persistent-data", "--page-profile", "mixed16k"], [Path("/build/native-kexts-16k/ARMPlatformStandIn.json"), Path("/build/persistent-kexts-16k/NativeUfs.json")]),
             ):
@@ -528,7 +530,7 @@ class ToolsBuildIsolationTest(unittest.TestCase):
                 # Re-seed mixed16k, then replace 4k: preserves mixed16k and shared xnu.
                 p16 = self._seed_kernel_profile(sources, "mixed16k", tv16)
                 self.build["build_kernel_fresh"](output, inputs, replace=True, page_profile="4k")
-                self.assertEqual(container_calls[-1], ("kernel.py",))
+                self.assertEqual(container_calls[-1], ("kernel.py", "--page-profile", "4k"))
                 for path in p16.values():
                     self.assertTrue(path.exists(), f"mixed16k artifact wiped: {path}")
                 self.assertTrue((sources / "out/k27/xnu/keep.txt").is_file())
@@ -628,8 +630,8 @@ class ToolsBuildIsolationTest(unittest.TestCase):
             self.assertEqual(abi_calls, ["4k", "mixed16k"])
             self.assertEqual(calls, [
                 ("kernel", "4k"),
-                ("drivers.py", "--mvp-ro"),
-                ("collection.py",),
+                ("drivers.py", "--mvp-ro", "--page-profile", "4k"),
+                ("collection.py", "--page-profile", "4k"),
                 ("kernel", "mixed16k"),
                 ("drivers.py", "--mvp-rw", "--page-profile", "mixed16k"),
                 ("collection.py", "--persistent-data", "--page-profile", "mixed16k"),

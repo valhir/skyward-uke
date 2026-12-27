@@ -751,8 +751,8 @@ class ProjectImageWiringTest(SyntheticBootBuildMixin, unittest.TestCase):
                 captured.append(cmd)
                 stage_mount = next(c for c in cmd if c.endswith(":/boot-output"))
                 stage = Path(stage_mount.split(":", 1)[0])
-                (stage / "boot-esp.img").write_bytes(b"IMG")
-                (stage / "BOOT.BIN").write_bytes(b"BIN")
+                (stage / "boot-esp-16k.img").write_bytes(b"IMG")
+                (stage / "BOOT-16k.BIN").write_bytes(b"BIN")
 
             orig_run = build_mod["run"]
             orig_img = build_mod["container_image"]
@@ -772,7 +772,7 @@ class ProjectImageWiringTest(SyntheticBootBuildMixin, unittest.TestCase):
                 )
                 self.assertEqual(len(captured), 1)
                 self.assertEqual(len(verified_calls), 1)
-                self.assertEqual(verified_calls[0][0], "BOOT.BIN")
+                self.assertEqual(verified_calls[0][0], "BOOT-16k.BIN")
                 self.assertNotIn("--project-image", captured[0])
                 self.assertNotIn("--trust-inventory", captured[0])
                 boot_arg_idx = captured[0].index("--boot-args") + 1

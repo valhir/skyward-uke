@@ -14,12 +14,12 @@
 | SoC / 代号 | Qualcomm SM8635（Snapdragon 8s Gen 3，`cliffs`） |
 | GPU | Adreno 735（`gen7_11_0`，目标 NativeMetal V2） |
 | 屏幕 | CSOT `mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid`（双 DSI DSC） |
-| 目标系统 | macOS 27.3 · XNU `12377.121.6`（默认 **4K** 页大小） |
+| 目标系统 | macOS 27.3 · XNU `12377.121.6`（默认 **`mixed16k` / 16K** CPU 页大小，外设 SMMU 保持 4K；可选 `--page-profile 4k`） |
 | 引导方式 | UEFI + DarwinBoot 纯 RAM 临时引导（[INSTALL.md](docs/INSTALL.md)） |
 
 ### 8 GB 内存机型说明
 
-当前仓库默认按 **12 GB** 版 `muyu`（[board.toml](boards/muyu/board.toml)，`HLOS` 可用约 11.3 GiB）配置启动预算：`data-volatile-mib=3072`、`data-volatile-reserve-mib=512`、`vm_compression_limit=655360`（4K 页下 2.5 GiB）、`kern.maxvnodes=32768`。
+当前仓库默认按 **12 GB** 版 `muyu`（[board.toml](boards/muyu/board.toml)，`HLOS` 可用约 11.3 GiB）配置启动预算：`data-volatile-mib=3072`、`data-volatile-reserve-mib=512`、`vm_compression_limit=163840`（`mixed16k` 16K 页下 2.5 GiB；若显式切回 `--page-profile 4k` 则为 `655360`）、`kern.maxvnodes=32768`。
 
 针对 **8 GB** 版 `muyu`（离线 FDT 样本经 [muyu-memory.py](tools/muyu-memory.py) 解析，暂无真机验收）：
 - **可用内存布局**：DDR 共 2 段 `8.000 GiB`（`0x80000000..0x100000000`、`0x880000000..0xa00000000`），HLOS 授权 17 段共 `7.554 GiB`；扣除保留重叠后可用约 `7.34 GiB`（高地址 `main` `5.930 GiB` + 低地址 `outside` `1440.61 MiB`）。
@@ -28,7 +28,7 @@
   ```bash
   python3 tools/muyu-memory.py --fdt <8gb-live-fdt> --output "$MUYU_INPUTS/muyu-memory.json"
   ```
-  构建时传入对应的 `--memory-map` 与 `--dtb`，并通过 `--boot-arg` 收紧纯 RAM 预算（不要改动仓库默认 4K 基线），例如 `data-volatile-mib=1536` 或 `2048`、`data-volatile-reserve-mib=256`、`vm_compression_limit=393216`（约 1.5 GiB）或 `262144`（约 1.0 GiB）；功能上建议先关闭视频硬解（`piano-video=0`）或限制为单路 ≤4K，避免 8K 与多会话导致 OOM。不同批次 8 GB 机型的具体保留区差异仍**待对照 muyu 实时 FDT/厂商模块核实**。
+  构建时传入对应的 `--memory-map` 与 `--dtb`，并通过 `--boot-arg` 收紧纯 RAM 预算（不要改动仓库默认 16K 基线），例如 `data-volatile-mib=1536` 或 `2048`、`data-volatile-reserve-mib=256`、`vm_compression_limit=98304`（16K 页下约 1.5 GiB）或 `65536`（约 1.0 GiB）；功能上建议先关闭视频硬解（`piano-video=0`）或限制为单路 ≤4K，避免 8K 与多会话导致 OOM。不同批次 8 GB 机型的具体保留区差异仍**待对照 muyu 实时 FDT/厂商模块核实**。
 
 ## 构建与启动（macOS / Linux / Windows）
 

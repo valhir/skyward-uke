@@ -322,7 +322,6 @@ globs = [
     "tests/**",
     "docs/**",
     ".github/**",
-    "AGENTS.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "LICENSE",
