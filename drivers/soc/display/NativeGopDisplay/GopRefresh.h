@@ -463,14 +463,149 @@ constexpr uint32_t packSwapWaitC(uint32_t lastCompleted, uint32_t options)
 constexpr uint32_t kDefaultStatusLog = 0u;
 
 // Default VRR minimum refresh rate: 0 (fixed rate, matching erhai fixedAttributes(120)) when
-// piano-dpu-idle-refresh=0 so CoreAnimation never stamps 60/40/30 Hz ProMotion targets onto a
-// fixed-120 Hz DPU; 30 Hz when idle refresh is explicitly enabled on the internal panel.
+// piano-dpu-idle-refresh=0; 60 Hz when ProMotion 120<->60 idle refresh (mode 1) is active so
+// CoreAnimation's ProMotion range matches the verified VFP-only 60/120 Hz panel timings;
+// 30 Hz only when mode 2 (120<->60<->30) is explicitly requested.
 constexpr uint32_t defaultVrrMinHz(bool external, uint32_t idleRefresh)
 {
-    return (!external && idleRefresh != 0u) ? 30u : 0u;
+    if (external || idleRefresh == 0u)
+        return 0u;
+    return idleRefresh >= 2u ? 30u : 60u;
+}
+
+// The timing elements list the preferred mode first; WindowServer starts a display it has no choice for in the one that scores highest.
+constexpr uint32_t timingScore(uint32_t count, uint32_t place) { return 1000u + count - place; }
+
+// System Settings refresh-rate picker table for Xiaomi Pad 7 Pro (muyu, SM8635 CSOT O81).
+// Default publishes 2 TimingElements: 120 Hz (index 0, highest score / default) and 60 Hz.
+// Both share rate group 0 (timing@120, pure VFP switch, zero DCS writes) and are live-verified.
+// 90 Hz is removed from the default picker (CSOT O81 NT36532E blanked on video-mode DCS rate-group
+// switch in Z62c/Z62d); 144 Hz stays gated behind opt-in native-gop-display-144=1.
+constexpr uint32_t kMaxPickerModes = 4u;
+constexpr uint32_t kDefaultPickerHz[2] = {120u, 60u};
+constexpr uint32_t kHighPickerHz = 144u;
+constexpr uint32_t kDefaultTimingBaseID = 1000u;
+
+struct PanelModeTable {
+    uint32_t hz[kMaxPickerModes] = {};
+    uint32_t count = 0;
+    uint32_t defaultIndex = 0;
+
+    constexpr uint32_t timingId(uint32_t index, uint32_t baseId = kDefaultTimingBaseID) const { return baseId + index; }
+    constexpr uint32_t score(uint32_t index) const { return index < count ? timingScore(count, index) : 0u; }
+    constexpr int findHz(uint32_t targetHz) const
+    {
+        for (uint32_t i = 0; i < count; ++i)
+            if (hz[i] == targetHz)
+                return static_cast<int>(i);
+        return -1;
+    }
+    constexpr int findTimingId(uint32_t id, uint32_t baseId = kDefaultTimingBaseID) const
+    {
+        if (id < baseId)
+            return -1;
+        const uint32_t idx = id - baseId;
+        return idx < count ? static_cast<int>(idx) : -1;
+    }
+};
+
+constexpr PanelModeTable buildPanelModeTable(bool multiMode, uint32_t activeHz, bool allow144)
+{
+    PanelModeTable t{};
+    if (!multiMode) {
+        t.hz[0] = activeHz ? activeHz : 60u;
+        t.count = 1u;
+        t.defaultIndex = 0u;
+        return t;
+    }
+    for (uint32_t i = 0; i < 2u; ++i)
+        t.hz[i] = kDefaultPickerHz[i];
+    t.count = 2u;
+    if (allow144) {
+        t.hz[2] = kHighPickerHz;
+        t.count = 3u;
+    }
+    const int activeIdx = t.findHz(activeHz);
+    t.defaultIndex = activeIdx >= 0 ? static_cast<uint32_t>(activeIdx) : 0u;
+    return t;
+}
+
+enum class ModeSwitchAction : uint8_t {
+    NoOp = 0,
+    Invalid = 1,
+    CallDpu = 2,
+};
+
+constexpr ModeSwitchAction planModeSwitch(const PanelModeTable &table, uint32_t currentTimingId,
+                                          uint32_t requestedTimingId, uint32_t *targetHzOut = nullptr,
+                                          uint32_t baseId = kDefaultTimingBaseID)
+{
+    const int idx = table.findTimingId(requestedTimingId, baseId);
+    if (idx < 0)
+        return ModeSwitchAction::Invalid;
+    if (targetHzOut)
+        *targetHzOut = table.hz[idx];
+    return requestedTimingId == currentTimingId ? ModeSwitchAction::NoOp : ModeSwitchAction::CallDpu;
+}
+
+struct ModeSwitchOutcome {
+    bool commit = false;
+    bool syncActual = false;
+    uint32_t finalHz = 0;
+    uint32_t finalTimingId = 0;
+    int32_t returnCode = 0;
+};
+
+// Interpret "PianoDpuMode"(targetHz, &verifiedHz) reply so NativeGopDisplay never publishes
+// an unverified rate or diverges from live DPU scanout timing.
+constexpr ModeSwitchOutcome classifyModeSwitchReply(const PanelModeTable &table, uint32_t currentHz,
+                                                    uint32_t currentTimingId, uint32_t targetHz,
+                                                    uint32_t targetTimingId, int32_t status,
+                                                    uint32_t verifiedHz,
+                                                    int32_t ioSuccess = 0,
+                                                    int32_t ioAborted = static_cast<int32_t>(0xe00002ebu),
+                                                    int32_t ioUnsupported = static_cast<int32_t>(0xe00002c7u),
+                                                    int32_t ioIoError = static_cast<int32_t>(0xe00002cau),
+                                                    uint32_t baseId = kDefaultTimingBaseID)
+{
+    ModeSwitchOutcome out{};
+    out.finalHz = currentHz;
+    out.finalTimingId = currentTimingId;
+    out.returnCode = status;
+    if (status == ioSuccess) {
+        if (!verifiedHz) {
+            out.returnCode = ioIoError;
+            return out;
+        }
+        if (verifiedHz == targetHz) {
+            out.commit = true;
+            out.finalHz = targetHz;
+            out.finalTimingId = targetTimingId;
+            out.returnCode = ioSuccess;
+            return out;
+        }
+        const int actualIdx = table.findHz(verifiedHz);
+        if (actualIdx >= 0 && verifiedHz != currentHz) {
+            out.syncActual = true;
+            out.finalHz = verifiedHz;
+            out.finalTimingId = table.timingId(static_cast<uint32_t>(actualIdx), baseId);
+        }
+        out.returnCode = ioUnsupported;
+        return out;
+    }
+    if (status == ioAborted && verifiedHz && verifiedHz != currentHz) {
+        const int actualIdx = table.findHz(verifiedHz);
+        if (actualIdx >= 0) {
+            out.syncActual = true;
+            out.finalHz = verifiedHz;
+            out.finalTimingId = table.timingId(static_cast<uint32_t>(actualIdx), baseId);
+        }
+    }
+    return out;
 }
 
 // IOMobileFramebufferGetDigitalOutMode's block: the color and timing element a display runs in.
+// With several timing elements WindowServer queries it on wake, and falls back to the highest score without an answer.
 constexpr unsigned kModeBlock = 0x41u;
 struct ModeBlock {
     uint32_t zero, colorID, timingID, rest[8];

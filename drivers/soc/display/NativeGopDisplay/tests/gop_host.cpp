@@ -3695,7 +3695,7 @@ static void testZ53DefaultsAndAsyncCursorOvertake()
 {
   // 1. fVrrMinHz=0 default when piano-dpu-idle-refresh=0 (B6) & fStatusLog=0 default (C4) & ModeBlock (B18).
   CHECK(goprefresh::defaultVrrMinHz(false, 0u) == 0u);
-  CHECK(goprefresh::defaultVrrMinHz(false, 1u) == 30u);
+  CHECK(goprefresh::defaultVrrMinHz(false, 1u) == 60u);
   CHECK(goprefresh::defaultVrrMinHz(false, 2u) == 30u);
   CHECK(goprefresh::defaultVrrMinHz(true, 1u) == 0u);
   CHECK(goprefresh::kDefaultStatusLog == 0u);
@@ -4070,6 +4070,99 @@ int main()
     // Verify 2-pixel source lerp keeps alpha for opaque frames (0xff) and blends translucent edges cleanly.
     CHECK(gopscale::lerp(0xff102030u, 0xff506070u, 128) >> 24 == 0xffu);
     CHECK((gopscale::lerp(0x00000000u, 0x80808080u, 128) >> 24) == 0x40u);
+  }
+  // Z62b: System Settings 60 / 90 / 120 Hz refresh-rate picker (120 Hz default, 144 Hz gated, PianoDpuMode dispatch).
+  {
+    using namespace goprefresh;
+    constexpr int32_t kOk = 0;
+    constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7u);
+    constexpr int32_t kIoErr = static_cast<int32_t>(0xe00002cau);
+    constexpr int32_t kBusy = static_cast<int32_t>(0xe00002d5u);
+    constexpr int32_t kOffline = static_cast<int32_t>(0xe00002d7u);
+    constexpr int32_t kNotReady = static_cast<int32_t>(0xe00002d8u);
+    constexpr int32_t kAborted = static_cast<int32_t>(0xe00002ebu);
+
+    // 1. Default table: exactly 2 TimingElements (120 / 60 Hz), 120 Hz highest score & default, 90 Hz removed, 144 Hz gated.
+    const PanelModeTable def = buildPanelModeTable(true, 120u, false);
+    CHECK(def.count == 2u && def.defaultIndex == 0u);
+    CHECK(def.hz[0] == 120u && def.hz[1] == 60u);
+    CHECK(def.timingId(0) == 1000u && def.timingId(1) == 1001u);
+    CHECK(def.score(0) > def.score(1) && def.score(1) > 0u);
+    CHECK(def.findHz(120u) == 0 && def.findHz(60u) == 1 && def.findHz(90u) == -1 && def.findHz(144u) == -1);
+    CHECK(def.findTimingId(1002u) == -1 && def.findTimingId(999u) == -1);
+
+    // 2. Opt-in 144 Hz table: 3 TimingElements (120 / 60 / 144), 120 Hz still highest score, 144 Hz selectable as ID 1002.
+    const PanelModeTable opt144 = buildPanelModeTable(true, 120u, true);
+    CHECK(opt144.count == 3u && opt144.defaultIndex == 0u);
+    CHECK(opt144.hz[2] == 144u && opt144.timingId(2) == 1002u);
+    CHECK(opt144.score(0) > opt144.score(1) && opt144.score(1) > opt144.score(2));
+    const PanelModeTable boot144 = buildPanelModeTable(true, 144u, true);
+    CHECK(boot144.count == 3u && boot144.defaultIndex == 2u && boot144.timingId(boot144.defaultIndex) == 1002u);
+    const PanelModeTable boot60 = buildPanelModeTable(true, 60u, false);
+    CHECK(boot60.count == 2u && boot60.defaultIndex == 1u && boot60.timingId(boot60.defaultIndex) == 1001u);
+
+    // 3. Single-mode fallback (external display / legacy contract / native-gop-display-modes=0).
+    const PanelModeTable single = buildPanelModeTable(false, 60u, true);
+    CHECK(single.count == 1u && single.defaultIndex == 0u && single.hz[0] == 60u && single.findHz(144u) == -1);
+    CHECK(planModeSwitch(single, 1000u, 1001u) == ModeSwitchAction::Invalid);
+
+    // 4. Switch planning & PianoDpuMode dispatch contract.
+    uint32_t targetHz = 0;
+    CHECK(planModeSwitch(def, 1000u, 1000u, &targetHz) == ModeSwitchAction::NoOp && targetHz == 120u);
+    CHECK(planModeSwitch(def, 1000u, 1002u, &targetHz) == ModeSwitchAction::Invalid);
+    CHECK(planModeSwitch(def, 1000u, 1001u, &targetHz) == ModeSwitchAction::CallDpu && targetHz == 60u);
+    CHECK(planModeSwitch(opt144, 1000u, 1002u, &targetHz) == ModeSwitchAction::CallDpu && targetHz == 144u);
+
+    // Simulated "PianoDpuMode" dispatch across 120 -> 60 -> 120 Hz.
+    auto toAbs = [](uint64_t ns) { return ns * 24 / 1000; };
+    uint32_t curHz = 120u, curId = 1000u;
+    std::vector<uint32_t> dispatched;
+    auto doSwitch = [&](const PanelModeTable &tbl, uint32_t reqId, int32_t dpuRc, uint32_t verifiedHz) {
+      uint32_t wantHz = 0;
+      const ModeSwitchAction act = planModeSwitch(tbl, curId, reqId, &wantHz);
+      if (act == ModeSwitchAction::NoOp) return kOk;
+      if (act == ModeSwitchAction::Invalid) return static_cast<int32_t>(0xe00002c2u);
+      dispatched.push_back(wantHz);
+      const ModeSwitchOutcome out = classifyModeSwitchReply(tbl, curHz, curId, wantHz, reqId, dpuRc, verifiedHz);
+      if (out.commit || out.syncActual) {
+        curHz = out.finalHz;
+        curId = out.finalTimingId;
+      }
+      return out.returnCode;
+    };
+
+    CHECK(doSwitch(def, 1000u, kOk, 120u) == kOk && dispatched.empty());
+    CHECK(doSwitch(def, 1002u, kOk, 144u) == static_cast<int32_t>(0xe00002c2u) && curHz == 120u && dispatched.empty());
+    CHECK(doSwitch(def, 1001u, kOk, 60u) == kOk && curHz == 60u && curId == 1001u);
+    CHECK(doSwitch(def, 1000u, kOk, 120u) == kOk && curHz == 120u && curId == 1000u);
+    CHECK(dispatched == (std::vector<uint32_t>{60u, 120u}));
+
+    // Verify failure/revert replies never lock or desync NativeGopDisplay's active rate.
+    CHECK(doSwitch(def, 1001u, kUnsupported, 0u) == kUnsupported && curHz == 120u && curId == 1000u);
+    CHECK(doSwitch(def, 1001u, kBusy, 120u) == kBusy && curHz == 120u && curId == 1000u);
+    CHECK(doSwitch(def, 1001u, kNotReady, 0u) == kNotReady && curHz == 120u && curId == 1000u);
+    CHECK(doSwitch(def, 1001u, kOffline, 0u) == kOffline && curHz == 120u && curId == 1000u);
+    CHECK(doSwitch(def, 1001u, kOk, 0u) == kIoErr && curHz == 120u && curId == 1000u);
+    CHECK(doSwitch(def, 1001u, kOk, 60u) == kOk && curHz == 60u && curId == 1001u);
+    CHECK(doSwitch(def, 1000u, kAborted, 60u) == kAborted && curHz == 60u && curId == 1001u);
+    CHECK(doSwitch(opt144, 1002u, kOk, 144u) == kOk && curHz == 144u && curId == 1002u);
+    CHECK(doSwitch(opt144, 1000u, kOk, 120u) == kOk && curHz == 120u && curId == 1000u);
+    CHECK(doSwitch(def, 1001u, kOk, 90u) == kUnsupported && curHz == 120u && curId == 1000u);
+
+    // Verify vrrAttributes(60, 120) / fixedAttributes() and PeriodEstimator reset follow transitions cleanly.
+    uint64_t words[kWords] = {};
+    CHECK(vrrAttributes(60u, 120u, toAbs, words));
+    CHECK(words[kMinFixed] == periodFixed(120u) && words[kMaxFixed] == periodFixed(60u) && words[kStepFixed] == periodFixed(120u));
+    for (const uint32_t hz : {120u, 60u, 120u}) {
+      CHECK(fixedAttributes(hz, toAbs, words));
+      CHECK(words[kMinFixed] == periodFixed(hz) && words[kMaxFixed] == periodFixed(hz) && words[kStepFixed] == 0u);
+      PeriodEstimator est{};
+      est.periodAbs = toAbs(periodNs(120u));
+      est.reset();
+      CHECK(!est.calibrated() && est.effective(toAbs(periodNs(hz))) == toAbs(periodNs(hz)));
+    }
+    const ModeBlock mb = {0u, 100u, 1001u, {}};
+    CHECK(mb.timingID == 1001u && sizeof(mb) == 44u);
   }
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
