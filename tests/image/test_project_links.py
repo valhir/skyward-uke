@@ -471,11 +471,13 @@ class ProjectLinksTests(unittest.TestCase):
                 any("-delete" in ln and ";DisabledTags;SecureToken" in ln for ln in dscl_log.read_text().splitlines())
             )
 
-            # 4. Defaults written for BT GATT MTU 512, ScreenSharing, AirPlay 4:2:0, AirDrop.
+            # 4. Defaults written for BT GATT MTU 512, ScreenSharing, AirPlay 4:2:0 / mirroring, AirDrop.
             def_lines = defaults_log.read_text().splitlines()
             self.assertTrue(any("com.apple.MobileBluetooth.debug GATT -dict-add MTU -int 512" in ln for ln in def_lines))
             self.assertTrue(any("preventHighPerformanceConnections -bool true" in ln for ln in def_lines))
             self.assertTrue(any("com.apple.airplay senderSupports4k60444 -int 0" in ln for ln in def_lines))
+            self.assertTrue(any("com.apple.airplay AVConferenceBasedScreenMirroring -int 0" in ln for ln in def_lines))
+            self.assertTrue(any("com.apple.coremedia wirelessdisplay_encoder_codec_type -string avc1" in ln for ln in def_lines))
             self.assertTrue(any("PINPairingAirDrop -bool false" in ln for ln in def_lines))
 
             # 5. org.unixnu.spotlight-off.plist installed & bootstrapped.
@@ -843,17 +845,25 @@ class ProjectLinksTests(unittest.TestCase):
             defaults_log = root / "defaults.log"
             defaults_log.write_text("")
             airplay_state = root / "airplay_val"
+            avc_state = root / "avc_val"
+            wd_state = root / "wd_val"
             lctl = _make_fake_launchctl(root, lctl_log)
             defaults = root / "defaults"
             defaults.write_text(
                 "#!/bin/sh\n"
                 f'printf "%s\\n" "$*" >> "{defaults_log}"\n'
-                'if [ "$1" = "read" ] && [ "$3" = "senderSupports4k60444" ]; then\n'
-                f'  if [ -f "{airplay_state}" ]; then cat "{airplay_state}"; exit 0; fi\n'
+                'state=""\n'
+                'case "$3" in\n'
+                f'  senderSupports4k60444) state="{airplay_state}" ;;\n'
+                f'  AVConferenceBasedScreenMirroring) state="{avc_state}" ;;\n'
+                f'  wirelessdisplay_encoder_codec_type) state="{wd_state}" ;;\n'
+                'esac\n'
+                'if [ -n "$state" ] && [ "$1" = "read" ]; then\n'
+                '  if [ -f "$state" ]; then cat "$state"; exit 0; fi\n'
                 "  exit 1\n"
                 "fi\n"
-                'if [ "$1" = "write" ] && [ "$3" = "senderSupports4k60444" ]; then\n'
-                f'  printf "%s\\n" "$5" > "{airplay_state}"\n'
+                'if [ -n "$state" ] && [ "$1" = "write" ]; then\n'
+                '  printf "%s\\n" "$5" > "$state"\n'
                 "  exit 0\n"
                 "fi\n"
                 'if [ "$1" = "read" ]; then exit 1; fi\n'
@@ -868,37 +878,40 @@ class ProjectLinksTests(unittest.TestCase):
                 "MUYU_CHFLAGS": "/usr/bin/true",
             }
 
-            # 1) Missing key -> writes senderSupports4k60444 -int 0.
+            def relevant_writes() -> list[str]:
+                return [
+                    ln for ln in defaults_log.read_text().splitlines()
+                    if ln.startswith("write ")
+                    and ("com.apple.airplay" in ln or "com.apple.coremedia" in ln)
+                ]
+
+            # 1) Missing keys -> writes all three AirPlay / mirroring defaults.
             res1 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
             self.assertEqual(res1.returncode, 0, res1.stderr)
-            writes1 = [
-                ln for ln in defaults_log.read_text().splitlines()
-                if ln.startswith("write ") and "com.apple.airplay" in ln
-            ]
-            self.assertEqual(len(writes1), 1, writes1)
-            self.assertIn("com.apple.airplay senderSupports4k60444 -int 0", writes1[0])
+            writes1 = relevant_writes()
+            self.assertEqual(len(writes1), 3, writes1)
+            self.assertTrue(any("com.apple.airplay senderSupports4k60444 -int 0" in w for w in writes1))
+            self.assertTrue(any("com.apple.airplay AVConferenceBasedScreenMirroring -int 0" in w for w in writes1))
+            self.assertTrue(any("com.apple.coremedia wirelessdisplay_encoder_codec_type -string avc1" in w for w in writes1))
 
-            # 2) Key already 0 -> idempotent no-op (no second write).
+            # 2) Keys already set -> idempotent no-op (zero writes).
             defaults_log.write_text("")
             res2 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
             self.assertEqual(res2.returncode, 0, res2.stderr)
-            writes2 = [
-                ln for ln in defaults_log.read_text().splitlines()
-                if ln.startswith("write ") and "com.apple.airplay" in ln
-            ]
-            self.assertEqual(writes2, [])
+            self.assertEqual(relevant_writes(), [])
 
-            # 3) Key set to 1 -> corrected back to 0.
+            # 3) Wrong values -> corrected back to 0 / 0 / avc1.
             airplay_state.write_text("1\n")
+            avc_state.write_text("1\n")
+            wd_state.write_text("hvc1\n")
             defaults_log.write_text("")
             res3 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
             self.assertEqual(res3.returncode, 0, res3.stderr)
-            writes3 = [
-                ln for ln in defaults_log.read_text().splitlines()
-                if ln.startswith("write ") and "com.apple.airplay" in ln
-            ]
-            self.assertEqual(len(writes3), 1, writes3)
-            self.assertIn("com.apple.airplay senderSupports4k60444 -int 0", writes3[0])
+            writes3 = relevant_writes()
+            self.assertEqual(len(writes3), 3, writes3)
+            self.assertTrue(any("com.apple.airplay senderSupports4k60444 -int 0" in w for w in writes3))
+            self.assertTrue(any("com.apple.airplay AVConferenceBasedScreenMirroring -int 0" in w for w in writes3))
+            self.assertTrue(any("com.apple.coremedia wirelessdisplay_encoder_codec_type -string avc1" in w for w in writes3))
 
     def test_winz53_quiet_profile_safety_gate_and_cursor_default(self) -> None:
         profile_path = REPO_ROOT / "boards/muyu/profiles/winZ53-16k-daily-quiet.plist"

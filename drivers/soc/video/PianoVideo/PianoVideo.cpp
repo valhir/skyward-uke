@@ -2228,12 +2228,45 @@ static int prepareDecoderLocked(uint32_t sid, const codec::Config *format)
   return 0;
 }
 
+  // Prepare on a dedicated kernel thread stack so a cold core restart never overflows the
+  // caller's stack (ref: erhai a4769292, BSD-2-Clause-Patent). Uses a dedicated wait lock so
+  // gNativeOpLock remains held exclusively across the entire prepare.
+  // 待对照 muyu 实时 FDT/厂商模块核实: 确认 SM8635 冷启动路径（含固件加载/SMMU 初始化）在 macOS 27 的栈深峰值。
+  template <typename Work>
+  static int runOnOwnStack(const Work &work)
+  {
+    IOLock *waitLock = IOLockAlloc();
+    if (!waitLock) return kErrNoMemory;
+    struct Call { const Work &work; IOLock *lock; int rc; bool done; } call{work, waitLock, 0, false};
+    const thread_continue_t body = [](void *argument, wait_result_t) {
+      auto &c = *static_cast<Call *>(argument);
+      const int rc = c.work();
+      IOLockLock(c.lock);
+      c.rc = rc;
+      c.done = true;
+      IOLockWakeup(c.lock, &c, true);
+      IOLockUnlock(c.lock);
+      thread_terminate(current_thread());
+    };
+    thread_t thread = nullptr;
+    if (kernel_thread_start(body, &call, &thread) != KERN_SUCCESS) {
+      IOLockFree(waitLock);
+      return kErrNoMemory;
+    }
+    thread_deallocate(thread);
+    IOLockLock(waitLock);
+    while (!call.done) IOLockSleep(waitLock, &call, THREAD_UNINT);
+    IOLockUnlock(waitLock);
+    IOLockFree(waitLock);
+    return call.rc;
+  }
+
 extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *format)
 {
   if (!piano_video_native_ready() || !format) return -22;
   NativeOp op;
   if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
-  return prepareDecoderLocked(sid, format);
+  return runOnOwnStack([&] { return prepareDecoderLocked(sid, format); });
 }
 
 extern "C" int piano_video_native_zc_map(uint32_t sid, uint32_t slot, IOMemoryDescriptor *mem, uint64_t byteOffset, uint32_t bytes)
@@ -2739,7 +2772,14 @@ static int closeEncoderLocked(uint32_t sid)
   int rc = 0;
   bool held = false;
   if (o) {
-    if (o->attempted) rc = o->enc.shutdown();
+    // Isolate session-scoped encoder rejections via STOP/CLOSE recovery before core teardown
+    // (ref: erhai 74349126, BSD-2-Clause-Patent).
+    // 待对照 muyu 实时 FDT/厂商模块核实: 当前 MUYU 编码器独占硬件核心，待核实 SM8635 Iris VPU 3.0
+    // 固件是否支持并发编解码后再决定是否跳过核心 teardown。
+    if (o->attempted && (!o->enc.error || o->enc.sessionRecoverable()))
+      rc = o->enc.shutdown(o->enc.error != 0);
+    else if (o->enc.error)
+      rc = o->enc.error;
     if (o->prepared) {
       const int un = o->core.teardown();
       if (!rc) rc = un;

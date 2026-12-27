@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// HEVC random access (IRAP / IDR / CRA / BLA / RASL / RADL) state machine for seek & DropNoOutput handling.
+// HEVC random-access admission (ref: erhai e91190e2, BSD-2-Clause-Patent).
+// Single-rule Entry model: after an initial IRAP, a BLA, or a seek CRA (HandleCraAsBlaFlag),
+// RASL pictures (types 8/9) refer to pictures before the entry point and are skipped without output.
+// File name preserved per repository policy (no driver source renames).
 #pragma once
 #include <stdint.h>
 #include "PianoVideoHEVC.h"
@@ -14,10 +17,31 @@ enum class RaAction : uint8_t {
   RejectWaitIrap = 3,
 };
 
+enum class Admission : uint8_t {
+  Decode = 0,
+  Skip = 1,
+  Refuse = 2,
+};
+
+// Single-rule random-access gate from erhai e91190e2: no POC tracking or state machine required.
+struct Entry {
+  bool open = false;
+  bool begins = false;
+
+  void reset() { open = false; begins = false; }
+
+  Admission admit(uint32_t picture) {
+    if (picture >= 16u) {
+      begins = !open || picture != Cra;
+      open = true;
+    }
+    if (!open) return Admission::Refuse;
+    return begins && (picture == 8u || picture == 9u) ? Admission::Skip : Admission::Decode;
+  }
+};
+
 struct RandomAccessState {
-  bool awaitingIrap = true;
-  bool skipRasl = false;
-  bool hadReference = false;
+  Entry entry;
   uint32_t iraps = 0;
   uint32_t idrs = 0;
   uint32_t cras = 0;
@@ -28,53 +52,46 @@ struct RandomAccessState {
 
   void reset(bool isSeek = false)
   {
-    awaitingIrap = true;
-    skipRasl = false;
-    hadReference = false;
+    entry.reset();
     if (isSeek) ++resets;
   }
 
   RaAction classify(const Picture &pic, bool firstFrameInSession, bool restart = false)
   {
-    if (pic.idr) {
-      awaitingIrap = false;
-      skipRasl = false;
-      hadReference = true;
-      ++iraps;
-      ++idrs;
-      const bool needParams = !pic.hasAllParams() || firstFrameInSession;
-      if (needParams) ++prependedParams;
-      return needParams ? RaAction::PrependParamsAndDecode : RaAction::Decode;
+    // Derive effective HEVC NAL type even when unit-test fixtures set only boolean flags.
+    uint32_t nalType = pic.nalType;
+    if (!nalType) {
+      if (pic.idr) nalType = 19u;
+      else if (pic.bla) nalType = BlaWithLeading;
+      else if (pic.cra) nalType = Cra;
+      else if (pic.rasl) nalType = 8u;
+      else if (pic.radl) nalType = 6u;
+      else nalType = 1u;
     }
+    const bool craAsBla = restart && pic.cra;
+    const uint32_t effectiveType = craAsBla ? BlaWithLeading : nalType;
+    const bool wasBegins = entry.begins;
+    const Admission adm = entry.admit(effectiveType);
 
-    if (pic.cra || pic.bla) {
-      // H.265 8.1.3 (HandleCraAsBlaFlag): a seek/jump marked ResetDecoderBeforeDecoding starts a new
-      // sequence at CRA as BLA_W_LP, so its following RASL pictures have no references and must be skipped.
-      const bool craAsBla = restart && pic.cra;
-      const bool needSkip = awaitingIrap || !hadReference || pic.bla || craAsBla;
-      awaitingIrap = false;
-      skipRasl = needSkip;
-      hadReference = true;
+    if (pic.idr || pic.cra || pic.bla) {
       ++iraps;
+      if (pic.idr) ++idrs;
       if (pic.cra) ++cras;
       if (craAsBla) ++resets;
-      const bool needParams = !pic.hasAllParams() || needSkip || firstFrameInSession;
+      const bool needParams = !pic.hasAllParams() || entry.begins || firstFrameInSession;
       if (needParams) ++prependedParams;
       return needParams ? RaAction::PrependParamsAndDecode : RaAction::Decode;
     }
 
-    if (awaitingIrap) {
+    if (adm == Admission::Refuse) {
       if (firstFrameInSession) return RaAction::RejectWaitIrap;
       ++droppedRasl;
       return RaAction::DropNoOutput;
     }
 
-    if (pic.rasl) {
-      if (skipRasl) {
-        ++droppedRasl;
-        return RaAction::DropNoOutput;
-      }
-      return RaAction::Decode;
+    if (adm == Admission::Skip) {
+      ++droppedRasl;
+      return RaAction::DropNoOutput;
     }
 
     if (pic.radl) {
@@ -82,9 +99,8 @@ struct RandomAccessState {
       return RaAction::Decode;
     }
 
-    // Trailing / TSA / STSA picture closes the open-GOP RADL/RASL window once decoded.
-    skipRasl = false;
-    hadReference = true;
+    // Trailing / TSA / STSA picture closes the open-GOP leading-picture window.
+    if (!pic.rasl && wasBegins) entry.begins = false;
     return RaAction::Decode;
   }
 };

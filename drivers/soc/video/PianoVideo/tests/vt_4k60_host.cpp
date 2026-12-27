@@ -296,6 +296,23 @@ void testHevcRandomAccessAndCancel()
   CHECK(ra.classify(trail, false) == hevc::RaAction::Decode);
   CHECK(ra.droppedRasl == 4u && ra.decodedRadl == 1u);
 
+  // Direct single-rule hevc::Entry check (ref: erhai e91190e2):
+  // initial CRA skips RASL; mid-stream CRA keeps RASL; BLA / seek CRA skips RASL; non-IRAP before open refused.
+  {
+    hevc::Entry e;
+    CHECK(e.admit(1u) == hevc::Admission::Refuse);
+    CHECK(e.admit(hevc::Cra) == hevc::Admission::Decode && e.begins);
+    CHECK(e.admit(8u) == hevc::Admission::Skip && e.admit(9u) == hevc::Admission::Skip);
+    CHECK(e.admit(6u) == hevc::Admission::Decode);
+    CHECK(e.admit(hevc::Cra) == hevc::Admission::Decode && !e.begins);
+    CHECK(e.admit(8u) == hevc::Admission::Decode);
+    CHECK(e.admit(hevc::BlaWithLeading) == hevc::Admission::Decode && e.begins);
+    CHECK(e.admit(9u) == hevc::Admission::Skip);
+    CHECK(e.admit(19u) == hevc::Admission::Decode && e.begins);
+    CHECK(e.admit(6u) == hevc::Admission::Decode);
+    CHECK(e.admit(8u) == hevc::Admission::Skip);
+  }
+
   // Verify DroppedFrames + Owner/Ledger/Guest cancel loop never leaks credits or poisons owner.
   stream::Owner owner;
   for (unsigned iter = 0; iter < 5u; ++iter) {

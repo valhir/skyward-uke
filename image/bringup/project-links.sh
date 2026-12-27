@@ -860,10 +860,24 @@ apply_erhai_runtime_defaults() {
             fi
             # AirPlay requests HEVC 4:4:4 to receivers that accept it unless senderSupports4k60444=0;
             # the hardware video encoder supports Main / Main 10 (4:2:0) only.
+            # AVConference-based screen mirroring always picks 4:4:4 regardless of senderSupports4k60444,
+            # and the fallback path picks Apple's private HEVC encoder unless wirelessdisplay_encoder_codec_type=avc1.
+            # Ref: erhai dev c371ca16 (BSD-2-Clause-Patent).
             airplay_pref="${DATA_ROOT}/Library/Preferences/com.apple.airplay"
             if [ "$("$DEFAULTS_BIN" read "$airplay_pref" senderSupports4k60444 2>/dev/null || true)" != "0" ]; then
                 if "$DEFAULTS_BIN" write "$airplay_pref" senderSupports4k60444 -int 0 >/dev/null 2>&1; then
                     printf 'muyu-project-links: %s senderSupports4k60444\n' "$airplay_pref" >&2
+                fi
+            fi
+            if [ "$("$DEFAULTS_BIN" read "$airplay_pref" AVConferenceBasedScreenMirroring 2>/dev/null || true)" != "0" ]; then
+                if "$DEFAULTS_BIN" write "$airplay_pref" AVConferenceBasedScreenMirroring -int 0 >/dev/null 2>&1; then
+                    printf 'muyu-project-links: %s AVConferenceBasedScreenMirroring\n' "$airplay_pref" >&2
+                fi
+            fi
+            coremedia_pref="${DATA_ROOT}/Library/Preferences/com.apple.coremedia"
+            if [ "$("$DEFAULTS_BIN" read "$coremedia_pref" wirelessdisplay_encoder_codec_type 2>/dev/null || true)" != "avc1" ]; then
+                if "$DEFAULTS_BIN" write "$coremedia_pref" wirelessdisplay_encoder_codec_type -string avc1 >/dev/null 2>&1; then
+                    printf 'muyu-project-links: %s wirelessdisplay_encoder_codec_type\n' "$coremedia_pref" >&2
                 fi
             fi
             airdrop_pref="${DATA_ROOT}/Library/Preferences/com.apple.Sharing"

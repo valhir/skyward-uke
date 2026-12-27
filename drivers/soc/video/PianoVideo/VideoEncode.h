@@ -560,6 +560,8 @@ class Session {
   bool startRawAck = false, startBsAck = false;
   bool draining = false, drainAck = false, lastSeen = false, paused = false, closed = false, cleanup = false;
   bool stopInDone = false, stopOutDone = false;
+  bool coreFatal = false, recoverCleanup = false, watchdogSeen = false, faultSeen = false;
+  int cleanupError = 0;
   uint32_t stopPending = 0, lastPicture = 0;
   bool rawOwned[kEncSlots] = {};
   bool bsQueued[kEncSlots] = {};
@@ -570,10 +572,22 @@ class Session {
 
   Session(Owner &owner, session::Layout &l) : o(owner), layout(l) {}
 
+  // The firmware refused this session's stream and the core still answers: STOP and CLOSE suffice.
+  // Ref: erhai 74349126 (BSD-2-Clause-Patent).
+  bool sessionRecoverable() const
+  {
+    return !coreFatal && !watchdogSeen && !faultSeen;
+  }
   int fail(int rc)
   {
+    if (recoverCleanup && !cleanupError) cleanupError = rc;
     if (!error) error = rc;
     return error;
+  }
+  int fatalFail(int rc)
+  {
+    coreFatal = true;
+    return fail(rc);
   }
   void dumpFwDiag()
   {
@@ -609,14 +623,14 @@ class Session {
   }
   int txDebugConfig()
   {
-    if (o.ids.header == 0xffffffffu || o.ids.packet >= 0xfffffffeu) return fail(kErrHfi);
+    if (o.ids.header == 0xffffffffu || o.ids.packet >= 0xfffffffeu) return fatalFail(kErrHfi);
     const uint32_t cfgVal = kDebugConfigDefault;
     const uint32_t lvlVal = cfg.diagDbgMask;
     hfi::begin(o.tx, 0u, o.ids);
     hfi::add(o.tx, kPropDebugConfig, 0u, kPayloadU32Enum, &cfgVal, 1u, o.ids, kPortNone);
     hfi::add(o.tx, kPropDebugLogLevel, 0u, kPayloadU32Enum, &lvlVal, 1u, o.ids, kPortNone);
     const int rc = o.send(o.tx[0], "VEnc-debug-cfg");
-    return rc ? fail(rc) : 0;
+    return rc ? fatalFail(rc) : 0;
   }
   int failPkt(int rc, uint32_t type, uint32_t flags, uint32_t port, uint32_t payload0)
   {
@@ -869,13 +883,16 @@ class Session {
     const uint32_t before = uint32_t(error != 0);
     for (unsigned at = 32u; at < bytes; at += b[at / 4u]) {
       const uint32_t *p = b + at / 4u;
-      if (p[0] < 32u || (p[0] & 3u) || p[0] > bytes - at) return fail(kErrHfi);
+      if (p[0] < 32u || (p[0] & 3u) || p[0] > bytes - at) return fatalFail(kErrHfi);
       const uint32_t type = p[1], flags = p[2], port = p[4];
       const uint32_t payload0 = (p[0] >= 36u) ? p[8] : 0u;
       const bool isSysErr = (flags & kHfiFwSystemError) || (type > kHfiSysErrorBegin && type < kHfiSysErrorEnd);
       const bool isSessErr = (flags & kHfiFwSessionError) || (type > kSessionErrorBegin && type < kSessionErrorEnd);
       if (type == CmdStart && (port == kPortRaw || port == kPortBitstream)) {
-        if (isSysErr || isSessErr || !(flags & kHfiFwSuccess)) {
+        if (isSysErr) {
+          coreFatal = true;
+          failPkt(kErrHfi, type, flags, port, payload0);
+        } else if (isSessErr || !(flags & kHfiFwSuccess)) {
           failPkt(kErrHfi, type, flags, port, payload0);
         } else if (port == kPortRaw) {
           startRawAck = true;
@@ -888,6 +905,7 @@ class Session {
       }
       if (type == CmdStop && stopPending == port) {
         if (isSysErr) {
+          coreFatal = true;
           failPkt(kErrHfi, type, flags, port, payload0);
         } else if (flags & kHfiFwSuccess) {
           if (port == kPortRaw) stopInDone = true;
@@ -899,11 +917,13 @@ class Session {
           else if (port == kPortBitstream) stopOutDone = true;
           stopPending = 0;
         } else {
+          coreFatal = true;
           failPkt(kErrHfi, type, flags, port, payload0);
         }
         continue;
       }
       if (isSysErr) {
+        coreFatal = true;
         failPkt(kErrHfi, type, flags, port, payload0);
         continue;
       }
@@ -927,7 +947,7 @@ class Session {
         if (v[2] != buf->iova() || v[6] > buf->capacity || v[7] > buf->capacity - v[6]) {
           o.hw.note("VEnc CmdBuffers reject type %u idx %u iova %08x/%08x off %u sz %u cap %u",
                     v[0], v[1], v[2], buf->iova(), v[6], v[7], buf->capacity);
-          fail(kErrHfi);
+          fatalFail(kErrHfi);
           continue;
         }
         buf->queued = false;
@@ -953,20 +973,21 @@ class Session {
 
   int pump()
   {
+    if (recoverCleanup && cleanupError) return cleanupError;
     int rc = 0;
     for (unsigned n = 0; n < 64u; ++n) {
       uint32_t bytes = 0;
       const int rd = hfi::read(o.mem, hfi::kMsgq, o.rx, sizeof o.rx, &bytes, [this] { o.hw.barrier(); });
       if (rd == 1) break;
-      if (rd) return fail(kErrHfi);
+      if (rd) return fatalFail(kErrHfi);
       const int got = receive(o.rx, bytes);
       if (got) rc = got;
     }
     o.drainDebug();
-    if (o.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3)) rc = fail(kErrWatchdog);
+    if (o.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3)) { watchdogSeen = true; rc = fatalFail(kErrWatchdog); }
     const vsmmu::Fault fault = vsmmu::fault(o.plan, o.ops);
-    if (fault.fsr & vsmmu::kFsrFaults) rc = fail(kErrFault);
-    return rc;
+    if (fault.fsr & vsmmu::kFsrFaults) { faultSeen = true; rc = fatalFail(kErrFault); }
+    return (recoverCleanup && cleanupError) ? cleanupError : rc;
   }
 
   template <class Done>
@@ -977,33 +998,45 @@ class Session {
     for (;;) {
       const uint64_t seen = virq::hwGen(o.hw);
       const int rc = pump();
-      if (rc && !cleanup) return rc;
+      if (rc && (!cleanup || (recoverCleanup && cleanupError))) return rc;
       if (done()) return 0;
       const uint64_t now = o.hw.nowUs();
-      if (wdog.expired(now)) return fail(kErrHfiTimeout);
+      if (wdog.expired(now)) return fatalFail(kErrHfiTimeout);
       if (virq::hwActive(o.hw)) virq::hwWait(o.hw, seen, wdog.sliceMs(now, true));
       else o.hw.sleepMs(1u);
     }
   }
 
   // Stop order: STOP(Port 2 RAW input) -> STOP(Port 1 BITSTREAM output) -> CLOSE(Port 0).
-  int shutdown()
+  // When recoverSession=true after a session-scoped error, STOP/CLOSE fence the arena without
+  // treating the prior session error as fatal; any core-fatal error aborts immediately.
+  int shutdown(bool recoverSession = false)
   {
     cleanup = true;
+    recoverCleanup = recoverSession;
+    if (recoverCleanup && !sessionRecoverable()) return error ? error : kErrHfi;
     int rc = 0;
     const uint32_t syncFlags = kHfiHostIntr | kHfiHostResponse | kHfiHostNonDiscardable;
     if (inputStarted) {
       stopPending = kPortRaw;
       if (!tx(CmdStop, syncFlags, kPortRaw, kPayloadNone)) { int w = wait([this] { return stopInDone; }); if (w && !rc) rc = w; }
+      else if (recoverCleanup && !rc) rc = fatalFail(kErrHfi);
+      if (recoverCleanup && cleanupError) return cleanupError;
     }
     if (outputStarted) {
       stopPending = kPortBitstream;
       if (!tx(CmdStop, syncFlags, kPortBitstream, kPayloadNone)) { int w = wait([this] { return stopOutDone; }); if (w && !rc) rc = w; }
+      else if (recoverCleanup && !rc) rc = fatalFail(kErrHfi);
+      if (recoverCleanup && cleanupError) return cleanupError;
     }
     if (opened) {
       if (!tx(CmdClose, syncFlags, kPortNone, kPayloadNone)) { int w = wait([this] { return closed; }); if (w && !rc) rc = w; }
+      else if (recoverCleanup && !rc) rc = fatalFail(kErrHfi);
+      if (recoverCleanup && cleanupError) return cleanupError;
     }
-    (void)pump();
+    // An error queued behind the CLOSE reply still keeps the arena with the core.
+    const int tail = pump();
+    if (tail && !rc) rc = tail;
     return rc;
   }
 };

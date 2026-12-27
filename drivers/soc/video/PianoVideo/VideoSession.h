@@ -151,6 +151,10 @@ public:
   bool scratch0Reclaimed = false;
   uint32_t stopPending = 0, picture = 0, errorSerial = 0;
   bool frameError = false;
+  int routedError = 0;
+  bool coreFatal = false;
+  bool recoverCleanup = false;
+  int cleanupError = 0;
   uint64_t deadline = 0;
   uint32_t sessionId = kSessionId;
   uint64_t token = kTimestamp;
@@ -234,9 +238,19 @@ public:
       o.hw.stage(60 + int(s), "V4 single-frame transaction");
     o.hw.note("V4 phase %u", unsigned(s));
   }
+  // Session-scoped errors leave the shared video core healthy so STOP/CLOSE suffice.
+  // Ref: erhai aad0393f (BSD-2-Clause-Patent).
+  bool sessionRecoverable() const
+  {
+    return !coreFatal && !o.watchdogSeen && !(o.rep.fsr & vsmmu::kFsrFaults);
+  }
   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0, uint32_t id = 0, uint32_t header = 0)
   {
     ++errorSerial;
+    if (code == kErrSysError || code == kErrWatchdog || code == kErrFault || code == kErrHfiTimeout)
+      coreFatal = true;
+    if (recoverCleanup && !cleanupError)
+      cleanupError = code;
     if (!r.error) {
       r.error = code;
       r.failedStage = r.stage;
@@ -1149,9 +1163,23 @@ public:
     if(!ledger.drainReady()||!f||f->phase!=stream::Phase::Submitted)return -22;
     return ledger.retire(t)?0:-22;
   }
-  int shutdown()
+  int shutdown(bool recover = false, bool failClosed = false)
   {
     cleanup = true;
+    recoverCleanup = recover;
+    if (recoverCleanup) {
+      if (!sessionRecoverable()) {
+        const int err = r.error ? r.error : kErrHfi;
+        r.close = err;
+        return err;
+      }
+      // Clear stale routedError from another session's pump so recovery STOP/CLOSE can run cleanly.
+      // Ref: erhai aad0393f (BSD-2-Clause-Patent).
+      routedError = 0;
+    } else if (failClosed && r.error) {
+      r.close = r.error;
+      return r.error;
+    }
     int rc = 0;
     if (rawStarted) {
       stage(StopRaw, true);
@@ -1237,7 +1265,9 @@ public:
       if (tx && tx->sessionId == b[1] && !tx->r.closed) {
         if (tx != &from && tx->streaming && tx->history)
           tx->history->messages.add(b, bytes, tx->o.hw.nowUs());
+        const int errBefore = tx->r.error;
         const int rc = tx->receive(b, bytes);
+        if (tx != &from && rc && rc != kErrSysError && !errBefore) tx->routedError = rc;
         if (tx != &from && wakeFn) wakeFn(wakeCtx);
         // Session-local errors stay with the target session; only core-global system errors propagate.
         return rc == kErrSysError ? rc : 0;
@@ -1275,6 +1305,8 @@ template <class Owner> inline int SelfTest<Owner>::pump()
       progressed = true;
   }
   if (!rc && r.error && !cleanup) rc = r.error;
+  if (!rc && !recoverCleanup && routedError && !cleanup) rc = routedError;
+  if (!rc && recoverCleanup && cleanupError) rc = cleanupError;
   o.drainDebug();
   const uint32_t irq = o.ops.rd(kIris + kWrapperIntrStatus);
   ++o.watchdogSamples;

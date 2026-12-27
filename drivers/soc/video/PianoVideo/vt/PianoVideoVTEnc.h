@@ -257,6 +257,27 @@ struct BplistReader {
   }
 };
 
+// Parse kVTEncodeFrameOptionKey_ForceKeyFrame ("EncoderForceKeyframe") from efrm's ,fpr bplist dict.
+// Ref: erhai dev 8a9d8e9d (BSD-2-Clause-Patent).
+// 待对照 muyu 实时 FDT/厂商模块核实: 确认 macOS 27.3 AirPlay/ScreenSharing 是否仅通过
+// "EncoderForceKeyframe" 请求关键帧，以及 VPU30 对 kSyncFrameWithPrefixSeqHdr(2) 的响应。
+inline bool parseForceKeyFrame(const uint8_t *m, uint32_t n) {
+  using namespace vtwire;
+  Param fprParam;
+  if (!param(m, n, cc(",fpr"), fprParam) || fprParam.type != cc("=pls")) return false;
+  BplistReader pv;
+  if (!pv.parse(fprParam.value, fprParam.size)) return false;
+  bool forceKey = false;
+  pv.forEachDict(pv.topObject, [&](const char *k, uint64_t vr) {
+    if (!strcmp(k, "EncoderForceKeyframe")) {
+      bool b = false;
+      if (pv.asBool(vr, b)) forceKey = b;
+    }
+    return true;
+  });
+  return forceKey;
+}
+
 inline bool readBplistNumber(const uint8_t *p, uint32_t n, int64_t &out) {
   BplistReader r;
   return r.parse(p, n) && r.asNumber(r.topObject, out);

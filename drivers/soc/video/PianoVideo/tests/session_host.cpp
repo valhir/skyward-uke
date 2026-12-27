@@ -654,6 +654,40 @@ static void hevc10BitHighTierReconfigureTest()
   CHECK(hp.sentPort2TierAfterResume && hp.port2TierVal == 1u);
 }
 
+static void routedErrorRecoveryTest()
+{
+  // A session-scoped error routed via another session's pump must be cleared when
+  // shutdown(true, true) starts recovery so STOP/CLOSE succeed instead of aborting
+  // (ref: erhai aad0393f, BSD-2-Clause-Patent).
+  Peer p;
+  p.n = 4;
+  Layout la, lb;
+  CHECK(la.init(Codec::Avc, 320, 240, 4) && lb.init(Codec::Avc, 320, 240, 4));
+  SelfTest<Peer> a(p, la), b(p, lb);
+  a.sessionId = 0x56360001u;
+  b.sessionId = 0x56360002u;
+  a.streaming = b.streaming = true;
+  a.deadline = b.deadline = 100000;
+  ResponseDispatcher<Peer> disp;
+  CHECK(disp.attach(0, a) && disp.attach(1, b));
+  b.openSent = b.inputStarted = true;
+  p.opened = true;
+  p.activeSid = b.sessionId;
+  const unsigned stopsBefore = p.stops, closesBefore = p.closes;
+  p.reply({Peer::packet(0x04000001u, 4u, 1u, 0u)}, b.sessionId);
+  CHECK(a.pump() == 0);
+  CHECK(b.r.error == kErrHfi && b.routedError == kErrHfi && !b.coreFatal);
+  CHECK(b.sessionRecoverable());
+  CHECK(b.shutdown(true, true) == 0 && b.routedError == 0 && b.r.closed);
+  CHECK(p.stops == stopsBefore + 1 && p.closes == closesBefore + 1);
+  // A core-fatal error (system error) refuses session recovery.
+  a.fail(kErrSysError);
+  CHECK(a.coreFatal && !a.sessionRecoverable());
+  CHECK(a.shutdown(true, true) == kErrSysError);
+  disp.detach(a);
+  disp.detach(b);
+}
+
 int main()
 {
   nativeTests();
@@ -661,6 +695,7 @@ int main()
   dynamicMultiCodecTests();
   vp9InitResAndComvSkipTest();
   hevc10BitHighTierReconfigureTest();
+  routedErrorRecoveryTest();
   for (unsigned n : {1u, 4u, 7u, 64u})
     happy(n);
   for (unsigned i = 0; i < 17; ++i)

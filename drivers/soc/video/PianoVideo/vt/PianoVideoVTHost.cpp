@@ -106,6 +106,7 @@ struct Session {
   int firstError=0, closeError=0;
   uint64_t nextRequest=100;
   pianovideo::stream::Guest guest;
+  pianovideo::stream::InvalidateGate invalidateGate;
   uint32_t replySurfaceID=0;
   bool replyHasSurface=false;
   int replyError=0;
@@ -318,6 +319,12 @@ bool lookupSurface(Session *s,uint32_t id,contract::Surface &v,const contract::P
     failure(s,42,kBadData);
     return false;
   }
+  // Surface access note (ref: erhai a75cb5c1, BSD-2-Clause-Patent): MUYU uses
+  // IOSurfaceRoot::lookupSurface + mem->prepare() + createMappingInTask() rather
+  // than deviceLockSurface(), and propagates every prepare/map failure without
+  // issuing an unmatched complete()/release().
+  // 待对照 muyu 实时 FDT/厂商模块核实: 确认 macOS 27.3 SM8635 上 GPU/VPU 并发访问 IOSurface
+  // 是否还需额外调用 deviceLockSurface/deviceUnlockSurface。
   IODirection prepDir=kIODirectionInOut;
   IOReturn prepared=mem->prepare(prepDir);
   if(prepared!=kIOReturnSuccess){
@@ -468,9 +475,24 @@ void closeSurface(Session *s, bool nativeAlreadyClosed = false){
 }
 bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
   IOLockLock(s->lock);const bool admitted=!s->stopping&&s->guest.begin(id,type,nowMs());s->replyHasSurface=false;
-  s->replyError=kDecodeError;IOLockUnlock(s->lock);
+  s->replyError=kDecodeError;
+  if(admitted)s->invalidateGate.onRequestSent();
+  IOLockUnlock(s->lock);
   if(!admitted)return false;
-  const bool ok=send(s->client,w,b);if(!ok)failure(s,30,kDecodeError);return ok;
+  const bool ok=send(s->client,w,b);
+  if(!ok){
+    IOLockLock(s->lock);(void)s->invalidateGate.onGuestReply();IOLockUnlock(s->lock);
+    failure(s,30,kDecodeError);
+  }
+  return ok;
+}
+void answerInvalidate(Session *s){
+  uint64_t req=0;
+  IOLockLock(s->lock);
+  const bool ready=s->invalidateGate.takeAnswer(req);
+  const int err=s->closeError?kDecodeError:0;
+  IOLockUnlock(s->lock);
+  if(ready){Header h;h.type=cc("dinv");h.request=req;memcpy(h.uuid,s->uuid,16);status(s->client,h,err);}
 }
 void sendSyncReply(Session *s,uint64_t requestId,int error,bool hasImage){
   if(!s||!requestId)return;
@@ -899,47 +921,51 @@ void worker(void *arg,wait_result_t){
     }
   }
   // Cancellation suppresses success before STOP/CLOSE. Old epoch replies cannot
-  // enter a new session: teardown joins this worker before releasing the client.
+  // enter a new session: destroy() joins this worker before releasing the client.
+  // Per erhai b9aef621 (BSD-2-Clause-Patent), an invalidated session still completes
+  // every accepted async frame (and tile) with a dropped completion so callers such
+  // as VTDecompressionSessionInvalidate never hang waiting on Demt/TDem.
   IOLockLock(s->lock);const bool invalidated=s->invalidating;s->stopping=true;s->guest.cancel();
   const bool finish=s->finishWanted;const uint64_t finishID=s->finishRequest;
   const uint32_t finishType=s->finishType?s->finishType:cc("dfin");s->finishWanted=false;
   const uint32_t emitType=s->tiles?cc("TDem"):cc("Demt");
   const uint32_t tokKey=s->tiles?cc(",til"):cc(",frm");
-  // Error dispositions are sent exactly once. Invalidation instead aborts the
-  // old epoch and joins; it never sends a successful late frame.
-  const int termErr=pianovideo::stream::externalDecodeError(s->firstError);
-  if(!invalidated && s->current && !s->currentAccepted && !s->currentEmitted){
+  const int termErr=invalidated?0:pianovideo::stream::externalDecodeError(s->firstError);
+  const auto emitExitDropped=[&](uint64_t token,uint32_t flags,int err,const uint8_t *canvasUuid){
     uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,s->nextRequest++);
-    w.s64(tokKey,int64_t(s->currentToken));w.s32(cc(",err"),termErr);w.u32(cc(",inf"),contract::completionInfo(s->currentFlags,false,termErr));
-    IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);
+    w.s64(tokKey,int64_t(token));w.s32(cc(",err"),err);w.u32(cc(",inf"),contract::completionInfo(flags,false,err));
+    if(canvasUuid)w.uuid(cc(",uui"),canvasUuid);
+    s->invalidateGate.onRequestSent();
+    IOLockUnlock(s->lock);
+    const bool sent=send(s->client,w,b);
+    IOLockLock(s->lock);
+    if(!sent)(void)s->invalidateGate.onGuestReply();
+  };
+  if(s->current && !s->currentAccepted && !s->currentEmitted && (s->tiles || !s->currentSync)){
+    emitExitDropped(s->currentToken,s->currentFlags,termErr,nullptr);
   }
   if(s->current && s->currentSync && s->currentSyncRequest){
     const uint64_t syncReq=s->currentSyncRequest;s->currentSync=false;s->currentSyncRequest=0;
-    IOLockUnlock(s->lock);if(!invalidated)sendSyncReply(s,syncReq,termErr,false);IOLockLock(s->lock);
+    IOLockUnlock(s->lock);sendSyncReply(s,syncReq,pianovideo::stream::externalDecodeError(s->firstError),false);IOLockLock(s->lock);
   }
   contract::RejectedFrame rejection;
-  while(s->rejected.pop(rejection))if(!invalidated){
-    uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,s->nextRequest++);
-    w.s64(tokKey,rejection.token);w.s32(cc(",err"),kDecodeError);w.u32(cc(",inf"),3);
-    IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);
-  }
+  while(s->rejected.pop(rejection))emitExitDropped(uint64_t(rejection.token),1u,invalidated?0:kDecodeError,nullptr);
   contract::DroppedFrame dropFrame;
-  while(s->droppedNoOutput.pop(dropFrame))if(!invalidated){
-    uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,s->nextRequest++);
-    w.s64(tokKey,dropFrame.token);w.s32(cc(",err"),0);w.u32(cc(",inf"),contract::completionInfo(dropFrame.sync?0u:1u,false,0));
-    IOLockUnlock(s->lock);send(s->client,w,b);if(dropFrame.sync&&dropFrame.syncRequest)sendSyncReply(s,dropFrame.syncRequest,0,false);IOLockLock(s->lock);
+  while(s->droppedNoOutput.pop(dropFrame)){
+    emitExitDropped(uint64_t(dropFrame.token),dropFrame.sync?0u:1u,0,nullptr);
+    if(dropFrame.sync&&dropFrame.syncRequest){
+      IOLockUnlock(s->lock);sendSyncReply(s,dropFrame.syncRequest,0,false);IOLockLock(s->lock);
+    }
   }
-  if(!invalidated)for(unsigned i=0;i<pianovideo::stream::Credits;++i){
+  for(unsigned i=0;i<pianovideo::stream::Credits;++i){
     auto &f=s->frames.frames[i];
-    if(f.phase!=pianovideo::stream::Phase::Free && f.phase!=pianovideo::stream::Phase::Emitted){
-      uint8_t b[192];Writer w(b,sizeof b);w.header(emitType,FlagHostRequest,s->uuid,s->nextRequest++);
-      w.s64(tokKey,int64_t(f.token));w.s32(cc(",err"),termErr);w.u32(cc(",inf"),contract::completionInfo(f.flags,false,termErr));
-      if(s->tiles)w.uuid(cc(",uui"),s->tile[i].canvas);
-      IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);f.phase=pianovideo::stream::Phase::Emitted;
+    if(pianovideo::stream::exitEmit(f,s->tiles)){
+      emitExitDropped(f.token,f.flags,termErr,s->tiles?s->tile[i].canvas:nullptr);
+      f.phase=pianovideo::stream::Phase::Emitted;
     }
     if(f.phase!=pianovideo::stream::Phase::Free && f.sync && f.syncRequest){
       const uint64_t syncReq=f.syncRequest;f.sync=false;f.syncRequest=0;
-      IOLockUnlock(s->lock);sendSyncReply(s,syncReq,termErr,false);IOLockLock(s->lock);
+      IOLockUnlock(s->lock);sendSyncReply(s,syncReq,pianovideo::stream::externalDecodeError(s->firstError),false);IOLockLock(s->lock);
     }
   }
   s->frames.cancel();IOLockUnlock(s->lock);
@@ -970,7 +996,8 @@ void worker(void *arg,wait_result_t){
   if(s->timing.stages[unsigned(pianovideo::timing::Stage::ReadyAck)].count)
     droidvm_vthost_ack_avg_us=finalAckUs>UINT32_MAX?UINT32_MAX:uint32_t(finalAckUs);
   piano_video_vt_publish_telemetry();
-  IOLockLock(s->lock);s->workerRunning=false;IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
+  IOLockLock(s->lock);s->workerRunning=false;s->invalidateGate.onWorkerExit();IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
+  answerInvalidate(s);
   thread_terminate(current_thread());
 }
 void teardown(Session *s) {
@@ -1065,9 +1092,9 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles=fals
   const auto pol=dmode==0u?pianovideo::direct::Policy::Off:(dmode>=2u?pianovideo::direct::Policy::DirectOnly:pianovideo::direct::Policy::Auto);
   s->directMode.init(pol);
   s->zcState=dmode?Session::ZcAuto:Session::ZcDisabled;
-  s->started=true;s->workerRunning=true;thread_t t=nullptr;
+  s->started=true;s->workerRunning=true;s->invalidateGate.workerRunning=true;thread_t t=nullptr;
   if(kernel_thread_start(worker,s,&t)!=KERN_SUCCESS){
-    s->workerRunning=false;s->stopping=true;
+    s->workerRunning=false;s->invalidateGate.workerRunning=false;s->stopping=true;
     piano_video_native_close(s->native);s->native=0;
     return kNoMemory;
   }
@@ -1882,23 +1909,25 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
       IOLockUnlock(es->lock);IOLockUnlock(c->lock);
       return exp?0:-1;
     }
-    IOLockLock(s->lock);
-    const bool expected=s->guest.matches(h.request,h.type)&&!s->guest.expired(nowMs())&&!s->stopping;
-    if(!expected){IOLockUnlock(s->lock);IOLockUnlock(c->lock);return -1;}
-    IOLockUnlock(s->lock);
     int32_t error=0;paramS32(m,n,cc(",err"),error);Param uuid;bool hasSurface=false;
     if(h.type==cc("Dbuf")&&!error){
       hasSurface=surfaces==1&&param(m,n,cc(",uui"),uuid)&&uuid.type==cc("=uui")&&uuid.size==16;
       if(!hasSurface)error=kDecodeError;
     }
+    // Ref: erhai b9aef621 (BSD-2-Clause-Patent). Replies owed for in-flight requests must still
+    // be accepted after dinv starts so answerInvalidate() can release the caller without hanging.
     IOLockLock(s->lock);
-    if(s->guest.matches(h.request,h.type)&&!s->guest.expired(nowMs())&&!s->stopping){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}s->guest.reply(h.request,h.type);s->workEvent=true;IOLockWakeup(s->lock,&s->workEvent,false);piano_video_native_irq_kick();}
+    const bool owed=s->invalidateGate.onGuestReply();
+    const bool awaited=!s->stopping&&!s->guest.expired(nowMs())&&s->guest.reply(h.request,h.type);
+    if(awaited){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}s->workEvent=true;IOLockWakeup(s->lock,&s->workEvent,false);}
     const unsigned total=s->perfTotal;
     IOLockUnlock(s->lock);
+    if(awaited)piano_video_native_irq_kick();
+    if(owed)answerInvalidate(s);
     IOLockUnlock(c->lock);
     if(error || total<2)
-      IOLog("PianoVideoVT V5a: guest reply %c%c%c%c request %llu status %d surface %u\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error,unsigned(hasSurface));
-    return 0;
+      IOLog("PianoVideoVT V5a: guest reply %c%c%c%c request %llu status %d surface %u owed %u\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error,unsigned(hasSurface),unsigned(owed));
+    return owed?0:-1;
   }
   if(h.flags!=FlagRequest&&h.flags!=0){
     if(h.type==cc("dfrm")){
@@ -2035,6 +2064,7 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
         EncJob &jb=es->jobs[freeIdx];
         jb=EncJob{};jb.token=uint64_t(frm);jb.serial=++es->jobSerial;jb.surfaceId=ids[0];jb.active=true;
         jb.ptsVal=frm;jb.ptsScale=90000;jb.durVal=3000;jb.durScale=90000;
+        jb.forceKey=pianovideo::vtenc::parseForceKeyFrame(m,n);
         Param pp;
         if(param(m,n,cc(",pts"),pp)&&pp.size>=12){memcpy(&jb.ptsVal,pp.value,8);memcpy(&jb.ptsScale,pp.value+8,4);}
         if(param(m,n,cc(",dur"),pp)&&pp.size>=12){memcpy(&jb.durVal,pp.value,8);memcpy(&jb.durScale,pp.value+8,4);}
@@ -2133,7 +2163,15 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
       IOLockUnlock(s->lock);
       if(!schedule)status(c,h,decision==pianovideo::stream::FinishDecision::Failed?kDecodeError:kBadState);break;
     }
-    case cc("dinv"):teardown(s);status(c,h,s->closeError?kDecodeError:0);break;
+    case cc("dinv"):
+      // Do not block the transport thread waiting for guest replies owed after dinv;
+      // answerInvalidate() sends the dinv reply once the worker exits and all owed replies arrive.
+      IOLockLock(s->lock);s->invalidating=true;s->stopping=true;s->invalidateGate.onInvalidate(h.request);
+      s->workEvent=true;IOLockWakeup(s->lock,&s->workEvent,false);IOLockWakeup(s->lock,&s->busy,false);
+      IOLockUnlock(s->lock);
+      piano_video_native_irq_kick();
+      answerInvalidate(s);
+      break;
     case cc("-dec"):for(auto *&slot:c->sessions)if(slot==s){slot=nullptr;break;}destroy(s);break;
     case cc("dsup"):properties(c,h,false,s);break;
     case cc("dcop"):{Param p;char key[96]="";if(param(m,n,cc(",key"),p)&&plistString(p.value,p.size,key,sizeof key)&&!strcmp(key,"UsingHardwareAcceleratedVideoDecoder"))properties(c,h,true,s);else status(c,h,-12900);break;}

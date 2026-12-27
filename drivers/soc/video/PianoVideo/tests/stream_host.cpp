@@ -598,6 +598,35 @@ static void passiveHardwareTests() {
   // Corrupt indices/size must never authorize an out-of-bounds pending-head read.
   m.mem.st(hfi::qhdr(0)+hfi::kQRead,size);diagnostic::Hardware bad;bad.capture(m);CHECK(!bad.headWords[0]);
 }
+static void invalidateHangGuardTests() {
+  using namespace pianovideo::stream;
+  // Async accepted frames (and tiles) must still emit a dropped completion on dinv invalidation,
+  // while sync frames complete via their original reply (ref: erhai b9aef621).
+  Record freeRec{}, asyncQueued{}, asyncSubmitted{}, asyncEmitted{}, syncSubmitted{};
+  asyncQueued.phase = Phase::Queued; asyncQueued.sync = false;
+  asyncSubmitted.phase = Phase::Submitted; asyncSubmitted.sync = false;
+  asyncEmitted.phase = Phase::Emitted; asyncEmitted.sync = false;
+  syncSubmitted.phase = Phase::Submitted; syncSubmitted.sync = true;
+  CHECK(!exitEmit(freeRec, false) && !exitEmit(freeRec, true));
+  CHECK(exitEmit(asyncQueued, false) && exitEmit(asyncSubmitted, false));
+  CHECK(!exitEmit(asyncEmitted, false) && !exitEmit(asyncEmitted, true));
+  CHECK(!exitEmit(syncSubmitted, false) && exitEmit(syncSubmitted, true));
+
+  // InvalidateGate answers dinv exactly once, only after worker exits and all owed guest replies arrive.
+  InvalidateGate g;
+  uint64_t ans = 0;
+  g.workerRunning = true;
+  g.onRequestSent(); // in-flight Dbuf
+  g.onInvalidate(42u);
+  CHECK(!g.takeAnswer(ans)); // worker still running & reply owed
+  g.onRequestSent(); // worker emits dropped Demt on exit
+  g.onWorkerExit();
+  CHECK(!g.takeAnswer(ans)); // 2 replies still owed
+  CHECK(g.onGuestReply() && !g.takeAnswer(ans)); // 1 reply still owed
+  CHECK(g.onGuestReply() && g.takeAnswer(ans) && ans == 42u);
+  CHECK(!g.takeAnswer(ans)); // answered exactly once
+  CHECK(!g.onGuestReply());  // extra unsolicited reply rejected
+}
 int main() {
   firstTimeoutObservationTests();passiveHardwareTests();
   ancillaryPictureTests();
@@ -607,6 +636,7 @@ int main() {
   ledgerTests();guestTests();ownerTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();corruptPictureTests();capacityTests();
   pausedWatchdogResumeAndDrainTests();
   zcPrefetchAndErrorMappingTests();
+  invalidateHangGuardTests();
   for(unsigned i=0;i<16;++i)negativeTests(i);
   staleRetiredTests();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;

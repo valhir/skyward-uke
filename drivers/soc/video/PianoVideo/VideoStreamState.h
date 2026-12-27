@@ -45,6 +45,37 @@ struct Record {
   bool sync = false;
   uint64_t syncRequest = 0, syncDeadline = 0;
 };
+// Whether a stopping or invalidated session still owes an accepted frame a completion.
+// Ref: erhai b9aef621 (BSD-2-Clause-Patent). Synchronous frames complete with their original reply;
+// asynchronous frames (and tiles) must receive exactly one Demt/TDem even on invalidation so
+// VTDecompressionSessionInvalidate never hangs waiting for an uncompleted async frame.
+inline bool exitEmit(const Record &f, bool tiles) {
+  if (f.phase == Phase::Free || f.phase == Phase::Emitted) return false;
+  return tiles || !f.sync;
+}
+// Tracks in-flight host->guest requests so dinv is answered only after the worker exits and
+// every owed guest reply has arrived, avoiding teardown deadlocks (ref: erhai b9aef621).
+struct InvalidateGate {
+  uint64_t request = 0;
+  unsigned unanswered = 0;
+  bool workerRunning = false;
+  bool answered = false;
+
+  void onRequestSent() { ++unanswered; }
+  bool onGuestReply() {
+    if (!unanswered) return false;
+    --unanswered;
+    return true;
+  }
+  void onInvalidate(uint64_t req) { request = req; }
+  void onWorkerExit() { workerRunning = false; }
+  bool takeAnswer(uint64_t &outReq) {
+    if (!request || answered || workerRunning || unanswered != 0u) return false;
+    answered = true;
+    outReq = request;
+    return true;
+  }
+};
 struct Ledger {
   Record frames[Credits] = {};
   bool inputOwned[Inputs] = {}, rawHeld[Raws] = {}, zcHeld[ZcSlots] = {};

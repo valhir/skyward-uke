@@ -1232,6 +1232,124 @@ static void testCmdBuffersBoundsAndWraparound()
   }
 }
 
+static void testParseForceKeyFrame()
+{
+  using namespace vtwire;
+  namespace vtenc = pianovideo::vtenc;
+  namespace enc = pianovideo::encode;
+  const uint8_t uuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+  auto buildEfrm = [&](const char *key, bool useBool, bool boolVal, bool addFpr, bool addOther = false) {
+    std::vector<uint8_t> out(512);
+    Writer w(out.data(), uint32_t(out.size()));
+    w.header(cc("efrm"), FlagRequest, uuid, 7u);
+    w.s64(cc(",frm"), 42);
+    if (addFpr) {
+      Plist p;
+      int ks[2] = {}, vs[2] = {};
+      unsigned count = 0;
+      if (addOther) {
+        ks[count] = p.string("OtherOption");
+        vs[count] = p.integer(9);
+        ++count;
+      }
+      ks[count] = p.string(key);
+      vs[count] = useBool ? p.boolean(boolVal) : p.integer(1);
+      ++count;
+      w.plist(cc(",fpr"), p, p.dict(ks, vs, count));
+    }
+    CHECK(w.ok());
+    out.resize(w.size());
+    return out;
+  };
+  const auto missing = buildEfrm("EncoderForceKeyframe", true, true, false);
+  const auto oldName = buildEfrm("ForceKeyFrame", true, true, true);
+  const auto yes = buildEfrm("EncoderForceKeyframe", true, true, true);
+  const auto no = buildEfrm("EncoderForceKeyframe", true, false, true);
+  const auto nonBool = buildEfrm("EncoderForceKeyframe", false, true, true);
+  const auto mixed = buildEfrm("EncoderForceKeyframe", true, true, true, true);
+  CHECK(!vtenc::parseForceKeyFrame(missing.data(), uint32_t(missing.size())));
+  CHECK(!vtenc::parseForceKeyFrame(oldName.data(), uint32_t(oldName.size())));
+  CHECK(vtenc::parseForceKeyFrame(yes.data(), uint32_t(yes.size())));
+  CHECK(!vtenc::parseForceKeyFrame(no.data(), uint32_t(no.size())));
+  CHECK(!vtenc::parseForceKeyFrame(nonBool.data(), uint32_t(nonBool.size())));
+  CHECK(vtenc::parseForceKeyFrame(mixed.data(), uint32_t(mixed.size())));
+
+  // Malformed ,fpr payload must return false without crashing.
+  std::vector<uint8_t> bad(128);
+  Writer bw(bad.data(), uint32_t(bad.size()));
+  bw.header(cc("efrm"), FlagRequest, uuid, 8u);
+  const uint8_t junk[12] = {'b','p','l','i','s','t','0','0',1,2,3,4};
+  bw.rawParam(cc(",fpr"), cc("=pls"), junk, sizeof junk);
+  CHECK(bw.ok() && !vtenc::parseForceKeyFrame(bad.data(), bw.size()));
+
+  // Verify parsed forceKey drives kPropRequestSyncFrame on kPortRaw (and not when false).
+  EncMockOwner owner;
+  enc::Config cfg{};
+  cfg.codec = enc::Codec::Avc;
+  cfg.width = 320u;
+  cfg.height = 240u;
+  cfg.fps = 30u;
+  cfg.bitrate = 1000000u;
+  CHECK(enc::initEncLayout(owner.layout, cfg));
+  owner.allocArena();
+  enc::Session<EncMockOwner> s(owner, owner.layout);
+  CHECK(s.openAndStart(0x564500aau, cfg) == 0);
+  std::vector<uint8_t> y(320u * 240u, 0x20u), uv(320u * 120u, 0x80u);
+  owner.sent.clear();
+  CHECK(s.submit(y.data(), 320u, uv.data(), 320u, 320u, 240u, 1ull,
+                 vtenc::parseForceKeyFrame(no.data(), uint32_t(no.size()))) == 0);
+  CHECK(!owner.findProp(enc::kPropRequestSyncFrame, enc::kPortRaw));
+  owner.sent.clear();
+  CHECK(s.submit(y.data(), 320u, uv.data(), 320u, 320u, 240u, 2ull,
+                 vtenc::parseForceKeyFrame(yes.data(), uint32_t(yes.size()))) == 0);
+  auto *pKey = owner.findProp(enc::kPropRequestSyncFrame, enc::kPortRaw);
+  CHECK(pKey && pKey->data.size() == 1u && pKey->data[0] == enc::kSyncFrameWithPrefixSeqHdr);
+  CHECK(s.shutdown() == 0);
+}
+
+static void testEncFaultIsolation()
+{
+  namespace enc = pianovideo::encode;
+  // 1. Session-scoped error stays recoverable and allows clean STOP/CLOSE shutdown(true).
+  {
+    EncMockOwner owner;
+    enc::Config cfg{};
+    cfg.codec = enc::Codec::Avc;
+    cfg.width = 320u;
+    cfg.height = 240u;
+    cfg.fps = 30u;
+    cfg.bitrate = 1000000u;
+    CHECK(enc::initEncLayout(owner.layout, cfg));
+    owner.allocArena();
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    CHECK(s.openAndStart(0x564500bbu, cfg) == 0);
+    owner.postMsg(0x564500bbu, 0x04000001u, pianovideo::kHfiFwSessionError, enc::kPortRaw);
+    CHECK(s.pump() == pianovideo::kErrHfi);
+    CHECK(!s.coreFatal && s.sessionRecoverable());
+    owner.stopPorts.clear();
+    CHECK(s.shutdown(true) == 0 && s.closed);
+    CHECK(owner.stopPorts.size() == 2u && owner.stopPorts[0] == enc::kPortRaw && owner.stopPorts[1] == enc::kPortBitstream);
+  }
+  // 2. System error marks coreFatal=true and refuses recovery shutdown(true).
+  {
+    EncMockOwner owner;
+    enc::Config cfg{};
+    cfg.codec = enc::Codec::Avc;
+    cfg.width = 320u;
+    cfg.height = 240u;
+    cfg.fps = 30u;
+    cfg.bitrate = 1000000u;
+    CHECK(enc::initEncLayout(owner.layout, cfg));
+    owner.allocArena();
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    CHECK(s.openAndStart(0x564500ccu, cfg) == 0);
+    owner.postMsg(0x564500ccu, 0x05000001u, pianovideo::kHfiFwSystemError, enc::kPortNone);
+    CHECK(s.pump() == pianovideo::kErrHfi);
+    CHECK(s.coreFatal && !s.sessionRecoverable());
+    CHECK(s.shutdown(true) == pianovideo::kErrHfi);
+  }
+}
+
 int main()
 {
   testLayout();
@@ -1243,6 +1361,8 @@ int main()
   testEncHfiGen2Contract();
   testReclaimJobOnConvertAnnexBFailure();
   testCmdBuffersBoundsAndWraparound();
+  testParseForceKeyFrame();
+  testEncFaultIsolation();
   if (failures) {
     std::printf("PianoVideo encode host tests: %d failed\n", failures);
     return 1;
