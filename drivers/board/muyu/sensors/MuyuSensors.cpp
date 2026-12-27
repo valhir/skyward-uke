@@ -60,7 +60,7 @@
 #include <libkern/c++/OSString.h>
 
 #ifndef _IOKIT_HID_IOHIDEVENT_H
-#error "drivers/board/muyu/sensors/IOKit/hid/IOHIDEvent.h must supply real IOHIDEvent"
+#error "drivers/common/hid/IOKit/hid/IOHIDEvent.h must supply real IOHIDEvent"
 #endif
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>

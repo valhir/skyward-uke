@@ -10,9 +10,9 @@ This document records the exact results of the live `winZ` Wave 2 isolated A/B p
 
 | Profile | Purpose | Diff vs `Sample.plist` | Validation |
 | --- | --- | --- | --- |
-| [winZ2-vbl2.plist](../boards/muyu/profiles/winZ2-vbl2.plist) | Isolated **A1** test | `+ native-gop-display-vbl=2` | `python3 -B tools/muyu-validate boards/muyu/profiles/winZ2-vbl2.plist` |
-| [winZ2-power-combo.plist](../boards/muyu/profiles/winZ2-power-combo.plist) | **P2** power combo (`PowerCombo` profile) | `Balanced` CPU clocks + `native-gop-display-vbl=2` + `muyu-gpu-idle=1` + `muyu-gpu-idle-ddr=0` + `piano-wifi-ps=1` | `python3 -B tools/muyu-validate boards/muyu/profiles/winZ2-power-combo.plist` |
-| [winW-bisect-base.plist](../boards/muyu/profiles/winW-bisect-base.plist) | **C1** comparison baseline (`winW` normal `118.589 fps`) | Identical `boot-args` to `Sample.plist` (`Performance`, no Wave 2 power toggles) | `python3 -B tools/muyu-validate boards/muyu/profiles/winW-bisect-base.plist` |
+| [winZ2-vbl2.plist](../boards/muyu/profiles/archive/winZ2-vbl2.plist) | Isolated **A1** test | `+ native-gop-display-vbl=2` | `python3 -B tools/muyu-validate boards/muyu/profiles/archive/winZ2-vbl2.plist` |
+| [winZ2-power-combo.plist](../boards/muyu/profiles/archive/winZ2-power-combo.plist) | **P2** power combo (`PowerCombo` profile) | `Balanced` CPU clocks + `native-gop-display-vbl=2` + `muyu-gpu-idle=1` + `muyu-gpu-idle-ddr=0` + `piano-wifi-ps=1` | `python3 -B tools/muyu-validate boards/muyu/profiles/archive/winZ2-power-combo.plist` |
+| [winW-bisect-base.plist](../boards/muyu/profiles/archive/winW-bisect-base.plist) | **C1** comparison baseline (`winW` normal `118.589 fps`) | Identical `boot-args` to `Sample.plist` (`Performance`, no Wave 2 power toggles) | `python3 -B tools/muyu-validate boards/muyu/profiles/archive/winW-bisect-base.plist` |
 
 ## 2. Live `winZ` Wave 2 Isolated A/B Sweep Results (`96b5fb4`)
 

@@ -215,7 +215,6 @@ KEXT_SPECS: dict[str, KextSpec] = {
             "drivers/soc/gpu/package/GpuPowerProbe.cpp",
             "drivers/soc/gpu/macos/MuyuGpu.cpp",
         ),
-        exclude_sources=("drivers/soc/gpu/drivers/Adreno740/NativeAdrenoFirmwareDefaults.cpp",),
         includes=(
             "out:include",
             "out:include-shim",

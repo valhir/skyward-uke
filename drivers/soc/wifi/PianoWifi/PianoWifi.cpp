@@ -8075,24 +8075,6 @@ extern "C" int piano_wifi_awdl_add_peer(const uint8_t mac[6], uint32_t flags)
   return 0;
 }
 
-extern "C" int piano_wifi_awdl_remove_peer(const uint8_t mac[6])
-{
-  if (!gArgs.awdl || !gAwdlTxLock || !gAwdlInbox || !mac) return gArgs.awdl ? EINVAL : ENODEV;
-  IOLockLock(gAwdlTxLock);
-  if (gAwdlInbox->peerCount >= kAwdlPeerCmdQueueCap) {
-    IOLockUnlock(gAwdlTxLock);
-    return ENOBUFS;
-  }
-  AwdlPeerCmd &c = gAwdlInbox->peerQ[(gAwdlInbox->peerHead + gAwdlInbox->peerCount) % kAwdlPeerCmdQueueCap];
-  c.add = false;
-  for (unsigned i = 0; i < 6; ++i) c.mac[i] = mac[i];
-  c.flags = 0;
-  ++gAwdlInbox->peerCount;
-  IOLockUnlock(gAwdlTxLock);
-  awdlWakeLadder();
-  return 0;
-}
-
 extern "C" int piano_wifi_awdl_send_action(const uint8_t *frame, uint32_t length, uint32_t freq_mhz)
 {
   if (!gArgs.awdl || !gAwdlTxLock || !gAwdlInbox || !frame || length < 24 || length > PIANO_WIFI_AWDL_MAX_ACTION)
@@ -8162,21 +8144,6 @@ extern "C" int piano_wifi_awdl_get_sta_state(struct piano_wifi_sta_state *out)
   out->ht40_above = snap.ht40_above ? 1u : 0u;
   __builtin_memcpy(out->bssid, snap.bssid, sizeof out->bssid);
   return 0;
-}
-
-extern "C" int piano_wifi_awdl_get_stats(struct piano_wifi_awdl_stats *out)
-{
-  if (!out) return EINVAL;
-  bzero(out, sizeof *out);
-  if (!gAwdlBridge) return ENODEV;
-  *out = gAwdlBridge->stats;
-  return 0;
-}
-
-extern "C" uint64_t piano_wifi_awdl_now_us(void)
-{
-  if (gAwdlBridge) return gAwdlBridge->currentTsfUs(nowUs());
-  return nowUs();
 }
 
 namespace {

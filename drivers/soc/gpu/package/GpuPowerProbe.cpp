@@ -4360,10 +4360,6 @@ extern "C" void muyu_gpu_pm_configure(bool enabled, bool cxMiscEnabled) {
     gPmMachine.configure(cfg);
 }
 
-extern "C" bool muyu_gpu_pm_ready(void) {
-    return pmIsReady(nullptr);
-}
-
 extern "C" int muyu_gpu_pm_stats_string(char *buf, size_t size) {
     if (!buf || !size) return -1;
     if (gPmLock) IOLockLock(gPmLock);

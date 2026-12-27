@@ -29,3 +29,11 @@ __pycache__/
 /builder/
 tools/devproxy/muyu-devproxy-helper
 tools/devproxy/muyu-devproxy-helper-host-test
+*.o
+*.a
+*.dylib
+*.dSYM/
+*.orig
+*.rej
+*.bak
+.pytest_cache/

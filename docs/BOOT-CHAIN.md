@@ -42,7 +42,7 @@ failure counters now live in the first 8 KiB of `macos_nvram`
     stops at the UEFI boot menu.
 - Healthy clear:
   - macOS: `org.muyu.boot-healthy` LaunchAgent
-    ([org.muyu.boot-healthy.plist](../tools/boot-switch/macos/org.muyu.boot-healthy.plist))
+    ([org.muyu.boot-healthy.plist](../image/bringup/org.muyu.boot-healthy.plist))
     runs `/usr/local/bin/boot-switch clear-attempts` after `LoginWindow`/`Aqua`.
   - Linux: `muyu-boot-healthy.service`
     ([muyu-boot-healthy.service](../tools/boot-switch/linux/muyu-boot-healthy.service))

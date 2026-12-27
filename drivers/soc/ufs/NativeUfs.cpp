@@ -1475,7 +1475,6 @@ static void hostDmaCleanPhysTable (const uint32_t *table, unsigned prds) { hostD
 static void hostDmaCivacPhysTable (const uint32_t *table, unsigned prds) { hostDmaCachePhys (table, prds, kDmaCacheCivac); }
 static void hostDmaInvalPhysTable (const uint32_t *table, unsigned prds) { hostDmaCachePhys (table, prds, kDmaCacheInval); }
 extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
-extern "C" void native_ufs_set_spin (uint32_t) {}
 
 static void hostEnableInterrupt (void)
 {
@@ -2386,16 +2385,6 @@ extern "C" int native_ufs_store_unmap_multi (const uint64_t *rels, const uint64_
   return totalFailed == 0 ? 1 : 0;
 }
 
-// The boot logger can query this ABI, but it has no storage window.
-extern "C" int native_ufs_log_open (uint64_t *, uint64_t *, const char **why)
-{
-  if (why) *why = "disabled";
-  return 0;
-}
-extern "C" int native_ufs_log_write (uint64_t, uint32_t, const void *) { return 0; }
-extern "C" uint64_t native_ufs_export_blocks (void) { return 0; }
-extern "C" int native_ufs_export_write (uint64_t, uint32_t, const void *) { return 0; }
-
 // ---- UniPro attributes (read only) --------------------------------------------------------------------------------
 // DME_GET through the UIC command registers (UFSHCI 5.6): wait for HCS.UCRDY, write UCMDARG1..3 and UICCMD, poll IS.UCCS, read the
 // result code (UCMDARG2[7:0]) and the value (UCMDARG3). Interrupts stay masked, so completion is polled. Under the slot pool lock: one
@@ -2492,7 +2481,6 @@ extern "C" void native_ufs_slot_stats (uint32_t *slots, uint32_t *peak, uint64_t
   *slots = gSlotPool.count; *peak = gSlotPool.peak; *waits = gSlotPool.waits;
 }
 
-extern "C" int native_ufs_log_sync (void) { return 0; }
 #if !NATIVE_UFS_DATA_WRITES
 extern "C" int native_ufs_log_panic (void) { return 0; }
 #endif

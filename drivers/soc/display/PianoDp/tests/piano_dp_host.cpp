@@ -3,6 +3,7 @@
 #define PIANO_DP_FAKE_HW 1
 
 #include "../DpFake.h"
+#include "DpFakeHw.h"
 #include "../PianoDpBoard.h"
 #include "../PianoDpCore.h"
 #include "../Wcd939xAuxSwitch.h"

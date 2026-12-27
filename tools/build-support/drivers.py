@@ -427,7 +427,7 @@ def sensors_driver():
     compile_driver(
         'MuyuSensors',
         [sn / 'MuyuSensors.cpp', sn / 'SensorsCore.c'],
-        [sn, INCLUDE, OUTPUT / 'include-shim'],
+        [sn, DRIVERS / 'common/hid', INCLUDE, OUTPUT / 'include-shim'],
         defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', f'MUYU_SENSORS_DEFAULT={sensors_default}'],
         descriptor=sn / 'MuyuSensors.json',
     )
@@ -510,8 +510,7 @@ def gpu_driver():
         gpu / 'core/GpuSurfaceCache.cpp',
         gpu / 'core/GpuUserClient.cpp',
         gpu / 'package/MuyuGpuTurnipBridge.cpp',
-        *sorted(p for p in (gpu / 'drivers/Adreno740').glob('NativeAdreno*.cpp')
-                if p.name != 'NativeAdrenoFirmwareDefaults.cpp'),
+        *sorted((gpu / 'drivers/Adreno740').glob('NativeAdreno*.cpp')),
         gpu / 'package/GpuPowerProbe.cpp',
         gpu / 'macos/MuyuGpu.cpp',
         fw_c,

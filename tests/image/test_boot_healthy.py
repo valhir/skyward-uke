@@ -22,7 +22,6 @@ MAILBOX_JSON = REPO_ROOT / "drivers/common/boot-mailbox/ErhaiBootMailbox.json"
 BOOT_SWITCH_BUILD = REPO_ROOT / "tools/boot-switch/build.py"
 BOOT_HEALTHY_SH = REPO_ROOT / "image/bringup/boot-healthy.sh"
 BOOT_HEALTHY_PLIST = REPO_ROOT / "image/bringup/org.muyu.boot-healthy.plist"
-BOOT_SWITCH_PLIST = REPO_ROOT / "tools/boot-switch/macos/org.muyu.boot-healthy.plist"
 PROJECT_LINKS_SH = REPO_ROOT / "image/bringup/project-links.sh"
 OVERLAY_PY = REPO_ROOT / "tools/project_overlay.py"
 
@@ -118,9 +117,8 @@ class BootHealthyDaemonTests(unittest.TestCase):
         for forbidden in ("python3", "python ", "bootout", "kickstart"):
             self.assertNotIn(forbidden, code)
 
-        # Both checked-in copies of org.muyu.boot-healthy.plist must stay identical and valid.
-        self.assertEqual(BOOT_HEALTHY_PLIST.read_bytes(), BOOT_SWITCH_PLIST.read_bytes())
-        for plist_path in (BOOT_HEALTHY_PLIST, BOOT_SWITCH_PLIST):
+        # The single canonical org.muyu.boot-healthy.plist must stay valid.
+        for plist_path in (BOOT_HEALTHY_PLIST,):
             if shutil.which("plutil"):
                 subprocess.run(["plutil", "-lint", str(plist_path)], check=True, capture_output=True)
             data = plistlib.loads(plist_path.read_bytes())

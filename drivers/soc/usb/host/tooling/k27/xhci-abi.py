@@ -785,7 +785,7 @@ def kc_scripts_dir():
 
 
 def k27_tree():
-    sys.path.insert(0, str(REPO / 'tooling/k27'))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[5] / 'tools/k27'))
     from k27_tree import k27_tree as tree                  # noqa: E402  (PIANO_K27_TREE, read only)
     return tree()
 

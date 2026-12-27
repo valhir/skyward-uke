@@ -2,7 +2,6 @@
 #include "NativeGpuLatency.h"
 static NativeGpuLatencyWaits gpuLatencyWaits;
 static NativeGpuThreadTargets gpuThreadTargets;
-extern "C" uint64_t native_gpu_role_thread(uint32_t pid,uint32_t role) {return gpuThreadTargets.find(pid,role);}
 /* SPDX-License-Identifier: MIT */
 /* Included by the IOKit publisher; no allocation or GPU lock in a trace write. */
 #include "NativeGpuTraceStore.h"

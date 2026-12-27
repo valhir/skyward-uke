@@ -15,7 +15,7 @@ Native macOS 27 USB Host support for Xiaomi Pad 7 Pro (`muyu`, SM8635) on Qualco
 
 ## Directory and Build Map
 
-The kext descriptors stay beside the USB Host build entry points: `PianoDwc3/PianoDwc3.json`, `PianoUsbHost.json`, `PianoXhciHost.json` and `PianoUsbHostStackA2.json`. Their implementation is split by runtime responsibility:
+The kext descriptors stay beside the USB Host build entry points: `PianoDwc3/PianoDwc3.json`, `PianoUsbHost.json`, `PianoXhciHost.json` and `tooling/k27/kext/PianoUsbHostStackA2.json`. Their implementation is split by runtime responsibility:
 
 - `PianoUsbHost/` contains the core host service and portable policy helpers.
 - `PianoXhciHost/` contains the A2 `AppleUSBXHCI` subclass.
