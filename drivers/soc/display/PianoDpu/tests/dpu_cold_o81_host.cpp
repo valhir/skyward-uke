@@ -62,6 +62,9 @@ struct MockIo {
   uint64_t vbifHaltAssertUs = 0;
   uint32_t vbifHaltDeassertCount = 0;
   uint32_t ctlFlushDrainPolls = 0;     // non-zero: CTL0 FLUSH stays pending for N reads before draining
+  bool forceCtlFlushStuck = false;     // keep CTL0 FLUSH non-zero after abort/rollback to verify latch check
+  uint64_t ctlDspp0FlushWriteIdx = 0;
+  uint32_t intfEnRestartCount[2] = {};
   bool forceRscDropFail = false;
   bool forceVddioOffFail = false;
   bool forceLinkBranchOffFail = false;
@@ -129,6 +132,11 @@ struct MockIo {
       if (ctlFlushDrainPolls == 0u) regs[pa] = 0u;
       return ctlFlushDrainPolls > 0u ? (regs[pa] | 1u) : 0u;
     }
+    if (pa == slices::ctlReg(0u, kCtlFlush) && ctlSwResetSeen && !forceCtlFlushStuck &&
+        ((regs[slices::intfReg(1u, kIntfEn)] & 1u) || (regs[slices::intfReg(2u, kIntfEn)] & 1u))) {
+      regs[pa] = 0u;
+      return 0u;
+    }
     if (pa == slices::ctlReg(0u, kCtlSwReset)) {
       return 0u;   // self-cleared CTL_SW_RESET
     }
@@ -189,10 +197,20 @@ struct MockIo {
     }
     ++writeSeq;
     if (pa == slices::ctlReg(0u, kCtlFlush)) lastCtlFlushWriteIdx = writeSeq;
+    if (pa == slices::ctlReg(0u, kCtlDspp0Flush)) ctlDspp0FlushWriteIdx = writeSeq;
     if (pa == slices::ctlReg(0u, kCtlSwReset) && (v & 1u)) {
       ctlSwResetSeen = true;
       ++ctlSwResetCount;
       lastCtlSwResetWriteIdx = writeSeq;
+      const uint64_t cb = kMdp + kCtlBase;
+      for (uint32_t w : kCtlWords) regs[cb + w] = 0u;
+      for (unsigned lm = 0; lm < kLmCount; ++lm) {
+        regs[cb + kCtlLayerBase + 4u * lm] = 0u;
+        regs[cb + kCtlLayerExtBase + 4u * lm] = 0u;
+        regs[cb + kCtlLayerExt2Base + 4u * lm] = 0u;
+        regs[cb + kCtlLayerExt3Base + 4u * lm] = 0u;
+        regs[cb + kCtlLayerExt4Base + 4u * lm] = 0u;
+      }
       regs[slices::ctlReg(0u, kCtlFlush)] = 0u;
     }
     if (pa == kVbif + kVbifAxiHalt0) {
@@ -205,6 +223,8 @@ struct MockIo {
         if (v == 0u) {
           intfStopOrder[i] = writeSeq;
           if (i == 0u) intf1DisableUs = us;
+        } else {
+          ++intfEnRestartCount[i];
         }
       }
     }
@@ -1456,7 +1476,9 @@ void testZ47VbifHaltRecoveryAndCleanRollback()
     snap.intfEn[0] = savedIntfEn[0];
     snap.intfEn[1] = savedIntfEn[1];
     io.forceVbifHaltTimeout = true;
-    io.lastCtlFlushWriteIdx = io.intfEnWriteIdx[0] = io.intfEnWriteIdx[1] = 0u;
+    io.lastCtlFlushWriteIdx = io.ctlDspp0FlushWriteIdx = 0u;
+    io.intfEnWriteIdx[0] = io.intfEnWriteIdx[1] = 0u;
+    io.intfEnRestartCount[0] = io.intfEnRestartCount[1] = 0u;
     const Report off = powerOffWithRollback(io, cfg, snap);
     CHECK(!off.ok);
     CHECK(off.failed && strcmp(off.failed, "VBIF AXI port did not halt") == 0);
@@ -1466,9 +1488,47 @@ void testZ47VbifHaltRecoveryAndCleanRollback()
     CHECK(io.regs[kVbif + kVbifClkOn] == snap.vbifClkOn);
     CHECK(off.rollbackAttempted && off.rollbackOk && off.fallbackToLight);
     CHECK(io.rscVoteState && io.vddioState);
-    CHECK(io.lastCtlFlushWriteIdx > io.lastCtlSwResetWriteIdx);
+    // All CTL0 routing words and layer/ext bindings wiped by CTL_SW_RESET must be restored from snap.dpu.
+    auto snapDpu = [&](uint64_t pa) -> uint32_t {
+      for (unsigned k = 0; k < kDpu.n; ++k)
+        if (kMdss + kDpu.off[k] == pa) return snap.dpu[k];
+      return 0u;
+    };
+    const uint64_t cb0 = kMdp + kCtlBase;
+    for (uint32_t w : kCtlWords) CHECK(io.regs[cb0 + w] == snapDpu(cb0 + w));
+    for (unsigned lm = 0; lm < kLmCount; ++lm) {
+      CHECK(io.regs[cb0 + kCtlLayerBase + 4u * lm] == snapDpu(cb0 + kCtlLayerBase + 4u * lm));
+      CHECK(io.regs[cb0 + kCtlLayerExtBase + 4u * lm] == snapDpu(cb0 + kCtlLayerExtBase + 4u * lm));
+      CHECK(io.regs[cb0 + kCtlLayerExt2Base + 4u * lm] == snapDpu(cb0 + kCtlLayerExt2Base + 4u * lm));
+      CHECK(io.regs[cb0 + kCtlLayerExt3Base + 4u * lm] == snapDpu(cb0 + kCtlLayerExt3Base + 4u * lm));
+      CHECK(io.regs[cb0 + kCtlLayerExt4Base + 4u * lm] == snapDpu(cb0 + kCtlLayerExt4Base + 4u * lm));
+    }
+    CHECK(io.ctlDspp0FlushWriteIdx > io.lastCtlSwResetWriteIdx);
+    CHECK(io.lastCtlFlushWriteIdx > io.ctlDspp0FlushWriteIdx);
+    CHECK(io.regs[slices::ctlReg(0u, kCtlFlush)] == 0u);
     CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 1u && io.regs[slices::intfReg(2u, kIntfEn)] == 1u);
+    // Single controlled INTF restart inside powerOffWithRollback() (no duplicate restart).
+    CHECK(io.intfEnRestartCount[0] == 1u && io.intfEnRestartCount[1] == 1u);
     CHECK(io.intfEnWriteIdx[0] > io.lastCtlFlushWriteIdx && io.intfEnWriteIdx[1] > io.lastCtlFlushWriteIdx);
+  }
+
+  // 3b. VBIF halt failure where CTL_FLUSH fails to latch after rollback MUST report rollbackOk=false.
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    io.forceVbifHaltTimeout = true;
+    io.forceCtlFlushStuck = true;
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(!off.ok && off.rollbackAttempted && !off.rollbackOk);
+    CHECK(off.failed && strcmp(off.failed, "CTL did not latch after rollback") == 0);
   }
 
   // 4. stopIntfsBeforeCold drains pending CTL_FLUSH before disabling INTF1/2.

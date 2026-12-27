@@ -975,7 +975,7 @@ bool panelSleep()
       publish();
       return true;
     }
-    const bool needIntfRestart = !off.rollbackAttempted || (off.rollbackOk && off.reached < cold::kMdssDepth);
+    const bool needIntfRestart = !off.rollbackAttempted;
     bool restartOk = true;
     if (needIntfRestart) {
       restartOk = cold::restartIntfsAfterAbort(gColdIo, savedIntfEn);

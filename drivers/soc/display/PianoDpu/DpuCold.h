@@ -1094,6 +1094,15 @@ bool reflushActiveCtlsAfterAbort(Io &io, const Snapshot &s)
     const uint64_t b = kMdp + kCtlBase + kCtlStride * c;
     const uint32_t intf = dpuWordOf(b + kCtlIntfActive);
     if (!intf) continue;
+    // Restore all CTL routing words and per-LM layer/ext bindings wiped by CTL_SW_RESET before flushing.
+    for (uint32_t w : kCtlWords) ok &= io.wr(b + w, dpuWordOf(b + w));
+    for (unsigned lm = 0; lm < kLmCount; ++lm) {
+      ok &= io.wr(b + kCtlLayerBase + 4u * lm, dpuWordOf(b + kCtlLayerBase + 4u * lm));
+      ok &= io.wr(b + kCtlLayerExtBase + 4u * lm, dpuWordOf(b + kCtlLayerExtBase + 4u * lm));
+      ok &= io.wr(b + kCtlLayerExt2Base + 4u * lm, dpuWordOf(b + kCtlLayerExt2Base + 4u * lm));
+      ok &= io.wr(b + kCtlLayerExt3Base + 4u * lm, dpuWordOf(b + kCtlLayerExt3Base + 4u * lm));
+      ok &= io.wr(b + kCtlLayerExt4Base + 4u * lm, dpuWordOf(b + kCtlLayerExt4Base + 4u * lm));
+    }
     const uint32_t pipes = dpuWordOf(b + kCtlPipeActive) | dpuWordOf(b + kCtlFetchActive);
     const uint32_t lms = s.mixerMask[c];
     uint32_t flush = slices::kFlushIntf | (1u << 17);
@@ -1109,10 +1118,38 @@ bool reflushActiveCtlsAfterAbort(Io &io, const Snapshot &s)
       ok &= io.wr(b + kCtlMerge3dFlush, merge);
       flush |= 1u << 23;
     }
+    for (unsigned d = 0; d < kDsppCount; ++d) {
+      if (lms & (1u << d)) {
+        ok &= io.wr(b + kCtlDspp0Flush + 4u * d, slices::kDsppFlushPcc);
+        flush |= slices::kFlushDspp;
+      }
+    }
     ok &= io.wr(b + kCtlIntfFlush, intf);
     ok &= io.wr(b + kCtlFlush, flush);
   }
   return ok;
+}
+
+template <class Io>
+bool verifyCtlFlushLatchedAfterAbort(Io &io, const Snapshot &s, uint32_t timeoutUs = 50000u)
+{
+  if (!((s.intfEn[0] & 1u) || (s.intfEn[1] & 1u))) return true;
+  auto dpuWordOf = [&](uint64_t pa) -> uint32_t {
+    for (unsigned k = 0; k < kDpu.n; ++k)
+      if (kMdss + kDpu.off[k] == pa) return s.dpu[k];
+    return 0u;
+  };
+  for (unsigned c = 0; c < kCtlCount; ++c) {
+    const uint64_t b = kMdp + kCtlBase + kCtlStride * c;
+    if (!dpuWordOf(b + kCtlIntfActive)) continue;
+    uint32_t elapsed = 0u;
+    while (io.rd(b + kCtlFlush) != 0u) {
+      if (elapsed >= timeoutUs) return false;
+      io.delayUs(100u);
+      elapsed += 100u;
+    }
+  }
+  return true;
 }
 
 template <class Io>
@@ -1864,6 +1901,9 @@ Report powerOffWithRollback(Io &io, const ColdConfig &cfg, const Snapshot &s)
     } else if (!restartIntfsAfterAbort(io, s.intfEn)) {
       off.rollbackOk = false;
       off.failed = "INTF restart after rollback failed";
+    } else if (off.ctlResetAttempted && !verifyCtlFlushLatchedAfterAbort(io, s)) {
+      off.rollbackOk = false;
+      off.failed = "CTL did not latch after rollback";
     }
   }
   return off;
