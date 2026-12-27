@@ -20,7 +20,7 @@ Reference-only upstreams tracked in `layers.toml` (`Ath12kWifi`, `QcaBluetooth`,
 The repository maintains two userland Metal implementations alongside the shared Adreno 735 kernel stack — see [`GRAPHICS.md`](GRAPHICS.md) for full details:
 
 - **TurnipMetal (`userland/metal/`, default)**: Ported from `erhai` (`v0.15.0` `c5dee36`), built natively via [`userland/metal/build-macos.py`](../userland/metal/build-macos.py) against pinned Mesa `410402205e` (`31` MIT patches) and LLVM `21.1.8`, paired with `drivers/soc/gpu/core/` and `drivers/soc/gpu/package/MuyuGpuTurnipBridge.{h,cpp}`.
-- **NativeMetal V2 (`userland/native-metal-v2/`, fallback / comparison)**: Patch queue (`23` NativeMetal patches + `9` Mesa `ir3` patches) built via [`tools/build-native-metal-v2.py`](../tools/build-native-metal-v2.py) for `AIR -> NIR -> IR3 -> PM4` zero-Vulkan comparison and historical validation; see [`plans/GPU-NATIVEMETAL-V2.md`](plans/GPU-NATIVEMETAL-V2.md).
+- **NativeMetal V2 (`userland/native-metal-v2/`, fallback / comparison)**: Patch queue (`23` NativeMetal patches + `9` Mesa `ir3` patches) built via [`tools/build-native-metal-v2.py`](../tools/build-native-metal-v2.py) for `AIR -> NIR -> IR3 -> PM4` zero-Vulkan comparison and historical validation.
 
 ## Historical Naming Prefixes
 
@@ -51,6 +51,5 @@ Older profiles live under `boards/muyu/profiles/archive/`.
 - [`BOOT-CHAIN.md`](BOOT-CHAIN.md) — UEFI, Stage 0 mailbox, and Darwin handoff
 - [`GRAPHICS.md`](GRAPHICS.md) — TurnipMetal vs NativeMetal V2 and GPU/display boundaries
 - [`BUILDING.md`](BUILDING.md) / [`INSTALL.md`](INSTALL.md) — Offline build and pure-RAM boot workflow
-- [`drivers/README.md`](drivers/README.md) — Driver directory layout
-- [`plans/UPSTREAM-SYNC.md`](plans/UPSTREAM-SYNC.md) — Upstream fork points and sync policy
-- [`plans/DRIVER-REFACTOR-PLAN.md`](plans/DRIVER-REFACTOR-PLAN.md) — Staged driver refactor plan
+- [`boot-args.md`](boot-args.md) — Boot argument defaults and length budgets
+- [`known-issues.md`](known-issues.md) — Current known issues and hardware verification boundaries

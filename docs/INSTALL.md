@@ -68,7 +68,7 @@ flowchart TD
   - **受保护原厂分区（1..31）**：从 `switch`（LBA `6..7`）一直到 `super`（LBA `208,896..2,961,407`）共 31 个原厂分区（含 `bk01`–`bk07`、`keystore`、`frp`、`devinfo`、`vbmeta_system_a/b`、`metadata`、`oops`、`rescue`、`super` 等）**全部严格只读受保护**，严禁写入；`_b` 槽与校准分区同样禁止写入。
   - **完整双系统规划边界**（`userdata_first_lba = 2,961,408` 之后的自由空间，按 `8 MiB` 对齐）：缩容后的 Android `userdata`（参考 `android_gib = 16`），以及最多 4 个 macOS 分区——`macos_esp`（引导，纯 RAM 不用）、`macos_nvram`（`macos_nvram_mib = 8`）、`macos_root`（`macos_root_gib = 48`，只读系统卷）、`macos_data`（可写数据卷，纯 RAM 不用）；可选 `linux_rootfs` 仅三系统场景使用。`board.toml` 未写死 `macos_esp` 与 `macos_data` 的大小。
 - **重要前置说明**：本文仅涵盖纯 RAM 临时启动流程，**不包含**创建或写入 `macos_root` 的授权或操作指令。若设备尚未预置有效的 `macos_root`，按本文执行 `fastboot boot` 只能进入早期内核调试，无法挂载桌面（会报 `no valid root manifest in macos_root`）。
-- **离线安全契约校验**（只检查本地合成 mock JSON，不探测磁盘也不执行写入，见 [PERSIST-SAFETY-CONTRACT.md](plans/PERSIST-SAFETY-CONTRACT.md)）：
+- **离线安全契约校验**（只检查本地合成 mock JSON，不探测磁盘也不执行写入）：
   ```bash
   python3 -B tools/checks/check-persist-plan.py --self-test
   ```
@@ -245,7 +245,7 @@ python3 -B tools/stage-metal-seed.py \
   --out-trust "$MUYU_BUILD/native-metal-v2/apple-gpu-nmv2.trustcache"
 ```
 
-- **必传 `--publish-marker NativeAdrenoMetalV2.publish`**：遗漏该标记会导致 `NativeAdrenoMetalV2` 初始化返回 `nil`，进而触发 `WindowServer` 反复崩溃（见 [GPU-NATIVEMETAL-V2.md](plans/GPU-NATIVEMETAL-V2.md)）。
+- **必传 `--publish-marker NativeAdrenoMetalV2.publish`**：遗漏该标记会导致 `NativeAdrenoMetalV2` 初始化返回 `nil`，进而触发 `WindowServer` 反复崩溃。
 - 如需测试 Wi-Fi，可追加 `--extra-bin SRC:DEST` 将已签名的 `piano-wifi-supplicant` 一并打入种子并自动登记 CDHash 到信任缓存。
 - **严禁复用**旧版使用过 `data-persist=2` 的视频测试种子。
 
@@ -291,7 +291,7 @@ echo "BOOT_IMG=$out/boot.img"
   --boot-arg 'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*'
   ```
 - **不要开启的项目**：首次验证不要加 `--profile daily`（会移除 `-v` 和自动复位）、不要加 `piano-sleep=1`（板级默认 `sleep-disabled = 1`，仍有已知自醒与灰屏问题）、不要加 `--persistent-data` 或 `--esp`。
-- 完整验收场景与 GPU/温控/视频/Wi-Fi 参数矩阵见 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md)；参数长度预算见 [boot-args.md](boot-args.md)（可先用 `tools/checks/check-boot-args.py` 或 `tools/build boot --dry-run` 离线校验）。
+- 参数长度预算见 [boot-args.md](boot-args.md)（可先用 `tools/checks/check-boot-args.py` 或 `tools/build boot --dry-run` 离线校验）。
 
 ---
 
@@ -354,7 +354,7 @@ sudo dmesg | grep -Ei 'Muyu|GOP|GMU|HFI|Piano|WS-Metal|SMMU|fault|timeout|panic'
 | 8 GB 机型进桌面卡顿或重启 | 默认 3 GiB 易失盘 + 2.5 GiB 压缩池预算过紧 | 按阶段 4 的 8 GB 覆写参数收紧 `data-volatile-mib`、`data-volatile-reserve-mib`、`vm_compression_limit` 并先关 `piano-video` |
 | `HFI P6` 失败、传感失读、异常升温或总线错误 | 硬件交互或温控/总线异常 | **立即停止并退回原系统**，不要循环重试，也不要加热测试停机 |
 
-更多验收矩阵与回归步骤见 [RAM-CLOSEOUT.md](archive/RAM-CLOSEOUT.md) 与 [BUILDING.md](BUILDING.md)。
+更多构建与参数细节见 [BUILDING.md](BUILDING.md) 与 [boot-args.md](boot-args.md)。
 
 ### 3. 从旧 `/Library/GPUBundles` 布局升级到方案 A（`/System/Library/Extensions`）
 

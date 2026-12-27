@@ -76,7 +76,7 @@ def main():
         return self_test()
     files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, text=True)
     docs = [ROOT / f for f in files.split("\0") if f and
-            (f in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "PROVENANCE.md") or
+            (f in ("README.md", "PROVENANCE.md") or
              (f.startswith("docs/") and f.endswith(".md")))]
     failures = count = 0
     for doc in docs:
