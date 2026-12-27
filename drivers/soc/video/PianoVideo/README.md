@@ -1,7 +1,7 @@
 # PianoVideo (Xiaomi Pad 7 Pro `muyu`, SM8635 `cliffs`)
 
 `muyu`'s hardware video core for native macOS 27.3: the SM8635 `cliffs` Iris 3.0 2-pipe core (`PROD_IRIS3_2P`, `qcom,cliffs-iris`, firmware `vpu30_2v.mbn`).
-Host tests (`drivers/soc/video/PianoVideo/tests/run-host-tests.sh`, 12 ASan/UBSan suites) pass. L1–L6/V6 and 4K60/VT-RAM are `device-verified` on tablet `117cdd7a`, and the driver now defaults to **`piano-video=6 piano-video-vt=1 piano-video-irq=1 piano-video-direct=1 piano-video-hevc10=1 piano-video-vp9=1`** (explicit `=0` disables each flag; `piano-video-enc-pipe` stays adaptive auto `0` -> `pipe=2` for 4K HEVC, `pipe=1` otherwise). Multi-session V3 scheduling, AV1 Main10 (`P010`), VP9 Profile 0/2, IOSurface zero-leak teardown, and live encode acceptance on `117cdd7a` remain `host-verified` pending follow-up live captures (`winZ27` open items: VP9 4K `cb=-19`, HEVC 10-bit enc `-12903`, 8K30 dec `cb=-19 stage 70`).
+Host tests (`drivers/soc/video/PianoVideo/tests/run-host-tests.sh`, 12 ASan/UBSan suites) pass. L1–L6/V6 and 4K60/VT-RAM are `device-verified` on tablet `<target-unit>`, and the driver now defaults to **`piano-video=6 piano-video-vt=1 piano-video-irq=1 piano-video-direct=1 piano-video-hevc10=1 piano-video-vp9=1`** (explicit `=0` disables each flag; `piano-video-enc-pipe` stays adaptive auto `0` -> `pipe=2` for 4K HEVC, `pipe=1` otherwise). Multi-session V3 scheduling, AV1 Main10 (`P010`), VP9 Profile 0/2, IOSurface zero-leak teardown, and live encode acceptance on `<target-unit>` remain `host-verified` pending follow-up live captures (`winZ27` open items: VP9 4K `cb=-19`, HEVC 10-bit enc `-12903`, 8K30 dec `cb=-19 stage 70`).
 
 By default (`piano-video=6`, `piano-video-vt=1`), `PianoVideo` publishes the `AppleVideoToolboxParavirtualizationDriver` / `AppleVideoToolboxParavirtualizationUserClient` endpoint (`kern.piano_video_vt`). Lower levels (`1..5`) remain available for staged diagnostics (`piano-video=0` disables):
 
@@ -43,7 +43,7 @@ By default (`piano-video=6`, `piano-video-vt=1`), `PianoVideo` publishes the `Ap
 bash drivers/soc/video/PianoVideo/tests/run-host-tests.sh
 ```
 
-RAM-boot bring-up & qualification levels (L1–L6/V6 verified on `117cdd7a`; `piano-video=6 piano-video-vt=1` is now default, `piano-video=0` disables; requires `vpu30_2v.mbn` staged on `macos_esp` at `/EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn` or embedded RAM addon on non-persistent builds):
+RAM-boot bring-up & qualification levels (L1–L6/V6 verified on `<target-unit>`; `piano-video=6 piano-video-vt=1` is now default, `piano-video=0` disables; requires `vpu30_2v.mbn` staged on `macos_esp` at `/EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn` or embedded RAM addon on non-persistent builds):
 1. `piano-video=1` (read-only survey)
 2. `piano-video=2` (V1 power on/off at 192 MHz)
 3. `piano-video=3` (V2 PAS 9 auth & `MP_VIDEO_VAR`)

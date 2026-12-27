@@ -48,7 +48,7 @@
       "native_ufs": "suspend 3: 486 us down / 862 us up, gated=9, gdsc-sleep=0, tcsr-ok=1, tcsr=00000001",
       "window_server_pid": 169,
       "new_ips": 0,
-      "wifi_ip": "172.19.30.29",
+      "wifi_ip": "<host-ip>",
       "soc_c": 49.9,
       "battery_c": 31.8
     },
@@ -77,7 +77,7 @@
       "piano_dpu_cold": "3/3 fail=0 mismatch=\"\" panel=\"awake\"",
       "window_server_pid": 166,
       "new_ips": 0,
-      "wifi_ip": "192.168.31.98",
+      "wifi_ip": "<tablet-ip>",
       "soc_c": 44.8,
       "battery_c": 29.6
     },

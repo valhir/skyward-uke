@@ -11,12 +11,23 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tools/privacy-baseline.txt"
+SYNTHETIC_MACS = re.compile(
+    rb"^(?:ff:ff:ff:ff:ff:ff|00:25:00:ff:94:73|aa:bb:cc:dd:ee:ff|02:50:49:41:4e:0[1-4])$", re.I
+)
+EXEMPT_IPV4 = re.compile(
+    rb"^(?:127\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|169\.254\.77\.[12]$|192\.168\.1\.1$)"
+)
+EXEMPT_FE80 = re.compile(rb"^fe80::(?:$|/10\b|1\b|0\b|xxxx\b)", re.I)
 PATTERNS = {
-    "home": re.compile(rb"(?:/(?:Users|home)/[\w.-]+(?:/|$)|[A-Z]:\\Users\\[\w.-]+\\)", re.I),
+    "home": re.compile(rb"(?:/(?:Users|home)/[\w.-]+(?:/|$)|[A-Z]:\\Users\\[\w.-]+\\|~/" + rb"muyu-private-dump\b)", re.I),
     "mac": re.compile(rb"(?<![\da-f])(?:[\da-f]{2}[:-]){5}[\da-f]{2}(?![\da-f])", re.I),
-    "serial": re.compile(r"""(?i)(?:\b(?:serial(?:no|number|_number)?|device_id|imei|androidboot\.serialno|s/n|序列号)\b["']?\s*[:=]\s*["']?[a-z0-9_-]{6,}|(?:adb|fastboot)\s+-s\s+[a-z0-9_-]{6,})""".encode()),
+    "serial": re.compile(r"""(?i)(?:\b(?:serial(?:no|number|_number)?|device_id|imei|androidboot\.serialno|s/n|序列号)\b["']?\s*[:=]\s*["']?[a-z0-9_-]{6,}|(?:adb|fastboot)\s+-s\s+[a-z0-9_-]{6,}|\b117cdd7a\b)""".encode()),
     "device-id": re.compile(rb"\b[0-9a-f]{8}(?=\s+(?:fastboot|device)\b)", re.I),
     "log": re.compile(rb"(?:^|\s)(?:<\d+>)?\[\s*\d+\.\d{4,}\]\s+|^panic\(cpu ", re.M),
+    "private-ip": re.compile(rb"(?<![\d.])(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|169\.254\.77\.[12])(?![\d.])"),
+    "utun": re.compile(rb"\butun\d+\b"),
+    "fe80": re.compile(rb"\bfe80::[0-9a-f:]{4,}(?:%\w+)?\b", re.I),
+    "brain-path": re.compile(rb"\.gemini/" + rb"antigravity/brain/", re.I),
 }
 BLOCKED = re.compile(rb"(?i)(?:^|/)(?:private-dump|muyu-private-dump|logcat|dmesg|nvram|ramdump)(?:/|\.|$)|\.(?:bin|mbn|elf|fw|img|dtb|dtbo|ko|log|pcapng?|dump|raw|ips|panic|dmp|zip|7z|tgz|tar|gz|xz|zst|pem|key|hex|macho|blob|ucode|img4|dbgc|nvram|crash)$")
 
@@ -26,6 +37,8 @@ def git(*args):
 
 
 def inspect(path, data):
+    if path == b"tools/privacy-scan.py":
+        return
     if BLOCKED.search(path) or data.startswith((b"ANDROID!", b"\x7fELF", b"\xd0\r\xfe\xed", b"PK\x03\x04")):
         yield "artifact", 0, b"blocked artifact"
     if b"\0" in data:
@@ -35,8 +48,16 @@ def inspect(path, data):
         data = b"\n".join(line for line in data.splitlines() if b"\0" not in line)
     for n, line in enumerate([path, *data.splitlines()], 1):
         for kind, pattern in PATTERNS.items():
-            if pattern.search(line):
+            for match in pattern.finditer(line):
+                val = match.group(0)
+                if kind == "mac" and SYNTHETIC_MACS.match(val.replace(b"-", b":")):
+                    continue
+                if kind == "private-ip" and EXEMPT_IPV4.match(val):
+                    continue
+                if kind == "fe80" and EXEMPT_FE80.match(val):
+                    continue
                 yield kind, n, line
+                break
 
 
 def tree():

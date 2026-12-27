@@ -339,35 +339,14 @@ constexpr uint32_t kSpiQup1Se2 = 355;       // spi@a88000 (the touch controller'
 constexpr uint32_t kSpiQup0Se4 = 357;       // spi@a90000 (muyu touch controller's serial engine, INTID 389)
 constexpr uint32_t kSpiQup1Se6 = 363;       // i2c@a98000 (the keyboard cover's serial engine; PianoKeyboard bit-bangs the pins)
 
-// PDC (interrupt-controller@b220000, qcom,pdc-ranges <pin spi count>): a PDC input pin becomes GIC SPI `spi + (pin - first)`,
-// as level-high or rising edge (the PDC inverts falling edges and active-low levels).
-struct PdcRange {
-  uint16_t pin, spi, count;
-};
-constexpr PdcRange kPdcRanges[] = {{0, 745, 51}, {51, 527, 47}, {98, 609, 32}, {130, 717, 12}, {142, 251, 5}, {147, 796, 16}};
-constexpr int pdcSpi(unsigned pin)
-{
-  for (const PdcRange &r : kPdcRanges)
-    if (pin >= r.pin && pin < unsigned(r.pin) + r.count) return int(r.spi + (pin - r.pin));
-  return -1;
-}
+// PDC (interrupt-controller@b220000): SM8635 qcom,pdc-ranges / TLMM wake map / SPI config removed (0 callers).
+// 待对照 muyu 实时 FDT/厂商模块核实
 constexpr unsigned kPdcSpmiArbiter = 1;   // spmi@c400000 "periph_irq" (the PMIC arbiter's summary): PDC pin 1, level-high
-// TLMM GPIOs with a PDC input (the SoC's wake map), the ones piano's drivers use: table hall, lid hall, keyboard status (its
-// wake request), keyboard data, touch (docs/ubuntu-history/kernel.md §2.3, §3.3).
-struct TlmmWake {
-  uint16_t gpio, pdcPin;
-};
-constexpr TlmmWake kTlmmWake[] = {{11, 76}, {80, 122}, {95, 128}, {97, 100}, {162, 109}};
 // PDC registers (its DRV region at 0x0b220000), for a later direct route; nothing here programs the PDC: IRQ_i_CFG at
 // 0x110 + 4 i, type bits 2:0 (level low 0, falling 2, level high 4, rising 6, both 7), enable bit 3 from version 3.2 on (VERSION
 // at 0x1000), before that IRQ_ENABLE_BANK at 0x10 + 4 (i / 32) bit i % 32.
 constexpr uint64_t kPdc = 0x0b220000;
 constexpr uint32_t pdcIrqCfg(unsigned pin) { return 0x110 + 4 * pin; }
-// The PDC's "SPI interface" region (the DT's second reg, 0x64 bytes): one bit per GIC SPI below 800, 1 level, 0 edge, kept by
-// firmware; Ubuntu's early wakes on GPIO80/95 came from its level bits (their fix was withdrawn). The summary route below never
-// needs it; a direct PDC route would have to read it first.
-constexpr uint64_t kPdcSpiCfg = 0x164400f0;
-constexpr uint32_t kPdcSpiCfgBytes = 0x64;
 
 namespace tlmm {
 // pinctrl@f100000 (SM8635 cliffs pinctrl-cliffs.ko, 178 GPIOs, 0x1000 per GPIO): CTL, IO, INTR_CFG, INTR_STATUS.

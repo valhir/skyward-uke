@@ -257,7 +257,7 @@ static void ipAndFramingTests()
   CHECK(!isLabLinkLocal(0xa9fe4d00u));  // network address
   CHECK(!isLabLinkLocal(0xa9fe4dffu));  // broadcast
   CHECK(!isLabLinkLocal(0xa9fe4e01u));  // different /24
-  CHECK(!isLabLinkLocal(0x0a42ff2bu));  // 10.66.255.43 (Wi-Fi)
+  CHECK(!isLabLinkLocal(0xc000022bu));  // 192.0.2.43 (RFC 5737 test Wi-Fi)
 
   CHECK(!parseIpv4(nullptr, ip));
   CHECK(!parseIpv4("", ip));

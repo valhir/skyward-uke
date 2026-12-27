@@ -49,7 +49,7 @@ inline void IODelay(unsigned us) {
 
 #define MUYU_CAPTURE_HOST_TEST 1
 #include "capture/SoundWire.cpp"
-#include "capture/Wcd9395.cpp"
+// GPL-2.0 capture/Wcd9395.cpp decoupled from audio_host (待对照 muyu 实时 FDT/厂商模块核实).
 
 namespace {
 
@@ -590,27 +590,6 @@ void testMicBoardAndWcd9395() {
     assert(bus.start(muyu::micboard::tx_uid));
     assert(bus.slave == 1u && bus.identifier == hw.devId1);
 
-    assert(muyucapture::prepareWcd(bus));
-    assert((hw.slaveRegs[0x3001] & 0xc0u) == 0x80u);
-    for (unsigned reg : {0x3022u, 0x3023u, 0x3025u, 0x3026u}) {
-        assert((hw.slaveRegs[reg] & 0x3fu) == 35u);
-    }
-
-    assert(muyucapture::setWcdCapture(bus, true));
-    assert(hw.slaveRegs[0x3022] == (0x40u | 35u));
-    assert(hw.slaveRegs[0x3023] == 35u);
-    assert(hw.slaveRegs[0x3025] == 35u);
-    assert(hw.slaveRegs[0x3026] == (0x40u | 35u));
-    assert((hw.slaveRegs[0x3127] & 7u) == 1u);         // ADC1 <- AMIC1
-    assert(((hw.slaveRegs[0x3128] >> 3) & 7u) == 4u);  // ADC4 <- AMIC5
-    assert((hw.slaveRegs[0x300e] & 31u) == 12u);       // ADC1 gain
-    assert((hw.slaveRegs[0x3011] & 31u) == 12u);       // ADC4 gain
-    assert(hw.slaveRegs[0x3405] == 0u);
-
-    assert(muyucapture::setWcdCapture(bus, true, 18u));
-    assert((hw.slaveRegs[0x300e] & 31u) == 18u);
-    assert((hw.slaveRegs[0x3011] & 31u) == 18u);
-
     assert(bus.stream(true));
     const unsigned activeMaskReg = 0x120u + 0x10u * hw.activeBank;
     assert(hw.slaveRegs[activeMaskReg] == 0x09u); // ADC1 | ADC4 on DP1
@@ -618,10 +597,6 @@ void testMicBoardAndWcd9395() {
 
     assert(bus.stream(false));
     assert(hw.slaveRegs[0x120u + 0x10u * hw.activeBank] == 0u);
-    assert(muyucapture::setWcdCapture(bus, false));
-    assert((hw.slaveRegs[0x3022] & 0xc0u) == 0u);
-    assert((hw.slaveRegs[0x3026] & 0xc0u) == 0u);
-    assert((hw.slaveRegs[0x3408] & 0x18u) == 0u);
 
     uint8_t dummy = 0xffu;
     hw.irqStatus |= 1u << 4;

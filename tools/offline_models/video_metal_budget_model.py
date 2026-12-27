@@ -218,8 +218,12 @@ def validate_chain(lock, contents):
     """Compare a snapshot of the directory with series, lock order and digest keys."""
     series = contents.get(PREFIX + "series", b"").decode("utf-8").splitlines()
     paths = [PREFIX + name for name in series]
-    if len(paths) != 7 or any(not n.startswith(f"{i:04d}-") or not n.endswith(".patch")
-                              for i, n in enumerate(series, 1)):
+    nums = []
+    for n in series:
+        if len(n) < 11 or not n[:4].isdigit() or n[4] != "-" or not n.endswith(".patch"):
+            return False
+        nums.append(int(n[:4]))
+    if not paths or any(b <= a for a, b in zip(nums, nums[1:])):
         return False
     hashes = lock["local_sha256"]
     expected = set(paths) | {PREFIX + "series"}

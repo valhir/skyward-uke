@@ -127,23 +127,7 @@ displayScanout(IOService *dpu)
 	return engines != 0 ? Scanout::stopped : Scanout::running;
 }
 
-// The LLCC ISLAND1 slice (SCID 12) as CX collapse needs it (reserved ways 0x7fffffff, no bonus ways; docs/power.md §3.6): PianoA830
-// owns the LLCC. It reads the slice at every GPU boot and programs it with piano-llcc-island=1; this asks it, reading the two words
-// again (lock-free, any thread). False without PianoA830 or before its first reading. PianoAudio's release of the LPASS votes waits
-// for it; k27 0061/0062 read the slice themselves at boot (their own probe, before any kext) and do not see a later programming
-// unless 0064's piano-llcc-island-live=1 is set (then they read the two words again at each ss3 decision).
-inline bool
-llccIslandReady()
-{
-	IOService *a830 = IOService::copyMatchingService(IOService::serviceMatching("PianoA830"));
-	if (a830 == nullptr) {
-		return false;
-	}
-	bool ready = false;
-	const IOReturn r = a830->callPlatformFunction("piano-llcc-island-ready", false, &ready, nullptr, nullptr, nullptr);
-	a830->release();
-	return r == kIOReturnSuccess && ready;
-}
+// SM8635 LLCC island readiness helper removed (0 callers): 待对照 muyu 实时 FDT/厂商模块核实
 
 // k27 0064: cancel the system sleep in progress (piano-sleep-cancel=1; docs/power.md §3.7). From the driver's kOff (setPowerState) or
 // its IOPlatformSleepAction (PreSleep), thread context; WHO (its class name is fine, at most 31 bytes shown) and WHY (at most 95) go to
@@ -161,10 +145,7 @@ cancelSystemSleep(const char *who, const char *why)
 	return root->callPlatformFunction("piano-sleep-cancel", false, const_cast<char *>(who), const_cast<char *>(why), nullptr, nullptr);
 }
 
-// The keyboard's wake line (PianoKeyboard): before acknowledging kOff with the cover open, set TLMM gpio95 INTR_CFG to latch
-// rising edges (raw status, bit 4; detection edge, polarity high; enable bit 0 clear: nothing reaches the GIC) and clear its
-// INTR_STATUS; the kernel then wakes on the latch (piano-sleep-wake bit 16). Clear INTR_STATUS again in kOn. Never gpio97.
-constexpr uint32_t kKeyboardWakeGpio = 95;
+// SM8635 keyboard wake GPIO mapping: 待对照 muyu 实时 FDT/厂商模块核实
 
 } // namespace sm8750power
 

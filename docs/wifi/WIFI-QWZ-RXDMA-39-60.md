@@ -28,7 +28,7 @@
 
 ```sh
 python3 tools/wifi/rxdma/wifi-pcie-mhi-smmu-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/pcie_mhi_smmu_report.json
+  --out <scratch>/pcie_mhi_smmu_report.json
 ```
 
 <a id="40-boot-78-离线准备799bb82-主机修复-17-块-h2-剩余-wbm-wmac-rxpcu-只读诊断与镜像归档host-verified2026-12-14"></a>
@@ -51,7 +51,7 @@ python3 tools/wifi/rxdma/wifi-pcie-mhi-smmu-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot78-h4-compare.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot78_h4_spec_report.json
+  --out <scratch>/boot78_h4_spec_report.json
 ```
 
 <a id="41-boot-78-实机采样结果h2-剩余-wbm-wmac-rxpcu-17-块与-799bb82-对平device-verified2026-12-14"></a>
@@ -77,7 +77,7 @@ python3 tools/wifi/boot/wifi-boot78-h4-compare.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot78-h4-compare.py --selftest --check --log ../muyu-private-dump/boot78-wifi.log \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot78_h4_live_report.json
+  --out <scratch>/boot78_h4_live_report.json
 ```
 
 <a id="42-boot-78-全部-30-处硬件差集纯离线反汇编闭环host-verified2026-12-14"></a>
@@ -105,7 +105,7 @@ python3 tools/wifi/boot/wifi-boot78-h4-compare.py --selftest --check --log ../mu
 
 ```sh
 python3 tools/wifi/boot/wifi-boot78-30diffs-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot78_30diffs_report.json
+  --out <scratch>/boot78_30diffs_report.json
 ```
 
 <a id="43-q6-tp_addr-写回通路0x0147f300-池与-r0_st-预取状态机纯离线闭环host-verified2026-12-14"></a>
@@ -141,7 +141,7 @@ python3 tools/wifi/boot/wifi-boot78-30diffs-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/firmware/wifi-q6-tp-r0st-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/q6_tp_r0st_report.json
+  --out <scratch>/q6_tp_r0st_report.json
 ```
 
 <a id="44-boot-79-离线准备默认关闭-piano-wifi-q6peek1-与-piano-wifi-dp-full231host-verified2026-12-14"></a>
@@ -166,7 +166,7 @@ python3 tools/wifi/firmware/wifi-q6-tp-r0st-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79_q6peek_spec_report.json
+  --out <scratch>/boot79_q6peek_spec_report.json
 ```
 
 <a id="45-boot-79-q6peekqmi-0x0030实机采样结果与新关键反常device-verified2026-12-14"></a>
@@ -192,7 +192,7 @@ python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
 ```sh
 python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
   --log ../muyu-private-dump/boot79-wifi.log \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79_live_report.json
+  --out <scratch>/boot79_live_report.json
 ```
 
 <a id="46-boot-79-纯离线深度闭环src-r24-语义0x0147f300-全-16-槽与扫后-8-帧滞后-boot-79b-dp-full231-离线打包host-verified2026-12-14"></a>
@@ -236,7 +236,7 @@ python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot79-r2tp-lag-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79-r2tp-lag-xref.json
+  --out <scratch>/boot79-r2tp-lag-xref.json
 ```
 
 <a id="47-boot-79b-dp-full231-q6peek1-实机采样结果device-verified2026-12-14"></a>
@@ -261,7 +261,7 @@ python3 tools/wifi/boot/wifi-boot79-r2tp-lag-xref.py --selftest --check \
 ```sh
 python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
   --log ../muyu-private-dump/boot79b-wifi.log \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79b_live_report.json
+  --out <scratch>/boot79b_live_report.json
 ```
 
 <a id="48-boot-79b-后纯离线全量收口4-处剩余-rxdma-r2-环665-项非影子-bar0-写差集qmihram-簇与下一步最小收窄host-verified2026-12-14"></a>
@@ -300,7 +300,7 @@ python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot79b-offline-closure-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79b-offline-closure-xref.json
+  --out <scratch>/boot79b-offline-closure-xref.json
 ```
 
 <a id="49-候选-h5零重启-android-只读采集-umac_reg-0xe014wcss_reg-0xe0b4badmac_reg-0xe094b900-与-s_pmm_r2-基准及-phya0_reg-更正device-verified2026-12-14"></a>
@@ -330,7 +330,7 @@ python3 tools/wifi/boot/wifi-boot79b-offline-closure-xref.py --selftest --check 
 
 ```sh
 python3 tools/wifi/rxdma/wifi-wcss-umac14-h5-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/h5-wcss-umac14-report.json
+  --out <scratch>/h5-wcss-umac14-report.json
 ```
 
 <a id="50-boot-80-离线准备默认关闭-piano-wifi-q6peek-bit1rx013-r0-0x300x4c-h5-12-域与持久-kc镜像打包host-verified2026-12-14"></a>
@@ -350,7 +350,7 @@ python3 tools/wifi/rxdma/wifi-wcss-umac14-h5-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot80-q6peek-h5-compare.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot80-q6peek-h5-spec.json
+  --out <scratch>/boot80-q6peek-h5-spec.json
 ```
 
 ---
@@ -423,7 +423,7 @@ wcss_ba_0000 30/32  +50(0x0 vs 0x400), +54(0x0->0x10 vs 0x4012)
 
 ```sh
 python3 tools/wifi/boot/wifi-boot80-h5-closure-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot80-h5-closure-report.json
+  --out <scratch>/boot80-h5-closure-report.json
 ```
 
 ---
@@ -460,7 +460,7 @@ python3 tools/wifi/boot/wifi-boot80-h5-closure-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-qmi-phya-intsetup-closure-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/qmi-phya-intsetup-closure.json
+  --out <scratch>/qmi-phya-intsetup-closure.json
 ```
 
 ---
@@ -497,7 +497,7 @@ python3 tools/wifi/rxdma/wifi-qmi-phya-intsetup-closure-xref.py --selftest --che
 
 ```sh
 python3 tools/wifi/rxdma/wifi-rxdma-deep-offline-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/rxdma-deep-offline-closure.json
+  --out <scratch>/rxdma-deep-offline-closure.json
 ```
 
 ---
@@ -538,7 +538,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-deep-offline-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-rxdma-r2tp-srng-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/rxdma-r2tp-srng-closure.json
+  --out <scratch>/rxdma-r2tp-srng-closure.json
 ```
 
 ---
@@ -592,7 +592,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-r2tp-srng-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-wmi-l2l5-offline-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/wmi17-l2l5-closure.json
+  --out <scratch>/wmi17-l2l5-closure.json
 ```
 
 ---
@@ -634,7 +634,7 @@ python3 tools/wifi/rxdma/wifi-wmi-l2l5-offline-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-rxdma-htt-srng-setup-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/rxdma-htt-srng-setup-closure.json
+  --out <scratch>/rxdma-htt-srng-setup-closure.json
 ```
 
 ---
@@ -683,7 +683,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-htt-srng-setup-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-qmi-wmi-rom-closure-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/qmi-wmi-rom-closure.json
+  --out <scratch>/qmi-wmi-rom-closure.json
 ```
 
 ---
@@ -718,7 +718,7 @@ python3 tools/wifi/rxdma/wifi-qmi-wmi-rom-closure-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-l2l5-transport-rxdma-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/l2l5-transport-rxdma-closure.json
+  --out <scratch>/l2l5-transport-rxdma-closure.json
 ```
 
 ---

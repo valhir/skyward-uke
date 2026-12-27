@@ -69,7 +69,7 @@
     }
   },
   "wifi_mbi_ab": {
-    "subnet_note": "Mac en0=172.19.81.208 vs tablet en0=192.168.31.98 (utun98 routes 192.168.31.0/24); measured gateway 192.168.31.1 RTT instead of cross-subnet iperf3",
+    "subnet_note": "Mac en0=<host-ip> vs tablet en0=<tablet-ip> (<vpn-utun> routes <lan-subnet>/24); measured gateway <gateway-ip> RTT instead of cross-subnet iperf3",
     "mode2_on_wdt250": {
       "lit_idle_kernel_wakes_per_s": 272.38,
       "lit_idle_kernel_idle_wakes_per_s": 213.88,

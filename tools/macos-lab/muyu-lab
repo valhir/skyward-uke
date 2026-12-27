@@ -448,7 +448,7 @@ PY
 
 cmd_select_host() {
     local ncm_host="${MUYU_NCM_HOST:-169.254.77.2}"
-    local wifi_host="${MUYU_HOST:-10.66.255.43}"
+    local wifi_host="${MUYU_HOST:-}"
     local port="${MUYU_NCM_PORT:-22}"
     local timeout_s="${MUYU_PROBE_TIMEOUT_S:-1.0}"
     local json_out=0

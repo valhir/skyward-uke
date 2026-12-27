@@ -13,6 +13,8 @@ if [[ ${1:-} == --sanitize ]]; then
   flags+=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
 fi
 ROOT=$(cd "$P/../../../.." && pwd)
+python3 "$ROOT/drivers/soc/wifi/board-header.py" "$ROOT/boards/muyu/board.toml" "$T/MuyuWifiBoard.h"
+flags=(-I "$P/../../../common/include" -I "$P/tests" -I "$ROOT/drivers/soc/wifi/include" -I "$T" -Wall -Wextra -Werror)
 "${CC:-cc}" -std=c11 "${flags[@]}" -c "$P/../kits/AdrenoPM4/AdrenoPM4.c" -o "$T/pm4.o"
 adreno="$P/../drivers/Adreno740"
 display="$ROOT/drivers/soc/display"

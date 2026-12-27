@@ -2,7 +2,7 @@
 // Clean-room SM8635 (muyu / cliffs) DisplayPort Alt-Mode hardware constants.
 //
 // All base addresses, sizes, GPIOs, supplies, IRQs, caps, and aux-cfg0..9 values
-// are verified from the board's os4040 live-fdt.dts dump
+// are verified from the SM8635 (muyu) live FDT
 // and match drivers/soc/display/PianoDpu/DpuHw.h for DPU 10.0.1.
 // Zero GPL-2.0 register tables or vendor sequences are included here.
 #pragma once

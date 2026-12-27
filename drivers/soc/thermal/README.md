@@ -113,7 +113,7 @@ done
 
 ## 2026-12-18 易失 RAM 实测
 
-设备 117cdd7a，诊断 KC 仅允许指定 NVRAM 日志窗口写入。下表对应 300 秒复位配置，采集提前结束。摘要为 1 MiB 原始 DBGC 的 SHA-256 前八位。没有同轮 sysctl 或 IORegistry 快照。
+设备 <target-unit>，诊断 KC 仅允许指定 NVRAM 日志窗口写入。下表对应 300 秒复位配置，采集提前结束。摘要为 1 MiB 原始 DBGC 的 SHA-256 前八位。没有同轮 sysctl 或 IORegistry 快照。
 
 | GPU 模式 | DBGC | 6 条温控快照的温度范围 | 30 s A520 / A720 / X4 实测 MHz | 已记录的总线投票 |
 |---|---|---|---|---|

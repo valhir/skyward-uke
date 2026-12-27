@@ -60,7 +60,7 @@ class EffectiveConfigReportTest(unittest.TestCase):
         )
 
     def test_collect_report_json_and_markdown(self) -> None:
-        rep = self.mod.collect_report(ROOT, self.mod.DEFAULT_WINW_SHA, "HEAD")
+        rep = self.mod.collect_report(ROOT, self.mod.DEFAULT_WINW_SHA, "d1c9da1")
         self.assertEqual(
             rep["boot_args_diff"]["added"],
             {"native-ufs-esp": "1", "vm_compressor_validation": "0"},

@@ -128,9 +128,9 @@
     "previous_lkg_boot_bin_sha256": "35d8ad03b593049d63376e97e8d1c39dc120bf9ec8c9a2131ff08d0466419526",
     "tablet_boot_prev_bin_sha256": "35d8ad03b593049d63376e97e8d1c39dc120bf9ec8c9a2131ff08d0466419526"
   },
-  "notes": "All 3 unlocked drag rounds beat winW baseline (119.009 vs 118.589 fps, 0.336% vs 0.691% long frames, 10.333 vs 11.0 us dpu_us, peak 73.7C, 0/10 thermal band hits). Unplugged ac=0 sweep completed over Wi-Fi 10.23.60.43: lit-idle (104.6 nits) 3458-3664 mW, screen-off (piano-sleep=0) 2603-2691 mW with all 8 cores in l3-off (0.4-1.3%, LLCC 2091/2091), and both 90.002s s2idle tests (bcm-all=1 and bcm-all=1+wifi-l2-sleep=1) auto-woke cleanly with aosd/cxsd/ddr=0/0/0.",
+  "notes": "All 3 unlocked drag rounds beat winW baseline (119.009 vs 118.589 fps, 0.336% vs 0.691% long frames, 10.333 vs 11.0 us dpu_us, peak 73.7C, 0/10 thermal band hits). Unplugged ac=0 sweep completed over Wi-Fi <tablet-ip>: lit-idle (104.6 nits) 3458-3664 mW, screen-off (piano-sleep=0) 2603-2691 mW with all 8 cores in l3-off (0.4-1.3%, LLCC 2091/2091), and both 90.002s s2idle tests (bcm-all=1 and bcm-all=1+wifi-l2-sleep=1) auto-woke cleanly with aosd/cxsd/ddr=0/0/0.",
   "unplugged_ac0_sweep": {
-    "transport": "Wi-Fi 10.23.60.43 (en0, 8.9 ms RTT)",
+    "transport": "Wi-Fi <tablet-ip> (en0, 8.9 ms RTT)",
     "lit_idle_104_6_nits": {
       "nits_16_16": 6856254,
       "nits": 104.6,
@@ -169,7 +169,7 @@
       "batt_mah_pre_post": [8180, 8180],
       "adsp_s_pre_post": [70.012, 200.019],
       "aosd_cxsd_ddr": "0/0/0",
-      "wifi_recovery": "10.23.60.43 OK (irqs=522, empty=0, storm_fallback=0)"
+      "wifi_recovery": "<tablet-ip> OK (irqs=522, empty=0, storm_fallback=0)"
     },
     "s2idle_90s_bcm_all_and_l2": {
       "config_sha256": "4645b8048bc6957ac6fb0c3474f87da73586efb1aae7717e5f646042eceaae44",
@@ -187,7 +187,7 @@
       "batt_mah_post": 8101,
       "adsp_s_pre_post": [80.241, 190.030],
       "aosd_cxsd_ddr": "0/0/0",
-      "wifi_recovery": "10.23.60.43 OK in ~6s (irqs=528, empty=0, storm_fallback=0)"
+      "wifi_recovery": "<tablet-ip> OK in ~6s (irqs=528, empty=0, storm_fallback=0)"
     }
   }
 }

@@ -116,7 +116,7 @@ python3 tools/wifi/boot/wifi-boot-matrix.py --check --min 76
 
 ```sh
 python3 tools/wifi/firmware/wifi-q6rom-rxdma-r1-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/q6rom-rxdma-r1-report.json
+  --out <scratch>/q6rom-rxdma-r1-report.json
 ```
 
 ---
@@ -150,7 +150,7 @@ python3 tools/wifi/firmware/wifi-q6rom-rxdma-r1-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/firmware/wifi-fwlog-decode.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/fwlog-decode-boot81b.json
+  --out <scratch>/fwlog-decode-boot81b.json
 ```
 
 ---
@@ -185,9 +185,9 @@ python3 tools/wifi/firmware/wifi-fwlog-decode.py --selftest --check \
 
 ```sh
 python3 tools/wifi/firmware/wifi-fwlog-decode.py --check \
-  --msc ~/muyu-private-dump/kiwi-Data20.msc \
-  --log ~/muyu-private-dump/boot82-wifi.log \
-  --out ~/muyu-private-dump/boot82-fwlog-decoded.json
+  --msc <local-dump>/kiwi-Data20.msc \
+  --log <local-dump>/boot82-wifi.log \
+  --out <local-dump>/boot82-fwlog-decoded.json
 ```
 
 ---
@@ -222,7 +222,7 @@ python3 tools/wifi/firmware/wifi-fwlog-decode.py --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot82-fwlog-xref.py --selftest --check \
-  --out ~/muyu-private-dump/boot82-fwlog-xref.json
+  --out <local-dump>/boot82-fwlog-xref.json
 ```
 
 <a id="68-boot-83-实机验证无损全量-2828-帧-16081608-q6-日志解码锁定-dst0-中断失灵whalstoppcureceive-status0x8-与延迟排水根因device-verified-host-verified2026-12-14"></a>
@@ -247,8 +247,8 @@ python3 tools/wifi/boot/wifi-boot82-fwlog-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/firmware/wifi-fwlog-decode.py --check \
-  --msc ~/muyu-private-dump/kiwi-Data20.msc \
-  --log ~/muyu-private-dump/boot83-wifi.log
+  --msc <local-dump>/kiwi-Data20.msc \
+  --log <local-dump>/boot83-wifi.log
 ```
 
 <a id="69-boot-83-q6-固件日志纯离线交叉反汇编whalstoppcureceive-status0x8dmac_m0-中断路由与-slp_tmr0host-verified2026-12-14"></a>
@@ -302,7 +302,7 @@ python3 tools/wifi/firmware/wifi-fwlog-decode.py --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot83-fwlog-xref.py --selftest --check \
-  --out ~/muyu-private-dump/boot83-fwlog-xref.json
+  --out <local-dump>/boot83-fwlog-xref.json
 ```
 
 <a id="70-候选-r2hyperos-零重启只读补采-dmac_m0m1-中断屏蔽slp_tmr-32-khz-基准与-q6-rom-caller-0x1c45f90rx_suspenddevice-verified-host-verified2026-12-14"></a>
@@ -333,7 +333,7 @@ python3 tools/wifi/boot/wifi-boot83-fwlog-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-dmac-irq-slp-r2-xref.py --selftest --check \
-  --out ~/muyu-private-dump/android-dmac-irq-slp-r2-xref.json
+  --out <local-dump>/android-dmac-irq-slp-r2-xref.json
 ```
 
 <a id="71-纯离线闭环0xe09030303070-dmac_cmn-总控中断slp_tmr-全部-5-处固件引用与-cnss2pmk8550-时钟契约host-verified2026-12-14"></a>
@@ -360,7 +360,7 @@ python3 tools/wifi/rxdma/wifi-dmac-irq-slp-r2-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-dmac3070-slptmr-offline-xref.py --selftest --check \
-  --out ~/muyu-private-dump/dmac3070-slptmr-offline-xref.json
+  --out <local-dump>/dmac3070-slptmr-offline-xref.json
 ```
 
 <a id="72-纯离线筹备-boot-84默认关闭只读-r2-dmac_cmnslp_tmr-q6peek-bit-2-与-pmk8550-gpio-3-spmi-探针1414-单测55-asan-及离线-kc镜像host-verified2026-12-14"></a>
@@ -392,7 +392,7 @@ python3 tools/wifi/rxdma/wifi-dmac3070-slptmr-offline-xref.py --selftest --check
 
 ```sh
 python3 tools/wifi/boot/wifi-boot84-dmac3070-compare.py --selftest --check \
-  --out ~/muyu-private-dump/boot84-dmac3070-prep-check.json
+  --out <local-dump>/boot84-dmac3070-prep-check.json
 ```
 
 <a id="73-boot-84-实机验证macos-0xe09030700x9缺-0x0db60xe09060407f90407f-全等与-pmk8550-gpio-3-未配为-func1-slp_tmr0device-verified-host-verified2026-12-14"></a>
@@ -436,7 +436,7 @@ python3 tools/wifi/boot/wifi-boot84-dmac3070-compare.py --selftest --check \
 ```sh
 python3 tools/wifi/boot/wifi-boot84-dmac3070-compare.py --selftest --check \
   --log ../muyu-private-dump/boot84-wifi.log \
-  --out ~/muyu-private-dump/boot84-dmac3070-compare.json
+  --out <local-dump>/boot84-dmac3070-compare.json
 ```
 
 <a id="74-纯离线闭环-boot-84-实机差值0xe0903070-的-0x0db6boot-77-0xe0903084-与-0xe09060140x6-归因host-verified2026-12-14"></a>
@@ -456,7 +456,7 @@ python3 tools/wifi/boot/wifi-boot84-dmac3070-compare.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot84-0db6-offline-xref.py --selftest --check \
-  --out ~/muyu-private-dump/boot84-0db6-offline-xref.json
+  --out <local-dump>/boot84-0db6-offline-xref.json
 ```
 
 <a id="75-候选-r3hyperos-零重启只读采样-pmk8550-gpio-3alt_sleep_clk基线与-boot-84-对照device-verified-host-verified2026-12-14"></a>
@@ -476,7 +476,7 @@ python3 tools/wifi/boot/wifi-boot84-0db6-offline-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-pmk8550-gpio3-r3-xref.py --selftest --check \
-  --out ~/muyu-private-dump/android-pmk8550-gpio3-r3-xref.json
+  --out <local-dump>/android-pmk8550-gpio3-r3-xref.json
 ```
 
 <a id="76-纯离线闭环-dmac_m0-0xe0906020-6030-6034-603c-6074-与-slp_tmr-耦合审计host-verified2026-12-14"></a>
@@ -517,7 +517,7 @@ python3 tools/wifi/rxdma/wifi-pmk8550-gpio3-r3-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-dmac-m0-6030-offline-xref.py --selftest --check \
-  --out ~/muyu-private-dump/dmac-m0-6030-offline-xref.json
+  --out <local-dump>/dmac-m0-6030-offline-xref.json
 ```
 
 <a id="77-纯离线深挖hal_srng-rx_suspend_resume_msg-写回闭环rx0-vs-rx1rx3-8-轮实机规律与-android-h2-活态-dmac_m1-对照host-verified2026-12-14"></a>
@@ -546,7 +546,7 @@ python3 tools/wifi/rxdma/wifi-dmac-m0-6030-offline-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-rx-tp-writeback-offline-xref.py --selftest --check \
-  --out ~/muyu-private-dump/rx-tp-writeback-offline-xref.json
+  --out <local-dump>/rx-tp-writeback-offline-xref.json
 ```
 
 <a id="78-候选-r4hyperos-零重启只读补采突发-t0t1wbm2rxdma_link-等-3-环-r0-与缺失-q6-rom-w_1c4cc001c4e4001e51800device-verified-host-verified2026-12-14"></a>
@@ -570,7 +570,7 @@ python3 tools/wifi/rxdma/wifi-rx-tp-writeback-offline-xref.py --selftest --check
 
 ```sh
 python3 tools/wifi/rxdma/wifi-rxdma-r4-xref.py --selftest --check \
-  --out ~/muyu-private-dump/android-rxdma-r4-xref.json
+  --out <local-dump>/android-rxdma-r4-xref.json
 ```
 
 <a id="79-纯离线筹备-boot-85默认关闭只读-r4-4-环-q6peek-bit-3可选-pmk8550-gpio-3-func1-时钟与双单变量隔离镜像包host-verified2026-12-14"></a>
@@ -595,7 +595,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-r4-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot85-prep-compare.py --selftest --check \
-  --out ~/muyu-private-dump/boot85-prep-check.json
+  --out <local-dump>/boot85-prep-check.json
 ```
 
 ---
@@ -628,7 +628,7 @@ python3 tools/wifi/boot/wifi-boot85-prep-compare.py --selftest --check \
 ```sh
 python3 tools/wifi/boot/wifi-boot85-prep-compare.py --selftest --check --check-boot85b \
   --log ../muyu-private-dump/boot85b-wifi.log \
-  --out ~/muyu-private-dump/boot85b-compare.json
+  --out <local-dump>/boot85b-compare.json
 ```
 
 ---
@@ -659,7 +659,7 @@ python3 tools/wifi/boot/wifi-boot85-prep-compare.py --selftest --check --check-b
 
 ```sh
 python3 tools/wifi/firmware/wifi-l7-join-audit.py --selftest --check \
-  --out ~/muyu-private-dump/l7-join-audit.json
+  --out <local-dump>/l7-join-audit.json
 ```
 
 <a id="82-boot-86e86g-通网收官与-boot-87-离线加固device-verified-host-verified2026-12-15"></a>

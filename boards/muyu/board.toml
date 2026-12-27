@@ -230,7 +230,7 @@ sdam_restart_offset = 0x48
 sdam_restart_shift = 1
 
 [boot.stage0]
-# Live-verified on Xiaomi Pad 7 Pro (muyu, 117cdd7a) Android FDT/iomem/sde11:
+# Live-verified on Xiaomi Pad 7 Pro (muyu, <target-unit>) Android FDT/iomem/sde11:
 # First 4 KiB page of cvp_region@9919c000 (7 MiB, inside PIL_ReservedHeld0 UNCACHED_UNBUFFERED_XN).
 mailbox_base = 0x9919c000
 # PMK8550 SDAM2 (qcom,pmk8550@0/sdam@7100, SID 0, PPID 0x071):

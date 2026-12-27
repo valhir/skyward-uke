@@ -66,7 +66,7 @@
       "denied": 0,
       "flush": "s:19 w:13 busy:0 err:0",
       "aosd_cxsd_ddr": "0/0/0 [@0x48/0x68/0x88]",
-      "wifi_recovery": "10.23.60.43 OK (irqs=477, empty=0, storm_fallback=0)"
+      "wifi_recovery": "<tablet-ip> OK (irqs=477, empty=0, storm_fallback=0)"
     },
     "pme_plus_usb_sleep_clk_4x15s": {
       "config_sha256": "eb1a8471abf200bd9e80b5ac7349d602451a4154686c50cb402fefe76b5875e3",
@@ -86,7 +86,7 @@
     },
     "ac0_300s_test": {
       "status": "PENDING",
-      "reason": "Tablet reconnected to USB (ac=1, en10) and 10.23.60.43 routed via utun98 before z17-pme-usb-300s.plist could be triggered."
+      "reason": "Tablet reconnected to USB (ac=1, en10) and <tablet-ip> routed via <vpn-utun> before z17-pme-usb-300s.plist could be triggered."
     }
   },
   "lkg": {

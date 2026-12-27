@@ -420,19 +420,24 @@ static inline int piano_wcn_rails_get(PianoWcnRails *r, unsigned client)
     rc = piano_wcn_rails_vote(r, &added);
     if (rc) {
         // Back to what was found: the enables this attempt added are withdrawn unless an owner still runs on the rails (then they
-        // are recorded, for the last owner's release). The rails are no longer known to be up either way.
-        if (!r->retained_vote_fields && !(s & PIANO_WCN_CLIENTS)) {
-            if (added) piano_wcn_rails_withdraw(r, added);
-        } else {
-            s |= added << PIANO_WCN_ADDED_SHIFT;
+        // are recorded, for the last owner's release). A rollback withdrawal that failed keeps its bit recorded too.
+        uint32_t keep = added;
+        if (!r->retained_vote_fields && !(piano_wcn_load(r->state) & PIANO_WCN_CLIENTS)) {
+            if (added) keep = added & ~piano_wcn_rails_withdraw(r, added);
         }
-        piano_wcn_store(r->state, s & ~PIANO_WCN_UP);
+        uint32_t cur = piano_wcn_load(r->state);
+        for (;;) {
+            const uint32_t next = (cur & ~PIANO_WCN_UP) | (keep << PIANO_WCN_ADDED_SHIFT);
+            if (__atomic_compare_exchange_n(r->state, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                s = next;
+                break;
+            }
+        }
         piano_wcn_report(r, PianoWcnRailsFailed, (uint32_t)r->step, (uint32_t)rc);
         piano_wcn_pmu_lock(r, 0);
         return rc;
     }
-    s |= client | PIANO_WCN_UP | (added << PIANO_WCN_ADDED_SHIFT);
-    piano_wcn_store(r->state, s);
+    s = __atomic_or_fetch(r->state, client | PIANO_WCN_UP | (added << PIANO_WCN_ADDED_SHIFT), __ATOMIC_ACQ_REL);
     r->votes++;
     piano_wcn_report(r, PianoWcnRailsVoted, s, r->voted);
     piano_wcn_pmu_lock(r, 0);

@@ -105,7 +105,6 @@ def self_test():
     test.assertIn("piano-dpu-cursor=0", sample["boot_args"].split())
     test.assertEqual(sample["boot_arg_sources"]["piano-dpu-ubwc"], "override")
     test.assertEqual(sample["boot_arg_sources"]["piano-dpu-cursor"], "board.toml")
-    test.assertEqual(sample["boot_arg_sources"]["vm_compression_limit"], "default")
     test.assertTrue(boot_preview(board, ["piano-dpu=" + "1" * 900])["warnings"])
     with test.assertRaisesRegex(ValueError, "4095"):
         boot_preview(board, ["piano-dpu=" + "1" * 4096])

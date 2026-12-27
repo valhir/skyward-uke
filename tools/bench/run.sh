@@ -1,12 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # One-command 3-round window-drag benchmark: build/upload tools, wait load1 < 2, run 3 rounds, pull & summarize.
-# Usage: MUYU_HOST=10.66.255.43 MUYU_TRACE_BIN=... ./tools/bench/run.sh [--allow-locked] [tag] [max_wait_s]
+# Usage: MUYU_HOST=<tablet-ip> MUYU_TRACE_BIN=... ./tools/bench/run.sh [--allow-locked] [tag] [max_wait_s]
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 NCM_HOST="${MUYU_NCM_HOST:-169.254.77.2}"
-WIFI_DEFAULT_HOST="10.66.255.43"
+WIFI_DEFAULT_HOST="${MUYU_HOST:-}"
 if [ -n "${MUYU_HOST:-}" ]; then
     HOST="$MUYU_HOST"
 elif [ -x "$DIR/../macos-lab/muyu-lab" ]; then
@@ -25,6 +25,10 @@ PY
     else
         HOST="$WIFI_DEFAULT_HOST"
     fi
+fi
+if [ -z "$HOST" ]; then
+    echo "error: USB-NCM ($NCM_HOST) unreachable and MUYU_HOST is unset" >&2
+    exit 1
 fi
 USER_NAME="${MUYU_USER:-muyu}"
 ALLOW_LOCKED="${ALLOW_LOCKED:-0}"

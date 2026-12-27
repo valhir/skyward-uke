@@ -15,7 +15,7 @@ MUYU_LAB_LOCAL="${SCRIPT_DIR}/macos-lab/muyu-lab"
 TAG="iter-$(date +%Y%m%dT%H%M%S)"
 NCM_HOST="${MUYU_NCM_HOST:-169.254.77.2}"
 NCM_MAC="${MUYU_NCM_MAC:-2:50:49:41:4e:2}"
-WIFI_HOST="${MUYU_HOST:-10.66.255.43}"
+WIFI_HOST="${MUYU_HOST:-}"
 PROBE_TIMEOUT_S="${MUYU_PROBE_TIMEOUT_S:-1.0}"
 HOST=""
 HOST_EXPLICIT=0
@@ -167,6 +167,10 @@ select_endpoint() {
 }
 
 select_endpoint
+if [ -z "$HOST" ]; then
+    printf '[iterate] error: USB-NCM (%s) unreachable and MUYU_HOST is unset\n' "$NCM_HOST" >&2
+    exit 1
+fi
 printf '[iterate] endpoint=%s (kind=%s ncm=%s wifi=%s)\n' "$HOST" "$ENDPOINT_KIND" "$NCM_HOST" "$WIFI_HOST" >&2
 
 # Initialize empty steps map

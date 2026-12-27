@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Board-verified SM8635 (cliffs / muyu) Adreno 735 (gen7_11_0) GMU inputs.
- * Every window address and size is verified against /Users/yujiale/muyu-private-dump/os4040/live-fdt.dts. */
+ * Every window address and size is verified against the SM8635 (muyu) live FDT. */
 #include <stdint.h>
 #include <stddef.h>
 #define REG_GMU_CM3_ITCM_START UINT32_C(0x1b400)

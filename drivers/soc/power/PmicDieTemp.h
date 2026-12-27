@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Portable read-only probe & bounds-checked decoder for SM8635 (muyu) PMIC die temp channels.
 //
-// Verified against ~/muyu-inputs-12g/muyu-live-fdt.dtb:
+// Verified against SM8635 (muyu) live FDT:
 //   spmi0_bus: qcom,spmi@c42d000 (reg-names: cnfg=0x0c42d000, core=0x0c400000, obsrvr=0x0c440000)
 //   qcom,pmk8550@0/vadc@9000 (compatible = "qcom,spmi-adc5-gen3", reg = <0x9000 0x9100>,
 //                             qcom,debug-base = <0x7600>, interrupt-names = "adc-sdam0", "adc-sdam1"):

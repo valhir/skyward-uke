@@ -22,16 +22,16 @@ For a RAM-only comparison keep the same KC, seed, trust cache and `muyu-power=2`
 
 - **PMIC / GLINK**: `qcom,pmic_glink` on `PMIC_RTR_ADSP_APPS` (`msm/adsp/charger_pd`), `pm7550ba@7`, parallel charge pumps `smb1393@34` / `@35`.
 - **Battery Pack**: 1S2P dual-parallel Li-poly pack (~8850 mAh combined, single-cell 2.5 V - 4.8 V, `4.41 V` / `7963 mAh` @ 99% observed, `mi,cycle_volt` up to `4530 mV`, `qcom,shutdown-voltage = 3150 mV`, `mi,thermal` 16-level table `12300..500 mA`).
-- **Stage 1 Live Verification (`muyu-power=1`, 2026-12-14, RAM boot on `117cdd7a`)**:
+- **Stage 1 Live Verification (`muyu-power=1`, 2026-12-14, RAM boot on `<target-unit>`)**:
   - ADSP ready in `218 ms`, `PbmLayoutQti` auto-detected on cycle 1 (`err=0`, `to=0` across 333+ replies).
   - Live BATTMGR properties matched Android `/sys/class/power_supply/{battery,usb}/uevent` 1:1 (`st`, `cap=4300`, `vbat=3852..3834 mV`, `ibat` DischargePositive, `temp=3030..3040` centi-°C, `cc=3381 mAh`, `des=8850 mAh`, `full=8221 mAh`, `bcyc=70`, `uon=1`, `icl=1200000 uA`, `uadap=6` USB PD).
   - Confirmed `PbmChargeLimit` (`prop 10`) = `0` and `PbmChargeLimitMax` (`prop 11`) = `15` (thermal mitigation level index `0..15` mapping to `mi,thermal`, not raw uA); `MuyuChargePolicy` auto-detects `clmax <= 64` as thermal-index mode (`15` for hold, `mi,thermal` index for `muyu-charge-ma`, `0` to unthrottle) while `USB_INPUT_CURR_LIMIT` (`prop 5`) operates in microamperes (`0` suspend / `0xffffffff` unrestricted).
 
-- **Stage 2 Live Verification (`muyu-power=2`, 2026-12-14, RAM boot on `117cdd7a`)**:
+- **Stage 2 Live Verification (`muyu-power=2`, 2026-12-14, RAM boot on `<target-unit>`)**:
   - Booted `muyu-power=2 muyu-power-delay=10 muyu-charge-ma=3000 muyu-power-selftest=1` (`power-stage2-xnu.log`, 118,023 B, `0` panics, `0` ADSP FATAL, `NativeRamBlock` state `7` kept): ADSP ready in `223 ms`, `PbmLayoutQti`, `thermalIndexMode=1` (`clmax=15`), `41` cycles (`err=0`, `to=0` across `784+` replies).
   - Verified `7/7` BATTMGR SET writes (`res=0`, `ref=0`) with automatic post-write GET readback: `muyu-charge-ma=3000` -> index `10` (`clim=10`), `set_charge_cap_ma(5000)` -> index `7` (`clim=7`), `set_input_suspend(true/false)` -> `USB_INPUT_CURR_LIMIT` `0` / `0xffffffff` (`res=0`; `rawIcl` stays `0` while UCSI acts as PD DFP provider and `uon=0`), `set_charge_cap_ma(0)` -> `0` (`clim=0`), `set_charge_cap_ma(1500)` -> index `13` (`clim=13`), and `beginStop()` restored baseline `0` (`pending=0`).
   - Post-boot Android `_a` confirmed `POWER_SUPPLY_CHARGE_CONTROL_LIMIT=0`, `POWER_SUPPLY_STATUS=Charging`, `POWER_SUPPLY_ONLINE=1`, `POWER_SUPPLY_INPUT_CURRENT_LIMIT=1200000`.
-- **Stage 3 Live Verification (Xiaomi Fast-Charge Unlock & VDM, `muyu-power=2`, 2026-12-14, RAM boot on `117cdd7a`)**:
+- **Stage 3 Live Verification (Xiaomi Fast-Charge Unlock & VDM, `muyu-power=2`, 2026-12-14, RAM boot on `<target-unit>`)**:
   - Verified Xiaomi OEM `0x50`/`0x51` unlock (`authentic=1`, `slave_authentic=1`), automatic UCSI `SET_UOR(DFP)` data-role swap, and 10-step Xiaomi SVID `0x2717` PD VDM handshake (`15/15` SETs `res=0`, `err=0`, `to=0` across `3499+` GLINK replies in `macos_nvram` DBGC log).
   - Charge-pump direct charging unlocked `imax=6100 mA` / `icl=6100 mA` (`vbus=8.813 V`, `vbat=4.155 V`, net battery `ibat=9540 mA` at 50% SoC, ~40W battery / ~48W input; sustained `8.663 V` / `6685 mA` at 51% SoC).
 

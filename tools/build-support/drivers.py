@@ -750,7 +750,7 @@ def audio_drivers(selected=None):
             [
                 backend / 'MuyuAudioBackend.cpp',
                 reach / 'AudioSequence.c', reach / 'PianoGpr.c', reach / 'PianoAudioReach.c', reach / 'PcmDma.cpp',
-                capture / 'SoundWire.cpp', capture / 'Wcd9395.cpp', capture / 'CaptureHardware.cpp',
+                capture / 'SoundWire.cpp', capture / 'CaptureHardware.cpp',
                 capture / 'HardwareJobs.cpp',
             ],
             [adsp, INCLUDE, audio_gen, reach.parent, reach, capture, reach.parent / 'output'],

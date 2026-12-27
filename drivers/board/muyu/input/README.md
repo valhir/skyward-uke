@@ -39,7 +39,7 @@
   ```bash
   bash drivers/board/muyu/input/tests/run-host-tests.sh
   ```
-- **实机验证（2026-12-14，`117cdd7a` 纯 RAM 启动 `piano-input=2`）**：
+- **实机验证（2026-12-14，`<target-unit>` 纯 RAM 启动 `piano-input=2`）**：
   - 使用 `../muyu-build/input-stage1/boot-persistent.img`（SHA-256 `0ff02e54...`，`data-store-flatten=0`，`NativeRamBlock` 零写入 UFS 持久化盘）采集 `macos_nvram` DBGC 日志 `input-stage1-xnu.log`（161,788 B，0 panic）。
   - 探测并绑定 `SPMI arbiter version 70010000`（896 peripherals）、`PMK8550 PON`（APID `476` EE 0）与 `PMXR2230 GPIO6`（APID `503` EE 0），挂载 `Muyu Buttons`（`0x1af4:0x5042`）并绑定 `IOHIDEventDriver`（1 user client）。
   - 60 s 统计 `3080` 次 SPMI 事务（`err=0, timeout=0, waited=0`, max hold `28 us`），轮询 `1529` 次（93 次 10 ms 活跃 / 1436 次 40 ms 空闲），零读错、零上报错误。

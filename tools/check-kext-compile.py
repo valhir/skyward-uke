@@ -288,7 +288,6 @@ KEXT_SPECS: dict[str, KextSpec] = {
             "drivers/board/muyu/audio/reach/PianoAudioReach.c",
             "drivers/board/muyu/audio/reach/PcmDma.cpp",
             "drivers/board/muyu/audio/capture/SoundWire.cpp",
-            "drivers/board/muyu/audio/capture/Wcd9395.cpp",
             "drivers/board/muyu/audio/capture/CaptureHardware.cpp",
             "drivers/board/muyu/audio/capture/HardwareJobs.cpp",
         ),

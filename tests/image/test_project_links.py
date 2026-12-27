@@ -186,10 +186,11 @@ class ProjectLinksTests(unittest.TestCase):
                 "disable gui/501/com.apple.SoftwareUpdateNotificationManager",
                 "disable gui/501/com.apple.mediaanalysisd",
                 "disable gui/501/com.apple.photoanalysisd",
+                "disable system/com.apple.AppSSODaemon",
             ):
                 self.assertIn(expected, disable_calls)
             self.assertNotIn("disable system/com.apple.security.cryptexd", disable_calls)
-            self.assertEqual(len(disable_calls), 11)
+            self.assertEqual(len(disable_calls), 12)
             for c in calls:
                 self.assertNotIn("bootout", c)
 
@@ -255,6 +256,7 @@ class ProjectLinksTests(unittest.TestCase):
                 LEGACY_REENABLE_SYSTEM_CALLS
                 + [
                     "disable system/com.example.newdaemon",
+                    "enable system/com.apple.AppSSODaemon",
                     "enable system/com.apple.endpointsecurity.endpointsecurityd",
                     "enable system/com.apple.modelcatalogd",
                     "enable system/com.apple.security.xprotectd",
@@ -287,7 +289,7 @@ class ProjectLinksTests(unittest.TestCase):
             applied = (state_dir / "muyu-disabled-jobs").read_text().splitlines()
             self.assertIn("gui/com.apple.mediaanalysisd", applied)
             self.assertIn("gui/com.apple.ModelCatalogAgent", applied)
-            self.assertEqual(len(applied), 11)
+            self.assertEqual(len(applied), 12)
 
             # Should NOT call `launchctl disable gui/501/...` when session is down;
             # instead disabled.501.plist is updated directly on disk via PlistBuddy.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoIrq.h: interrupts for piano's native kexts (SM8750, k27 XNU at EL1 under Gunyah), and the adaptive polling that stands in
+// PianoIrq.h: interrupts for piano's native kexts (SM8635 cliffs, k27 XNU at EL1 under Gunyah), and the adaptive polling that stands in
 // when there is none. Shared by PianoDwc3, PianoInput and PianoTouch; PianoKeyboard's change is described in docs/power-irq.md.
 // Facts and the reasoning behind them: docs/power-irq.md. Written for UniXNU-piano; Linux drivers (pinctrl-msm, qcom-pdc,
 // spmi-pmic-arb, dwc3) were read as the specification of the hardware only, nothing is taken from their code.
@@ -339,35 +339,14 @@ constexpr uint32_t kSpiQup1Se2 = 355;       // spi@a88000 (the touch controller'
 constexpr uint32_t kSpiQup0Se4 = 357;       // spi@a90000 (muyu touch controller's serial engine, INTID 389)
 constexpr uint32_t kSpiQup1Se6 = 363;       // i2c@a98000 (the keyboard cover's serial engine; PianoKeyboard bit-bangs the pins)
 
-// PDC (interrupt-controller@b220000, qcom,pdc-ranges <pin spi count>): a PDC input pin becomes GIC SPI `spi + (pin - first)`,
-// as level-high or rising edge (the PDC inverts falling edges and active-low levels).
-struct PdcRange {
-  uint16_t pin, spi, count;
-};
-constexpr PdcRange kPdcRanges[] = {{0, 745, 51}, {51, 527, 47}, {98, 609, 32}, {130, 717, 12}, {142, 251, 5}, {147, 796, 16}};
-constexpr int pdcSpi(unsigned pin)
-{
-  for (const PdcRange &r : kPdcRanges)
-    if (pin >= r.pin && pin < unsigned(r.pin) + r.count) return int(r.spi + (pin - r.pin));
-  return -1;
-}
+// PDC (interrupt-controller@b220000): SM8635 qcom,pdc-ranges / TLMM wake map / SPI config removed (0 callers).
+// 待对照 muyu 实时 FDT/厂商模块核实
 constexpr unsigned kPdcSpmiArbiter = 1;   // spmi@c400000 "periph_irq" (the PMIC arbiter's summary): PDC pin 1, level-high
-// TLMM GPIOs with a PDC input (the SoC's wake map), the ones piano's drivers use: table hall, lid hall, keyboard status (its
-// wake request), keyboard data, touch (docs/ubuntu-history/kernel.md §2.3, §3.3).
-struct TlmmWake {
-  uint16_t gpio, pdcPin;
-};
-constexpr TlmmWake kTlmmWake[] = {{11, 76}, {80, 122}, {95, 128}, {97, 100}, {162, 109}};
 // PDC registers (its DRV region at 0x0b220000), for a later direct route; nothing here programs the PDC: IRQ_i_CFG at
 // 0x110 + 4 i, type bits 2:0 (level low 0, falling 2, level high 4, rising 6, both 7), enable bit 3 from version 3.2 on (VERSION
 // at 0x1000), before that IRQ_ENABLE_BANK at 0x10 + 4 (i / 32) bit i % 32.
 constexpr uint64_t kPdc = 0x0b220000;
 constexpr uint32_t pdcIrqCfg(unsigned pin) { return 0x110 + 4 * pin; }
-// The PDC's "SPI interface" region (the DT's second reg, 0x64 bytes): one bit per GIC SPI below 800, 1 level, 0 edge, kept by
-// firmware; Ubuntu's early wakes on GPIO80/95 came from its level bits (their fix was withdrawn). The summary route below never
-// needs it; a direct PDC route would have to read it first.
-constexpr uint64_t kPdcSpiCfg = 0x164400f0;
-constexpr uint32_t kPdcSpiCfgBytes = 0x64;
 
 namespace tlmm {
 // pinctrl@f100000 (sm8635 cliffs pinctrl-cliffs.ko: 178 GPIOs, GPIO_0..177, 0x1000 per GPIO): CTL, IO, INTR_CFG, INTR_STATUS.
@@ -635,14 +614,13 @@ inline void kick(volatile uint32_t *gen)   // any context, also primary interrup
   __atomic_add_fetch(gen, 1, __ATOMIC_RELEASE);
   thread_wakeup_prim((event_t)(uintptr_t)gen, FALSE, THREAD_AWAKENED);
 }
-// True: woken (the generation is not `seen` any more); false: the timeout ended.
-inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms)
+inline bool waitForScale(volatile uint32_t *gen, uint32_t seen, uint32_t amount, uint32_t leewayThreshold, uint32_t scale)
 {
   if (generation(gen) != seen) return true;
-  const uint32_t leeway = ms >= 20 ? ms / 8 : 0;
+  const uint32_t leeway = amount >= leewayThreshold ? amount / 8 : 0;
   assert_wait_timeout_with_leeway((event_t)(uintptr_t)gen, THREAD_UNINT,
-                                  leeway ? TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY : TIMEOUT_URGENCY_SYS_NORMAL, ms ? ms : 1,
-                                  leeway, NSEC_PER_MSEC);
+                                  leeway ? TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY : TIMEOUT_URGENCY_SYS_NORMAL,
+                                  amount ? amount : 1, leeway, scale);
   if (generation(gen) != seen) {
     clear_wait(current_thread(), THREAD_AWAKENED);
     return true;
@@ -650,11 +628,21 @@ inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms)
   const wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
   return r == THREAD_AWAKENED || generation(gen) != seen;
 }
+// True: woken (the generation is not `seen` any more); false: the timeout ended.
+inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms)
+{
+  return waitForScale(gen, seen, ms, 20u, NSEC_PER_MSEC);
+}
+inline bool waitForUs(volatile uint32_t *gen, uint32_t seen, uint32_t us)
+{
+  return waitForScale(gen, seen, us, 20000u, NSEC_PER_USEC);
+}
 struct Waiter {
   volatile uint32_t gen;
   uint32_t now() const { return generation(&gen); }
   void kick() { pianoirq::kick(&gen); }
   bool wait(uint32_t seen, uint32_t ms) { return waitFor(&gen, seen, ms); }
+  bool waitUs(uint32_t seen, uint32_t us) { return waitForUs(&gen, seen, us); }
 };
 
 // One GIC SPI through ArmCpu. The owner's handler reports entries that found nothing to deassert (stray()); a storm of them
@@ -793,6 +781,7 @@ struct Shared {
 struct Owner {
   uintptr_t va;   // the whole TLMM block
   SpiLine line;
+  OSData *resource = nullptr; // retained for the lifetime of every Shared pointer we hand out
 };
 inline Owner &owner()
 {
@@ -833,7 +822,22 @@ inline Shared *shared(const char *who, char *why, size_t whySize)
     return nullptr;
   }
   for (unsigned attempt = 0;; ++attempt) {
-    if (OSData *d = OSDynamicCast(OSData, resources->getProperty(kResource))) {
+    OSObject *object = resources->copyProperty(kResource);
+    OSData *candidate = OSDynamicCast(OSData, object);
+    if (candidate) {
+      Owner &o = owner();
+      OSData *pinned = __atomic_load_n(&o.resource, __ATOMIC_ACQUIRE);
+      if (!pinned) {
+        candidate->retain();
+        OSData *held = candidate;
+        OSData *empty = nullptr;
+        if (!__atomic_compare_exchange_n(&o.resource, &empty, held, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+          held->release();
+          pinned = empty;
+        } else pinned = held;
+      }
+      candidate->release(); // copyProperty's retained reference; Owner keeps the lifetime reference
+      OSData *d = pinned;
       Shared *s = d->getLength() == sizeof(Shared) ? static_cast<Shared *>(const_cast<void *>(d->getBytesNoCopy())) : nullptr;
       if (!s || s->magic != kMagic || s->version != kVersion) {
         snprintf(why, whySize, "%s has another layout", kResource);
@@ -841,6 +845,7 @@ inline Shared *shared(const char *who, char *why, size_t whySize)
       }
       return s;
     }
+    if (object) object->release();
     if (attempt) {   // another kext is attaching: its table appears within a few milliseconds
       if (attempt > 300) {
         snprintf(why, whySize, "INTID %u is taken but %s never appeared", intid(kSpiTlmmSummary), kResource);
@@ -886,6 +891,11 @@ inline Shared *shared(const char *who, char *why, size_t whySize)
       s->state = r == kIOReturnSuccess ? kStateUp : kStateRefused;
       if (r != kIOReturnSuccess) snprintf(why, whySize, "armcpu_spi_attach(%u): %#x", s->intid, r);
     }
+    Owner &publishedOwner = owner();
+    d->retain();
+    OSData *held = d;
+    OSData *empty = nullptr;
+    if (!__atomic_compare_exchange_n(&publishedOwner.resource, &empty, held, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) held->release();
     IOService::publishResource(kResource, d);
     d->release();
     return s;

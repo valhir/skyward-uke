@@ -3,7 +3,7 @@
 // LPI SoundWire mux, VA/TX/RX macro clocks, SoundWire v2 enumeration, and TX decimators.
 #include <IOKit/IOService.h>
 #include "CaptureHardware.h"
-#include "Wcd9395.h"
+// GPL-2.0 capture/Wcd9395.cpp decoupled from MuyuAudioBackend build (待对照 muyu 实时 FDT/厂商模块核实).
 #include "MuyuMicBoard.h"
 #include "../../input/SpmiObserver.h"
 
@@ -325,13 +325,14 @@ int captureHardwareOn(void *owner)
     uint8_t analogBias = 0;
     if (!txBus.read(0x3001u, analogBias)) return fail(s, "WCD analog bias read failed");
     if (!codecPrepared || !(analogBias & 0x80u)) {
-        if (!prepareWcd(txBus)) return fail(s, "WCD analog bias initialization failed");
-        codecPrepared = true;
+        return fail(s, "WCD analog bias init decoupled (待对照 muyu 实时 FDT/厂商模块核实)");
     }
     controlsTouched = true;
     const unsigned adcGain = __atomic_load_n(&gAdcGain, __ATOMIC_ACQUIRE);
     const unsigned decGain = __atomic_load_n(&gDecGain, __ATOMIC_ACQUIRE);
-    if (!setWcdCapture(txBus, true, adcGain)) return fail(s, "WCD analog route failed");
+    (void)adcGain;
+    (void)decGain;
+    return fail(s, "WCD analog route decoupled (待对照 muyu 实时 FDT/厂商模块核实)");
     portTouched = true;
     if (!txBus.stream(true)) return fail(s, "SoundWire capture port failed");
     if (!enableDecimators()) return fail(s, "LPASS decimator readback failed");
@@ -371,7 +372,7 @@ int captureHardwareOff(void *owner)
         }
         if (controlsTouched) {
             controlsTouched = false;
-            if (!setWcdCapture(txBus, false) && !warn) warn = "WCD analog disable failed";
+            warn = "WCD analog disable decoupled (待对照 muyu 实时 FDT/厂商模块核实)";
         }
         if ((txBus.version >> 24) == 2u) txBus.master.write(0x5004u, 0u);
         if ((rxBus.version >> 24) == 2u) rxBus.master.write(0x5004u, 0u);

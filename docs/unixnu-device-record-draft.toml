@@ -132,7 +132,7 @@ gic_spi = 265
 
 [verified_on_device.touch_nt36532e]
 status = "device-verified"
-scope = "117cdd7a macOS 27.3 DBGC log"
+scope = "<target-unit> macOS 27.3 DBGC log"
 spi_khz = 19200
 nodes = [60, 40]
 sustained_frames = 426000

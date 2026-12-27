@@ -529,7 +529,7 @@ IOReturn PianoAirLinkController::getHARDWARE_VERSION(IO80211SkywalkInterface *, 
 {
   if (!out) return kIOReturnBadArgument;
   if (!radio_) return kIOReturnNotReady;
-  return piano_airlink::fillVersionData(out, "Qualcomm WCN7860") ? kIOReturnSuccess : kIOReturnBadArgument;
+  return piano_airlink::fillVersionData(out, "Qualcomm WCN7850") ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 IOReturn PianoAirLinkController::getCARD_CAPABILITIES(IO80211SkywalkInterface *, apple80211_capability_data *out)

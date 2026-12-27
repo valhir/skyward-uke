@@ -58,7 +58,7 @@
     },
     "open_wifi_supplicant": {
       "status": "PASS",
-      "ip": "172.19.30.29",
+      "ip": "<host-ip>",
       "associated_duration_s": 178.524,
       "eapol": 0,
       "reason_15_leaves": 0,

@@ -1943,7 +1943,7 @@ findings = [
   "Boot 81a formally eliminates the prior stockQmi=1 MLO TLV 0x26 byte mismatch as a single-cause gate for rx1_tp=rx3_tp=0 and R2_TP=0; Level 7 exited cleanly at step 701 (no matching AP in scan).",
 ]
 evidence = [
-  "~/muyu-private-dump/boot81a-xnu.log (263841 bytes, SHA-256 a8dbcd3fd6fa399fe83790a6153c99860708560d5dc1ebce28a9b88dba3ab439) & ~/muyu-private-dump/boot81a-wifi.log (113923 bytes, SHA-256 823ad6a43fb732fb820f958aaa205b3545d6da30ce330839449880cee5cea5b2).",
+  "<local-dump>/boot81a-xnu.log (263841 bytes, SHA-256 a8dbcd3fd6fa399fe83790a6153c99860708560d5dc1ebce28a9b88dba3ab439) & <local-dump>/boot81a-wifi.log (113923 bytes, SHA-256 823ad6a43fb732fb820f958aaa205b3545d6da30ce330839449880cee5cea5b2).",
   "python3 tools/wifi/boot/wifi-boot-matrix.py --check PASS (boot81a parsed as scan ok, 0 unparsed logs).",
   "Post-test run.zsh restore verified macos_esp == f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a on Android _a (sys.boot_completed=1).",
 ]
@@ -1968,7 +1968,7 @@ findings = [
   "after-scan q6peek returned r2(rx1=0x34/0 rx0=0x2c/0 rx3=0x34/0 dst0=0x90/0x70) tp(rx0=0x1c rx1=0 rx3=0 dst0_hp=0x90), proving QMI 0x002f sendIni=1 is accepted by Q6 but still leaves rx1_tp=rx3_tp=0 and R2_TP=0 unchanged; Level 7 exited at step 701 (no matching AP in scan).",
 ]
 evidence = [
-  "~/muyu-private-dump/boot81b-xnu.log (259437 bytes, SHA-256 561c665f2640407d2c81c2fd21a3b827d2c536583321090306e2ae6c335804dc) & ~/muyu-private-dump/boot81b-wifi.log (119492 bytes, SHA-256 781c4a2e858322af2df51099cae7c64c5962dbe4a9201afb7dcf6ff964d05da0).",
+  "<local-dump>/boot81b-xnu.log (259437 bytes, SHA-256 561c665f2640407d2c81c2fd21a3b827d2c536583321090306e2ae6c335804dc) & <local-dump>/boot81b-wifi.log (119492 bytes, SHA-256 781c4a2e858322af2df51099cae7c64c5962dbe4a9201afb7dcf6ff964d05da0).",
   "python3 tools/wifi/boot/wifi-boot-matrix.py --check PASS (boot81b parsed as scan ok, 0 unparsed logs).",
   "Post-test run.zsh restore verified macos_esp == f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a on Android _a (sys.boot_completed=1).",
 ]
@@ -2035,7 +2035,7 @@ findings = [
   "Updated tools/wifi/firmware/wifi-fwlog-decode.py to decode all 9 complete payloads (seq 0..8, complete_trailing=0) and partial seq 9 (320/1484 B), achieving 478/478 (100%) exact ID and argument-count matches; exposed htt_tgt_sring_setup (ring 2/4 only), wal_rx_control.c:2292/wal_rx_mgmt.c:374 rx0 suspend/resume (caller 0x189ca08/0x1c45f90), reg_rx_filter=0x2000, g_ini_iteminfo unallocated, CTL_ENGINE regDmn=255 (58x), and identified IOLog burst throttle + 32 KiB cap as why seq 10..28 were cut off.",
 ]
 evidence = [
-  "~/muyu-private-dump/boot82-xnu.log (286037 bytes, SHA-256 d8db4d02c9a717011e677656ec6adde91d24bb34d7e00c48b3cf046b1651dce7) & ~/muyu-private-dump/boot82-wifi.log (158333 bytes, SHA-256 1f13e33d88ff6d5d0058cf82d281b7c054bb73512d740962723477d258470a8e).",
+  "<local-dump>/boot82-xnu.log (286037 bytes, SHA-256 d8db4d02c9a717011e677656ec6adde91d24bb34d7e00c48b3cf046b1651dce7) & <local-dump>/boot82-wifi.log (158333 bytes, SHA-256 1f13e33d88ff6d5d0058cf82d281b7c054bb73512d740962723477d258470a8e).",
   "python3 tools/wifi/firmware/wifi-fwlog-decode.py --check --msc ../muyu-private-dump/kiwi-Data20.msc --log ../muyu-private-dump/boot82-wifi.log --out ../muyu-private-dump/boot82-fwlog-decoded.json PASS (full=9, partial=1, complete_trailing=0, msgs=478, matched=478/478, exact_argc=478/478).",
 ]
 next_action = [
@@ -2410,6 +2410,6 @@ sources = [
 ]
 findings = [
   "Promoted 32-bit SMMU IOVA window to default-on at level >= 5 via pianowifi::iovaEnabled() (explicit piano-wifi-iova=0 bypass retained, covered by qmi_host.cpp) and auto-appended piano-wifi-iova=1 in tools/build seeded boots.",
-  "14 PianoWifi ASan/UBSan host suites and arm64 piano-wifi-supplicant --self-test (WPA2 4-way, WPA3-SAE Group 19 H&P/H2E, status 126, GCMP-256 + BIP-GMAC-256) pass offline; Boot 87/88 hardware run on 117cdd7a remains pending.",
+  "14 PianoWifi ASan/UBSan host suites and arm64 piano-wifi-supplicant --self-test (WPA2 4-way, WPA3-SAE Group 19 H&P/H2E, status 126, GCMP-256 + BIP-GMAC-256) pass offline; Boot 87/88 hardware run on <target-unit> remains pending.",
 ]
-next_action = ["Boot P0 wifi-boot87-88.img (data-persist=0 piano-nvram-log=0) on 117cdd7a against WPA2+PMF and WPA3-only APs to collect live handshake and ping evidence."]
+next_action = ["Boot P0 wifi-boot87-88.img (data-persist=0 piano-nvram-log=0) on <target-unit> against WPA2+PMF and WPA3-only APs to collect live handshake and ping evidence."]

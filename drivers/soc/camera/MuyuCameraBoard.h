@@ -3,8 +3,7 @@
 // MuyuCameraBoard.h - Verified SM8635 (muyu, cliffs) camera subsystem board constants.
 //
 // Every physical address, register offset, IRQ (GIC SPI), GPIO, and supply identifier
-// in this header is copied verbatim from the board's live FDT dump (android-live-fdt.dtb
-// / os4040 live-fdt.dts).
+// in this header is copied verbatim from the board's live FDT.
 // Sensor/actuator/EEPROM module identities below are verified from the device's ODM
 // sensormodule metadata (com.qti.sensormodule.o81_*.bin); chip IDs are NOT recorded
 // here and probing remains fail-closed (see MuyuCameraCore.h kDefaultProbeTable).

@@ -32,8 +32,6 @@ def findings(path, data):
             and not data.startswith(b"#!")):
         return
     for number, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
-        if line.lstrip().startswith(("//", "/*", "* ")):
-            continue
         if LOCAL.search(line):
             yield number
 

@@ -3,7 +3,7 @@
 [`MuyuAudioBackend`](backend/MuyuAudioBackend.cpp) 通过 `MuyuAdspCore` 的 GLINK 工作线程驱动 AudioReach、SoundWire 和 WCD9395，作为音频前端的 IOService 提供者，并由独立前端 kext [`MuyuAudioOutput`](output/MuyuAudioOutput.cpp)（`com.unixnu.driver.MuyuAudioOutput`）向 macOS Core Audio 发布内建扬声器 [`IOAudio2Device`](output/PianoAudioDevice.cpp)（`UID "Speaker"`）与内建双麦克风（`UID "Mic"`），支持立体声全双工。用仓库根目录运行以下命令生成私有配置，省略 --out-dir 可只查看摘要。
 
 ```sh
-python3 tools/muyu-audio-acf.py ../muyu-private-dump/os4040/firmware/aw882xx_acf.bin --out-dir ../muyu-build/audio-muyu
+python3 tools/muyu-audio-acf.py <local-dump>/firmware/aw882xx_acf.bin --out-dir ../muyu-build/audio-muyu
 ```
 
 生成的 MuyuAudioBank.h 包含原厂数据，仅放在私有构建目录。编译时将该目录和 drivers/board/muyu/audio 加入包含路径。生成器限定 OS4.0.4.0 固件摘要，保留每套配置中寄存器的原始顺序和各路监控块。监控块尚未实现运行时保护。配置表不能直接当作上电写入序列。
@@ -83,7 +83,7 @@ ESP b9eb26e8，muyu-audio=7。首次卡死后 NVRAM 与 Stage 2 完全一致，�
 
 ## 收尾总结（`device-verified`）
 
-- **实机阶段完成度**：`silent2`（静音闭环）、`tone1`（1 kHz 测试音）、`coreaudio1/2`（Core Audio 协议与容错）、`interactive1`（桌面 21,534 周期约 3.6 分钟持续播放零丢帧）、`slottest2`（四声道单槽实机定位验证）与 `interactive2`（USB + 蓝牙 + 扬声器联动桌面引导）均已在 `117cdd7a` 实机验证。
+- **实机阶段完成度**：`silent2`（静音闭环）、`tone1`（1 kHz 测试音）、`coreaudio1/2`（Core Audio 协议与容错）、`interactive1`（桌面 21,534 周期约 3.6 分钟持续播放零丢帧）、`slottest2`（四声道单槽实机定位验证）与 `interactive2`（USB + 蓝牙 + 扬声器联动桌面引导）均已在 `<target-unit>` 实机验证。
 - **审查与代码规范收口**：已补充 [`.clang-format`](.clang-format)、[`PROVENANCE.md`](PROVENANCE.md) 与自包含测试脚本 [`tests/run-host-tests.sh`](tests/run-host-tests.sh)，完成三轮并发/锁/休眠握手/退流/重锚/配置去重缺陷修复及 26 个文件无 Tab/无尾空格/`<= 132` 列规范检查；严格 C11 + C++17 ASan/UBSan 主机单测全过，XNU 27.3 持久内核集合（`afbb9d63...`，91 entries / 373 segments）零编译 warning 编过。
 - **启用参数与后续可选抛光**：单独使用 `muyu-audio=64` 开启内建扬声器 Core Audio 播放（传 `muyu-audio=0` 关闭，传 `muyu-audio=192` 为全双工；可选 `muyu-audio-atten=0x60`（允许 `[0x18, 0x180]`）、`muyu-audio-swap-lr=0`；`muyu-audio=62` 专用于四槽位序自检）；后续如需继续完善，可在最新内核镜像上复测桌面左右平衡滑块与休眠唤醒听感，并按需接入原厂 ACF 配置 `6/10` 或 AW88261 IV 运行时保护。
 
@@ -98,7 +98,7 @@ ESP b9eb26e8，muyu-audio=7。首次卡死后 NVRAM 与 Stage 2 完全一致，�
   - `muyu-audio=128`：仅开启内建双麦克风 Core Audio 录音（bit 7 `0x80`）。
   - `muyu-audio-mic-test=1`：无人值守内置麦克风自测模式（不再占用 `muyu-audio=130`）。
   - `muyu-mic-adc-gain=0..31`、`muyu-mic-dec-gain=0..84`：可选启动参数及 `MuyuAudioBackend` 运行期 `setProperties` 调节 WCD9395 ADC 增益与 LPASS Decimator 数字增益（默认 `12` / `24 dB`）。
-- **实机验证结果（`117cdd7a` 纯 RAM 启动）**：
+- **实机验证结果（`<target-unit>` 纯 RAM 启动）**：
   - **Stage 1/2 无人值守自测（`muyu-audio=130` 旧参数 / 现为 `muyu-audio-mic-test=1`）**：`bobb1`/`ldob7` VRM `rc=0`、Capture 图启动零欠载：`muyu mic-test: DONE returned=403 errors=0 dropped=0 frames=193440 nonzero=193251 peak=16022 clipped=0 meanSq=5305875 clkUndo=0 graphUndo=0`，`0` panic。
   - **Stage 3/4 Core Audio 全双工交互实测（`muyu-audio=192`）**：`PlaybackTransportReady` 与 `CaptureTransportReady` 同时就绪（`MuyuAudioOutput: published mask=0x3 devices=3 stage=4`）；桌面环境下 Speaker（17 次启停 `error=0 undo=0 zero-pad=0`）与 Mic（10 次启停、单次最高 `665k+` 帧、`late-periods=0`）并发工作稳定且无 panic。
 - **审查、健壮性与去限制收尾**：已补齐 `HardwareJobs::cancelHardwareJobs()` 卸载同步与空指针防护、`MuyuCapture` `gAudioLock` 时序锁与唤醒重启/防空转修复、`1500 ms` 捕获泵超时、最多 3 次中流自动重连恢复（仅真正 map/PRM 不确定才锁定 `disabled`）、`captureHardwareOff()` 无论从机停流成功与否必定释放时钟与引脚、`CaptureRxAttached` 非阻塞降级记录、默认 `muyu-audio=192` 开放双麦与 `muyu-mic-adc-gain`/`muyu-mic-dec-gain` 运行期调节、`PianoAudioDevice` 输入重锚下溢修复、`MuyuMicBoard.h` 编译期不变量及 [`PROVENANCE.md`](PROVENANCE.md) 许可边界；全套风格检查、C11+C++20 主机单测及持久 KC 均已通过。

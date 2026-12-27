@@ -57,7 +57,7 @@ Run all 11 host tests (compiled with `-Wall -Wextra -Werror -fsanitize=address,u
 drivers/soc/usb/host/tests/run-host-tests.sh
 ```
 
-## Real-Device Verification (Stage 6, Xiaomi Pad 7 Pro `117cdd7a`)
+## Real-Device Verification (Stage 6, Xiaomi Pad 7 Pro `<target-unit>`)
 
 `PianoDwc3` gadget and handoff host tests run separately with AddressSanitizer and UndefinedBehaviorSanitizer via `drivers/soc/usb/host/PianoDwc3/tests/run-host-tests.sh`. Host tests do not establish physical device-mode enumeration or safe live Type-C handoff.
 

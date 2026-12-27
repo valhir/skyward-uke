@@ -4,7 +4,7 @@
   "label": "winZ5 live (USB-NCM + D2b ESP + MuyuTouch SE4 DMA IRQ + doze rearm)",
   "date": "2026-12-21",
   "phase": 1,
-  "source": "live USB-NCM 169.254.224.231 (up 14 min, load1=1.48)",
+  "source": "live USB-NCM <usb-ncm-ip> (up 14 min, load1=1.48)",
   "build": {
     "name": "winZ5",
     "boot_bin_sha256": "7e52e7fce6fd01f106029fe6f0455754edf00ceaea63ef260e9f8284841ab7e0",

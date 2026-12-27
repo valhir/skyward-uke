@@ -118,7 +118,7 @@ Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x430
 
 ## 5. 真机验证记录与日志边界
 
-在平板 `117cdd7a`（`muyu` 槽位 `_a`）全程仅使用 `fastboot boot` + `data-persist=2 data-store-flatten=0` 零写入 UFS 实测（注：原始 `DBGC` 设备日志保存于对话与本地转储目录，未纳入本 Git 仓库）：
+在平板 `<target-unit>`（`muyu` 槽位 `_a`）全程仅使用 `fastboot boot` + `data-persist=2 data-store-flatten=0` 零写入 UFS 实测（注：原始 `DBGC` 设备日志保存于对话与本地转储目录，未纳入本 Git 仓库）：
 - 早期 `gpu-nmv2-01..07` 阶段已通过 `0002-cap-vs-fs-constlen-256.patch` 解决 `fixed_frag_lph_cpf` 常量超限（`532 > 512`）并实现桌面点亮（`19` 个用户态客户端运行、零 `AMFI` 崩溃、零 GPU Fault）。
 - Wave 47-A 包（`boot-native-metal-v2-ram.img`、`ba7a8d9a...`）真机实测 NVRAM `DBGC`（NVRAM SHA-256 `eb2175ec...`）：零崩溃 / 零挂起，`44.59 s` 打开 `AGXAccelerator type=0x4147 -> 0`，`74.83 s` 输出首帧；重载滚动活跃窗帧间隔 `p50 = 8.50 ms`（120 Hz），`soc` 峰值 `90.3°C` 时仅触发 CPU 平滑降频（`gpuCap=0` / `tcap=0`）。10 个窗口共 `44,534` 次 heap 纹理分配中稳态滚动（`41,562` 次）均耗 `19.23 us/张`：Rust `d.inner.lock()` 等锁 `7.11 us`（`37.0%`）、Rust 锁内 `3.12 us`（`16.2%`）、ObjC `alloc+copy+ivar` `3.49 us`（`18.2%`）、布局 `1.39 us`（`7.2%`）、`_allocateOffset` `0.86 us`（`4.5%`）、UBWC `write_bytes` `0.62 us`（`3.2%`）；`makeAliasable` 回收 `100%` 命中（`1.57 us`）、`dealloc` 回收 `0` 次。
 - **Wave 47-B 冻结基线实测（`boot-native-metal-v2-ram.img`、`d7b948b5...`，NVRAM SHA-256 `e66761dc...`，正式冻结收尾）**：

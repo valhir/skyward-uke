@@ -87,7 +87,7 @@ Live `winZ17` (`deb49fb9...`, `PME_Turn_Off` + `piano-usb-sleep-clk=1`):
 
 ## 6. `winZ36` Unplugged `ac=0` (`state=3/5`, `disp-rsc=1`, `gdsc-sleep=1`) & PMIC / `ACTIVE TCS` Audit (2026-12-23)
 
-Live unplugged (`ac=0`, `profile=battery`, Wi-Fi `192.168.31.98`, `28% -> 25%`) results on `winZ36` (`1613741c...`):
+Live unplugged (`ac=0`, `profile=battery`, Wi-Fi `<tablet-ip>`, `28% -> 25%`) results on `winZ36` (`1613741c...`):
 
 | Test | Config | Outcome | `smem apss` | `disp-rsc` / `mmcx` | `rpmh aosd/cxsd/ddr` |
 |---|---|---|---|---|---|

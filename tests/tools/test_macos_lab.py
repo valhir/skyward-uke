@@ -636,7 +636,7 @@ class UsbNcmLabTests(unittest.TestCase):
                 [
                     str(MUYU_LAB), "select-host",
                     "--ncm-host", "127.0.0.1",
-                    "--wifi-host", "10.66.255.43",
+                    "--wifi-host", "192.0.2.43",
                     "--port", str(port),
                     "--timeout", "1.0",
                     "--json",
@@ -654,9 +654,9 @@ class UsbNcmLabTests(unittest.TestCase):
             p_exp = subprocess.run(
                 [
                     str(MUYU_LAB), "select-host",
-                    "--host", "10.0.0.99",
+                    "--host", "192.0.2.99",
                     "--ncm-host", "127.0.0.1",
-                    "--wifi-host", "10.66.255.43",
+                    "--wifi-host", "192.0.2.43",
                     "--port", str(port),
                     "--json",
                 ],
@@ -664,7 +664,7 @@ class UsbNcmLabTests(unittest.TestCase):
             )
             self.assertEqual(p_exp.returncode, 0, p_exp.stderr + p_exp.stdout)
             d_exp = json.loads(p_exp.stdout)
-            self.assertEqual(d_exp["host"], "10.0.0.99")
+            self.assertEqual(d_exp["host"], "192.0.2.99")
             self.assertEqual(d_exp["kind"], "explicit")
 
         # 2. Closed port -> falls back cleanly to Wi-Fi host.
@@ -672,7 +672,7 @@ class UsbNcmLabTests(unittest.TestCase):
             [
                 str(MUYU_LAB), "select-host",
                 "--ncm-host", "127.0.0.1",
-                "--wifi-host", "10.66.255.43",
+                "--wifi-host", "192.0.2.43",
                 "--port", str(port),
                 "--timeout", "0.5",
                 "--json",
@@ -681,7 +681,7 @@ class UsbNcmLabTests(unittest.TestCase):
         )
         self.assertEqual(p_wifi.returncode, 0, p_wifi.stderr + p_wifi.stdout)
         d_wifi = json.loads(p_wifi.stdout)
-        self.assertEqual(d_wifi["host"], "10.66.255.43")
+        self.assertEqual(d_wifi["host"], "192.0.2.43")
         self.assertEqual(d_wifi["kind"], "wifi")
         self.assertFalse(d_wifi["ncm_reachable"])
 
@@ -691,7 +691,7 @@ class UsbNcmLabTests(unittest.TestCase):
             env_ncm = os.environ.copy()
             env_ncm["MUYU_LAB_PROBE_CMD"] = "true"
             env_ncm["MUYU_NCM_HOST"] = "169.254.77.2"
-            env_ncm["MUYU_HOST"] = "10.66.255.43"
+            env_ncm["MUYU_HOST"] = "192.0.2.43"
             p1 = subprocess.run(
                 [str(ITERATE_SH), "--dry-run", "--output", str(root), "--tag", "ep-ncm", "--json-out", str(root / "1.json")],
                 env=env_ncm, capture_output=True, text=True, check=False,
@@ -702,23 +702,23 @@ class UsbNcmLabTests(unittest.TestCase):
             env_wifi = os.environ.copy()
             env_wifi["MUYU_LAB_PROBE_CMD"] = "false"
             env_wifi["MUYU_NCM_HOST"] = "169.254.77.2"
-            env_wifi["MUYU_HOST"] = "10.66.255.43"
+            env_wifi["MUYU_HOST"] = "192.0.2.43"
             p2 = subprocess.run(
                 [str(ITERATE_SH), "--dry-run", "--output", str(root), "--tag", "ep-wifi", "--json-out", str(root / "2.json")],
                 env=env_wifi, capture_output=True, text=True, check=False,
             )
             self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
-            self.assertIn("endpoint=10.66.255.43 (kind=wifi", p2.stderr)
+            self.assertIn("endpoint=192.0.2.43 (kind=wifi", p2.stderr)
 
             p3 = subprocess.run(
                 [
-                    str(ITERATE_SH), "--dry-run", "--host", "10.9.8.7",
+                    str(ITERATE_SH), "--dry-run", "--host", "192.0.2.7",
                     "--output", str(root), "--tag", "ep-exp", "--json-out", str(root / "3.json"),
                 ],
                 env=env_ncm, capture_output=True, text=True, check=False,
             )
             self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
-            self.assertIn("endpoint=10.9.8.7 (kind=explicit", p3.stderr)
+            self.assertIn("endpoint=192.0.2.7 (kind=explicit", p3.stderr)
 
     def test_setup_ncm_host_and_tablet_dry_run_detection(self) -> None:
         setup_host = REPO_ROOT / "tools" / "macos-lab" / "setup-ncm-host.sh"

@@ -716,8 +716,8 @@ def run_self_test() -> int:
             raise AssertionError("invalid stage_name was accepted")
 
         # 8. IPv6 link-local and IPv4 SSH command formatting.
-        cmd_v6 = build_ssh_command("root@fe80::1234:5678%en5", script)
-        assert "root@fe80::1234:5678%en5" in cmd_v6
+        cmd_v6 = build_ssh_command("root@fe80::1%en5", script)
+        assert "root@fe80::1%en5" in cmd_v6
         cmd_v4 = build_ssh_command("root@169.254.77.2", script, port=22)
         assert "root@169.254.77.2" in cmd_v4 and "-p" in cmd_v4
 

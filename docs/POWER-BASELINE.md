@@ -76,7 +76,7 @@
 
 ## 5. `winZ8` 纯电池（`ac=0`、无 USB）+ `o81` `max_nits=800` 实测（2026-12-21）
 
-| 条件（`sign=dp`, `soc=38.4–40.8 °C`, Wi-Fi `10.23.60.43`） | 亮度 / `code` | 稳态功耗 | `wakes/s` (`cpuidle_raw`) | `ALL_TASKS` | `rail-pc E / P / X` |
+| 条件（`sign=dp`, `soc=38.4–40.8 °C`, Wi-Fi `<tablet-ip>`） | 亮度 / `code` | 稳态功耗 | `wakes/s` (`cpuidle_raw`) | `ALL_TASKS` | `rail-pc E / P / X` |
 | --- | --- | --- | --- | --- | --- |
 | Android `o81`（120 Hz） | `132.2 nits` (`bl=451`) | **`3,165 mW`** | — | — | `53 / 86 / 99%` (`cluster`) |
 | Android `o81`（灭屏） | `0 nits` | **`528 mW`** | — | — | — |

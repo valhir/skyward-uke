@@ -40,7 +40,7 @@ pinned_commit = "24d15979cf470f90b312c2c5db42f41a80638e0b"
 head_commit = "24d15979cf470f90b312c2c5db42f41a80638e0b"
 patch_queue = "userland/native-metal-v2/patches"
 pin_file = "pins/native-metal-v2.lock.toml"
-note = "NativeMetal V2 userland compiler/frontend pinned at HEAD with 13 local A735/muyu patches."
+note = "NativeMetal V2 userland compiler/frontend pinned at HEAD with 23 local A735/muyu patches."
 
 [upstreams.software_aes]
 repo = "https://github.com/UniXNU/SoftwareAES"
@@ -190,7 +190,7 @@ globs = ["userland/metal/**"]
 upstream = "erhai"
 upstream_commit = "c5dee36fa8637bc6b558168fc0609f5ae8750547"
 patch_queue = "userland/metal/mesa"
-notes = "TurnipMetal userland driver, backend, compiler, native macOS builder, and 19 MIT Mesa 410402205e patches ported from erhai v0.15.0 c5dee36 for SM8635 Adreno A735 (BSD-2-Clause-Patent + MIT)."
+notes = "TurnipMetal userland driver, backend, compiler, native macOS builder, and 31 MIT Mesa 410402205e patches ported from erhai v0.15.0 c5dee36 for SM8635 Adreno A735 (BSD-2-Clause-Patent + MIT)."
 
 [[rules]]
 id = "l0-erhai-turnip-pins"
@@ -217,7 +217,7 @@ globs = [
 ]
 upstream = "erhai"
 upstream_commit = "821a644b2e47f6238feaaca9ad42b92ad37e1c00"
-notes = "Common driver infrastructure shared with erhai (pending W2 rename cleanup)."
+notes = "Common driver infrastructure shared with erhai."
 
 [[rules]]
 id = "l0-erhai-boot-mailbox"
@@ -241,6 +241,12 @@ notes = "Upstream lock/pin manifests."
 # ---------------------------------------------------------------------------
 # L1: SM8635 SoC shared layer
 # ---------------------------------------------------------------------------
+
+[[rules]]
+id = "l1-common-hid"
+layer = "L1"
+globs = ["drivers/common/hid/**"]
+notes = "Shared SM8635 HID event and sensor contract headers + host tests."
 
 [[rules]]
 id = "l1-common-power"

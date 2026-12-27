@@ -58,7 +58,7 @@ drivers/board/muyu/touch/tests/run-host-tests.sh
 python3 tools/build collection --persistent-data --output ../muyu-build --inputs ../muyu-inputs
 ```
 
-## 实机验证记录（`117cdd7a`，macOS 27.3）
+## 实机验证记录（`<target-unit>`，macOS 27.3）
 
 - **固件加载与匹配**：`clockOn ok=1`、`pins 00000084 x4`、`smmu ok slot=5 bank=69/71 dma=0x8a78b2000`、`loopback rc=0 match=1`、`id rc=0 0e0004326503 casc=1 lcd_id=1`、`download(4800 kHz) rc=0 try=1`、`fw rc=0 v=11 type=01 nodes=60x40 panel=32000x21360 pid=598f`。
 - **交互稳态运行（`macos_nvram` DBGC 实测）**：`MuyuTouch: pumping at 19200 kHz (rot=0)`、持续无错运行至 `frames=426000 downs=139 ups=139 sent=8477 err=0`，桌面单指/多指触控响应正常。

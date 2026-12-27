@@ -37,7 +37,7 @@
       "display_hold": "wm 3756/3753/0 err=0, dh ok req=7500 ok=7500 rej=0",
       "window_server_pid": 167,
       "new_ws_ips": 0,
-      "wifi_ip": "172.19.30.29",
+      "wifi_ip": "<host-ip>",
       "soc_c_after": 46.0,
       "battery_c_after": 33.3
     },

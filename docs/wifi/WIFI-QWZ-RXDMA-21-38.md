@@ -181,7 +181,7 @@ seg10[0x0141ec08] -> 0x018d3f88 (无条件硬件初始化):
 
 ```sh
 python3 tools/wifi/rxdma/wifi-rxdma-i-outside-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/i_outside_94_report.json
+  --out <scratch>/i_outside_94_report.json
 ```
 
 ### 24.4 已证实 / 更正 / 推断 / 仍未知
@@ -216,7 +216,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-i-outside-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-umac90-h2-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/h2_umac90_report.json
+  --out <scratch>/h2_umac90_report.json
 ```
 
 ### 25.3 已证实 / 推断 / 仍未知
@@ -252,7 +252,7 @@ python3 tools/wifi/rxdma/wifi-umac90-h2-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-j-deep-offline-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/j_deep_offline_report.json
+  --out <scratch>/j_deep_offline_report.json
 ```
 
 ### 26.3 已证实 / 推断 / 仍未知
@@ -283,7 +283,7 @@ python3 tools/wifi/rxdma/wifi-j-deep-offline-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-k-desc-pmic-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/k_desc_pmic_report.json
+  --out <scratch>/k_desc_pmic_report.json
 ```
 
 ### 27.3 已证实 / 推断 / 仍未知
@@ -315,7 +315,7 @@ python3 tools/wifi/rxdma/wifi-k-desc-pmic-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-rxole-h3-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/h3_rxole_report.json
+  --out <scratch>/h3_rxole_report.json
 ```
 
 ### 28.2 已证实 / 推断 / 仍未知
@@ -337,7 +337,7 @@ python3 tools/wifi/rxdma/wifi-rxole-h3-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot77-umac-compare.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot77_spec_report.json
+  --out <scratch>/boot77_spec_report.json
 ```
 
 ### 29.2 已证实 / 推断 / 仍未知
@@ -371,7 +371,7 @@ python3 tools/wifi/boot/wifi-boot77-umac-compare.py --selftest --check \
 ```sh
 python3 tools/wifi/boot/wifi-boot77-umac-compare.py --selftest --check \
   --log ../muyu-private-dump/boot77-wifi.log \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot77_live_report.json
+  --out <scratch>/boot77_live_report.json
 ```
 
 ### 30.2 已证实 / 推断 / 仍未知
@@ -410,7 +410,7 @@ python3 tools/wifi/boot/wifi-boot77-umac-compare.py --selftest --check \
 
 ```sh
 python3 tools/wifi/boot/wifi-boot77-9diffs-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot77_9diffs_report.json
+  --out <scratch>/boot77_9diffs_report.json
 ```
 
 <a id="32-纯离线主机双项修复与-0xe0900xe095-之外片上写回通路闭环审计host-verified2026-12-14"></a>
@@ -436,7 +436,7 @@ python3 tools/wifi/boot/wifi-boot77-9diffs-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-rxdma-outside-95-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/outside95_report.json
+  --out <scratch>/outside95_report.json
 ```
 
 <a id="33-0xe0a3xxxxwbmreo与-0xe0b40xe0bbpmmcxc及-38-项芯片-mmio-表纯离线闭环host-verified2026-12-14"></a>
@@ -466,7 +466,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-outside-95-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-e0a3-e0b4bb-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/e0a3_e0b4bb_report.json
+  --out <scratch>/e0a3_e0b4bb_report.json
 ```
 
 <a id="34-0xe0a4xxxxtcl与全-874-处-0xe0xxxxxx-收口官方-rxdma-环表及-rx1rx3-消费通路纯离线闭环host-verified2026-12-14"></a>
@@ -500,7 +500,7 @@ python3 tools/wifi/rxdma/wifi-e0a3-e0b4bb-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-tcl-rxdma-rings-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/tcl_rxdma_rings_report.json
+  --out <scratch>/tcl_rxdma_rings_report.json
 ```
 
 <a id="35-间接寻址-wmacrxpcu-域0xe0a8xxxx0xe0acxxxx与-rxpcurxdma-联动链纯离线闭环host-verified2026-12-14"></a>
@@ -529,7 +529,7 @@ python3 tools/wifi/rxdma/wifi-tcl-rxdma-rings-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-wmac-rxpcu-indirect-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/wmac_rxpcu_indirect_report.json
+  --out <scratch>/wmac_rxpcu_indirect_report.json
 ```
 
 <a id="36-android-mission-建-vdev-前全-4-层冷启动-11-差集闭环host-verified2026-12-14"></a>
@@ -566,7 +566,7 @@ python3 tools/wifi/rxdma/wifi-wmac-rxpcu-indirect-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-pre-vdev-cold-init-diff.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/pre_vdev_cold_init_diff_report.json
+  --out <scratch>/pre_vdev_cold_init_diff_report.json
 ```
 
 <a id="37-q6-rom-hal_srng-全虚表未测-0xe090xxxx-基线与-cnss2kodts-主机平台层纯离线闭环host-verified2026-12-14"></a>
@@ -602,7 +602,7 @@ python3 tools/wifi/rxdma/wifi-pre-vdev-cold-init-diff.py --selftest --check \
 
 ```sh
 python3 tools/wifi/firmware/wifi-q6rom-srng-cnss2-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/q6rom_srng_cnss2_report.json
+  --out <scratch>/q6rom_srng_cnss2_report.json
 ```
 
 <a id="38-候选-h4零重启-android-只读采集-wbmreo-0xe0a3xxxx-与-wmacrxpcu-0xe0a80xe0ac-基准device-verified2026-12-14"></a>
@@ -627,5 +627,5 @@ python3 tools/wifi/firmware/wifi-q6rom-srng-cnss2-xref.py --selftest --check \
 
 ```sh
 python3 tools/wifi/rxdma/wifi-rxpcu-wbm-h4-xref.py --selftest --check \
-  --out ~/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/h4_rxpcu_wbm_report.json
+  --out <scratch>/h4_rxpcu_wbm_report.json
 ```

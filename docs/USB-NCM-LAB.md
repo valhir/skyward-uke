@@ -21,8 +21,8 @@ Direct USB-C Ethernet link between the Mac host (`169.254.77.1/24`) and Xiaomi P
    - Wired `piano-usb-ncm=0|1|auto` (with legacy `piano-usb-net=1` fallback) and runtime `kern.piano_usb_ncm` RW `sysctl` (`0`=off, `1`=force-on, `2`=auto) into `PianoDwc3.cpp` (publishing `piano-usb-ncm`, `piano-usb-ncm-ip`, `piano-usb-ncm-mac`) and `PianoUsbHost.cpp` (publishing `piano-usbhost-ncm` and refusing/returning from host mode when `piano-usb-ncm=1`).
 2. **No fixed link-local setup scripts or LaunchDaemon**:
    - **Fixed**: Added `tools/macos-lab/setup-ncm-host.sh` (`169.254.77.1/24`, auto-detects Mac `kNetHostMac` `025049414E03` or `networksetup` port name), `tools/macos-lab/setup-ncm-tablet.sh` (`169.254.77.2/24`, auto-detects tablet `kNetDeviceMac` `025049414E02` or `PianoUsbNet` IORegistry entry, checks `sshd` listener), and optional `tools/macos-lab/com.muyu.ncm.plist` (installed via `install.sh --with-ncm`).
-3. **Lab tooling hardcoded Wi-Fi `10.66.255.43`**:
-   - **Fixed**: Added `muyu-lab select-host`, `muyu-lab ncm-up`, and `ncm` status in `muyu-lab health`. Updated `tools/iterate.sh` (including re-probing in the post-reboot `health` wait loop) and `tools/bench/run.sh` to probe `169.254.77.2:22` first and fall back to `MUYU_HOST` (`10.66.255.43`).
+3. **Lab tooling hardcoded Wi-Fi `<tablet-ip>`**:
+   - **Fixed**: Added `muyu-lab select-host`, `muyu-lab ncm-up`, and `ncm` status in `muyu-lab health`. Updated `tools/iterate.sh` (including re-probing in the post-reboot `health` wait loop) and `tools/bench/run.sh` to probe `169.254.77.2:22` first and fall back to `MUYU_HOST` (`<tablet-ip>`).
 4. **No unit tests for role override, IP/framing helpers, or endpoint selection**:
    - **Fixed**: Added `drivers/soc/usb/host/PianoUsbHost/tests/ncm_lab_host.cpp` (wired into `drivers/soc/usb/host/tests/run-host-tests.sh`) and `UsbNcmLabTests` in `tests/tools/test_macos_lab.py`.
 5. **Stale note in `drivers/soc/usb/host/README.md`**: Line 76 claimed `PianoDwc3` did not enable NCM callbacks, even though `PianoDwc3.cpp` already wired `piano-usb-net=1`. Updated that line.
@@ -81,7 +81,7 @@ Direct USB-C Ethernet link between the Mac host (`169.254.77.1/24`) and Xiaomi P
 
 `tools/iterate.sh` and `tools/bench/run.sh` automatically call `tools/macos-lab/muyu-lab select-host`:
 - Probes `MUYU_NCM_HOST` (`169.254.77.2`) TCP port `22` (timeout `MUYU_PROBE_TIMEOUT_S`, default `1.0` s).
-- Uses `169.254.77.2` when reachable, otherwise falls back to `MUYU_HOST` (`10.66.255.43`).
+- Uses `169.254.77.2` when reachable, otherwise falls back to `MUYU_HOST` (`<tablet-ip>`).
 - Explicit `--host` (`iterate.sh`) or `MUYU_HOST` (`bench/run.sh`) bypasses probing.
 - Set `MUYU_LAB_DISABLE_NCM=1` to force Wi-Fi fallback.
 
