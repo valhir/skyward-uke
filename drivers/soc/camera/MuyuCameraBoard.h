@@ -215,17 +215,25 @@ inline constexpr uint32_t kCamRear             = 0U; // qcom,cam-sensor0
 inline constexpr uint32_t kCamFront            = 1U; // qcom,cam-sensor1 (aon-camera-id=0)
 inline constexpr uint32_t kCamCount            = 2U;
 
-// Verified module identities from ODM com.qti.sensormodule.o81_*.bin + live FDT.
-// Chip IDs are intentionally NOT listed here until verified against real sensor
-// register reads; kDefaultProbeTable in MuyuCameraCore.h remains nullptr (fail-closed).
+// Verified module identities & probe results from Android live dmesg (Z64):
+//   - Rear:  o81_qtech_s5kjn1sq03_wide_i  slot:0  slave_addr(8b):0x20 (7b:0x10)  sensor_id:0x38e1
+//   - Front: o81_aac_ov32d40_front_i      slot:1  slave_addr(7b):0x20 (6-0020)     sensor_id:0x5632
+// Chip ID register addresses (Samsung 0x0000 / OmniVision 0x300A) remain
+// 待对照 muyu 实时 FDT/厂商模块核实 until confirmed by live CCI0/SE8 read-only probe;
+// kDefaultProbeTable in MuyuCameraCore.h remains nullptr (fail-closed) until then.
 inline constexpr const char *kRearSensorName   = "S5KJN1SQ03"; // Samsung (Qtech wide)
 inline constexpr const char *kRearModuleName   = "o81_qtech_s5kjn1sq03_wide_i";
+inline constexpr uint8_t     kRearSensorI2cAddr7 = 0x10U;      // 8-bit 0x20 from live dmesg
+inline constexpr uint16_t    kRearExpectedChipId = 0x38E1U;    // verified live from Android dmesg
+inline constexpr uint16_t    kRearChipIdRegProvisional = 0x0000U; // 待对照 muyu 实时 FDT/厂商模块核实
 inline constexpr const char *kRearActuatorName = "GT9764";     // qcom,actuator0 (phandle 0x5da)
 inline constexpr const char *kRearEepromName   = "GT24O128E";  // qcom,eeprom0 (phandle 0x5dc)
 inline constexpr uint32_t    kRearFlashPhandle = 0x5DBU;       // qcom,camera-flash0
 
 inline constexpr const char *kFrontSensorName  = "OV32D40";    // OmniVision (AAC front, AON, 0x20, fixed-focus)
 inline constexpr const char *kFrontModuleName  = "o81_aac_ov32d40_front_i";
+inline constexpr uint16_t    kFrontExpectedChipId = 0x5632U;   // verified live from Android dmesg
+inline constexpr uint16_t    kFrontChipIdRegProvisional = 0x300AU; // 待对照 muyu 实时 FDT/厂商模块核实
 inline constexpr const char *kFrontEepromName  = "P24C64E";    // qcom,eeprom1 (phandle 0x5df, addr 0x51)
 
 struct SensorSupplySpec {

@@ -14,11 +14,10 @@ class SeedSettingsTest(unittest.TestCase):
         # Spotlight (campo) and Applications must NOT be disabled.
         self.assertNotIn('com.apple.campo', seed.DESKTOP_DISABLED)
         self.assertNotIn('com.apple.campo', seed.USER_DISABLED)
-        # Unnecessary entries removed in erhai 0.14.0.
-        self.assertNotIn('com.apple.AppSSODaemon', seed.DESKTOP_DISABLED)
+        # Unnecessary msrpc entries removed in erhai 0.14.0.
         for job in seed.DESKTOP_DISABLED:
             self.assertFalse(job.startswith('com.apple.msrpc.'), job)
-        # Core harmful daemons stay disabled.
+        # Core harmful daemons stay disabled (AppSSODaemon SIGABRTs on macOS 27.3 and deadlocks Safari/CFNetwork).
         for required in (
             'com.apple.watchdogd',
             'com.apple.mobileactivationd',
@@ -26,6 +25,7 @@ class SeedSettingsTest(unittest.TestCase):
             'com.apple.security.xprotectd',
             'com.apple.endpointsecurity.endpointsecurityd',
             'com.apple.modelcatalogd',
+            'com.apple.AppSSODaemon',
         ):
             self.assertIn(required, seed.DESKTOP_DISABLED)
         # Per-user Apple Intelligence model downloader stays disabled.

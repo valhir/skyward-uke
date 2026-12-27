@@ -11,6 +11,7 @@
 #include "MuyuAudio.h"
 #include "MuyuAudioAcf.h"
 #include "MuyuSpeakerEq.h"
+#include "SpeakerDrc.h"
 #include "MuyuMicBoard.h"
 #include "MuyuAdspGlink.h"
 #include "PlaybackAmps.h"
@@ -53,11 +54,13 @@ inline void IODelay(unsigned us) {
 namespace {
 
 void testOutputVolume() {
-    assert(ERHAI_OUTPUT_VOLUME_FLOOR_DB == -42);
+    assert(ERHAI_OUTPUT_VOLUME_FLOOR_DB == -58);
     assert(erhai_output_volume_q15(-5) == 0);
     assert(erhai_output_volume_q15(0) == 0);
-    assert(erhai_output_volume_q15(1) == 273);
-    assert(erhai_output_volume_q15(50) == 2920);
+    assert(erhai_output_volume_q15(1) == 41);
+    assert(erhai_output_volume_q15(20) == 328);
+    assert(erhai_output_volume_q15(50) == 2387);
+    assert(erhai_output_volume_q15(60) == 4628);
     assert(erhai_output_volume_q15(100) == ERHAI_OUTPUT_VOLUME_Q15_ONE);
     assert(erhai_output_volume_q15(200) == ERHAI_OUTPUT_VOLUME_Q15_ONE);
 
@@ -79,7 +82,8 @@ void testSpeakerMix() {
     assert(muyu_clamp_atten(0x17) == kMinCoreAudioAtten);
     assert(muyu_clamp_atten(0x18) == 0x18);
     assert(muyu_clamp_atten(0x40) == 0x40);
-    assert(muyu_clamp_atten(0x60) == kDefaultCoreAudioAtten);
+    assert(muyu_clamp_atten(0x60) == 0x60);
+    assert(kDefaultCoreAudioAtten == 0x18u);
     assert(muyu_clamp_atten(0x180) == 0x180);
     assert(muyu_clamp_atten(0x300) == kMaxCoreAudioAtten);
 
@@ -135,10 +139,10 @@ void testSpeakerMix() {
 
     // Channel gain composition (master * channel balance * mute)
     assert(muyu_channel_gain_q15(100, 100, false) == ERHAI_OUTPUT_VOLUME_Q15_ONE);
-    assert(muyu_channel_gain_q15(50, 100, false) == 2920);
+    assert(muyu_channel_gain_q15(50, 100, false) == 2387);
     assert(muyu_channel_gain_q15(100, 0, false) == 0);
     assert(muyu_channel_gain_q15(100, 100, true) == 0);
-    assert(muyu_channel_gain_q15(50, 50, false) == (2920 * 2920) / ERHAI_OUTPUT_VOLUME_Q15_ONE);
+    assert(muyu_channel_gain_q15(50, 50, false) == (2387 * 2387) / ERHAI_OUTPUT_VOLUME_Q15_ONE);
 
     // Smooth gain interpolation: fade-in, mute fade-out, opposing L/R balance ramp, partial period continuity
     int16_t smoothIn[100 * 2] = {};
@@ -1022,6 +1026,48 @@ static void testAcfMultiProfileSelector() {
     assert(!badCh.valid && badCh.profile == nullptr);
 }
 
+void testSpeakerDrc() {
+    using namespace muyuaudio;
+    SpeakerDrc drc{};
+
+    // 1. Bypass is bit-for-bit identity.
+    int16_t bypass[4] = {1234, -5678, 32767, -32768};
+    int16_t orig[4] = {1234, -5678, 32767, -32768};
+    drc.processStereoInPlace(bypass, 2u, false);
+    for (size_t i = 0u; i < 4u; ++i) assert(bypass[i] == orig[i]);
+
+    // 2. Silence stays exact zero.
+    int16_t zero[16] = {};
+    drc.processStereoInPlace(zero, 8u, true);
+    for (int16_t s : zero) assert(s == 0);
+
+    // 3. Quiet signal (-24 dBFS, ~2000) gets +6 dB makeup boost (~3990).
+    drc.reset();
+    int16_t quiet[64];
+    for (size_t i = 0u; i < 32u; ++i) {
+        quiet[2u * i] = 2000;
+        quiet[2u * i + 1u] = -2000;
+    }
+    drc.processStereoInPlace(quiet, 32u, true);
+    assert(quiet[62] > 3800 && quiet[62] < 4100);
+    assert(quiet[63] == -quiet[62]);
+
+    // 4. Full-scale transient (INT16_MIN/MAX) never exceeds ceiling (-0.5 dBFS).
+    drc.reset();
+    int16_t loud[512];
+    for (size_t i = 0u; i < 256u; ++i) {
+        loud[2u * i] = (i & 1u) ? -32768 : 32767;
+        loud[2u * i + 1u] = 1000;
+    }
+    drc.processStereoInPlace(loud, 256u, true);
+    for (size_t i = 0u; i < 256u; ++i) {
+        assert(loud[2u * i] <= SpeakerDrc::kCeiling && loud[2u * i] >= -SpeakerDrc::kCeiling);
+        assert(loud[2u * i + 1u] <= SpeakerDrc::kCeiling && loud[2u * i + 1u] >= -SpeakerDrc::kCeiling);
+    }
+    // Stereo linking: quiet right channel is attenuated along with loud left channel.
+    assert(SpeakerDrc::absSample(loud[511]) < 1500);
+}
+
 int main() {
     testOutputVolume();
     testSpeakerMix();
@@ -1036,6 +1082,7 @@ int main() {
     testCaptureVrmOffSymmetry();
     testCaptureClientWantFifoReset();
     testSpeakerEq();
+    testSpeakerDrc();
     testAcfMultiProfileSelector();
     printf("muyu audio_host: all tests passed\n");
     return 0;

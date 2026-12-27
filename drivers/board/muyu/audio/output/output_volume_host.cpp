@@ -62,20 +62,24 @@ void setNumber(Dictionary *d, const char *k, uint64_t v, unsigned)
 
 int main()
 {
-    assert(ERHAI_OUTPUT_VOLUME_FLOOR_DB == -42);
-    assert(ERHAI_OUTPUT_VOLUME_TRANSFER == 5);
+    assert(ERHAI_OUTPUT_VOLUME_FLOOR_DB == -58);
+    assert(ERHAI_OUTPUT_VOLUME_TRANSFER == 0);
     assert(erhai_output_volume_q15(-1) == 0);
     assert(erhai_output_volume_q15(0) == 0);
+    assert(erhai_output_volume_q15(1) == 41);
+    assert(erhai_output_volume_q15(20) == 328);
+    assert(erhai_output_volume_q15(50) == 2387);
+    assert(erhai_output_volume_q15(60) == 4628);
     assert(erhai_output_volume_q15(100) == ERHAI_OUTPUT_VOLUME_Q15_ONE);
     assert(erhai_output_volume_q15(101) == ERHAI_OUTPUT_VOLUME_Q15_ONE);
 
-    // Sign symmetry and rounding at percent=50 (gain=2920): 6*2920/32767 = 0.5347 -> rounds to 1 (was 0).
-    assert(erhai_output_scale_sample(5, erhai_output_volume_q15(50)) == 0);
-    assert(erhai_output_scale_sample(-5, erhai_output_volume_q15(50)) == 0);
-    assert(erhai_output_scale_sample(6, erhai_output_volume_q15(50)) == 1);
-    assert(erhai_output_scale_sample(-6, erhai_output_volume_q15(50)) == -1);
-    assert(erhai_output_scale_sample(31, erhai_output_volume_q15(50)) == 3);
-    assert(erhai_output_scale_sample(-31, erhai_output_volume_q15(50)) == -3);
+    // Sign symmetry and rounding at percent=50 (gain=2387): 7*2387/32767 = 0.5099 -> rounds to 1 (was 0).
+    assert(erhai_output_scale_sample(6, erhai_output_volume_q15(50)) == 0);
+    assert(erhai_output_scale_sample(-6, erhai_output_volume_q15(50)) == 0);
+    assert(erhai_output_scale_sample(7, erhai_output_volume_q15(50)) == 1);
+    assert(erhai_output_scale_sample(-7, erhai_output_volume_q15(50)) == -1);
+    assert(erhai_output_scale_sample(34, erhai_output_volume_q15(50)) == 2);
+    assert(erhai_output_scale_sample(-34, erhai_output_volume_q15(50)) == -2);
 
     // Overflow safety and full-scale identity for every int16_t sample.
     for (int32_t s = INT16_MIN; s <= INT16_MAX; ++s) {
@@ -101,23 +105,20 @@ int main()
     const double rmsTrunc = std::sqrt(sqTrunc / double(count));
     assert(rmsRound < 0.31 && rmsRound < rmsTrunc * 0.6);
 
-    // Verify IOAudio2 level dictionary publishes transfer function 5 (2Over1).
+    // Verify IOAudio2 level dictionary publishes transfer function 0 (linear) and -58 dB floor.
     Dictionary *dict = Dictionary::withCapacity(8);
     assert((erhai_output_level_dictionary<Dictionary, Array>(dict, 50u, setNumber, 2u)));
     assert(dict->numbers["minimum value"] == 0);
     assert(dict->numbers["maximum value"] == 100);
-    assert(dict->numbers["transfer function"] == 5);
+    assert(dict->numbers["transfer function"] == 0);
     assert(dict->numbers["left value"] == 50);
     assert(dict->numbers["center value"] == 50);
     assert(dict->numbers["right value"] == 50);
     assert(dict->rangeMap != nullptr && dict->rangeMap->items.size() == 1);
     auto *range = static_cast<Dictionary *>(dict->rangeMap->items[0]);
     assert(range->numbers["start int value"] == 0);
-    assert(range->numbers["start db value"] == uint64_t(int64_t(-42) << 32));
+    assert(range->numbers["start db value"] == (uint64_t(int64_t(-58)) << 32));
     assert(range->numbers["integer steps"] == 100);
-    // Transfer function 5 (sqrt): 0.5 slider -> raw ~71 -> -12.18 dB (vs -21.0 dB linear-in-dB).
-    const int rawHalf = int(std::lround(std::sqrt(0.5) * 100.0));
-    assert(rawHalf == 71);
     dict->release();
 
     std::printf("output_volume_host: PASS (rmsRound=%.3f vs rmsTrunc=%.3f)\n", rmsRound, rmsTrunc);

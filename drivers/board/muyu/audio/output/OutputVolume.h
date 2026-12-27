@@ -4,31 +4,30 @@
 
 #include <stdint.h>
 
-/* Built-in speaker output shares one -42..0 dB linear-in-dB curve between
- * the IOAudio2 range map published to the HAL (0.42 dB/step) and the PCM gain
- * applied in MuyuPlayback. Raw 0 is exact silence; raw 1..100 maps -41.58..0 dB
- * as Q15 (32767 = 0 dB). */
-#define ERHAI_OUTPUT_VOLUME_FLOOR_DB (-42)
+/* Built-in speaker output matches Xiaomi Pad 7 Pro (muyu) Android stock
+ * DEFAULT_DEVICE_CATEGORY_SPEAKER_VOLUME_CURVE (default_volume_tables.xml):
+ *   0 = exact silence; 1 -> -58 dB; 20 -> -40 dB; 60 -> -17 dB; 100 -> 0 dB
+ * (piecewise linear in dB as Q15, 32767 = 0 dB). */
+#define ERHAI_OUTPUT_VOLUME_FLOOR_DB (-58)
 #define ERHAI_OUTPUT_VOLUME_STEPS 100
 #define ERHAI_OUTPUT_VOLUME_Q15_ONE 32767
-/* kAudioLevelControlTranferFunction2Over1: the slider is the square of the raw value,
- * so half of the slider maps to raw ~71 (-12.2 dB on this -42..0 dB curve vs -21.0 dB linear-in-dB).
- * 待对照 muyu 实时 FDT/厂商模块核实 (exact Xiaomi Pad 7 Pro Android speaker curve midpoint). */
-#define ERHAI_OUTPUT_VOLUME_TRANSFER 5
+/* kAudioLevelControlTranferFunctionLinear (0): gain[101] directly encodes the
+ * exact Android XML speaker curve without double-warping. */
+#define ERHAI_OUTPUT_VOLUME_TRANSFER 0
 
 static inline int32_t erhai_output_volume_q15(int percent)
 {
     static const int16_t gain[101] = {
-        0, 273, 287, 301, 316, 331, 348, 365, 383, 402,
-        422, 443, 465, 488, 512, 538, 564, 592, 621, 652,
-        685, 719, 754, 791, 831, 872, 915, 960, 1008, 1058,
-        1110, 1165, 1223, 1284, 1347, 1414, 1484, 1558, 1635, 1716,
-        1801, 1890, 1984, 2082, 2185, 2293, 2407, 2526, 2651, 2783,
-        2920, 3065, 3217, 3376, 3544, 3719, 3903, 4097, 4300, 4513,
-        4736, 4971, 5217, 5476, 5747, 6032, 6330, 6644, 6973, 7319,
-        7681, 8062, 8461, 8880, 9320, 9782, 10267, 10775, 11309, 11870,
-        12458, 13075, 13723, 14402, 15116, 15865, 16651, 17476, 18342, 19250,
-        20204, 21205, 22255, 23358, 24515, 25730, 27005, 28342, 29747, 31220,
+        0, 41, 46, 51, 57, 64, 71, 79, 89, 99,
+        110, 123, 137, 153, 170, 190, 212, 236, 263, 294,
+        328, 350, 374, 400, 427, 456, 487, 521, 556, 595,
+        635, 679, 725, 775, 828, 884, 945, 1010, 1079, 1153,
+        1232, 1316, 1406, 1502, 1605, 1715, 1832, 1957, 2091, 2235,
+        2387, 2551, 2725, 2912, 3111, 3324, 3552, 3795, 4054, 4332,
+        4628, 4861, 5104, 5360, 5629, 5911, 6208, 6519, 6846, 7189,
+        7550, 7928, 8326, 8744, 9182, 9642, 10126, 10634, 11167, 11727,
+        12315, 12933, 13581, 14262, 14977, 15728, 16517, 17345, 18215, 19129,
+        20088, 21095, 22153, 23264, 24431, 25656, 26942, 28294, 29712, 31202,
         32767
     };
     if (percent <= 0)

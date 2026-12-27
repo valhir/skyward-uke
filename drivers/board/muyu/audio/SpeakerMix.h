@@ -5,10 +5,10 @@
 
 namespace muyuaudio {
 
-// AW88261 register 5 attenuation (0.125 dB/step): default -12 dB (0x60) keeps micro-speakers
-// conservative without DSP IV feedback while letting muyu-audio-atten tune down to -3 dB (0x18).
+// AW88261 register 5 attenuation (0.125 dB/step): Android stock reads 0x11 (-2.125 dB) at 100/150;
+// default 0x18 (-3 dB) matches Android loudness ceiling while preserving the no-IV micro-speaker floor.
 constexpr uint16_t kMinCoreAudioAtten = 0x18u;     // -3 dB
-constexpr uint16_t kDefaultCoreAudioAtten = 0x60u; // -12 dB
+constexpr uint16_t kDefaultCoreAudioAtten = 0x18u; // -3 dB (was 0x60 / -12 dB)
 constexpr uint16_t kMaxCoreAudioAtten = 0x180u;    // -48 dB
 constexpr unsigned kSoftRampFrames = 96u;          // 2 ms at 48 kHz
 

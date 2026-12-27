@@ -9,7 +9,11 @@
 #   - com.apple.PerfPowerServices, PerfPowerServicesExtended, and powerlogHelperd MUST stay enabled
 #     (and PerfPowerServices is removed from k27-deny-exec in Sample.plist to end 10s respawn/PM hangs).
 #   - com.apple.security.cryptexd stays enabled (disabling it compounded secinitd lookup churn).
-#   - com.apple.AppSSODaemon and com.apple.msrpc.* stay enabled (no harm on this tablet).
+#   - com.apple.msrpc.* stays enabled (no harm on this tablet).
+#   - com.apple.AppSSODaemon is DISABLED (Z64a): on macOS 27.3 it SIGABRTs inside
+#     -[PODaemonCoreProcess initForBaseSystem:] (+[NSString stringWithUTF8String:]) and launchd
+#     throttles it to 320 s, deadlocking Safari/CFNetwork inside
+#     AppSSOProtocol::_canHandleTask -> SOServiceConnection configurationWithCompletion:.
 #   - biometrickitd, nfcd, seld, CommCenter stay enabled (disabling biometrickitd caused coreauthd lookup storms).
 
 com.apple.watchdogd  # Apple's IOWatchdog is not on this board, and the kernel panics when watchdogd exits
@@ -30,3 +34,4 @@ gui/com.apple.SoftwareUpdateNotificationManager  # a badge and notices for macOS
 com.apple.spindump  # heavy stackshot/symbolication storm (native-ktrace-bg-policy only suppresses tailspind)
 gui/com.apple.mediaanalysisd  # background ML media analysis burns 200%+ CPU without an Apple Neural Engine
 gui/com.apple.photoanalysisd  # companion Photos ML analysis without an Apple Neural Engine
+com.apple.AppSSODaemon  # SIGABRT in initForBaseSystem: on macOS 27.3; deadlocks Safari/CFNetwork in AppSSOProtocol::_canHandleTask

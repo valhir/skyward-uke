@@ -11,6 +11,7 @@
 #include "AudioGpr.h"
 #include "MuyuAudioAcf.h"
 #include "MuyuSpeakerEq.h"
+#include "SpeakerDrc.h"
 #include "SpeakerMix.h"
 #include "output/AudioCapture.h"
 #include "output/AudioPcm.h"
@@ -40,7 +41,7 @@ namespace muyuadsp {
 namespace {
 struct AudioConfig {
   bool play = false, tone = false, slotTest = false, coreAudio = false, audioSwapLR = false;
-  bool coreAudioMic = false, micTest = false, eqEnabled = false;
+  bool coreAudioMic = false, micTest = false, eqEnabled = false, drcEnabled = true;
   uint16_t audioAtten = 0x60;
   unsigned acfSlot = 0u;
   int32_t micAdcGain = -1, micDecGain = -1;
@@ -59,6 +60,7 @@ AudioConfig buildAudioConfig()
   cfg.audioAtten = muyuaudio::muyu_clamp_atten(adspBootArg("muyu-audio-atten", muyuaudio::kDefaultCoreAudioAtten));
   cfg.audioSwapLR = adspBootArg("muyu-audio-swap-lr", 0) != 0;
   cfg.eqEnabled = adspBootArg("muyu-audio-eq", 0) != 0;
+  cfg.drcEnabled = adspBootArg("muyu-audio-drc", 1) != 0;
   cfg.acfSlot = muyuaudio::clampAcfSlot(adspBootArg("muyu-audio-acf-slot", 0));
   const uint32_t adcGain = adspBootArg("muyu-mic-adc-gain", 0xffffffffu);
   const uint32_t decGain = adspBootArg("muyu-mic-dec-gain", 0xffffffffu);
@@ -518,8 +520,10 @@ bool MuyuAudioBackend::start(IOService *provider)
   playback.targetAtten = gCfg.audioAtten;
   playback.swapLR = gCfg.audioSwapLR;
   playback.eqEnabled = gCfg.eqEnabled;
+  playback.drcEnabled = gCfg.drcEnabled;
   playback.acfSlot = gCfg.acfSlot;
   playback.speakerEq.reset();
+  playback.speakerDrc.reset();
   IOLockUnlock(gAudioLock);
   if (gCfg.micAdcGain >= 0 || gCfg.micDecGain >= 0) {
     muyucapture::setCaptureHardwareGain(gCfg.micAdcGain, gCfg.micDecGain);

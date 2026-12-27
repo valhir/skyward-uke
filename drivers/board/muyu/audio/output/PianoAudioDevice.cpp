@@ -461,7 +461,7 @@ void PianoAudioDevice::publish(IORegistryEntry *e) {
         setNumber(e, piano_audio_left_level_key(), volLeft);
         setNumber(e, piano_audio_right_level_key(), volRight);
         setNumber(e, "piano-audio-output-gain-q15", muted ? 0 : erhai_output_volume_q15(int(vol)));
-        e->setProperty("piano-audio-output-zero", "raw0=silence;finite-db-floor=-42;raw1-100=db-linear");
+        e->setProperty("piano-audio-output-zero", "raw0=silence;finite-db-floor=-58;raw1-100=xml-curve");
     }
 }
 
