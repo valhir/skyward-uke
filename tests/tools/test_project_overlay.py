@@ -1278,11 +1278,16 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
                 "securetoken-disable",
                 "muyu-rotate",
                 "boot-switch",
+                "PianoVideoService.bundle",
             ],
         )
         self.assertEqual(
             manifest["mounts"],
-            ["Library/Application Support/Muyu", "Library/Audio/Plug-Ins/HAL"],
+            [
+                "Library/Application Support/Muyu",
+                "Library/Audio/Plug-Ins/HAL",
+                "System/Library/Video/Plug-Ins",
+            ],
         )
         paths = {e["path"] for e in manifest["entries"]}
         self.assertIn("Library/Application Support/Muyu/libexec/muyu-osk", paths)
@@ -1307,6 +1312,18 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
         )
         self.assertIn("Library/Application Support/Muyu/bin/muyu-battery-limit", paths)
         self.assertIn("Library/Audio/Plug-Ins/HAL/PianoMicNS.driver/Contents/MacOS/PianoMicNS", paths)
+        self.assertIn(
+            "System/Library/Video/Plug-Ins/PianoVideoService.bundle/Contents/Info.plist",
+            paths,
+        )
+        self.assertIn(
+            "System/Library/Video/Plug-Ins/PianoVideoService.bundle/Contents/MacOS/PianoVideoService",
+            paths,
+        )
+        self.assertIn(
+            "System/Library/Video/Plug-Ins/PianoVideoService.bundle/Contents/_CodeSignature/CodeResources",
+            paths,
+        )
         self.assertIn("Library/Application Support/Muyu/share/preferences/com.apple.airplay.plist", paths)
         self.assertIn("Library/Application Support/Muyu/share/preferences/com.apple.coremedia.plist", paths)
         self.assertIn(

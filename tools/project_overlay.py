@@ -74,12 +74,15 @@ DISALLOWED_SHARED_DIRS = (
 
 # Daily-driver userland suite staged into the read-only Project Overlay (mixed16k: 16384 B pages).
 # Binaries and LaunchAgents live under Library/Application Support/Muyu (never over
-# DISALLOWED_SHARED_DIRS); PianoMicNS.driver mounts directly at Library/Audio/Plug-Ins/HAL.
+# DISALLOWED_SHARED_DIRS); PianoMicNS.driver mounts directly at Library/Audio/Plug-Ins/HAL,
+# and PianoVideoService.bundle union-mounts at System/Library/Video/Plug-Ins (MNT_RDONLY | MNT_UNION).
 DAILY_DRIVER_SUPPORT_ROOT = "Library/Application Support/Muyu"
 DAILY_DRIVER_HAL_ROOT = "Library/Audio/Plug-Ins/HAL"
+DAILY_DRIVER_VIDEO_PLUGINS_ROOT = "System/Library/Video/Plug-Ins"
 DAILY_DRIVER_MOUNTS = (
     DAILY_DRIVER_SUPPORT_ROOT,
     DAILY_DRIVER_HAL_ROOT,
+    DAILY_DRIVER_VIDEO_PLUGINS_ROOT,
 )
 DAILY_DRIVER_DEFAULT_PAGESIZE = 16384
 DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
@@ -296,6 +299,35 @@ DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
                 "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchDaemons/org.muyu.boot-healthy.plist",
                 "mode": "0644",
                 "runtime_link": "/Library/LaunchDaemons/org.muyu.boot-healthy.plist",
+            },
+        ),
+    },
+    {
+        "name": "PianoVideoService.bundle",
+        "source_dir": "userland/video-service",
+        "build_cmd": (
+            "python3",
+            "userland/video-service/build.py",
+            "<out>/piano-video-service",
+            "--codesign-pagesize",
+            "16384",
+        ),
+        "signed_macho": True,
+        "entries": (
+            {
+                "artifact": "piano-video-service/install/System/Library/Video/Plug-Ins/PianoVideoService.bundle/Contents/Info.plist",
+                "target": f"{DAILY_DRIVER_VIDEO_PLUGINS_ROOT}/PianoVideoService.bundle/Contents/Info.plist",
+                "mode": "0644",
+            },
+            {
+                "artifact": "piano-video-service/install/System/Library/Video/Plug-Ins/PianoVideoService.bundle/Contents/MacOS/PianoVideoService",
+                "target": f"{DAILY_DRIVER_VIDEO_PLUGINS_ROOT}/PianoVideoService.bundle/Contents/MacOS/PianoVideoService",
+                "mode": "0755",
+            },
+            {
+                "artifact": "piano-video-service/install/System/Library/Video/Plug-Ins/PianoVideoService.bundle/Contents/_CodeSignature/CodeResources",
+                "target": f"{DAILY_DRIVER_VIDEO_PLUGINS_ROOT}/PianoVideoService.bundle/Contents/_CodeSignature/CodeResources",
+                "mode": "0644",
             },
         ),
     },
@@ -2157,7 +2189,8 @@ def build_daily_driver_overlay_manifest(
     All Mach-O components are required to be signed with ``pagesize`` (default 16384 for
     mixed16k). Target paths respect DISALLOWED_SHARED_DIRS: executables, LaunchAgents,
     LaunchDaemons, and AirPlay preferences stage under Library/Application Support/Muyu,
-    while PianoMicNS.driver mounts directly under Library/Audio/Plug-Ins/HAL.
+    while PianoMicNS.driver mounts directly under Library/Audio/Plug-Ins/HAL and
+    PianoVideoService.bundle union-mounts under System/Library/Video/Plug-Ins.
     """
     validate_pagesize(pagesize)
     root = Path(artifact_root)

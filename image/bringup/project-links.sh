@@ -114,6 +114,10 @@ ROTATE_BIN_TARGET="${MUYU_ROTATE_BIN_TARGET:-/Library/Application Support/Muyu/l
 ROTATE_PLIST_SRC="${MUYU_ROTATE_PLIST_SRC:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist}"
 ROTATE_PLIST_LINK="${MUYU_ROTATE_PLIST_LINK:-${DATA_ROOT}/Library/LaunchAgents/org.muyu.rotate.plist}"
 ROTATE_PLIST_TARGET="${MUYU_ROTATE_PLIST_TARGET:-/Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist}"
+VIDEO_SVC_SYS_BUNDLE="${MUYU_VIDEO_SVC_SYS_BUNDLE:-${SYS_ROOT}/System/Library/Video/Plug-Ins/PianoVideoService.bundle}"
+VIDEO_SVC_OVERLAY_BUNDLE="${MUYU_VIDEO_SVC_OVERLAY_BUNDLE:-${SYS_ROOT}/Library/Application Support/Muyu/Video/Plug-Ins/PianoVideoService.bundle}"
+VIDEO_SVC_LINK="${MUYU_VIDEO_SVC_LINK:-${DATA_ROOT}/Library/Video/Plug-Ins/PianoVideoService.bundle}"
+VIDEO_SVC_TARGET="${MUYU_VIDEO_SVC_TARGET:-/Library/Application Support/Muyu/Video/Plug-Ins/PianoVideoService.bundle}"
 GUI_QUIET_PLIST="${MUYU_GUI_QUIET_PLIST:-${DATA_ROOT}/Library/LaunchAgents/org.muyu.gui-quiet.plist}"
 LAUNCHD_DB_DIR="${MUYU_LAUNCHD_DB_DIR:-${DATA_ROOT}/private/var/db/com.apple.xpc.launchd}"
 PLISTBUDDY="${MUYU_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
@@ -670,6 +674,46 @@ wire_rotate_agent() {
     fi
 }
 
+# Step E3b: Idempotent PianoVideoService.bundle fallback symlink wiring.
+# Primary path is /System/Library/Video/Plug-Ins/PianoVideoService.bundle via
+# MNT_RDONLY | MNT_UNION in the Project Overlay; when already present there, do
+# not duplicate it under /Library/Video/Plug-Ins. If an overlay staged the
+# bundle under /Library/Application Support/Muyu/Video/Plug-Ins instead, link
+# /Library/Video/Plug-Ins/PianoVideoService.bundle idempotently.
+wire_video_service() {
+    if [ -f "${VIDEO_SVC_SYS_BUNDLE}/Contents/Info.plist" ]; then
+        return 0
+    fi
+    if [ ! -f "${VIDEO_SVC_OVERLAY_BUNDLE}/Contents/Info.plist" ]; then
+        return 0
+    fi
+
+    vsvc_dir="$(dirname "$VIDEO_SVC_LINK")"
+    if ! mkdir -p "$vsvc_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$vsvc_dir" >&2
+        return 0
+    fi
+
+    cur_target=""
+    if [ -L "$VIDEO_SVC_LINK" ]; then
+        cur_target="$(readlink "$VIDEO_SVC_LINK" 2>/dev/null || true)"
+    fi
+    if [ "$cur_target" != "$VIDEO_SVC_TARGET" ]; then
+        if [ -e "$VIDEO_SVC_LINK" ] && [ ! -L "$VIDEO_SVC_LINK" ]; then
+            printf 'muyu-project-links: %s exists and is not a symlink; skipping\n' "$VIDEO_SVC_LINK" >&2
+            return 0
+        fi
+        if ln -sfn "$VIDEO_SVC_TARGET" "$VIDEO_SVC_LINK" 2>/dev/null; then
+            if [ "$(id -u)" -eq 0 ]; then
+                chown -h 0:0 "$VIDEO_SVC_LINK" 2>/dev/null || true
+            fi
+            printf 'muyu-project-links: linked %s -> %s\n' "$VIDEO_SVC_LINK" "$VIDEO_SVC_TARGET" >&2
+        else
+            printf 'muyu-project-links: failed to link %s -> %s\n' "$VIDEO_SVC_LINK" "$VIDEO_SVC_TARGET" >&2
+        fi
+    fi
+}
+
 # Step E4: Idempotent Aqua LaunchAgent to disable and bootout noisy user-session
 # agents (mediaanalysisd, photoanalysisd, ModelCatalogAgent, SoftwareUpdateNotificationManager)
 # after gui/<uid> is live. Early-boot edits to disabled.501.plist via PlistBuddy can be
@@ -887,6 +931,7 @@ wire_boot_healthy
 wire_spotlight_off
 wire_display_override
 wire_rotate_agent
+wire_video_service
 wire_gui_quiet_agent
 apply_erhai_runtime_defaults
 reenable_legacy_system_services

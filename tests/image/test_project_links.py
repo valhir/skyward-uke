@@ -767,6 +767,73 @@ class ProjectLinksTests(unittest.TestCase):
                 "/Library/Application Support/Muyu/LaunchAgents/org.muyu.rotate.plist",
             )
 
+    def test_wire_video_service_fallback_skip_and_self_heal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            sys_root = root / "sys"
+            data_root = root / "data"
+            log = root / "calls.log"
+            log.write_text("")
+            lctl = _make_fake_launchctl(root, log)
+            empty_jobs = root / "empty-jobs"
+            empty_jobs.write_text("")
+            env = {
+                "MUYU_SYS_ROOT": str(sys_root),
+                "MUYU_DATA_ROOT": str(data_root),
+                "MUYU_DEFAULTS": "/usr/bin/true",
+                "MUYU_DSCL": "/usr/bin/true",
+                "MUYU_CHFLAGS": "/usr/bin/true",
+            }
+            link = data_root / "Library/Video/Plug-Ins/PianoVideoService.bundle"
+
+            # 1) Guard: neither overlay location staged -> no symlink created.
+            res0 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res0.returncode, 0, res0.stderr)
+            self.assertFalse(link.exists() or link.is_symlink())
+
+            # 2) Fallback staged under Library/Application Support/Muyu/Video/Plug-Ins -> link created.
+            fallback_plist = (
+                sys_root
+                / "Library/Application Support/Muyu/Video/Plug-Ins/PianoVideoService.bundle/Contents/Info.plist"
+            )
+            fallback_plist.parent.mkdir(parents=True, exist_ok=True)
+            fallback_plist.write_text("<plist/>", encoding="utf-8")
+            res1 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(
+                os.readlink(link),
+                "/Library/Application Support/Muyu/Video/Plug-Ins/PianoVideoService.bundle",
+            )
+
+            # 3) Second run is idempotent (no re-link log).
+            res2 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertNotIn("linked", res2.stderr)
+
+            # 4) Broken/wrong symlink is self-healed.
+            link.unlink()
+            link.symlink_to("/nonexistent/broken.bundle")
+            res3 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertEqual(
+                os.readlink(link),
+                "/Library/Application Support/Muyu/Video/Plug-Ins/PianoVideoService.bundle",
+            )
+
+            # 5) When System/Library/Video/Plug-Ins already union-mounts the bundle,
+            #    wire_video_service skips creating a duplicate fallback link.
+            link.unlink()
+            sys_plist = (
+                sys_root / "System/Library/Video/Plug-Ins/PianoVideoService.bundle/Contents/Info.plist"
+            )
+            sys_plist.parent.mkdir(parents=True, exist_ok=True)
+            sys_plist.write_text("<plist/>", encoding="utf-8")
+            res4 = self._run(empty_jobs, state_dir, lctl, extra_env=env)
+            self.assertEqual(res4.returncode, 0, res4.stderr)
+            self.assertFalse(link.exists() or link.is_symlink())
+
     def test_airplay_420_fallback_writes_and_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
