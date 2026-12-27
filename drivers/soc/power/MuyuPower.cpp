@@ -6,6 +6,7 @@
 #include <Sm8750UsbcContract.h>
 #include "MuyuAdspGlink.h"
 #include "MuyuPowerSource.h"
+#include "MuyuPowerHid.h"
 #include "PmicGlinkUcsi.h"
 #include "MuyuAdspBoot.h"
 #include "MuyuAdc5Gen3.h"
@@ -399,6 +400,31 @@ void publishPowerStatus(const muyuadsp::MuyuAdspStatus &adspSt, const muyupower:
   }
 }
 
+void clearBatteryHidProperties()
+{
+  if (!gService) return;
+  gService->removeProperty(muyupower::kHidTempKey);
+  gService->removeProperty(muyupower::kHidCurrentKey);
+  gService->removeProperty(muyupower::kHidVoltageKey);
+}
+
+void publishBatteryHidProperties(const muyupower::MuyuBatterySnapshot &snap)
+{
+  if (!gService) return;
+  if (!snap.valid) {
+    clearBatteryHidProperties();
+    return;
+  }
+  if (snap.power.temperatureValid) {
+    gService->setProperty(muyupower::kHidTempKey, uint64_t(uint32_t(snap.power.temperatureCenti)), 32);
+  } else {
+    gService->removeProperty(muyupower::kHidTempKey);
+  }
+  const int32_t netUa = muyupower::netChargeCurrentUa(snap.rawCurrentUa, snap.signChargePositive);
+  gService->setProperty(muyupower::kHidCurrentKey, uint64_t(uint32_t(netUa)), 32);
+  gService->setProperty(muyupower::kHidVoltageKey, uint64_t(uint32_t(snap.rawVoltUv)), 32);
+}
+
 void publishBatteryOutsideLock()
 {
   if (!gArgs.power) return;
@@ -462,6 +488,7 @@ void publishBatteryOutsideLock()
         snap.signLocked ? 1u : 0u, snap.signChargePositive ? 1u : 0u, snap.valid ? 1u : 0u);
   }
   muyupower::publishPowerSource(gService, snap, {gArgs.powerEmergency});
+  publishBatteryHidProperties(snap);
   if (snap.valid) {
     muyu_smc_update_gauge(snap.power.installed, snap.power.online,
                           static_cast<int32_t>(snap.power.voltageMv));
@@ -503,6 +530,7 @@ void pmicChannelState(void *, int up)
   IOLockUnlock(gStateLock);
   if (!up && gArgs.power > 0) {
     muyupower::invalidatePowerSource();
+    clearBatteryHidProperties();
     muyu_smc_update_gauge(false, false, 0);
   }
 }
@@ -576,6 +604,7 @@ void fatal(void *)
 {
   if (gArgs.power) {
     muyupower::invalidatePowerSource();
+    clearBatteryHidProperties();
     muyu_smc_update_gauge(false, false, 0);
   }
 }
@@ -1040,6 +1069,9 @@ bool MuyuPower::start(IOService *provider)
           gArgs.standalone, muyupower::PowerStartup::hostCoordinated(gArgs.hostLevel, gArgs.usbLevel), readyPair))
     startTransport();
   registerService();
+  if (gArgs.power > 0) {
+    muyu_hid::publish<MuyuPowerHidService>(this, muyupower::kBatteryHidSensors);
+  }
   if (muyupower::PowerStartup::needsWorker(gArgs.standalone, gArgs.power, muyuAudioStandalone())) {
     thread_t t = nullptr;
     if (kernel_thread_start(powerThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);

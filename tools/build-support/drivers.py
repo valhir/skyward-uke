@@ -728,7 +728,8 @@ def power_driver():
     compile_driver(
         'MuyuPower',
         [power / 'MuyuPower.cpp', power / 'protocol/BatteryBattmgr.c', power / 'MuyuPowerSource.cpp'],
-        [power, power / 'protocol', ADSP, INCLUDE, DRIVERS / 'board/muyu/audio'],
+        [power, power / 'protocol', ADSP, DRIVERS / 'common/hid', INCLUDE, OUTPUT / 'include-shim',
+         DRIVERS / 'board/muyu/audio'],
         defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'MUYU_POWER_GLINK=1'],
         descriptor=power / 'MuyuPower.json',
     )
@@ -786,7 +787,8 @@ def ramblock_driver():
 
 def thermal_driver():
     thermal = DRIVERS / 'soc/thermal'
-    compile_driver('MuyuThermal', [thermal / 'MuyuThermal.cpp'], [INCLUDE],
+    compile_driver('MuyuThermal', [thermal / 'MuyuThermal.cpp'],
+                   [thermal, DRIVERS / 'common/hid', INCLUDE, OUTPUT / 'include-shim'],
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=thermal / 'MuyuThermal.json')
 
 

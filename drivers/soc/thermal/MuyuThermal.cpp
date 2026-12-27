@@ -27,6 +27,7 @@
 #include <string.h>
 #include "MuyuRpmhCmdDb.h"
 #include "Governor.h"
+#include "MuyuThermalHid.h"
 #include "MuyuThermalPressure.h"
 #include "MuyuFrameDeadline.h"
 #include "../../common/power/MuyuBusArbiter.h"
@@ -1570,6 +1571,7 @@ struct PublishCache {
     int32_t batteryPct = -2;
     uint32_t interval = 0, stage = 0, band = 0, validSensors = 0, gpuCap = 0;
     int32_t socMax = kTempInvalidDeci, cpuMax = kTempInvalidDeci, gpuMax = kTempInvalidDeci;
+    int32_t cpu0 = kTempInvalidDeci, cpu1 = kTempInvalidDeci, cpu2 = kTempInvalidDeci;
     int32_t video = kTempInvalidDeci, ddr = kTempInvalidDeci, camera = kTempInvalidDeci;
     int32_t modem = kTempInvalidDeci, aoss = kTempInvalidDeci, batt = kTempInvalidDeci, pmic = kTempInvalidDeci;
     uint64_t inputBoosts = 0, cswBad = 0;
@@ -1677,7 +1679,10 @@ static void publish(IOService *svc, const Snapshot &s)
     setNum32("gpuCapLevel", c.gpuCap, s.cap);
     setTemp("SocMaxDeciC", c.socMax, t.socMaxDeci);
     setTemp("CpuMaxDeciC", c.cpuMax, t.cpuMaxDeci);
-    setTemp("GpuMaxDeciC", c.gpuMax, t.gpuMaxDeci);
+    setTemp(muyu_thermal::kHidCpu0Key, c.cpu0, t.cpu0Deci);
+    setTemp(muyu_thermal::kHidCpu1Key, c.cpu1, t.cpu1Deci);
+    setTemp(muyu_thermal::kHidCpu2Key, c.cpu2, t.cpu2Deci);
+    setTemp(muyu_thermal::kHidGpuKey, c.gpuMax, t.gpuMaxDeci);
     setTemp("VideoDeciC", c.video, t.videoDeci);
     setTemp("DdrDeciC", c.ddr, t.ddrDeci);
     setTemp("CameraMaxDeciC", c.camera, t.cameraDeci);
@@ -3100,6 +3105,7 @@ bool MuyuThermal::start(IOService *provider)
     sysctl_register_oid(&gPowerModeOid);
 
     registerService();
+    muyu_hid::publish<MuyuThermalHidService>(this, muyu_thermal::kThermalHidSensors);
     // Opt-in AppleSMCSensorDispatcher (mTPL -> macOS thermalmonitord). Default 0.
     setProperty("muyu-thermal-level", uint64_t(gThermalLevelEnabled), 32);
     setProperty("muyu-thermal-iopm", uint64_t(gThermalIopmEnabled), 32);

@@ -186,7 +186,7 @@ KEXT_SPECS: dict[str, KextSpec] = {
     "MuyuThermal": KextSpec(
         name="MuyuThermal",
         sources=("drivers/soc/thermal/MuyuThermal.cpp",),
-        includes=("out:include",),
+        includes=("project:drivers/common/hid", "out:include", "out:include-shim", "project:drivers/common/thermal"),
         defines=("U:TARGET_OS_OSX", "TARGET_OS_OSX=1"),
         match_prefixes=("drivers/soc/thermal/",),
     ),
@@ -329,7 +329,9 @@ KEXT_SPECS: dict[str, KextSpec] = {
             "project:drivers/soc/power",
             "project:drivers/soc/power/protocol",
             "project:drivers/soc/adsp",
+            "project:drivers/common/hid",
             "out:include",
+            "out:include-shim",
             "project:drivers/board/muyu/audio",
         ),
         defines=("U:TARGET_OS_OSX", "TARGET_OS_OSX=1", "MUYU_POWER_GLINK=1"),

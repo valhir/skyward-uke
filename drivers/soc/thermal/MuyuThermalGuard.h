@@ -112,6 +112,9 @@ static inline bool frameDemand(uint64_t before, uint64_t after, uint64_t dtMs, u
 struct ThermalSample {
     int32_t socMaxDeci = kTempInvalidDeci;
     int32_t cpuMaxDeci = kTempInvalidDeci;
+    int32_t cpu0Deci = kTempInvalidDeci;
+    int32_t cpu1Deci = kTempInvalidDeci;
+    int32_t cpu2Deci = kTempInvalidDeci;
     int32_t gpuMaxDeci = kTempInvalidDeci;
     int32_t videoDeci = kTempInvalidDeci, ddrDeci = kTempInvalidDeci, cameraDeci = kTempInvalidDeci;
     int32_t modemDeci = kTempInvalidDeci, aossDeci = kTempInvalidDeci;
@@ -143,7 +146,12 @@ static inline ThermalSample sampleSm8635Tsens(bool has0, Read0Fn &&read0, bool h
             }
             if (!i && t > s.aossDeci) s.aossDeci = t;
             if (i && (!ctrl || (ctrl == 1 && i <= 3)) && t > s.cpuMaxDeci) s.cpuMaxDeci = t;
+            if (ctrl == 0) {
+                if (i >= 3 && i <= 10 && t > s.cpu1Deci) s.cpu1Deci = t;
+                if (i >= 11 && i <= 13 && t > s.cpu2Deci) s.cpu2Deci = t;
+            }
             if (ctrl == 1) {
+                if (i >= 1 && i <= 3 && t > s.cpu0Deci) s.cpu0Deci = t;
                 if (i >= 8 && i <= 11 && t > s.gpuMaxDeci) s.gpuMaxDeci = t;
                 if (i == 12) s.videoDeci = t;
                 if (i == 13) s.ddrDeci = t;

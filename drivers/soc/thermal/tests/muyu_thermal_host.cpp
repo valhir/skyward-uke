@@ -64,7 +64,9 @@ int main() {
         uint32_t r1[kTsens1Count] = {};
         for (unsigned i = 0; i < kTsens0Count; ++i) r0[i] = makeStatus(450);
         for (unsigned i = 0; i < kTsens1Count; ++i) r1[i] = makeStatus(420);
+        r0[5] = makeStatus(612);   // cpu-1-* (P-A720)
         r0[12] = makeStatus(835);  // cpu-2-0-1 (Prime-X4)
+        r1[2] = makeStatus(534);   // cpu-0-1 (E-A520)
         r1[9] = makeStatus(790);   // gpuss-1
         auto s = sampleSm8635Tsens(
             true, [&](uint32_t off) { return r0[(off - kTsensStatusBase) / 4u]; },
@@ -73,6 +75,9 @@ int main() {
         CHECK(s.validCount == kTsens0Count + kTsens1Count);
         CHECK(s.socMaxDeci == 835 && s.hottestCtrl == 0 && s.hottestSensor == 12);
         CHECK(s.cpuMaxDeci == 835);
+        CHECK(s.cpu0Deci == 534);
+        CHECK(s.cpu1Deci == 612);
+        CHECK(s.cpu2Deci == 835);
         CHECK(s.gpuMaxDeci == 790);
     }
 
