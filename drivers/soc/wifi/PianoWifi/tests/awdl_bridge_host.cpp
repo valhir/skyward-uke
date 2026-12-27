@@ -426,7 +426,7 @@ static void testTwoCreditHtcBudget()
   auto *bridge = new WifiAwdlBridge();
   HttRx htt;
   MockRadio radio;
-  radio.credits = 2;  // Live WCN7860 WMI endpoint only advertises 2 HTC credits.
+  radio.credits = 2;  // Live WCN7850 WMI endpoint only advertises 2 HTC credits.
   AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan,
                   MockRadio::onPeer, nullptr, nullptr, MockRadio::setRxFilter};
 

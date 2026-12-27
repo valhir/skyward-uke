@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Portable WCN7860 multi-role AWDL radio state machine & bounded mailbox (zero IOKit dependencies).
+// Portable WCN7850 multi-role AWDL radio state machine & bounded mailbox (zero IOKit dependencies).
 // Runs exclusively on PianoWifi's ladder thread via callbacks (`AwdlBridgeIo`), managing:
 //   - Disjoint AWDL VDEV (vdev_id = 1) concurrently with STA (vdev_id = 0),
 //   - Disjoint 16-bit mgmt/data TX desc_id namespaces (0x8001..0xbffe, 0xc001..0xfffe) & 8-slot DMA pool,
 //   - Periodic PSF/MIF sync template transmission with live PhyTxTime/TargetTxTime stamping,
-//   - STA-mode 6-slot WMI Data TX (WCN7860 WMI_VDEV_TYPE_STA single-peer AWDL VDEV),
+//   - STA-mode 6-slot WMI Data TX (WCN7850 WMI_VDEV_TYPE_STA single-peer AWDL VDEV),
 //   - Deterministic VDEV 1 bringup, channel switch, per-radio HTT RX filter management, and teardown
 //     (VDEV_DOWN -> VDEV_STOP -> VDEV_STOPPED -> PEER_FLUSH_TIDS -> PEER_DELETE -> VDEV_DELETE -> DELETE_RESP).
 #pragma once
@@ -20,13 +20,13 @@
 namespace pianowifi {
 
 constexpr uint32_t kAwdlVdevId = 1;
-// WCN7860 WMI_MGMT_TX_SEND echoes the low 16 bits of desc_id in WMI_MGMT_TX_COMPLETION_EVENTID (ath12k wmi.c).
+// WCN7850 WMI_MGMT_TX_SEND echoes the low 16 bits of desc_id in WMI_MGMT_TX_COMPLETION_EVENTID (ath12k wmi.c).
 // Keep AWDL Action (0x8001..0xbffe) and AWDL Data-over-WMI (0xc001..0xfffe) strictly disjoint
 // from STA (1..0x7fff) while avoiding the 0x0000 and 0xffff sentinels.
 constexpr uint32_t kAwdlMgmtDescBase = 0x8000u;
 constexpr uint32_t kAwdlDataDescBase = 0xc000u;
 constexpr uint32_t kAwdlDescSpan = 0x3ffeu;  // 1..0x3ffe (16382 IDs; never 0x0000 or 0xffff)
-// 8 total WMI TX DMA buffers fit WCN7860's 2-credit WMI HTC endpoint without stalling STA control WMI:
+// 8 total WMI TX DMA buffers fit WCN7850's 2-credit WMI HTC endpoint without stalling STA control WMI:
 // 2 action slots cover concurrent PSF + MIF; 6 data slots keep WMI data TX pipelined.
 constexpr uint32_t kAwdlActionSlotCount = 2;
 constexpr uint32_t kAwdlDataSlotCount = 6;
@@ -53,7 +53,7 @@ constexpr uint32_t kAwdlDataRetryDelayMs = 35u;
 constexpr uint32_t kAwdlMaxBringupFailures = 3u;
 constexpr uint32_t kAwdlBackoffMs = 1000u;
 // Reorder queue DMA pool for AWDL BSSID peer (TID 0 QoS = 512 B + TID 16 non-QoS = 128 B = 640 B per bringup).
-// Cycle across 4 distinct slots so WCN7860 REO cache never reuses an address across teardown/re-bringup (boot 10s).
+// Cycle across 4 distinct slots so WCN7850 REO cache never reuses an address across teardown/re-bringup (boot 10s).
 constexpr uint32_t kAwdlReoqBytes = kReoQueueQosBytes + kReoQueueNonQosBytes;
 constexpr uint32_t kAwdlReoqSlots = 4u;
 constexpr uint8_t kAwdlRxFilterAllRadios = (1u << kRxRadios) - 1u;
@@ -1263,7 +1263,7 @@ struct WifiAwdlBridge {
     VdevStart st;
     st.vdevId = kAwdlVdevId;
     st.freq = freqMhz;
-    st.beaconIntervalTu = 100;   // Standard 100 TU cadence so WCN7860 MCC balances vdev 1 alongside en0 (vdev 0)
+    st.beaconIntervalTu = 100;   // Standard 100 TU cadence so WCN7850 MCC balances vdev 1 alongside en0 (vdev 0)
     st.dtimPeriod = 1;
     st.txStreams = chains;
     st.rxStreams = chains;
@@ -1343,7 +1343,7 @@ struct WifiAwdlBridge {
     return n && io.sendWmi(io.ctx, wmiScratch, n) == 1;
   }
 
-  // WCN7860 firmware strictly allows only the single BSS peer on a WMI_VDEV_TYPE_STA VDEV;
+  // WCN7850 firmware strictly allows only the single BSS peer on a WMI_VDEV_TYPE_STA VDEV;
   // creating a second peer triggers a Q6 firmware assert. Reflect peer state directly to PianoAirLink.
   bool processPeerCommands(const AwdlBridgeIo &io)
   {
@@ -1559,7 +1559,7 @@ struct WifiAwdlBridge {
 
   void drainData(const AwdlBridgeIo &io, uint64_t nowMs, bool wmiUsed)
   {
-    // On WMI_VDEV_TYPE_STA, WCN7860 has only the single BSSID peer in AST, so route AWDL Data
+    // On WMI_VDEV_TYPE_STA, WCN7850 has only the single BSSID peer in AST, so route AWDL Data
     // over the dedicated 6-slot WMI Data TX pool (at most one WMI command per ladder turn).
     if (wmiUsed) return;
     // Prioritize bounded NO_ACK retries due for retransmission before pulling new queued frames.

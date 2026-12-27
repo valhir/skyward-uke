@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// RAM16G (docs/extra-ram.md): driver pools in HLOS memory XNU does not manage. DarwinBoot reserves the runs and publishes them in the
+// RAM16G: driver pools in HLOS memory XNU does not manage. DarwinBoot reserves the runs and publishes them in the
 // ADT as /chosen/piano-extra-ram, an array of 24-byte little-endian records {base u64, size u64, bank u32, use u32}:
 //   bank 1 = region1 below XNU's window (0x880000000..0x8b7500000, R1: the GPU tier), bank 0 = region0, the 2 GiB bank at 0x80000000
 //   (R3: firmware/patches/darwinboot/region0-allow.json); use 0 any driver pool, 1 GPU, 2 DSP, 3 video, 4 camera, 5 display.

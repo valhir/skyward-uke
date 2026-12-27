@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoIrq.h: interrupts for piano's native kexts (SM8635 cliffs, k27 XNU at EL1 under Gunyah), and the adaptive polling that stands in
-// when there is none. Shared by PianoDwc3, PianoInput and PianoTouch; PianoKeyboard's change is described in docs/power-irq.md.
-// Facts and the reasoning behind them: docs/power-irq.md. Written for UniXNU-piano; Linux drivers (pinctrl-msm, qcom-pdc,
+// when there is none. Shared by PianoDwc3, PianoInput and PianoTouch; PianoKeyboard's change is described in
+// Facts and the reasoning behind them: Written for UniXNU-piano; Linux drivers (pinctrl-msm, qcom-pdc,
 // spmi-pmic-arb, dwc3) were read as the specification of the hardware only, nothing is taken from their code.
 //
 // What the kernel offers (verified in kernel-k27-0059-native, the native KC's kernel, by its symbol table and disassembly):

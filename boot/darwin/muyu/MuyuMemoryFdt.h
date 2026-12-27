@@ -2,7 +2,7 @@
 // Freestanding SM8635 (muyu) dynamic FDT memory-map parser and FD layout planner.
 //
 // Pure C11 with no heap allocation and no libc I/O dependencies. Matches the
-// contract of tools/muyu_memory_dynamic.py and docs/MUYU-DYNAMIC-MEMORY.md.
+// contract of tools/muyu_memory_dynamic.py and
 #ifndef MUYU_MEMORY_FDT_H
 #define MUYU_MEMORY_FDT_H
 

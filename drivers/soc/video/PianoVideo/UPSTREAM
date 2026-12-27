@@ -42,7 +42,7 @@ Levels 2-4, re-expressed (nothing linked; these files are BSD-2-Clause-Patent, t
     camera.md section 4.3 records the rejected free-group S2CR and S1-only CBAR contract. Re-expressed in VideoSmmu.h; no external
     source text copied. V3 keeps video power/NoC until legal detach and TLB completion, retaining DMA on failure.
   package/common/PianoFirmware.cpp, PianoFirmwareCore.c, PianoFirmwareZlib.c and package/include/PianoFirmware.h: the shared
-    run-time firmware loader, compiled into the kext as they are (not copied; docs/kc-space.md section 6) -> PianoVideo.cpp
+    run-time firmware loader, compiled into the kext as they are (not copied) -> PianoVideo.cpp
     KernelHw::fwRead (one piano_fw_load with the pin tooling/persist/firmware.py stage generates).
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:

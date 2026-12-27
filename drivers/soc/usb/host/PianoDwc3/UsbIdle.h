@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The USB thread's wait between passes (docs/power-irq.md). The loop used to sleep 1 ms after every pass without events, forever:
+// The USB thread's wait between passes. The loop used to sleep 1 ms after every pass without events, forever:
 // about 1000 wake-ups a second with no cable at all. Now the wait follows the link: 1 ms only while something moves (and 200 ms
 // after), 20 ms with a port open (the kernel-log pump), 50 ms configured without an open port, 250 ms with no host (nothing
 // configured and no event for 3 s, or the link in suspend). With the core's interrupt (piano-usb-irq=1: SPI 133) and the producers'

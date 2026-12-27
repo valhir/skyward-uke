@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoDpu: piano's display processor (SM8750 MDSS / DPU 12.0, two bonded DSI 6G controllers, the NT36532 panel) for macOS 27, native
+// PianoDpu: display processor (SM8635 MDSS / DPU 10.0.1, two bonded DSI 6G controllers, CSOT O81 panel) for macOS 27, native
 // at EL1. Design, the staged plan (zero-copy flips, refresh switching, Night Light, panel off/on) and the test plan:
 // Facts and their sources: DpuHw.h. This is level 1 only:
 //   piano-dpu=1  a read-only survey of what the boot stages left driving the panel, logged as "PianoDpu: ..." lines: the display
@@ -13,7 +13,7 @@
 // the bank's own translation of the splash framebuffer in the boot loader's page tables: loads from memory XNU does not own),
 // piano-dpu-measure=MS (the counter interval, default 1000, 20..10000), piano-dpu-delay=S (wait S s first, default 0),
 // piano-dpu-repeat=S with piano-dpu-samples=N (re-measure every S s, N times, default 3: one line each, to see a change after
-// WindowServer starts or the display sleeps). Without piano-dpu the driver declines in probe() and maps nothing. NativeGopDisplay is
+// WindowServer starts or the display sleeps). Default is piano-dpu=2 (piano-dpu=0 declines in probe() and maps nothing). NativeGopDisplay is
 // not touched: this driver never registers a display.
 //   piano-dpu-ahb-vote=N (default 0 at level 1: it stores nothing at all; 1 at level 2, since 2026-11-12) the GCC display AHB branch
 //                before the survey (DpuAhbVote.h): 1 its

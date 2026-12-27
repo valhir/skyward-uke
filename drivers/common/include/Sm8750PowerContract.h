@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The piano power contract: what a native piano driver does for system sleep and idle, and what the kernel offers it
-// (k27 0061 piano-cpuidle, 0062 piano-sleep = suspend-to-idle). docs/power.md §4 is the reference, with the list of what each
+// (k27 0061 piano-cpuidle, 0062 piano-sleep = suspend-to-idle). the reference, with the list of what each
 // driver adds; this header is its code side. Include it as <Sm8750PowerContract.h> (tooling/k27/build-native-kext.py puts
 // package/include on every kext's include path).
 //
-// The sequence a driver sees (docs/power.md §3):
+// The sequence a driver sees:
 //   1. IOPMrootDomain decides to sleep (idle, Apple menu, lid via PianoKeyboard, power key via PianoInput, piano-sleep-test).
 //   2. kIOMessageSystemWillSleep to interested clients; then every driver in the power tree gets setPowerState(kOff) and
 //      acknowledges (here: returns kIOPMAckImplied once done, synchronously, within 1 s).
@@ -20,7 +20,7 @@
 // (panel and backlight off, touch and keyboard scanning stopped, GPU in slumber, links in their low-power state), and every RPMh
 // vote, interconnect bandwidth vote, clock
 // and GDSC the driver holds released or at its floor: the APPS RSC replays its sleep set only when the CPU subsystem goes
-// down, so any active vote left in place keeps CX and DDR up for the whole sleep (Ubuntu's v0.8.0 list; docs/ubuntu-history/
+// down, so any active vote left in place keeps CX and DDR up for the whole sleep (Ubuntu's v0.8.0 list
 // kernel.md §2.1). Never touch a register block whose clocks the driver just gated (DWC3's QSCRATCH with the glue clocks off
 // resets the SoC). Interrupts a driver enabled at the GIC: disabled in kOff unless they are its wake line.
 #ifndef SM8750_POWER_CONTRACT_H
@@ -129,7 +129,7 @@ displayScanout(IOService *dpu)
 
 // SM8635 LLCC island readiness helper removed (0 callers): 待对照 muyu 实时 FDT/厂商模块核实
 
-// k27 0064: cancel the system sleep in progress (piano-sleep-cancel=1; docs/power.md §3.7). From the driver's kOff (setPowerState) or
+// k27 0064: cancel the system sleep in progress (piano-sleep-cancel=1). From the driver's kOff (setPowerState) or
 // its IOPlatformSleepAction (PreSleep), thread context; WHO (its class name is fine, at most 31 bytes shown) and WHY (at most 95) go to
 // the console. Through IOPMrootDomain's platform function, so a kext calling it links with any kernel: kIOReturnSuccess this suspend
 // will not happen (asked now or by an earlier driver); kIOReturnUnsupported refused (piano-sleep-cancel=0, no piano-sleep, or a kernel

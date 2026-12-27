@@ -5,7 +5,7 @@
 This tool implements the host-side manifest validation, Mach-O / fat Mach-O
 CodeDirectory parsing, page-granularity enforcement, full trustcache coverage
 verification, and deterministic tar archive encapsulation described in
-docs/PROJECT-OVERLAY-PLAN.md.
+clean-room project overlay builder.
 
 It uses only the Python standard library plus lazy imports of existing
 repository image/* modules (image/apfs_macos.py, image/build_volumes.py,

@@ -37,7 +37,7 @@
 #include <stdint.h>
 #include <string.h>
 
-// Window binding (UniXNU-piano, 2026-11-13: the 27.3 line's second store, docs/k273-line.md): a store made with a binding (kBound,
+// Window binding (UniXNU-piano, 2026-11-13: the 27.3 line's second store): a store made with a binding (kBound,
 // the window's absolute first LBA at bytes 88..95 of the extension) is resumed only by a kernel that opens it at that LBA and asks
 // for it (data-store-lba=N); a kernel asking for a binding keeps every valid store that is not bound to its LBA (Kept, as another
 // seed's), and makes its new stores bound. Without the request nothing changes: old stores, old kernels, byte for byte. A kernel

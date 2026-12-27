@@ -4,7 +4,7 @@
 // the charger writes, the RTC), PianoThermal (the ADC's conversions), PianoWifi, PianoBluetooth, PianoCamera, PianoDwc3 (the eUSB2
 // repeater, the restart reason), PianoTorch, PianoInput and PianoUsbHost. Include it as <Sm8750Spmi.h> (tooling/k27/build-native-
 // kext.py puts package/include on every kext's include path) or as "../include/Sm8750Spmi.h" from a kext's own header (the host
-// tests of the kexts compile with their own directory only). docs/spmi-lock.md is the reference.
+// tests of the kexts compile with their own directory only). is the reference.
 //
 // Why (2026-11-12/13, RAM boots of the same payload): with charging at level 2 and PianoThermal's ADC on the bus, PianoWifi's level 1
 // regulator survey failed at random where ESP v3.2 (no PianoThermal, charging level 1) read every regulator: TYPE reads ending with

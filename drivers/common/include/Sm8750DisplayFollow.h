@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Following the panel's display power without polling (docs/policy.md 5.6, docs/power.md "Idle wakeups by driver"):
+// Following the panel's display power without polling:
 // NativeGopDisplay publishes "piano-display-power" (boolean) on every power change call and messages
 // kIOMessageServicePropertyChange (argument: the property's name) on each change; its "piano-display-power-messages" = true says so
 // before it registers. A driver that wants the display's state keeps one sm8750display::Follow, calls start() once (thread context,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests of package/include/Sm8750Spmi.h, the SPMI transaction lock every native kext shares (docs/spmi-lock.md):
+// Host tests of package/include/Sm8750Spmi.h, the SPMI transaction lock every native kext shares:
 //   - the protocol alone: take/give, nesting, the counts, the interrupt mask balanced, the bound's take-over, a lost hold;
 //   - the primitives against one channel: the command word, the byte packing, the retries outside the hold, the drain after a
 //     timeout inside it, a denied read final, readStable;

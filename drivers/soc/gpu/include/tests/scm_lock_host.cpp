@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests of the secure-call lock protocol (package/include/Sm8750ScmLock.h, docs/scm-lock.md):
+// Host tests of the secure-call lock protocol (package/include/Sm8750ScmLock.h):
 //   - take/give: the word goes to the kext's tag and back; nested holds of one kext only count; the last give frees the word;
 //   - waiting: a word held by another kext is waited for in 1 ms sleeps, reported at the first wait, every second and when it
 //     comes free; the wait is recorded (contended, max_wait_ms);

@@ -14,10 +14,10 @@
 //                  before and after, PERST# low, CLKREQ# to its PCIe function, WLAN_EN low 150 ms then high, the PMU's 50 ms,
 //                  SW_CTRL read. The PHY's two LDOs (one of them the UFS PHY's PLL) are read, never voted.
 //   piano-wifi=3   the link: the GDSCs, the RCG sources, the branch votes (under PianoA830's GCC vote lock), the TCSR reference
-//                  gate, the block resets, the PARF set-up, the QMP v7 PHY sequence, the BDF-to-SID entry of the endpoint, the root
-//                  port, PERST# released, the LTSSM, L0, the configuration window, `17cb:110e`, the memory window, BAR0, and the
+//                  gate, the block resets, the PARF set-up, the QMP v6 PHY sequence, the BDF-to-SID entry of the endpoint, the root
+//                  port, PERST# released, the LTSSM, L0, the configuration window, `17cb:1107`, the memory window, BAR0, and the
 //                  SMMU stream 0x1401 through a bypass context bank.
-//   piano-wifi=4   MHI: the DMA window, the MHI registers in BAR0, `image/peach/amss20.bin` read at run time from the tablet's own
+//   piano-wifi=4   MHI: the DMA window, the MHI registers in BAR0, `image/kiwi/amss20.bin` read at run time from the tablet's own
 //                  modem_a, BHI (the boot loader), the MHI contexts, BHIe (the rest of the image), mission mode.
 //   piano-wifi=5   QMI: the chip's two IPC router channels over MHI, the router itself, and the WLAN firmware's QMI service — the
 //                  radio's and the chip's capability, the indication registration, the host capability, the firmware's memory
@@ -29,7 +29,7 @@
 //                  complete), that interface's service-ready and ready events, the host's initialisation with this chip's
 //                  resource configuration, a station virtual device, and then a **passive scan**: the networks it finds are
 //                  logged (the address masked unless piano-wifi-bssid=1) and published as the property piano-wifi-scan, which
-//                  PianoWifiEthernet's en1 and tooling/native/piano-wifi read. The scan is stopped and the virtual device
+//                  PianoWifiEthernet's en0 and tooling/native/piano-wifi read. The scan is stopped and the virtual device
 //                  deleted before the level ends. No association, no keys and no data path: those are levels 7 and 8.
 //                  piano-wifi=6 implies the mode message of level 5 (the firmware's radio must be running), so it switches
 //                  piano-wifi-mode on by itself.
@@ -38,8 +38,8 @@
 // S s, N times, default 3, one summary line each), piano-wifi-hwcg=1 (count a hardware-gated, voted branch under HW_CTL that reads
 // CLK_OFF as running), piano-wifi-smmu=0 / piano-wifi-cmddb=0 (skip those reads), piano-wifi-gen=N (the target link speed, default
 // 2), piano-wifi-physeq=0 (only the PHY sequence's frame writes), piano-wifi-rcg=0 (leave the aux/rchng sources alone),
-// piano-wifi-blind=1 (vote a rail whose PMIC state could not be read), piano-wifi-release=1 (on a failure withdraw the enable of
-// the rails this driver enabled), piano-wifi-stop=N (return after step N), piano-wifi-dma=M (the DMA window in MiB, default 24),
+// piano-wifi-blind=0 (hardcoded off), piano-wifi-release=0 (hardcoded off), piano-wifi-stop=N (return after step N),
+// piano-wifi-dma=M (DMA window in MiB; default 128 with IOVA / 64 without at level >= 5, 24 at level < 5),
 // piano-wifi-fwtimeout=MS (the deadline of each MHI phase, default 20000), piano-wifi-qmitimeout=MS (the deadline of each level 5
 // step, default 10000), piano-wifi-iova=1 (give the endpoint's stream a translating context bank whose 32-bit window maps the DMA
 // window, instead of the bypass bank of level 3: the only way to hand this chip a 32-bit address, since piano's XNU memory is all
@@ -47,7 +47,7 @@
 // which is level 6's doorway), piano-wifi-shadow=1 (the shadow register list in that configuration),
 // piano-wifi-wmitimeout=MS (the deadline of each level 6 step, default 10000), piano-wifi-scanwait=MS (how long the scan itself
 // may take, default 12000), piano-wifi-l6pre=N (the radio's set-up between the firmware's ready event and level 6's virtual
-// device, default 0x3f = 63: bit 0 the hardware mode, 1 the radio's six parameters, 2 the channel list of its regulatory event,
+// device, default kPreDailyDefault = 9892799: bit 0 the hardware mode, 1 the radio's six parameters, 2 the channel list of its regulatory event,
 // 3 a device address that is never all zeros, 4 wait for that event first, 5 pace the commands apart, 6 no scan at all — docs
 // §10.27) with piano-wifi-l6regwait/l6pace/l6hold (2000, 50, 8000 ms),
 // piano-wifi-short=1 (level 6 only: request channels 1, 6 and 11 where allowed),
@@ -66,13 +66,12 @@
 // from the boot loader's doorbell to the end of the ladder are held in memory and printed afterwards, so that the console never
 // stalls the host while the firmware waits for it; since the sixth round a helper thread prints them at every phase change and
 // within a second), piano-wifi-wake=0 (no device wake doorbell at mission mode), and piano-wifi-deadline=MS (the hard deadline of
-// each of levels 4, 5 and 6, default 60000, docs §10.25). Without piano-wifi the driver declines in probe() and maps nothing.
+// each of levels 4, 5 and 6, default 60000). Default is piano-wifi=8 (piano-wifi=0 declines in probe() and maps nothing).
 //
 // Power (package/include/Sm8750PowerContract.h): the radio is off unless piano-wifi>=2, since nothing below that level votes a
 // rail or releases PERST#. From level 2 on the driver joins the power tree, and its only power state change is to stop the
 // radio on a suspend: the scan is stopped, the virtual device deleted, the copy engine's rings disabled, WLAN_EN taken low and
-// PERST# asserted. The rails stay voted (Bluetooth shares them) and nothing is brought back on the wake: the Wi-Fi path is off
-// until the next boot, which is what an attended bring-up level should do to the battery. The stop waits for the ladder's own
+// PERST# asserted. The rails stay voted (Bluetooth shares them); wake restart behavior is controlled by sleepOff. The stop waits for the ladder's own
 // thread instead of racing it, so setPowerState answers with a deadline and acknowledges when it is done.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -10831,7 +10830,7 @@ void PianoWifi::thread(void *self, wait_result_t)
 // §10.14; level 8's default parks it and the wake's restart brings it back, below). Stopping it waits for the ladder's own
 // thread (at most 2 s) and then for the chip to take the two commands (at most 1 s), which is longer than the one second a
 // synchronous answer may take — so the answer is a deadline in microseconds and an acknowledgement when it is done
-// (docs/power.md §4), and the waiting happens on a thread of its own.
+//, and the waiting happens on a thread of its own.
 IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
 {
   if (!__atomic_load_n(&hardwareWorkerStarted, __ATOMIC_ACQUIRE)) return sm8750power::kAckNow;

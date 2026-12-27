@@ -25,7 +25,7 @@
 // Note: 120 <-> 60 Hz VFP-only switching (vtotal 2310 <-> 4620) is implemented in DpuRefresh.h.
 // Extending VFP-only switching to 30 Hz (vtotal = 9240) and updating IOMFB VRR attributes in
 // NativeGopDisplay/GopRefresh.h remain staged behind live-FDT/device qualification (see
-// docs/WAVE3-PW3-POWER.md).
+//).
 #pragma once
 
 #include <stdint.h>

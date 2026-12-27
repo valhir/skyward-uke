@@ -7,7 +7,7 @@
 //     disp_rsc@af20000 (DRV-0, tcs-offset 0x1c00, tcs-stride 0x150), mdss_dsi0/1 (v2.8), mdss_dsi_phy0/1 (v5.2, 4nm),
 //     qcom,mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid (reset GPIO 2, VSP GPIO 74, VSN GPIO 75, 30 bpp, 1.18919 GHz).
 //   - Existing verified repo headers: DpuHw.h, DpuSurvey.h, DpuPanel.h, DpuSlices.h.
-//   - docs/DPU-CURSOR-AUDIT.md (DPU 10.0.1 live winZ11 readback) and docs/S2IDLE-SM8635-AUDIT.md (DISP_RSC stride).
+//   - (DPU 10.0.1 live winZ11 readback) and (DISP_RSC stride).
 //
 // Safe two-level piano-dpu-panel contract:
 //   0  off (explicit opt-out).

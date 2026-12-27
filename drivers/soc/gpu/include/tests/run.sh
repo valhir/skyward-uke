@@ -1,8 +1,8 @@
 #!/bin/bash
-# Host tests of package/include's shared protocols: Sm8750ScmLock.h (the kernel-wide secure-call lock, docs/scm-lock.md),
-# PianoWcnRails.h (the WCN7860 PMU's rails shared by Wi-Fi and Bluetooth) and Sm8750MmVotes.h (the
+# Host tests of package/include's shared protocols: Sm8750ScmLock.h (the kernel-wide secure-call lock),
+# PianoWcnRails.h (the WCN7850 PMU's rails shared by Wi-Fi and Bluetooth) and Sm8750MmVotes.h (the
 # MXC/MMCX/MM1 votes shared by video and camera) and Sm8750Spmi.h (the SPMI transaction lock every
-# kext that drives the PMIC arbiter shares, docs/spmi-lock.md: its test runs PianoWifi's, PianoPower's, PianoInput's, PianoThermal's
+# kext that drives the PMIC arbiter shares: its test runs PianoWifi's, PianoPower's, PianoInput's, PianoThermal's
 # and PianoTorch's own accessors at once on a model of the arbiter). The build scripts of PianoA830, PianoPower, PianoVideo,
 # PianoCamera, PianoBluetooth and PianoWifi run it before their own tests (one full image build runs it several times already).
 set -euo pipefail
@@ -33,7 +33,7 @@ for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host extra_ram_hos
   "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" -I "$P/../package" "$P/tests/$t.cpp" -o "$T/$t"
   "$T/$t"
 done
-# PianoExtraRam.h's allow/never tables against firmware/patches/darwinboot/region0-allow.json (docs/extra-ram.md).
+# PianoExtraRam.h's allow/never tables against firmware/patches/darwinboot/region0-allow.json.
 if [[ -f "$ROOT/firmware/patches/darwinboot/region0-allow.json" ]]; then
   python3 "$P/tests/region0_allow_check.py"
 else

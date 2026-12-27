@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The kernel-wide secure-call lock: one owner of the secure world's yielding SiP calls (SCM over SMC) at a time, across every native
 // kext that makes them (PianoA830: GPU_INIT_REGS, the SMMU aperture, PAS 13 for the ZAP shader, SET_REMOTE_STATE; PianoPower: PAS 36
-// and 1 for the DSP, PAS shutdown; PianoVideo from its level 3: PAS 9 and MP_VIDEO_VAR). docs/scm-lock.md is the reference. Include
+// and 1 for the DSP, PAS shutdown; PianoVideo from its level 3: PAS 9 and MP_VIDEO_VAR). is the reference. Include
 // it as <Sm8750ScmLock.h> (tooling/k27/build-native-kext.py puts package/include on every kext's include path).
 //
 // Why: each kext's Sm8750Scm serialises only its own calls (its ops->lock), so two kexts could be in the secure world at once, and

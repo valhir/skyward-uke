@@ -111,7 +111,7 @@ static_assert(kChanOffPassive + kChannelsInfoMax == kChanOffSupport40, "passive/
 static_assert(kChanOffSupport40 + kChannelsInfoMax == kChanOffSupport80, "40MHz/80MHz boundary");
 static_assert(kChanOffIs6GHz + kChannelsInfoMax <= kChannelsInfoBytes, "is6GHz within struct");
 
-// 20 FCC non-DFS channels supported on WCN7860 (2.4 GHz 1..11 + 5 GHz UNII-1 36..48 & UNII-3 149..165).
+// 20 FCC non-DFS channels supported on WCN7850 (2.4 GHz 1..11 + 5 GHz UNII-1 36..48 & UNII-3 149..165).
 constexpr uint8_t kActiveChannels[20] = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     36, 40, 44, 48, 149, 153, 157, 161, 165,
@@ -1049,7 +1049,7 @@ inline bool handleSetOobRequest(State &s, const void *arg, uint8_t dstMacOut[6],
   return true;
 }
 
-// Select the active operating channel for WCN7860's single-channel AWDL VDEV:
+// Select the active operating channel for WCN7850's single-channel AWDL VDEV:
 // 1. Parse apple80211_awdl_sync_channel_sequence (IOC 128, 26C5035r verified:
 //    +0x05 length [1..32], +0x0c + i*12 + 4 low byte = 802.11 channel number)
 //    and pick the most frequent valid 5 GHz channel (>= 36), else most frequent 2.4 GHz channel.

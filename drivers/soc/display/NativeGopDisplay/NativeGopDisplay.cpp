@@ -192,7 +192,7 @@ static int32_t gHoldWmLastErr = 0;                                       // rela
 
 // NATIVE_GOP_IOMFB_ABI (tooling/k27/build-native-gop-display.sh, from the collection the kernel collection is built from):
 // 1 (the default), macOS 27.0.1's vma2 collection, the offsets below; 2, macOS 27.3's mac17j collection (the 27.3 line,
-// docs/k273-line.md), whose IOMobileGraphicsFamily is built for a Mac: IOMobileFramebufferLegacy is 9120 bytes (7640 in vma2) and
+//), whose IOMobileGraphicsFamily is built for a Mac: IOMobileFramebufferLegacy is 9120 bytes (7640 in vma2) and
 // IOMFBSwapIORequest 4056 (3400), same vtables. Its offsets follow the #else: each is the one the family's own functions use where
 // vma2's use the 27.0.1 offset, instruction for instruction (tooling/k273/diff-field-offsets.py over the 1105 functions of the same
 // length in both, every offset unambiguous); the 27.0.1 offsets read from AppleParavirtDisplay's code alone keep their value where
@@ -597,7 +597,7 @@ private:
     PoolWorker fPoolWorkers[kPoolHelpers]{};
     BandWork fPoolWork[kPoolHelpers]{};
     uint64_t fLastLitPerMille, fLastMean, fLastCenter;
-    // The boot-time timeline (docs/boot-time.md section 10): the uptime of WindowServer's first frame and of the first frame copied
+    // The boot-time timeline: the uptime of WindowServer's first frame and of the first frame copied
     // at least half lit (the login window), each logged once with its uptime in ms.
     uint64_t fFirstFrameMs = 0;
     bool fFirstLitLogged = false;
@@ -700,7 +700,7 @@ private:
     struct FencePollTiming {
         uint64_t waits = 0, sleeps = 0, sleepNs = 0, lateSleeps = 0;
     } fFencePollTiming[2];  // legacy and deadline statistics, under fCopyLock
-    // The display power for other drivers (docs/policy.md 5.6): every power change call publishes "piano-display-power" (boolean),
+    // The display power for other drivers: every power change call publishes "piano-display-power" (boolean),
     // and a change of it is messaged to the interested clients (kIOMessageServicePropertyChange, the property's name), always.
     // The backlight callout (boot-arg piano-backlight=2 only; without it nothing more runs): each call is then also handed to
     // PianoBacklight (package/PianoBacklight/PianoBacklightClient.h), found by class like the GPU.
@@ -712,7 +712,7 @@ private:
     uint32_t fPanelSystem, fPanelAPI;          // under fCopyLock: raw states for the backlight
     bool fPanelWantsTouch, fPanelNeedsWake, fPanelBacklightOnly;
     IOService *fPanelTouch;                   // the copy thread's reference for the active touch hold
-    // The VBL tick while the display is off (2026-11-12, docs/power.md "Idle wakeups by driver"): it stops once nothing is queued,
+    // The VBL tick while the display is off (2026-11-12 "Idle wakeups by driver"): it stops once nothing is queued,
     // waiting, refreshed or retried (a submitted swap calls swap_begin_gated anyway, the display's power-on starts it again), instead of
     // 60 wakeups a second for nothing. native-gop-display-vbl=0: the tick runs always, as before.
     bool fVblDarkStop, fVblStopped;
@@ -1529,7 +1529,7 @@ bool NativeGopDisplay::start(IOService *provider)
         // with two instances that lookup may return this one. It publishes no display power, and D6's images run none of them.
         GOPLOG("D6: drivers that look NativeGopDisplay up by class may find this instance: test it without them\n");
     }
-    // The display power's capability for its readers (docs/policy.md 5.6), before the service registers: each change of
+    // The display power's capability for its readers, before the service registers: each change of
     // piano-display-power is messaged, so Sm8750Policy (and any other reader) needs no polling. D6's instance publishes neither.
     if (!fExternal)
         setProperty("piano-display-power-messages", true);

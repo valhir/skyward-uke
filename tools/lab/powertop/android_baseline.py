@@ -322,7 +322,7 @@ def collect_android_baseline(
 
 
 def format_markdown_summary(data: Mapping[str, object]) -> str:
-    """Format a compact Markdown snippet for pasting into docs/POWER-BASELINE.md."""
+    """Format a compact Markdown snippet of the Android power baseline."""
     batt = data.get("battery", {})
     assert isinstance(batt, Mapping)
     lines = [

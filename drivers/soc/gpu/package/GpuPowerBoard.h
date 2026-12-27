@@ -90,7 +90,7 @@ struct gpb_result {
 
 static inline int gpb_clock_on(uint32_t cbcr) {return (cbcr & GPB_CBCR_CLK_OFF) == 0;}
 // gcc_gpu_cfg_ahb_clk has hwcg_bit 1 (bit 1): with hardware clock gating an idle branch reads CLK_OFF=1 even though it is enabled
-// and wakes on access (docs/native-ufs.md recorded the same for the UFS branches). int-003 read 0x80000003 here, so CLK_OFF is not
+// and wakes on access (same behavior observed for the UFS branches). int-003 read 0x80000003 here, so CLK_OFF is not
 // a usable "off" test for it; the enable bit (bit 0) is. Voted branches without hwcg (gpu_cc_hlos1_vote_gpu_smmu_clk) keep CLK_OFF.
 static inline int gpb_cfg_ahb_enabled(uint32_t cbcr) {return (cbcr & GPB_CBCR_ENABLE) != 0;}
 static inline int gpb_gdsc_on(uint32_t gdscr) {return (gdscr & GPB_GDSC_PWR_ON) != 0;}

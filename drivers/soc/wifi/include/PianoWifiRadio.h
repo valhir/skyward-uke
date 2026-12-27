@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sibling kernel boundary between PianoWifi (WCN7860 radio/WMI/DP owner), PianoWifi80211 (en0),
+// Sibling kernel boundary between PianoWifi (WCN7850 radio/WMI/DP owner), PianoWifi80211 (en0),
 // and PianoAirLink (native IO80211Controller + IO80211AWDLProtocol for awdl0).
 //
 // Locking contract (matches PianoWifiNet.h):

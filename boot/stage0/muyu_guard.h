@@ -20,7 +20,7 @@
  *   - Missing tools/build-support/avbtool.py: tracked strictly as a future
  *     separately pinned and license-reviewed import item (never bundled here).
  *
- * Contract alignment notes vs docs/PRODUCTIZATION-PLAN.md §1.3:
+ * Contract alignment notes vs:
  *   - struct muyu_guard_snapshot is fixed at 32 bytes (_Static_assert checked)
  *     with IEEE 802.3 CRC-32 (polynomial 0xEDB88320) over bytes 0..27.
  *   - MUYU_GUARD_MAX_ATTEMPTS = 2 (BOOT.BIN default limit; matches

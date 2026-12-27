@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests of PianoExtraRam.h (docs/extra-ram.md): ADT parsing, the allow/never/window checks, ownership by use tag, slab
+// Host tests of PianoExtraRam.h: ADT parsing, the allow/never/window checks, ownership by use tag, slab
 // hand-out, the self-test against a simulated RAM with aliases and bit errors, the device hook and the report.
 #include "PianoExtraRam.h"
 

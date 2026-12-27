@@ -3970,7 +3970,7 @@ static uint32_t gGdscMaskArg = ufs_sleep_clocks::kGdscMaskAll;
 static uint32_t gPhyColdArg = 0;
 static uint32_t gPhyProbeArg = 0;
 #endif
-// native-ufs-suspend-cancel=1 (2026-11-12, default 0; docs/power.md §3.7): a suspend NativeUfs had to abort for a state the system
+// native-ufs-suspend-cancel=1 (2026-11-12, default 0): a suspend NativeUfs had to abort for a state the system
 // must not sleep in (RootPower.h ufsCancelWanted: the Data store not synced, I/O in flight, the cache not synced, a link that cannot
 // enter Hibern8) asks the kernel to cancel the whole sleep (sm8750power::cancelSystemSleep; honoured by k27 0064 with
 // piano-sleep-cancel=1, else refused and the sleep goes on with UFS up, as before).

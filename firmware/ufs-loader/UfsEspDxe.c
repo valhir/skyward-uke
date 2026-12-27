@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Publishes the macOS ESP as a read-only block device, so the FAT driver binds
-// to it, and stops the UFS host controller at ExitBootServices, whichever
-// system the boot manager starts.
+// Publishes the macOS ESP (plus linux_rootfs and writable macos_nvram LBAs 0..3)
+// as UEFI block devices and stops the UFS host controller at ExitBootServices.
 #include "EspVolume.h"
 #include <Library/HobLib.h>
 #include <Library/PrintLib.h>

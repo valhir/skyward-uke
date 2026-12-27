@@ -41,7 +41,7 @@ constexpr uint64_t kSm8635LlccBroadcastSize = 0x00022000ULL;
 //   - tlmm-wake-gpio*: board.toml / TouchBoardMuyu.h / PianoIrq.h (base 0x0f100000, stride 0x1000).
 //     Exposes ONLY candidate wake/button pins (80, 95, 97, 99, 100); reserved GPIOs 8..11 and 56..60
 //     are strictly excluded (never read or mapped).
-// Excluded intentionally (documented in docs/S2IDLE-SM8635-AUDIT.md):
+// Excluded intentionally (documented in):
 //   - SMEM (0x81d00000, 0x200000): inside DRAM / reserved-memory carveout; never bypass deny[].
 //   - aop_cmd_db (0x81c60000, 0x20000): inside DRAM carveout; kSelRpmhRead only when declared in DT.
 //   - PDC (0x0b220000, spi_cfg conflict 0x174000f0 vs 0x164400f0):

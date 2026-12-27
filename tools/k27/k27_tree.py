@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 HOW = ('the k27 tree (xnu-12377 + the baseline series 0001-0052, XNU 27.0.1) the native build reads: set it in the '
-       'environment or as PIANO_K27_TREE=/path in ~/.config/piano/env (docs/bringup-debugging.md §4)')
+       'environment or as PIANO_K27_TREE=/path in ~/.config/piano/env')
 
 
 def configured():

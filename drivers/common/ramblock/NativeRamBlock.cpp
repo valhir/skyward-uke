@@ -92,7 +92,7 @@ volatile uint64_t native_data_persist_unmap_calls = 0, native_data_persist_unmap
                   native_data_persist_unmap_failures = 0;
 }
 
-// UniXNU-piano (2026-11-11, docs/forensics-2026-11-11.md): native-ram-trace=1 prints a short console line before and after each step
+// UniXNU-piano (2026-11-11): native-ram-trace=1 prints a short console line before and after each step
 // of the Data store's set-up: the waits for IOBSD and for NativeUfs's root layout, the GPT check, the window, the header and bitmap
 // I/O, the cache syncs, the disk's registration. Each line carries the milliseconds since the publish thread started, so a set-up
 // that stops names the step it stopped in and how long the steps before it took. Without the argument nothing is printed and the
@@ -818,7 +818,7 @@ public:
   // Called once, before the Data volume is mounted (native_ram_block_volume_seed): open the store window, put the pages that
   // earlier boots changed back into the sparse disk, and from then on write changed pages through. The seed identity
   // (seedHash) is not affected. Any refusal or error leaves the disk volatile, exactly as without persistence.
-  // Boot arguments (docs/data-store.md):
+  // Boot arguments:
   //   sheng-data-reset=1|2   start the store over, whatever it holds (the old pages are dropped, not applied); 2 also asks for Setup
   //                          (BootWatchdogPolicy.c)
   //   data-store-replace=1   UniXNU-piano: replace a store made for another seed. Without it such a store is kept untouched and Data
@@ -827,7 +827,7 @@ public:
   static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("sheng-data-reset", &v, sizeof v) && (v == 1 || v == 2); }
   static uint32_t replaceRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-store-replace", &v, sizeof v) ? v : 0; }
   static bool flattenRequested() { uint32_t v = 0; return PE_parse_boot_argn("data-store-flatten", &v, sizeof v) && v == 1; }
-  //   data-store-lba=N       UniXNU-piano (2026-11-13, a second store: docs/k273-line.md): the store window must start at LBA N
+  //   data-store-lba=N       UniXNU-piano (2026-11-13, a second store:): the store window must start at LBA N
   //                          (NativeUfs refuses another place) and the store must be bound to it (PersistOverlay.h kBound): a valid
   //                          store not bound to N is kept as another seed's; a new store is bound to N. 0 or absent: as before.
   static uint64_t bindRequested() { uint64_t v = 0; return PE_parse_boot_argn("data-store-lba", &v, sizeof v) ? v : 0; }

@@ -839,7 +839,7 @@ inline void reset(State &s)
 // The identity strings (the kext's; the host test passes its own).
 struct Identity {
   const char *driverVersion;   // "PianoWifi 1.0 (apple80211 M1)"
-  const char *hardwareVersion; // "WCN7860"
+  const char *hardwareVersion; // "WCN7850"
   const char *devName;         // "PianoWifi"
 };
 

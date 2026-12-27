@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Portable auto-connect / rejoin retry policy for PianoWifi level 7/8.
 // Extracted and hardened after investigating intermittent boot auto-connect failures
-// (see docs/WIFI-AUTOCONNECT-INVESTIGATION.md).
+//.
 //
 // Fixes:
 // 1. Classifies errors as transient vs permanent/credential so permanent failures

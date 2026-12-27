@@ -109,7 +109,7 @@ public:
   // GCTL reads the device role. Every method that touches a device register (DCTL, DSTS, DCFG, the endpoint commands) asks first
   // and touches nothing when it does not: the role switch is the caller's (UsbCold.h's toDevice: the xHCI halted, PRTCAPDIR, then
   // the device side's soft reset). A device soft reset or an endpoint started in the host role is what hung C6
-  // (docs/forensics-2026-11-11.md section 7.6).
+  //.
   bool deviceRole() { return dwc3::roleOf(h->rd(dwc3::GCTL)) == dwc3::ROLE_DEVICE; }
 
   // DCTL.CSFTRST with both PHY interfaces awake (a soft reset needs their clocks; the firmware's USB shutdown can leave the

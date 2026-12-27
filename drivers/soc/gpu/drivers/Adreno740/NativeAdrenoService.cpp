@@ -405,8 +405,8 @@ bool NativeAdrenoGpuService::start(IOService *provider)
     /* Explicit opt-in (sheng-gpu-bringup=1). Without the bank/asid/sid/slot arguments the SMMU window is only read
      * (identity and fault registers). With all four arguments the sequence below PROGRAMS the SMMU: it prepares a context
      * bank, attaches the stream and maps the GMU payloads. Do not run it before the read-only power/clock observation
-     * (sheng-gpu-power, docs/gpu-hardware-plan.md) shows the GPU SMMU powered and writable: the apps SMMU on this board is
-     * hypervisor-managed (docs/native-ufs.md) and the adreno SMMU has not been shown to differ. */
+     * (sheng-gpu-power) shows the GPU SMMU powered and writable: the apps SMMU on this board is
+     * hypervisor-managed and the adreno SMMU has not been shown to differ. */
     uint32_t bringup=0;
     if(PE_parse_boot_argn("sheng-gpu-bringup",&bringup,sizeof(bringup)) && bringup) {
 #ifdef SHENG_GMU_CHIP_ID

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// The kernel half of PianoExtraRam.h (docs/extra-ram.md): one pool per using kext. It reads /chosen/piano-extra-ram and the boot
+// The kernel half of PianoExtraRam.h: one pool per using kext. It reads /chosen/piano-extra-ram and the boot
 // arguments, runs the self-test through a write-combined CPU window (IODeviceMemory, as PianoAudio maps the cdsp slice: the runs lie
 // outside XNU's pa_valid range, so pmap has no cacheable alias of them), hands out slabs under a lock, describes taken slabs as one
 // physical IOMemoryDescriptor (kIOMemoryTypePhysical64, adjacent slabs merged) and keeps the report text. The root-only string sysctl

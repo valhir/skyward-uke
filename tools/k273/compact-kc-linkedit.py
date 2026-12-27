@@ -6,7 +6,7 @@
 The KC builder keeps the base collection's whole __LINKEDIT and appends the kernel's symbols and the chained fixups. 27.3's mac17j
 collection keeps full symbol tables for all of its 370 kexts (one 17.5 MB string pool), of which ours keeps 48: about 25 MB of the
 built collection is the symbols of kexts it dropped, and the RAM image has to stay under the UEFI's 256 MiB kernel region
-(tooling/bootimg/build-ram-images.py IMAGE_MAX_BYTES; docs/k273-line.md §4).
+(tooling/bootimg/build-ram-images.py IMAGE_MAX_BYTES).
 
 The new __LINKEDIT starts where the entries' __LINKEDIT starts (after the __LINKINFO segments, which stay where they are) and holds,
 per entry: its symbol table (nlists), the strings those name (one new pool for the Apple kexts, which share one; the kernel keeps
