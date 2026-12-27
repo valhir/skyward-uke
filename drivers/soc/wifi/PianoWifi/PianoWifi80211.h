@@ -100,6 +100,7 @@ class PianoWifi80211 : public IO80211Controller {
   bool fSubtypeTaken = false, fRegistered = false, fSysctl = false;
   int fAirportdPid = 0;
   int fDriverAvailablePosted = -1;   // the last DRIVER_AVAILABLE value posted (-1: none yet); guarded by fLock
+  bool fDriverAvailableReasserted = false; // re-post event 55 once post-interfaceAdded; guarded by fLock
   int32_t fLinkQuality = -3;         // last IFNET_LQM_THRESH_* accepted by ifnet_set_link_quality (-3: none yet); under fSyncLock
   // counters (under fLock)
   uint64_t fRequests = 0, fUnknown = 0, fEvents = 0, fEventErrors = 0, fListRefreshes = 0, fOtherIoctls = 0;
@@ -807,9 +808,41 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     if (!strcmp(caller, "airportd")) {
       const int pid = proc_selfpid();
       if (__atomic_exchange_n(&fAirportdPid, pid, __ATOMIC_ACQ_REL) != pid) {
+        IOLockLock(fLock);
+        fDriverAvailableReasserted = false;
+        IOLockUnlock(fLock);
         setProperty("piano-wifi-airportd-adopted", uint64_t(pid), 32);
         note80211("PianoWifiAirportdAvailabilityV1 adopted pid %d via GET19", pid);
         syncDriverAvailable(true, "airportd adoption");   // a new airportd's device node starts unavailable
+      }
+    }
+  }
+  // 27.3 airportd calls GET19 during interfaceAdded BEFORE _bsdDriver_init and
+  // "en0 is an AirPort interface.", so the adoption event 55 above can be dropped,
+  // leaving isDriverAvailable=0 forever (every auto-join aborts with DriverUnavailable).
+  // Re-assert event 55 once after airportd finishes interface setup (SET469/SET575 or
+  // first scan request) when the radio is usable.
+  if (scanSet || (set && (type == 469 || type == 575))) {
+    const int adoptedPid = __atomic_load_n(&fAirportdPid, __ATOMIC_ACQUIRE);
+    if (adoptedPid && piano_wifi_assoc_radio_usable() != 0) {
+      bool shouldReassert = false;
+      IOLockLock(fLock);
+      if (!fDriverAvailableReasserted) {
+        shouldReassert = true;
+      }
+      IOLockUnlock(fLock);
+      if (shouldReassert) {
+        char caller[32] = {};
+        proc_selfname(caller, sizeof caller);
+        if (!strcmp(caller, "airportd") && proc_selfpid() == adoptedPid) {
+          IOLockLock(fLock);
+          const bool claim = !fDriverAvailableReasserted;
+          if (claim) fDriverAvailableReasserted = true;
+          IOLockUnlock(fLock);
+          if (claim) {
+            syncDriverAvailable(true, scanSet ? "first airportd scan" : "airportd post-init");
+          }
+        }
       }
     }
   }
@@ -1048,6 +1081,7 @@ void PianoWifi80211::syncDriverAvailable(bool force, const char *why)
   const bool usable = piano_wifi_assoc_radio_usable() != 0;
   IOLockLock(fLock);
   const int posted = fDriverAvailablePosted;
+  if (!usable) fDriverAvailableReasserted = false;
   IOLockUnlock(fLock);
   if (!force && posted == (usable ? 1 : 0)) return;
   postDriverAvailable(usable, force ? why : usable ? "the radio reached level 7" : "the radio went down");
