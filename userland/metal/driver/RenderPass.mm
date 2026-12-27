@@ -115,6 +115,7 @@ VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
 }
 
 bool RenderPass::make(MTLRenderPassDescriptor *descriptor, NSString **problem, Upkeep *upkeep) {
+    *this = {};                                        // Z57: clear reused RenderPass before describing
     if ((*problem = describe(descriptor, upkeep))) {
         *this = {};                                    // something small that an encoder can still record for
         _width = _height = 1;

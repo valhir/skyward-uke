@@ -36,8 +36,8 @@ adreno::Memory memoryOf(AdrenoBuffer *buffer, NSUInteger offset) {
     _owner = commandBuffer;
     _recording = commandBuffer->_recording.get();
     _samples = PassSamples(*_recording, descriptor);
-    _ownPass = std::make_unique<RenderPass>();
-    _ownPart = std::make_unique<PassPart>();
+    _ownPass = [commandBuffer takePass];
+    _ownPart = [commandBuffer takePart];
     NSString *problem = nil;
     if (!_ownPass->make(descriptor, &problem, &_recording->upkeep)) _recording->fail([@"renderCommandEncoderWithDescriptor: " stringByAppendingString:problem]);
     _pass = _ownPass.get();
@@ -66,17 +66,15 @@ adreno::Memory memoryOf(AdrenoBuffer *buffer, NSUInteger offset) {
     if (_ownPass) {
         _owner->_pooledDraws = std::move(_draws);
         if (_samples.empty()) {
-            std::vector<std::unique_ptr<PassPart>> parts;
-            parts.push_back(std::move(_ownPart));
-            [_owner submitPass:std::move(_ownPass) parts:std::move(parts)];
+            [_owner submitPass:std::move(_ownPass) part:std::move(_ownPart)];
         } else {
             [_owner flushPendingPass];
             PassPart *parts[] = {_part};
             _samples.start(*_recording);
             _pass->record(*_recording, parts);
             _samples.end(*_recording);
-            _ownPart.reset();
-            _ownPass.reset();                          // which holds the attachments
+            [_owner returnPart:std::move(_ownPart)];
+            [_owner returnPass:std::move(_ownPass)];   // which holds the attachments
         }
     } else {
         _draws.reset();
@@ -204,17 +202,20 @@ STAGE(Fragment, fragment, UnitFragment)
     _draws->use(buffer->_memory, bit(unit), false);
 }
 
-- (void)drawIndexedDirect:(MTLPrimitiveType)type
-               indexCount:(NSUInteger)count
-                indexType:(MTLIndexType)indexType
-              indexBuffer:(AdrenoBuffer *__unsafe_unretained)buffer
-        indexBufferOffset:(NSUInteger)offset
-            instanceCount:(NSUInteger)instances
-               baseVertex:(NSInteger)baseVertex
-             baseInstance:(NSUInteger)baseInstance __attribute__((objc_direct)) {
-    if (!buffer) return _recording->fail(@"drawIndexedPrimitives: with nil index buffer");
-    [self readBuffer:buffer by:UnitVertex];
-    _draws->drawIndexed(type, memoryOf(buffer, offset), indexType, count, instances, baseVertex, baseInstance);
+static inline void drawIndexedImpl(Recording *recording,
+                                   Draws *draws,
+                                   MTLPrimitiveType type,
+                                   NSUInteger count,
+                                   MTLIndexType indexType,
+                                   AdrenoBuffer *__unsafe_unretained buffer,
+                                   NSUInteger offset,
+                                   NSUInteger instances,
+                                   NSInteger baseVertex,
+                                   NSUInteger baseInstance) {
+    if (!buffer) return recording->fail(@"drawIndexedPrimitives: with nil index buffer");
+    draws->upkeep.retain(buffer);
+    draws->use(buffer->_memory, bit(UnitVertex), false);
+    draws->drawIndexed(type, memoryOf(buffer, offset), indexType, count, instances, baseVertex, baseInstance);
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
@@ -225,8 +226,8 @@ STAGE(Fragment, fragment, UnitFragment)
                 instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
-    [self drawIndexedDirect:type indexCount:count indexType:indexType indexBuffer:(AdrenoBuffer *)buffer
-          indexBufferOffset:offset instanceCount:instances baseVertex:baseVertex baseInstance:baseInstance];
+    drawIndexedImpl(_recording, _draws.get(), type, count, indexType, (AdrenoBuffer *)buffer,
+                    offset, instances, baseVertex, baseInstance);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
                    indexCount:(NSUInteger)count
@@ -234,16 +235,16 @@ STAGE(Fragment, fragment, UnitFragment)
                   indexBuffer:(id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances {
-    [self drawIndexedDirect:type indexCount:count indexType:indexType indexBuffer:(AdrenoBuffer *)buffer
-          indexBufferOffset:offset instanceCount:instances baseVertex:0 baseInstance:0];
+    drawIndexedImpl(_recording, _draws.get(), type, count, indexType, (AdrenoBuffer *)buffer,
+                    offset, instances, 0, 0);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
                    indexCount:(NSUInteger)count
                     indexType:(MTLIndexType)indexType
                   indexBuffer:(id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset {
-    [self drawIndexedDirect:type indexCount:count indexType:indexType indexBuffer:(AdrenoBuffer *)buffer
-          indexBufferOffset:offset instanceCount:1 baseVertex:0 baseInstance:0];
+    drawIndexedImpl(_recording, _draws.get(), type, count, indexType, (AdrenoBuffer *)buffer,
+                    offset, 1, 0, 0);
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)offset {

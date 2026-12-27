@@ -28,37 +28,76 @@
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setProtectionOptions:(NSUInteger)options {}
 
-// ---- MUYU intra-CB render pass merging
+// ---- MUYU intra-CB render pass merging (Z57: zero-alloc RenderPass/PassPart pooling)
 
-- (void)submitPass:(std::unique_ptr<RenderPass>)pass parts:(std::vector<std::unique_ptr<PassPart>>)parts {
-    if (_recording->failure() || !pass) {
-        _pendingPass.reset();
+- (std::unique_ptr<RenderPass>)takePass {
+    if (!_freePasses.empty()) {
+        std::unique_ptr<RenderPass> pass = std::move(_freePasses.back());
+        _freePasses.pop_back();
+        return pass;
+    }
+    return std::make_unique<RenderPass>();
+}
+
+- (std::unique_ptr<PassPart>)takePart {
+    if (!_freeParts.empty()) {
+        std::unique_ptr<PassPart> part = std::move(_freeParts.back());
+        _freeParts.pop_back();
+        return part;
+    }
+    return std::make_unique<PassPart>();
+}
+
+- (void)returnPass:(std::unique_ptr<RenderPass>)pass {
+    if (pass && _freePasses.size() < 8) _freePasses.push_back(std::move(pass));
+}
+
+- (void)returnPart:(std::unique_ptr<PassPart>)part {
+    if (!part) return;
+    part->reset();
+    if (_freeParts.size() < 16) _freeParts.push_back(std::move(part));
+}
+
+- (void)submitPass:(std::unique_ptr<RenderPass>)pass part:(std::unique_ptr<PassPart>)part {
+    if (_recording->failure() || !pass || !part) {
+        [self returnPart:std::move(part)];
+        [self returnPass:std::move(pass)];
+        for (auto &p : _pendingParts) [self returnPart:std::move(p)];
+        _pendingParts.clear();
+        [self returnPass:std::move(_pendingPass)];
         return;
     }
     const bool hasIndirect = [(AdrenoQueue *)self.commandQueue hasResidencySets];
-    if (_pendingPass && _pendingPass->pass->canMergeWith(*pass, _pendingPass->parts, parts, hasIndirect)) {
-        _pendingPass->pass->mergeWith(*pass);
-        for (auto &part : parts) _pendingPass->parts.push_back(std::move(part));
+    const std::span<const std::unique_ptr<PassPart>> nextSpan(&part, 1);
+    if (_pendingPass && _pendingPass->canMergeWith(*pass, _pendingParts, nextSpan, hasIndirect)) {
+        _pendingPass->mergeWith(*pass);
+        _pendingParts.push_back(std::move(part));
+        [self returnPass:std::move(pass)];
         return;
     }
     [self flushPendingPass];
-    _pendingPass = std::make_unique<PendingPass>(PendingPass{std::move(pass), std::move(parts)});
+    _pendingPass = std::move(pass);
+    _pendingParts.push_back(std::move(part));
 }
 
 - (void)flushPendingPass {
     if (!_pendingPass) return;
-    auto pending = std::move(_pendingPass);
-    if (_recording->failure()) return;
-    const size_t n = pending->parts.size();
-    PassPart *stackParts[8];
-    std::vector<PassPart *> heapParts;
-    PassPart **rawParts = stackParts;
-    if (n > std::size(stackParts)) {
-        heapParts.resize(n);
-        rawParts = heapParts.data();
+    auto pass = std::move(_pendingPass);
+    const size_t n = _pendingParts.size();
+    if (!_recording->failure()) {
+        PassPart *stackParts[8];
+        std::vector<PassPart *> heapParts;
+        PassPart **rawParts = stackParts;
+        if (n > std::size(stackParts)) {
+            heapParts.resize(n);
+            rawParts = heapParts.data();
+        }
+        for (size_t i = 0; i < n; i++) rawParts[i] = _pendingParts[i].get();
+        pass->record(*_recording, {rawParts, n});
     }
-    for (size_t i = 0; i < n; i++) rawParts[i] = pending->parts[i].get();
-    pending->pass->record(*_recording, {rawParts, n});
+    for (auto &p : _pendingParts) [self returnPart:std::move(p)];
+    _pendingParts.clear();
+    [self returnPass:std::move(pass)];
 }
 
 // ---- handlers of the client's that run once it is scheduled
@@ -88,6 +127,9 @@
 - (void)finishWithError:(NSError *)error {
     [self waitUntilScheduled];                         // whose handlers may be running elsewhere
     _pendingPass.reset();
+    _pendingParts.clear();
+    _freePasses.clear();
+    _freeParts.clear();
     const auto [start, end] = _recording->finish(!error);
     [(AdrenoQueue *)self.commandQueue commandBufferDidComplete:self startTime:start completionTime:end error:_recording->failure() ?: error];
 }

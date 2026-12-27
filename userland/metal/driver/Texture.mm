@@ -592,23 +592,31 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     };
     // A shader sees one aspect: depth, unless the format is a view of the stencil.
     if (_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    std::vector<VkImageView> views = {
-        [self viewWithType:viewType(_shape.type, false) range:range swizzle:_shape.swizzle usage:VK_IMAGE_USAGE_SAMPLED_BIT],
-    };
     _shadersWrite = may(_shape.usage, MTLTextureUsageShaderWrite) && (_features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT);
+    const size_t totalViews = 1 + (_shadersWrite ? size_t(_shape.levels) : 0);
+    VkImageView stackViews[16];
+    std::vector<VkImageView> heapViews;
+    VkImageView *views = stackViews;
+    if (totalViews > std::size(stackViews)) {
+        heapViews.resize(totalViews);
+        views = heapViews.data();
+    }
+    size_t viewCount = 0;
+    views[viewCount++] = [self viewWithType:viewType(_shape.type, false) range:range swizzle:_shape.swizzle usage:VK_IMAGE_USAGE_SAMPLED_BIT];
     if (_shadersWrite) {
         range.levelCount = 1;
         for (NSUInteger level = 0; level < _shape.levels; level++, range.baseMipLevel++)
-            views.push_back([self viewWithType:viewType(_shape.type, true)
-                                         range:range
-                                       swizzle:MTLTextureSwizzleChannelsDefault
-                                         usage:VK_IMAGE_USAGE_STORAGE_BIT]);
+            views[viewCount++] = [self viewWithType:viewType(_shape.type, true)
+                                              range:range
+                                            swizzle:MTLTextureSwizzleChannelsDefault
+                                              usage:VK_IMAGE_USAGE_STORAGE_BIT];
     }
-    const bool made = std::ranges::none_of(views, [](VkImageView view) { return view == VK_NULL_HANDLE; });
+    const std::span<VkImageView> viewSpan(views, viewCount);
+    const bool made = std::ranges::none_of(viewSpan, [](VkImageView view) { return view == VK_NULL_HANDLE; });
     if (!made) logRefusal([NSString stringWithFormat:@"a texture of type %lu and pixel format %lu in a shader", _shape.type, _shape.pixelFormat]);
-    const bool described = made && [self reserveSlotForLevels:views.size() - 1];
-    if (described) adreno::writeTexture(_device->_gpu, _slot, views[0], std::span(views).subspan(1));
-    for (VkImageView view : views) vkDestroyImageView(_device->_gpu->handle, view, nullptr);
+    const bool described = made && [self reserveSlotForLevels:viewCount - 1];
+    if (described) adreno::writeTexture(_device->_gpu, _slot, viewSpan[0], viewSpan.subspan(1));
+    for (VkImageView view : viewSpan) vkDestroyImageView(_device->_gpu->handle, view, nullptr);
     return described;
 }
 

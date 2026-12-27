@@ -43,6 +43,22 @@ struct PassPart {
     VkRect2D drawn = {};                               // the scissors of every draw together
     uint8_t usedColors = 0;                            // the colour attachments that a draw may have written or read
     bool commandsMatter() const { return draws || !queries.empty(); }
+    void reset() {                                     // Z57: clears contents while preserving vector/hash-table capacities
+        commands = VK_NULL_HANDLE;
+        upkeep.release();
+        accesses.clear();
+        copies.clear();
+        waits.clear();
+        updates.clear();
+        before = {};
+        after = {};
+        queries.clear();
+        draws = false;
+        hasIndirectWrites = false;
+        hasRenderTargetBarrier = false;
+        drawn = {};
+        usedColors = 0;
+    }
 };
 
 VkRect2D join(const VkRect2D &, const VkRect2D &);

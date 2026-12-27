@@ -72,7 +72,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
 class Copies {
 public:
     // Whether TEXTURE is new here. A view has its texture's copy.
-    bool add(AdrenoTexture *texture, bool written) {
+    bool add(AdrenoTexture *__unsafe_unretained texture, bool written) {
         for (Use &one : _uses) {
             if (one.texture->_image != texture->_image) continue;
             one.written |= written;
@@ -81,6 +81,7 @@ public:
         _uses.push_back({texture, written});
         return true;
     }
+    void clear() { _uses.clear(); }
     bool empty() const { return _uses.empty(); }
     void refresh(Recording &recording) const {
         for (const Use &one : _uses) [one.texture refreshIn:recording];
