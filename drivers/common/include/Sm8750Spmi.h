@@ -17,9 +17,9 @@
 // their APIDs (and a masked write's read and write together). Nothing shows that v7's per-APID channels may run concurrently (v1
 // had one channel per EE, the "dropped" status says a command was not performed); this lock gives piano Linux's regime.
 //
-// The words: `sm8750_spmi_words` (Sm8750SpmiWords), defined by PianoA830 in board/PianoA830.cpp next to sm8750_scm_owner and the
-// other shared words: PianoA830 links before every user and each user's descriptor names com.unixnu.driver.PianoA830 as a library,
-// so the KC linker resolves every import to that one copy.
+// The words: `sm8750_spmi_words` (Sm8750SpmiWords), defined and exported by XNU (osfmk/arm64/machine_routines.c),
+// whose own SPMI commands (the restart reason, RTC, offset cell, and SDAM helpers) take the exact same lock.
+// 待对照 muyu 实时 FDT/厂商模块核实: SM8635 PMIC arbiter v7 concurrent-channel behavior.
 //   owner     0 free, else the holder's tag: four letters of its kext's name after "Piano" (SM8750_KEXT_NAME, which build-native-
 //             kext.py defines: "WIFI", "THER", "POWE", "CAME", "DWC3", "TORC", "BLUE", "INPU", "USBH").
 //   holder    the holding thread; depth its nesting (a take by the thread that holds it only counts).
@@ -308,7 +308,9 @@ constexpr uint32_t sm8750_spmi_tag_of(const char *name)
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 
-extern "C" Sm8750SpmiWords sm8750_spmi_words;   // PianoA830's (board/PianoA830.cpp)
+extern "C" Sm8750SpmiWords sm8750_spmi_words;   // exported by XNU (osfmk/arm64/machine_routines.c)
+static_assert(sizeof(Sm8750SpmiWords) == 56 && offsetof(Sm8750SpmiWords, takes) == 16,
+              "XNU struct sm8750_spmi_words layout mismatch");
 
 #ifndef SM8750_KEXT_NAME
 #define SM8750_KEXT_NAME "SPMI"

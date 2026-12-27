@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 155
+local = 157
 platform = 3
 
 [categories]
@@ -1349,3 +1349,15 @@ classification = "s2idle_rpmh_llcc"
 summary = "[PATCH] arm64: add SM8635 s2idle PON QPNPINT/PIC diagnostics and RTC-feed latch wake"
 risk = "APSL-2.0；在 machdep.piano_sleep 暴露 pon(...) 实时 QPNPINT/PIC 寄存器快照，并在 RTC feed/wake 时检查 PON RT_STS/LATCHED_STS bit 7 作为兜底唤醒（待对照 muyu 实时 FDT/厂商模块核实）"
 duplicate_check = "与 local/muyu-sm8635-s2idle-pon-rtc-hardening.patch、local/muyu-sm8635-s2idle-spi-park-and-swallow.patch 互补"
+
+[patches."local/muyu-sm8635-rpmh-proxy-slots.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: aggregate multi-voter RPMh ARC proxy votes alongside HLOS"
+risk = "洁净室 APSL-2.0 适配自 erhai 8a3f9a21；新增 8 槽 (voter, addr, level) 代理表与 piano_rpmh_proxy_arc()，ACTIVE 写入取 HLOS 与活跃代理最大值并保留未抬高 HLOS 缓存（SM8635 DRV-2 多投票者并发与轨字聚合待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch、local/muyu-sm8635-s2idle-bcm-all.patch 互补"
+
+[patches."local/muyu-sm8635-share-spmi-lock.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: export unified sm8750_spmi_words lock shared with native kexts"
+risk = "洁净室 APSL-2.0 适配自 erhai ac71efbb；以 XNU 导出的 56B sm8750_spmi_words 原子锁替代私有 piano_spmi_lock，消除内核与 kext 并发访问 SPMI 触发 status 0x9 丢包（SM8635 PMIC arbiter v7 并发通道行为待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/muyu-deep-audit-fixes.patch 互补"
