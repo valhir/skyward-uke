@@ -151,6 +151,14 @@ int main()
     // Wake resets glitch budgets cleanly.
     CHECK(l.onWake() == WakeRecovery::recovered && l.state == kHoStarting &&
           l.glitchStreak == 0 && l.glitchReinits == 0);
+    // noteWedged() skips debounce and transitions straight to kHoStarting until budget exhausts.
+    l.noteTakeoverOk();
+    for (unsigned r = 1; r <= DeviceLease::kMaxGlitchReinits; ++r) {
+      CHECK(l.noteWedged() == GlitchAction::reinit && l.state == kHoStarting &&
+            l.glitchStreak == 0 && l.glitchReinits == r);
+      l.noteTakeoverOk();
+    }
+    CHECK(l.noteWedged() == GlitchAction::unsafe && l.state == kHoUnsafe);
   }
   // cancelSystemSleep flag reset policy.
   {

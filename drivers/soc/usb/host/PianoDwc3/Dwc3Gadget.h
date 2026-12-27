@@ -89,6 +89,7 @@ public:
     netStats = ncm::NetStats{};
     netStats.ntbInSize = ncm::kNtbMax;
     netAlt = 0;
+    wedged_ = false;
     for (unsigned p = 0; p < kPorts; ++p) {
       static const uint8_t k115200[7] = {0x00, 0xc2, 0x01, 0x00, 0, 0, 8};   // 115200 8N1 (only reported, never used)
       for (unsigned i = 0; i < 7; ++i) lineCoding[p][i] = k115200[i];
@@ -99,6 +100,8 @@ public:
   bool net() const { return netOn; }
   bool configured() const { return stats.configuration == 1; }
   bool netLinkUp() const { return netOn && configured() && netAlt == 1; }
+  bool wedged() const { return wedged_; }
+  void setWedged(bool w) { wedged_ = w; }
   unsigned interfaces() const { return 2 * portCount + (netOn ? 2 : 0); }
   // TX FIFO sizes written by initDevice() (the network function's; planTxFifos), before the core runs.
   void setTxFifoPlan(const TxFifoPlan &plan) { fifoPlan = plan; }
@@ -184,6 +187,7 @@ public:
     setupArmFails = 0;
     setupArmSuppressed = 0;
     suppressEp0CmdLogs = false;
+    wedged_ = false;
     if (!cmd(0, CMD_DEPSTARTCFG, 0, 0, 0, nullptr)) return false;
     for (unsigned phys = 0; phys < 2; ++phys)
       if (!configureEp(phys, EP_CONTROL, ep0Mps, DEPCFG_ACTION_INIT, 0) || !cmd(phys, CMD_SETTRANSFRESOURCE, 1, 0, 0, nullptr)) return false;
@@ -433,6 +437,7 @@ private:
   uint32_t snapshots, reconnects;
   uint32_t setupArmFails = 0, setupArmSuppressed = 0;
   bool suppressEp0CmdLogs = false;
+  bool wedged_ = false;                // set on CMD_STARTTRANSFER CMDACT timeout; cleared only by initDevice()
   EpState ep[kPhys];
   uint32_t inEnded[kPorts] = {};   // takeInUnconfirmed(): bulk IN bytes ended unfinished
   Phase phase;
@@ -530,16 +535,26 @@ private:
     h->barrier();
     const uint64_t at = h->dmaPhys() + Layout::kTrbs + 32 * phys;
     uint32_t v = 0;
-    ep[phys].busy = true;   // optimistically mark in-flight; cleared below if CMD_STARTTRANSFER fails
+    ep[phys].busy = true;   // retain ownership until reset on CMDACT timeout
     ep[phys].posted = len;
     ep[phys].zlp = zlp;
     if (!cmd(phys, CMD_STARTTRANSFER, uint32_t(at >> 32), uint32_t(at), 0, &v)) {
       ++stats.startErrors;
       // Do not call endXfer() here: a failed STARTTRANSFER returned no valid resource index,
       // and ep[phys].resource still holds the stale index from a previous transfer.
-      ep[phys].busy = false;
-      ep[phys].posted = 0;
-      ep[phys].zlp = false;
+      if (v && !(v & DEPCMD_CMDACT) && depcmdStatus(v)) {
+        // Confirmed DEPCMD rejection did not allocate a resource: release ownership without a stale
+        // ENDTRANSFER and account bulk IN bytes already drained by txFill().
+        ep[phys].busy = false;
+        ep[phys].posted = 0;
+        ep[phys].zlp = false;
+        for (unsigned p = 0; p < kPorts; ++p)
+          if (phys == physOf(bulkEp(p), true)) inEnded[p] += len;
+      } else {
+        // CMDACT timeout: controller may still own the TRB; retain busy and mark wedged until reset.
+        // SM8635 note: DEPCMD 超时后 TRB 所有权与软复位恢复时序待对照 muyu 实时 FDT/厂商模块核实。
+        wedged_ = true;
+      }
       return false;
     }
     ep[phys].resource = uint8_t(depcmdResource(v));
@@ -607,6 +622,7 @@ private:
 
   void stallRestart()
   {
+    if (wedged_) return;
     ++stats.stalls;
     endXfer(0);
     endXfer(1);

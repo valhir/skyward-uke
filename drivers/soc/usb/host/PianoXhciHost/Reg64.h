@@ -91,4 +91,13 @@ void primaryInterruptDrain(BasePrimary &&basePrimary, MarkWork &&markWork, IsoDr
   isoDrain();
 }
 
+// Slot 260 helper: when the power domain comes back on while the controller is still in its sleep
+// state (1), return off (0) once so AppleUSBXHCI discards stale slots, calls reset(), and re-enumerates
+// instead of restoring a corrupted event-ring write pointer upper half.
+// SM8635 note: 睡眠后 event ring 写指针高 32 位行为及 reset() 重枚举时序待对照 muyu 实时 FDT/厂商模块核实。
+constexpr bool forceOffAfterSleep(uint64_t domainFlags, uint64_t powerOnFlag, unsigned long powerState)
+{
+  return (domainFlags & powerOnFlag) != 0 && powerState == 1;
+}
+
 }   // namespace pianoxhci

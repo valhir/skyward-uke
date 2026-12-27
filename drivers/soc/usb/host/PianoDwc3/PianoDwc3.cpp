@@ -533,16 +533,19 @@ bool takeover()
     setFail(TakeoverStep::gadgetInit, "gadget-init (cmdfail=%08x gctl=%08x)", gadget.stats.lastCmdFailure,
             device.clocked() ? device.rd(dwc3::GCTL) : 0u);
     (void)parkDevice(device, gadget);
+    gadget.setWedged(true);   // keep wedged across failed post-reset init so recovery is retried (ref erhai 7035e4c4)
     return false;
   }
   if (!sessionWord(kQsSsPhyCtrl, kQsLane0PwrPresent)) {
     setFail(TakeoverStep::qsSession, "qs:ss-lane0 (ss=%08x)", device.clocked() ? load(kQscratch + kQsSsPhyCtrl) : 0u);
     (void)parkDevice(device, gadget);
+    gadget.setWedged(true);
     return false;
   }
   if (!sessionWord(kQsHsPhyCtrl, kQsUtmiOtgVbusValid | kQsSwSessvldSel)) {
     setFail(TakeoverStep::qsSession, "qs:hs-vbus (hs=%08x)", device.clocked() ? load(kQscratch + kQsHsPhyCtrl) : 0u);
     (void)parkDevice(device, gadget);
+    gadget.setWedged(true);
     return false;
   }
   if (!gadget.run(50)) {
@@ -550,6 +553,7 @@ bool takeover()
             gadget.stats.lastCmdFailure, device.clocked() ? device.rd(dwc3::DCTL) : 0u,
             device.clocked() ? device.rd(dwc3::DSTS) : 0u);
     (void)parkDevice(device, gadget);
+    gadget.setWedged(true);   // keep wedged across failed post-reset run so recovery is retried (ref erhai 7035e4c4)
     return false;
   }
   strlcpy(gFailReason, "ok", sizeof gFailReason);
@@ -666,9 +670,9 @@ void worker(void *ctx, wait_result_t)
       }
     }
     if (lease.canPoll()) {
-      if (!device.clocked() || !gadget.deviceRole()) {
+      if (!device.clocked() || !gadget.deviceRole() || gadget.wedged()) {
         irqDisarm();
-        const GlitchAction action = lease.notePollGlitch();
+        const GlitchAction action = gadget.wedged() ? lease.noteWedged() : lease.notePollGlitch();
         if (action == GlitchAction::reinit) {
           ++gTakeoverEpoch;
           gWakeForceSoftReset = true;
@@ -887,6 +891,9 @@ class PianoDwc3 : public IOService {
     bool parkHalted = false;
     uint32_t stateAfterPark = lease.state;
     if (on) {
+      // Clear any pending suspending flag under deviceGate even if lease.awake is already true
+      // (covers cancelled/unexecuted sleep requests; unlike erhai's deferred gSleepAsk mailbox,
+      // PianoDwc3 parks synchronously under deviceGate).
       suspending = false;
       wakeRes = sleepPowerResume(sleepHal, gArgs.sleepClk, gSleepPower);
       if (!wakeRes.skipped && wakeRes.usb30WasCollapsed) {

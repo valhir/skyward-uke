@@ -5,10 +5,11 @@
 ---
 
 Path **A2** of `docs/drivers/usb-host.md` §5: the smallest subclass of the kernel collection's generic Apple xHCI driver that
-piano's Qualcomm DWC3 controller needs. No instance field, and five of the class's 427 virtual slots:
+piano's Qualcomm DWC3 controller needs. No instance field, and six of the class's 427 virtual slots:
 
 | Slot | What | Why |
 |---:|---|---|
+| 260 | `maxCapabilityForDomainState`: return `0` once when waking from sleep state `1` with `kIOPMPowerOn` | discards stale session slots and forces a clean `reset()` + re-enumeration after s2idle instead of restoring a corrupted event-ring write pointer upper half (SM8635 行为待对照 muyu 实时 FDT/厂商模块核实) |
 | 292 | the desired/default power state: 3 (on) | without Apple's Type-C transport an idle root port would let the controller fall to a state nothing wakes it from; our role manager creates this controller only while a peripheral is on the cable |
 | 395 | primary interrupt: base `primaryInterrupt`, then `OSBitOrAtomic(1, isochronousWork())` and `isochronousInterrupt(nullptr, 0)` | Qualcomm DWC3 wires only interrupter 0 to SPI 133; with `xhci-abi.py route-ir0`, isochronous events arrive on interrupter 0 and require an explicit drain to complete UAC1/UAC2 requests |
 | 419 | the 64-bit register read: two 32-bit loads, low half first | symmetry with the write; the controller does not promise to answer one 8-byte access |

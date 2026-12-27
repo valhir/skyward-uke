@@ -57,7 +57,8 @@ template <class Hal> void wr64(Hal &h, uint64_t pa, uint64_t v)
 template <class Hal> uint64_t rd64(Hal &h, uint64_t pa) { return uint64_t(h.rd(pa)) | uint64_t(h.rd(pa + 4)) << 32; }
 inline bool utmiAsPipeBits(uint32_t general)
 {
-  return (general & pianohw::kQsPipeUtmiClkSel) && (general & pianohw::kQsPipe3PhystatusSw);
+  return (general & pianohw::kQsPipeUtmiClkSel) && (general & pianohw::kQsPipe3PhystatusSw) &&
+         !(general & pianohw::kQsPipeUtmiClkDis);
 }
 
 // ---------------------------------------------------------------------------------------------- DWC3: device -> host -> device
@@ -149,16 +150,27 @@ template <class Hal> bool glueStore(Hal &h, uint32_t off, uint32_t v, unsigned &
   ++glueStores;
   return true;
 }
+// A QSCRATCH read-modify-write behind its gate: clocks re-read on before the read and again before the store.
+template <class Hal> bool glueModify(Hal &h, uint32_t off, uint32_t clear, uint32_t set, unsigned &stores, unsigned &glueStores)
+{
+  if (!h.glueClocked()) return false;
+  const uint32_t next = (h.rd(pianohw::kQscratch + off) & ~clear) | set;
+  return glueStore(h, off, next, stores, glueStores);
+}
 // The UTMI clock as the PIPE clock (dwc3-qcom's sequence: the PIPE clock off, both selects, the PIPE clock on, 100 us each).
+// Fast-paths when both select bits are set and kQsPipeUtmiClkDis is already clear; guards every QSCRATCH read with glueClocked().
+// SM8635 note: QSCRATCH 门控与 UTMI-as-PIPE 切换时序待对照 muyu 实时 FDT/厂商模块核实。
 template <class Hal> bool selectUtmiAsPipe(Hal &h, unsigned &stores, unsigned &glueStores)
 {
   using namespace pianohw;
-  const uint64_t cfg = kQscratch + kQsGeneralCfg;
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) | kQsPipeUtmiClkDis, stores, glueStores)) return false;
+  if (!h.glueClocked()) return false;
+  const uint32_t selects = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw;
+  if ((h.rd(kQscratch + kQsGeneralCfg) & (selects | kQsPipeUtmiClkDis)) == selects) return true;
+  if (!glueModify(h, kQsGeneralCfg, 0, kQsPipeUtmiClkDis, stores, glueStores)) return false;
   h.delayUs(100);
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) | kQsPipeUtmiClkSel | kQsPipe3PhystatusSw, stores, glueStores)) return false;
+  if (!glueModify(h, kQsGeneralCfg, 0, selects, stores, glueStores)) return false;
   h.delayUs(100);
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) & ~kQsPipeUtmiClkDis, stores, glueStores)) return false;
+  if (!glueModify(h, kQsGeneralCfg, kQsPipeUtmiClkDis, 0, stores, glueStores)) return false;
   return true;
 }
 
@@ -205,10 +217,9 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
     return r;
   }
   if ((r.found.qsHs & kOverrideHs) || (r.found.qsSs & kOverrideSs)) {
-    if (!glueStore(h, kQsSsPhyCtrl, h.rd(kQscratch + kQsSsPhyCtrl) & ~kOverrideSs, r.stores, r.glueStores) ||
-        !glueStore(h, kQsHsPhyCtrl, h.rd(kQscratch + kQsHsPhyCtrl) & ~kOverrideHs, r.stores, r.glueStores)) {
+    if (!glueModify(h, kQsSsPhyCtrl, kOverrideSs, 0, r.stores, r.glueStores) ||
+        !glueModify(h, kQsHsPhyCtrl, kOverrideHs, 0, r.stores, r.glueStores)) {
       r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-      r.now = readCoreWords(h);
       return r;
     }
     r.overrideCleared = true;
@@ -216,7 +227,6 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
   if (policy.utmiAsPipe && !utmiAsPipeBits(r.found.qsGeneral)) {
     if (!selectUtmiAsPipe(h, r.stores, r.glueStores)) {
       r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-      r.now = readCoreWords(h);
       return r;
     }
     r.utmiSelected = true;
@@ -298,10 +308,9 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
   if (sw.rxThrCleared) wr(kGrxThrCfg, sw.found.grxthrcfg);
   if (sw.clockGatingOff) wr(kGctl, rd(kGctl) & ~kGctlDsblClkGtng);   // as found, once the core no longer reads host
   if (sw.overrideCleared) {
-    if (!glueStore(h, kQsSsPhyCtrl, h.rd(kQscratch + kQsSsPhyCtrl) | (sw.found.qsSs & kOverrideSs), b.stores, b.glueStores) ||
-        !glueStore(h, kQsHsPhyCtrl, h.rd(kQscratch + kQsHsPhyCtrl) | (sw.found.qsHs & kOverrideHs), b.stores, b.glueStores)) {
+    if (!glueModify(h, kQsSsPhyCtrl, 0, sw.found.qsSs & kOverrideSs, b.stores, b.glueStores) ||
+        !glueModify(h, kQsHsPhyCtrl, 0, sw.found.qsHs & kOverrideHs, b.stores, b.glueStores)) {
       b.why = "the glue clocks read off before a QSCRATCH store: the override is not restored (K:7dffd78b342d)";
-      b.now = readCoreWords(h);
       return b;
     }
     b.overrideRestored = true;

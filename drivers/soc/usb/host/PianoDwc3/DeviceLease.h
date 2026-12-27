@@ -85,6 +85,20 @@ struct DeviceLease {
     return GlitchAction::unsafe;
   }
 
+  // Handle a wedged gadget command timeout while polling kHoDevice: skip transient
+  // debounce and move directly to kHoStarting for bounded soft-reset takeover() retries.
+  GlitchAction noteWedged()
+  {
+    glitchStreak = 0;
+    if (glitchReinits < kMaxGlitchReinits) {
+      ++glitchReinits;
+      state = kHoStarting;
+      return GlitchAction::reinit;
+    }
+    state = kHoUnsafe;
+    return GlitchAction::unsafe;
+  }
+
   // Wake transition: allow bounded re-initialization back into kHoStarting -> takeover()
   // after an unconfirmed halt (kHoUnsafe) or a sleep-transition failure (kHoFailed && sleepFailed).
   // Never interferes with a borrower's loan or loops past kMaxWakeRecoveries.

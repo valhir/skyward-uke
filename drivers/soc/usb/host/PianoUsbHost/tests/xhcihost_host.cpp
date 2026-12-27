@@ -215,9 +215,12 @@ struct Model {
       if (deviceCanHalt && !(dctl & kDctlRunStop) && --haltReads <= 0) dsts |= kDstsDevCtrlHlt;
       return dsts;
     }
-    if (pa == kQscratch + kQsGeneralCfg) return qsGeneral;
-    if (pa == kQscratch + kQsHsPhyCtrl) return qsHs;
-    if (pa == kQscratch + kQsSsPhyCtrl) return qsSs;
+    if (pa == kQscratch + kQsGeneralCfg || pa == kQscratch + kQsHsPhyCtrl || pa == kQscratch + kQsSsPhyCtrl) {
+      if (!glueOn()) violation("a QSCRATCH load with the glue clocks off");
+      if (pa == kQscratch + kQsGeneralCfg) return qsGeneral;
+      if (pa == kQscratch + kQsHsPhyCtrl) return qsHs;
+      return qsSs;
+    }
     if (pa >= kXhci && pa < kXhci + 0x20) return cap[(pa - kXhci) / 4];
     const uint64_t o = op(), r = rt();
     if (pa == o + kOpUsbCmd) {
@@ -544,7 +547,27 @@ void testSwitch()
   Model u;
   u.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw;
   TestHal hu{u};
-  CHECK(hostSwitch(hu, HostPolicy{}).ok && u.glueStores == 2);
+  CHECK(hostSwitch(hu, HostPolicy{}).ok && u.glueStores == 2 && clean(u));
+  // Both selector bits set while kQsPipeUtmiClkDis is still set: hostSwitch() must re-run selectUtmiAsPipe()
+  // to clear the disable bit instead of taking the fast path.
+  Model ud;
+  ud.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw | kQsPipeUtmiClkDis;
+  TestHal hud{ud};
+  const SwitchResult sud = hostSwitch(hud, HostPolicy{});
+  CHECK(sud.ok && sud.utmiSelected && ud.glueStores == 5 && !(ud.qsGeneral & kQsPipeUtmiClkDis) && utmiAsPipeBits(ud.qsGeneral));
+  CHECK(!utmiAsPipeBits(kQsPipeUtmiClkSel | kQsPipe3PhystatusSw | kQsPipeUtmiClkDis));
+  CHECK(clean(ud));
+  // Direct selectUtmiAsPipe(): fast-path when selects are set and disable bit clear; re-enables when disabled.
+  {
+    Model direct;
+    direct.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw;
+    TestHal hdir{direct};
+    unsigned st = 0, gst = 0;
+    CHECK(selectUtmiAsPipe(hdir, st, gst) && gst == 0 && st == 0 && clean(direct));
+    direct.qsGeneral |= kQsPipeUtmiClkDis;
+    CHECK(selectUtmiAsPipe(hdir, st, gst) && gst == 3 && st == 3 && !(direct.qsGeneral & kQsPipeUtmiClkDis) &&
+          utmiAsPipeBits(direct.qsGeneral) && clean(direct));
+  }
   Model v;
   TestHal hv{v};
   HostPolicy noUtmi;
@@ -574,16 +597,49 @@ void testGates()
   s.sleep = false;
   TestHal hs{s};
   CHECK(!hostSwitch(hs, HostPolicy{}).ok && s.stores.empty());
-  // A clock that drops after the first stores: the switch stops before the glue store; the model sees no glue store off-clock.
+  auto hasQscratchViolation = [](const Model &mdl) {
+    for (const auto &v : mdl.violations)
+      if (v.find("QSCRATCH") != std::string::npos) return true;
+    return false;
+  };
+  // A clock that drops after the first stores: the switch stops before the glue store; the model sees no glue store or read off-clock.
   Model d;
   d.dropClockAfterStores = 2;   // GEVNTSIZ, DCTL (RUN_STOP off): then aggre off
   TestHal hd{d};
   const SwitchResult sd = hostSwitch(hd, HostPolicy{});
   CHECK(!sd.ok && std::strstr(sd.why, "K:7dffd78b342d") != nullptr);
   CHECK(d.glueStores == 0);
-  bool offClockStore = false;
-  for (const auto &v : d.violations) offClockStore |= v.find("QSCRATCH") != std::string::npos;
-  CHECK(!offClockStore);
+  CHECK(!hasQscratchViolation(d));
+  // A clock off right at selectUtmiAsPipe() entry: zero QSCRATCH reads or writes.
+  {
+    Model off;
+    off.sleep = false;
+    TestHal hoff{off};
+    unsigned st = 0, gst = 0;
+    CHECK(!selectUtmiAsPipe(hoff, st, gst) && st == 0 && gst == 0 && off.glueStores == 0 && clean(off));
+  }
+  // A clock that drops right before selectUtmiAsPipe() inside hostSwitch() (after the 2 override clears): no off-clock QSCRATCH read/write.
+  {
+    Model d2;
+    d2.dropClockAfterStores = 4;   // GEVNTSIZ, DCTL, kQsSsPhyCtrl, kQsHsPhyCtrl: then aggre off before selectUtmiAsPipe
+    TestHal hd2{d2};
+    const SwitchResult sd2 = hostSwitch(hd2, HostPolicy{});
+    CHECK(!sd2.ok && std::strstr(sd2.why, "K:7dffd78b342d") != nullptr);
+    CHECK(d2.glueStores == 2);
+    CHECK(!hasQscratchViolation(d2));
+  }
+  // A clock that drops right before restoring QSCRATCH overrides in backToDevice(): no off-clock QSCRATCH read/write.
+  {
+    Model d3;
+    TestHal hd3{d3};
+    const SwitchResult sb3 = hostSwitch(hd3, HostPolicy{});
+    CHECK(sb3.ok && sb3.overrideCleared);
+    d3.dropClockAfterStores = int(d3.stores.size()) + 6;   // aggre drops on the 7th core store in backToDevice(), before QSCRATCH restore
+    const BackResult br3 = backToDevice(hd3, sb3, HostPolicy{});
+    CHECK(!br3.ok && !br3.overrideRestored && std::strstr(br3.why, "K:7dffd78b342d") != nullptr);
+    CHECK(br3.glueStores == 0);
+    CHECK(!hasQscratchViolation(d3));
+  }
   // An unknown IP: nothing stored.
   Model i;
   i.gsnpsid = 0x12345678;

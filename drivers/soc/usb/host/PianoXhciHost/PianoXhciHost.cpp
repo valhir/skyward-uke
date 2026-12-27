@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoXhciHost: the smallest subclass of this kernel collection's generic Apple xHCI driver that a Qualcomm DWC3 controller needs
 // (path **A2** of docs/drivers/usb-host.md §5.4; the owner approved the binary analysis behind it on 2026-11-14). It adds no
-// instance field and five behavioural overrides of the 427 virtual slots:
+// instance field and six behavioural overrides of the 427 virtual slots:
 //
+//   slot 260  the highest power state a power domain allows: off (0), once, when the domain comes back from a system sleep while
+//             the controller is still in its sleep state (1). The controller's saved event-ring write pointer upper half does not
+//             survive s2idle cleanly; forcing off discards the old session's slots, runs reset(), and re-enumerates cleanly
+//             (SM8635: 睡眠后 event ring 写指针高 32 位行为待对照 muyu 实时 FDT/厂商模块核实).
 //   slot 292  the desired/default power state: always on (3) for a bounded host session. Once the root ports exist, Apple's family
 //             leaves the controller's power to them, and an idle port would let it fall to off; what wakes it on Apple's hardware
 //             is the Type-C transport's cable report, which this provider does not have. Our role manager only creates this
@@ -75,6 +79,13 @@ class PianoXhciHost : public AppleUSBXHCI {
   OSDeclareDefaultStructors(PianoXhciHost)
 
 public:
+  // Slot 260: a controller still in its sleep state (1) while the domain has power again has lost its state.
+  unsigned long maxCapabilityForDomainState(IOPMPowerFlags domain) override
+  {
+    if (pianoxhci::forceOffAfterSleep(domain, kIOPMPowerOn, getPowerState())) return 0;
+    return AppleUSBXHCI::maxCapabilityForDomainState(domain);
+  }
+
   // Slot 292: the power state this controller asks for while it exists.
   uint32_t XHCI_DESIRED_POWER() override { return 3; }
 
@@ -133,8 +144,9 @@ extern "C" {
 // instance size is the original's (a size the static_assert of the generated header already proved at compile time).
 kern_return_t piano_xhcihost_start(kmod_info_t *, void *)
 {
-  IOLog("PianoXhciHost: linked (AppleUSBXHCI subclass, 5 overrides: desired power, primary interrupt, read64, write32 U3 guard, "
-        "write64; instance size %u bytes, the original's); it matches only PianoUsbHostNub (piano-usbhost=6 piano-usbhost-a2=1)\n",
+  IOLog("PianoXhciHost: linked (AppleUSBXHCI subclass, 6 overrides: power after a sleep, desired power, primary interrupt, read64, "
+        "write32 U3 guard, write64; instance size %u bytes, the original's); it matches only PianoUsbHostNub (piano-usbhost=6 "
+        "piano-usbhost-a2=1)\n",
         unsigned(sizeof(PianoXhciHost)));
   return KERN_SUCCESS;
 }

@@ -140,6 +140,15 @@ int main()
     CHECK((order == std::vector<int>{1, 2, 3}));
     CHECK(workWord == 0u);
   }
+  {   // forceOffAfterSleep (slot 260): return off (0) only when domain has power on AND state is sleep (1)
+    constexpr uint64_t kPowerOn = 0x00000002ull;
+    CHECK(pianoxhci::forceOffAfterSleep(kPowerOn, kPowerOn, 1));
+    CHECK(pianoxhci::forceOffAfterSleep(kPowerOn | 0x40ull, kPowerOn, 1));
+    CHECK(!pianoxhci::forceOffAfterSleep(kPowerOn, kPowerOn, 0));
+    CHECK(!pianoxhci::forceOffAfterSleep(kPowerOn, kPowerOn, 2));
+    CHECK(!pianoxhci::forceOffAfterSleep(kPowerOn, kPowerOn, 3));
+    CHECK(!pianoxhci::forceOffAfterSleep(0, kPowerOn, 1));
+  }
   std::printf("%s: reg64_host\n", failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }
