@@ -62,9 +62,8 @@ public:
             next = std::max(next, reached) + 1;
         }
     }
-    // The thread frees the timeline's queue as it leaves, so it may do so only after the last submission has returned.
+    // Wait for published work before entering the timeline wait, so stopping an idle queue needs no synthetic submission (erhai e85e2deb).
     void stop() {
-        _timeline.submitNothing();                     // the next submission, which the thread waits for
         {
             std::lock_guard lock(_lock);
             _stopping = true;

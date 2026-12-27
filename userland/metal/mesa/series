@@ -29,3 +29,4 @@
 0027-tu-wait-for-me-preemption.patch
 0028-tu-lazy-patchpoints-ctx.patch
 0029-tu-lazy-patchpoints-dyn-rendering.patch
+0030-ir3-mark-loop-fmad-divergent.patch

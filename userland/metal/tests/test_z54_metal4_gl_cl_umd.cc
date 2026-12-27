@@ -33,7 +33,6 @@ struct FakeTimeline {
     uint64_t completed() const { return completedValue->load(); }
     bool lost() const { return isLost->load(); }
     void wait(uint64_t) const {}
-    void submitNothing() const {}
 };
 
 struct FakeWork {

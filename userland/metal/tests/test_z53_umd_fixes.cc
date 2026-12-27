@@ -185,11 +185,6 @@ struct TrackingTimeline {
         shared->waited.push_back(value);
         shared->cv.wait(lock, [&] { return shared->completed >= value || shared->lost; });
     }
-    void submitNothing() const {
-        std::lock_guard lock(shared->m);
-        shared->completed++;
-        shared->cv.notify_all();
-    }
 };
 
 struct CountingWork {
@@ -240,12 +235,25 @@ void testC14RetirementNoIdleSpin() {
     }
     while (doneCount.load() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
-    // Stop cleanly without ever waiting for unsubmitted CB 3!
+    // Stop cleanly without ever waiting for unsubmitted CB 3 (and without submitNothing() — erhai e85e2deb).
     retirement.stop();
     worker.join();
     {
         std::lock_guard lock(shared.m);
         assert(shared.waited.size() == 2 && shared.waited[0] == 1 && shared.waited[1] == 2);
+    }
+
+    // Idle queue stops cleanly with zero timeline waits and zero synthetic submissions.
+    {
+        TrackingTimeline::Shared idleShared;
+        TrackingTimeline idleTimeline{&idleShared};
+        Retirement<TrackingTimeline, CountingWork> idleRetirement(idleTimeline);
+        std::thread idleWorker([&] { idleRetirement.run(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        idleRetirement.stop();
+        idleWorker.join();
+        std::lock_guard lock(idleShared.m);
+        assert(idleShared.waited.empty() && idleShared.completed == 0);
     }
 }
 
@@ -313,6 +321,57 @@ void testSourceInvariants() {
     assert(capsMm.find("supportsShaderBarycentricCoordinates { return YES; }") != std::string::npos);
 }
 
+void testZ59Fixes() {
+    // PR #810: writable IOSurface drawable with Unknown usage reports Read | RenderTarget | Write.
+    assert(turnip_texture_policy::reportsWritableDrawableUsage(true, false, false, false, true, true, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+    assert(!turnip_texture_policy::reportsWritableDrawableUsage(false, false, false, false, true, true, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+    assert(!turnip_texture_policy::reportsWritableDrawableUsage(true, true, false, false, true, true, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+    assert(!turnip_texture_policy::reportsWritableDrawableUsage(true, false, true, false, true, true, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+    assert(!turnip_texture_policy::reportsWritableDrawableUsage(true, false, false, true, true, true, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+    assert(!turnip_texture_policy::reportsWritableDrawableUsage(true, false, false, false, false, true, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+    assert(!turnip_texture_policy::reportsWritableDrawableUsage(true, false, false, false, true, false, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+    assert(!turnip_texture_policy::reportsWritableDrawableUsage(true, false, false, false, true, true, VK_IMAGE_USAGE_SAMPLED_BIT));
+
+    // e85e2deb: submitNothing() removed from Retirement.h and Submissions.mm.
+    const std::string retH = readFile("userland/metal/driver/Retirement.h");
+    assert(retH.find("submitNothing") == std::string::npos);
+    const std::string subMm = readFile("userland/metal/driver/Submissions.mm");
+    assert(subMm.find("submitNothing") == std::string::npos);
+    // Preserve MUYU multi-segment doneValue UAF fix in Submissions.mm.
+    assert(subMm.find("const uint64_t doneValue = value ? value : (one.first && state.submitted >= one.first ? state.submitted : 0);") != std::string::npos);
+
+    // PR #810 source check in Texture.mm + preserve stackViews.
+    const std::string texMm = readFile("userland/metal/driver/Texture.mm");
+    assert(texMm.find("reportsWritableDrawableUsage(") != std::string::npos);
+    assert(texMm.find("VkImageView stackViews[16];") != std::string::npos);
+
+    // PR #794 & #784 source checks in compiler/builtins.cpp.
+    const std::string builtinsCpp = readFile("userland/metal/compiler/builtins.cpp");
+    assert(builtinsCpp.find("case 0: return SCOPE_INVOCATION;") != std::string::npos);
+    assert(builtinsCpp.find("case 3: return SCOPE_DEVICE;") != std::string::npos);
+    assert(builtinsCpp.find("memory_scope = !modes ? SCOPE_NONE : memoryScope(scope)") != std::string::npos);
+    assert(builtinsCpp.find("memory_scope = memoryScope(c.immediate(2))") != std::string::npos);
+    assert(builtinsCpp.find("nir_copysign(b, like(b, x, 1), x)") != std::string::npos);
+
+    // P1-3: Mesa 0030 patch + MIT license + series entry; 0024/0025/0028/0029 preserved.
+    const std::string series = readFile("userland/metal/mesa/series");
+    assert(series.find("0024-ir3-round-default-rne.patch") != std::string::npos);
+    assert(series.find("0025-tu-a735-gmem-tile-budget.patch") != std::string::npos);
+    assert(series.find("0028-tu-lazy-patchpoints-ctx.patch") != std::string::npos);
+    assert(series.find("0029-tu-lazy-patchpoints-dyn-rendering.patch") != std::string::npos);
+    assert(series.find("0030-ir3-mark-loop-fmad-divergent.patch") != std::string::npos);
+    const std::string lic30 = readFile("userland/metal/mesa/0030-ir3-mark-loop-fmad-divergent.patch.license");
+    assert(lic30.find("SPDX-License-Identifier: MIT") != std::string::npos);
+
+    // PR #809: NativeAdrenoRing::attached() acquire load + outer flush guardrail preserved.
+    const std::string ringH = readFile("drivers/soc/gpu/drivers/Adreno740/NativeAdrenoRing.h");
+    assert(ringH.find("bool attached() const {return __atomic_load_n(&attached_,__ATOMIC_ACQUIRE);}") != std::string::npos);
+    const std::string ringCpp = readFile("drivers/soc/gpu/drivers/Adreno740/NativeAdrenoRing.cpp");
+    assert(ringCpp.find("if(n)n=packet(words,n,RingFenceOpcode,&flush,1);") != std::string::npos);
+    assert(ringCpp.find("if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);") != std::string::npos);
+    assert(ringCpp.find("if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -321,6 +380,7 @@ int main() {
     testC14RetirementNoIdleSpin();
     testB9HostTransfer();
     testSourceInvariants();
-    std::printf("PASS: test_z53_umd_fixes (B1, B2, B3-UMD, B9, C2, C14, C16, C22, Prewarm)\n");
+    testZ59Fixes();
+    std::printf("PASS: test_z53_umd_fixes (B1, B2, B3-UMD, B9, C2, C14, C16, C22, Prewarm, Z59)\n");
     return 0;
 }

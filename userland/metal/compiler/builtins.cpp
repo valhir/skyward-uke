@@ -245,11 +245,13 @@ nir_def *sineOfHalfTurns(nir_builder *b, nir_def *x) {
 }
 nir_def *slope(nir_builder *b, const precise::Wave &wave) { return nir_fdiv(b, wave.sine, wave.cosine); }
 nir_def *cosineOfHalfTurns(nir_builder *b, nir_def *x) { return nir_fsin(b, nir_fmul_imm(b, nir_fsub_imm(b, 0.5, nir_fabs(b, withinTurn(b, x))), M_PI)); }
-// The magnitude's power, with the sign of an odd integral power of a negative base.
+// The magnitude's power, with the sign of an odd integral power of a negative base (including -0.0, erhai PR #784).
 nir_def *power(nir_builder *b, nir_def *x, nir_def *y, nir_def *magnitude) {
     nir_def *whole = nir_feq(b, y, nir_ftrunc(b, y)), *half = nir_fmul_imm(b, y, 0.5), *odd = nir_iand(b, whole, nir_fneu(b, half, nir_ftrunc(b, half)));
-    nir_def *negative = nir_bcsel(b, odd, nir_fneg(b, magnitude), nir_bcsel(b, whole, magnitude, like(b, x, NAN)));
-    nir_def *result = nir_bcsel(b, nir_flt_imm(b, x, 0), negative, magnitude);
+    nir_def *signNeg = nir_flt_imm(b, nir_copysign(b, like(b, x, 1), x), 0);
+    nir_def *isNegZero = nir_iand(b, signNeg, nir_feq_imm(b, x, 0));
+    nir_def *negative = nir_bcsel(b, odd, nir_fneg(b, magnitude), nir_bcsel(b, nir_ior(b, whole, isNegZero), magnitude, like(b, x, NAN)));
+    nir_def *result = nir_bcsel(b, signNeg, negative, magnitude);
     return nir_bcsel(b, nir_feq_imm(b, y, 0), like(b, x, 1), result);
 }
 nir_def *integralPower(nir_builder *b, nir_def *x, nir_def *n) {
@@ -258,8 +260,10 @@ nir_def *integralPower(nir_builder *b, nir_def *x, nir_def *n) {
 }
 nir_def *root(nir_builder *b, nir_def *x, nir_def *n) {
     nir_def *magnitude = nir_fpow(b, nir_fabs(b, x), nir_frcp(b, nir_i2fN(b, n, x->bit_size)));
-    nir_def *negative = nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, n, 1)), nir_fneg(b, magnitude), like(b, x, NAN));
-    return nir_bcsel(b, nir_flt_imm(b, x, 0), negative, magnitude);
+    nir_def *signNeg = nir_flt_imm(b, nir_copysign(b, like(b, x, 1), x), 0);
+    nir_def *isNegZero = nir_iand(b, signNeg, nir_feq_imm(b, x, 0));
+    nir_def *negative = nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, n, 1)), nir_fneg(b, magnitude), nir_bcsel(b, isNegZero, magnitude, like(b, x, NAN)));
+    return nir_bcsel(b, signNeg, negative, magnitude);
 }
 nir_def *hypotenuse(nir_builder *b, nir_def *x, nir_def *y) {              // scaled, so that no square overflows
     nir_def *greater = nir_fmax(b, nir_fabs(b, x), nir_fabs(b, y)), *slope = nir_fdiv(b, nir_fmin(b, nir_fabs(b, x), nir_fabs(b, y)), greater);
@@ -450,6 +454,17 @@ nir_variable_mode memories(uint64_t flags) {
     return nir_variable_mode(modes);
 }
 
+// Preserve AIR memory scopes (0=invocation, 1=workgroup, 2/3=device, 4=simdgroup) instead of downgrading device/invocation (erhai PR #794).
+mesa_scope memoryScope(uint64_t scope) {
+    switch (scope) {
+    case 0: return SCOPE_INVOCATION;
+    case 2:
+    case 3: return SCOPE_DEVICE;
+    case 4: return SCOPE_SUBGROUP;
+    default: return SCOPE_WORKGROUP;
+    }
+}
+
 // The operands are flags and scope, with the memory order between them since AIR 2.9; scope 4 is the simdgroup.
 // OpenCL hands on its own flags, with global and local memory the other way round and not always constant: it gets all memories.
 Value barrier(const Call &c) {
@@ -457,14 +472,14 @@ Value barrier(const Call &c) {
     const uint64_t scope = c.immediate(ordered ? 2 : 1);
     const bool simdgroup = ordered ? c.name.starts_with("simdgroup") : scope == 4;
     auto modes = memories(ordered ? c.immediate(0) : 1 | 2 | 4);
-    nir_barrier(c.b(), .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, .memory_scope = !modes ? SCOPE_NONE : scope == 4 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP,
+    nir_barrier(c.b(), .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, .memory_scope = !modes ? SCOPE_NONE : memoryScope(scope),
                 .memory_semantics = modes ? NIR_MEMORY_ACQ_REL : nir_memory_semantics(0), .memory_modes = modes);
     return {};
 }
 Value fence(const Call &c) {
     auto *flags = dyn_cast<llvm::ConstantInt>(c.operand(0));                // OpenCL's may be a variable here too
     if (auto modes = memories(flags ? flags->getZExtValue() : 1 | 2 | 4); modes && c.immediate(1))
-        nir_barrier(c.b(), .execution_scope = SCOPE_NONE, .memory_scope = c.immediate(2) == 2 ? SCOPE_DEVICE : SCOPE_WORKGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
+        nir_barrier(c.b(), .execution_scope = SCOPE_NONE, .memory_scope = memoryScope(c.immediate(2)), .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
     return {};
 }
 Value fenceTexture(const Call &c) {

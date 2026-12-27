@@ -61,6 +61,12 @@ inline bool shouldEnableHostTransfer(VkFormat format, bool allowGpuOptimized, bo
     return true;
 }
 
+inline bool reportsWritableDrawableUsage(bool usageIsUnknown, bool hasParent, bool hasBuffer, bool hasCodes,
+                                         bool shadersWrite, bool hasSurface, VkImageUsageFlags imageUsage) {
+    return usageIsUnknown && !hasParent && !hasBuffer && !hasCodes && shadersWrite && hasSurface &&
+           (imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+}
+
 }  // namespace turnip_texture_policy
 
 #ifndef TURNIP_METAL_HOST_TRANSFER_HOST_TEST
@@ -811,7 +817,13 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 - (NSUInteger)sampleCount { return _shape.samples; }
 - (NSUInteger)arrayLength { return _shape.layers; }
 - (NSUInteger)numFaces { return _shape.faces(); }
-- (MTLTextureUsage)usage { return _shape.usage; }
+- (MTLTextureUsage)usage {
+    // Core Image checks usage & ShaderWrite on writable IOSurface drawables created with Unknown usage (erhai PR #810).
+    if (_shape.usage == MTLTextureUsageUnknown && !_parent && !_buffer && !_codes && _shadersWrite && self.iosurface &&
+        turnip_texture_policy::reportsWritableDrawableUsage(true, false, false, false, true, true, self.imageUsage))
+        return MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite;
+    return _shape.usage;
+}
 - (MTLTextureSwizzleChannels)swizzle { return _shape.swizzle; }
 - (BOOL)allowGPUOptimizedContents { return _shape.optimizedContents; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
