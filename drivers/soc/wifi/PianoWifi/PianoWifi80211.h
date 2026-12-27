@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi80211: PianoWifiEthernet as a Wi-Fi interface for airportd (docs/drivers/wifi-menu.md section 5, milestone M1), behind
+// PianoWifi80211: PianoWifiEthernet as a Wi-Fi interface for airportd (, milestone M1), behind
 // piano-wifi-apple80211=1 (default off: PianoWifiEthernet, the Ethernet-like path, stays the default and the control).
 // Included once, at the end of PianoWifiEthernet.cpp: it derives from PianoWifiEthernet (declared there) and changes nothing of
 // it — the data path, the link, the en0 hand-over and the scan list's copy are PianoWifiEthernet's own.
@@ -12,7 +12,7 @@
 //     compare class names), the interface carries IO80211InterfaceRole = "Infrastructure", and its ifnet the Wi-Fi subfamily
 //     (BSD type 6 / IFT_ETHER, family Ethernet, subfamily 3) through IONetworkInterface::setInterfaceSubType, IONetworkingFamily's
 //     exported setter (not in the SDK header; 27.3 disassembly: it stores the value for attachToDataLinkLayer, which puts it in
-//     ifnet_init_eparams.subfamily, only before the interface is attached; docs/drivers/wifi-menu.md section 5.1);
+//     ifnet_init_eparams.subfamily, only before the interface is attached);
 //   - the apple80211 requests: an interface filter (iflt_attach, the BSD interface-filter KPI) whose ioctl callback answers
 //     SIOCSA80211 / SIOCGA80211 before the interface's own handler (WifiApple80211.h); every other ioctl passes on, its first
 //     occurrence logged;
@@ -449,7 +449,7 @@ bool PianoWifi80211::start(IOService *provider)
   if (PE_parse_boot_argn("piano-wifi-apple80211-accept", &accept, sizeof accept)) fState->accept = accept;
   uint32_t gaps = kGapDefault;
   if (PE_parse_boot_argn("piano-wifi-apple80211-gaps", &gaps, sizeof gaps)) fState->gaps = gaps & kGapAll;
-  // The UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): what their hardware-verified macOS-27.3 en0 binding
+  // The UniXNU-sheng binding bits: what their hardware-verified macOS-27.3 en0 binding
   // does that ours does not, each its own A/B on this one front end. The medium bit was already applied where the dictionary
   // is published (PianoWifiEthernet::start read the same argument); the grant is installed during interface configuration.
   uint32_t sheng = pianowifi::a80211::kShengDailyDefault;
@@ -2060,7 +2060,7 @@ uint32_t PianoWifi80211::shengMode()
   return mode;
 }
 
-// A new set of the UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): each bit its own A/B, the ones with a state
+// A new set of the UniXNU-sheng binding bits: each bit its own A/B, the ones with a state
 // beyond the answers applied at once — the medium re-selected (0x1), the grant property set or removed (0x10). The kind table
 // starts again so every request is re-logged with the new answers (bit 0x4 changes CARD_CAPABILITIES).
 void PianoWifi80211::setShengMode(uint32_t mode, const char *why)

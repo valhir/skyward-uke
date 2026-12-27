@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi80211Uc: the IOUserClient side of the apple80211 front end (docs/drivers/wifi-menu.md section 7, milestone M1b),
+// PianoWifi80211Uc: the IOUserClient side of the apple80211 front end (, milestone M1b),
 // included by PianoWifi80211.h. Off unless asked for (`piano-wifi-apple80211-uc=N`, `sysctl machdep.piano_wifi_a80211_uc`), so
 // wm2's behaviour stays the default.
 //
@@ -12,7 +12,7 @@
 // tells whether adoption is bind-gated.
 //
 // The selectors come from the host analysis of 27.3's IO80211 ( section 2.1 and
-// docs/drivers/wifi-menu.md section 5.7): 0 an apple80211 request in a 0x3c30-byte structure, 1 `useIOUCWhenPossible`,
+//): 0 an apple80211 request in a 0x3c30-byte structure, 1 `useIOUCWhenPossible`,
 // 7 DriverKit support, 5 "use the event pipe", 6 the same as 0 with a 0x3c030-byte structure. No Apple code is used: the request
 // numbers and the two field offsets are data, and the answers are our own (WifiApple80211.h).
 #pragma once

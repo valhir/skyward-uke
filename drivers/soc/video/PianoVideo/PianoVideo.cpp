@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoVideo: muyu's video core (SM8635 cliffs Iris 3.0 2-pipe PROD_IRIS3_2P) for macOS 27, native at EL1.
 // Design, the ladder (power, firmware via PAS, HFI, one H.264 frame, VideoToolbox through the VM-era paravirtual decoder, HEVC/VP9,
-// encode) and the test plan: docs/drivers/video.md. Facts and their sources: VideoHw.h.
+// encode) and the test plan Facts and their sources: VideoHw.h.
 //   piano-video=1  a read-only survey, logged as "PianoVideo: ..." lines: GCC's four video branches; VIDEO_CC (only with GCC's
 //                  video AHB on): PLL0, the core clock's RCG and dividers (the rate and the OPP it matches), both GDSCs, every
 //                  branch; the core's controller registers (version, CTRL_INIT/CTRL_STATUS, the queue table and UC region words,

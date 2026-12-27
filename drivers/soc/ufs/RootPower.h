@@ -2,7 +2,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeUfs/RootPower.h
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 // UniXNU-piano: the UFS side of the piano power contract (package/include/Sm8750PowerContract.h, docs/power.md §4,
-// docs/drivers/ufs.md §12). Included after RootQueue.h and RootCommands.h; shared with the host harness (tests/), whose port
+//). Included after RootQueue.h and RootCommands.h; shared with the host harness (tests/), whose port
 // supplies the MMIO, the clock, the locks, IOSleep, hostPowerMicros, hostPowerLog and hostPowerPanic.
 //
 //   native-ufs-suspend=1  a system sleep (setPowerState off): hold the queue, drain it, SYNCHRONIZE CACHE when a window takes
@@ -23,7 +23,7 @@
 //   MPHY TX_FSM_STATE (attribute 0x41, TX lane 0) = 1: the lane is in HIBERN8 (ufs-qcom's check of a hibernated link).
 // NativeUfs holds no clock, GDSC, regulator, RPMh or interconnect vote: UEFI's UFS driver left the controller, the PHY and their
 // clocks on, and nothing here writes GCC, TCSR, the PHY or the PMIC (GccUfs.h). In Hibern8 they stay as UEFI left them
-// (docs/drivers/ufs.md §12.3 lists them).
+// ( lists them).
 
 enum class UfsPower : uint32_t { On = 0, Suspended = 1, Failed = 2 };
 // Why the last suspend was aborted (2026-11-12, docs/power.md §3.7): native-ufs-suspend-cancel=1 asks the kernel (k27 0064,

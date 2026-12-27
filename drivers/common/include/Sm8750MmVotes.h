@@ -4,7 +4,7 @@
 // same resource from DRV-2 overwrite each other, and one's release would drop the other's need. This helper reference-counts them:
 // every client records the level it needs of each resource, the vote sent is the maximum over the clients (with the display's floor
 // for a rail), and only what changes is sent. Include it as <Sm8750MmVotes.h> (tooling/k27/build-native-kext.py puts package/include on
-// every kext's include path). docs/drivers/soc/camera/README.md §4.3.1 is the reference.
+// every kext's include path).
 //
 // Who votes what (2026-11-12): PianoVideo (V1-V3: MXC svs, MMCX low_svs, MM1 on while the core is powered) and PianoCamera (levels
 // 2-3: MXC low_svs for CAMCC, MMCX no need of its own (the boot display's vote covers CAMCC's low_svs) but its floor declared, MM1 on

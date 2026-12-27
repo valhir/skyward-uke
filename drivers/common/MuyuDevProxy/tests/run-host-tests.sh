@@ -20,5 +20,5 @@ echo "Running MuyuDevProxy ASan/UBSan host tests from $ROOT..."
 
 "$TMP_DIR/devproxy_policy_host"
 
-echo "Running tools/devproxy Python unit tests..."
-python3 -B -m unittest discover -s "$ROOT/tools/devproxy/tests" -v
+echo "Running tools/lab/devproxy Python unit tests..."
+python3 -B -m unittest discover -s "$ROOT/tools/lab/devproxy/tests" -v

@@ -920,8 +920,8 @@ class ProjectLinksTests(unittest.TestCase):
             self.assertTrue(any("com.apple.airplay AVConferenceBasedScreenMirroring -int 0" in w for w in writes3))
             self.assertTrue(any("com.apple.coremedia wirelessdisplay_encoder_codec_type -string avc1" in w for w in writes3))
 
-    def test_winz53_quiet_profile_safety_gate_and_cursor_default(self) -> None:
-        profile_path = REPO_ROOT / "boards/muyu/profiles/winZ53-16k-daily-quiet.plist"
+    def test_daily_quiet_profile_safety_gate_and_cursor_default(self) -> None:
+        profile_path = REPO_ROOT / "boards/muyu/profiles/daily-quiet.plist"
         if shutil.which("plutil"):
             subprocess.run(["plutil", "-lint", str(profile_path)], check=True, capture_output=True)
         doc = plistlib.loads(profile_path.read_bytes())

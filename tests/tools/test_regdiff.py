@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host unit tests for tools/regdiff/ using synthetic Android and macOS dumps."""
+"""Host unit tests for tools/lab/regdiff/ using synthetic Android and macOS dumps."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tools/lab"))
 
 from regdiff.diff import diff_dumps, main as regdiff_main, render_markdown  # noqa: E402
 from regdiff.macos_adapter import collect_macos_dump, export_android_tsv, load_manifest  # noqa: E402
@@ -17,7 +17,7 @@ from regdiff.macos_adapter import collect_macos_dump, export_android_tsv, load_m
 
 class TestRegDiff(unittest.TestCase):
     def setUp(self) -> None:
-        self.manifest_path = ROOT / "tools" / "regdiff" / "manifest.json"
+        self.manifest_path = ROOT / "tools" / "lab" / "regdiff" / "manifest.json"
         self.manifest = load_manifest(self.manifest_path)
 
     def test_manifest_covers_all_required_subsystems(self) -> None:

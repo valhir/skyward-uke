@@ -20,11 +20,7 @@ APPLE_COMMON_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 MAX_BOOTARGS_BYTES = 1023  # XNU BOOT_LINE_LENGTH (1024) minus trailing NUL
 
 DEFAULT_TARGETS = (
-    ROOT / "boards/muyu/profiles/archive/winZ29-16k-daily.plist",
-    ROOT / "boards/muyu/profiles/archive/winZ29-16k-safe.plist",
-    ROOT / "boards/muyu/profiles/winZ39-16k-daily-quiet.plist",
-    ROOT / "boards/muyu/profiles/winZ40-16k-daily-quiet.plist",
-    ROOT / "boards/muyu/profiles/winZ53-16k-daily-quiet.plist",
+    ROOT / "boards/muyu/profiles/daily-quiet.plist",
 )
 
 
@@ -258,8 +254,8 @@ def self_test() -> int:
 
         assert merge_boot_args("a=1 b=2 c=3", "b=99 !c d=4") == "a=1 b=99 d=4"
 
-    # 5. Latest quiet profiles must fit within 1023 B (and <= 895 B HEAD cap)
-    for quiet_name in ("winZ39-16k-daily-quiet.plist", "winZ40-16k-daily-quiet.plist"):
+    # 5. Active daily quiet profile must fit within 1023 B (and <= 895 B HEAD cap)
+    for quiet_name in ("daily-quiet.plist",):
         quiet = ROOT / "boards/muyu/profiles" / quiet_name
         if quiet.is_file():
             count, max_seen, errors = check_file(quiet)

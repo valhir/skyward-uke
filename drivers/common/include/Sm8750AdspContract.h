@@ -5,7 +5,7 @@
  * adsp_apps, PianoSensors' fastrpcglink-apps-dsp and its sensor QMI client, PianoDp's USB-C port events), and the rules they keep. Include it as
  * <Sm8750AdspContract.h> (tooling/k27/build-native-kext.py puts package/include on every kext's include path); name
  * "com.unixnu.driver.PianoPower" among the libraries of the client's descriptor and list the client after PianoPower in
- * configs/k27-native-kexts.txt, so the KC links these functions by name to PianoPower's single copy. docs/drivers/charging.md §9.
+ * configs/k27-native-kexts.txt, so the KC links these functions by name to PianoPower's single copy.
  *
  * The rules (the DSP also runs the charger firmware, and natively nothing restarts it: a DSP crash ends charging until the reboot):
  *   1. Only PianoPower starts the DSP (piano-power>=2). A client never starts, stops or restarts it, never votes its rails and never
@@ -17,7 +17,7 @@
  *      channel has its own buffers; the QRTR ports share the router's channel, of which PianoPower keeps a share for its own traffic.
  *   4. Hold traffic while sm8750_adsp_quiet() is nonzero (PianoPower configures the charger), except answers the DSP is waiting for.
  *      Stop for the rest of the boot on any sign of trouble in sm8750_adsp_health() (a fatal report, a crash reason, a new link or
- *      charger generation): docs/drivers/sensors.md §7 is the model (SensorsGuard.c).
+ *      charger generation) (SensorsGuard.c).
  * Thread context only (not from an interrupt or with a spinlock held); every function returns at once. */
 #ifndef SM8750_ADSP_CONTRACT_H
 #define SM8750_ADSP_CONTRACT_H
@@ -124,7 +124,7 @@ uint32_t sm8750_adsp_quiet(void);
 /* The charger domain's state (as in the health): 0 unknown, 0x1fffffff up, ...; *ups (optional) its transitions to up. */
 uint32_t sm8750_qrtr_charger_pd(uint32_t *ups);
 
-/* ---- USB-C port events (read only; package/PianoPower/PortEvents.c, docs/drivers/soc/display/PianoDp/README.md D2) ----
+/* ---- USB-C port events (read only; package/PianoPower/PortEvents.c) ----
  * The DSP's port notifications (PMIC GLINK owner 0x800c, opcode 0x16: the Type-C/PD state machine's attach, orientation, mux, alt
  * mode SVID, DP pin assignment and HPD), as PianoPower receives them on PMIC_RTR_ADSP_APPS at level 2 after it enabled them. PianoPower
  * does not decode them and stays their only owner: it acknowledges every one (the firmware holds its state machine until then); a

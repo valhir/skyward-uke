@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoDpu B1b: zero-copy scanout (docs/drivers/dpu.md sections 4.2 and 8). The pipes the boot loader left scanning the boot
+// PianoDpu B1b: zero-copy scanout (.2 and 8). The pipes the boot loader left scanning the boot
 // framebuffer (the B1a survey's path) are pointed at another buffer by their source address and stride alone, with one CTL flush; the
 // hardware latches the new values at the next frame start (video mode: no START) and CTL_FLUSH reads back 0 for the pipes' bits once
 // it did. Below 4 GiB nothing of XNU's: a surface is reached through the DPU's SMMU bank (DpuSmmu.h).

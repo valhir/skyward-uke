@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The rule of every DSP exchange of PianoAudio (docs/drivers/audio.md 10.1: the DSP also runs the charger firmware and nothing restarts
+/* The rule of every DSP exchange of PianoAudio ( 10.1: the DSP also runs the charger firmware and nothing restarts
  * it natively): one command at a time, each answer checked; at the first error (an answer with a non-zero status, a missing answer, the
  * DSP going down, the owner's abort, e.g. its watchdog) the steps already done are undone in reverse order, and the amplifiers are
  * powered down whatever else fails. Steps are DSP commands (a packet builder and the answer it waits for) or local actions the owner

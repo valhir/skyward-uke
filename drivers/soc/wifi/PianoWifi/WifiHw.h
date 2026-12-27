@@ -12,7 +12,7 @@
 //          safe when (a block whose power domain or interface clock is off stalls the bus), the TLMM pin layout, the SMPS page rule
 //   PAGANI = UniXNU-Pagani-Drivers drivers/PaganiWifi/PaganiWifiTables.h (BSD-2-Clause-Patent, 3d570b7; SM8750 + the same 17cb:110e
 //          chip on the OnePlus 13T, host-tested only): the same GCC/PARF/PHY/TCSR offsets as mainline, the PMIC LDO page rule, hwcg
-// docs/drivers/wifi.md section 2 has the same facts with their state (verified / inferred / needs-boot).
+// has the same facts with their state (verified / inferred / needs-boot).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -949,7 +949,7 @@ constexpr uint32_t kWmiVdevStatsWords = 41;
 constexpr uint32_t kWmiStatsEventWords = 11, kWmiPdevStatsWords = 44, kWmiPdevStatsRxAt = 30;
 
 // ---- level 7: the regulatory event, the channel list, a started station, a peer, the association (WifiSta.h, WifiAssoc.h) ----
-// Wire facts of the same Ubuntu tree (docs/drivers/wifi.md section 3): the identifiers count up from their group's first
+// Wire facts of the same Ubuntu tree: the identifiers count up from their group's first
 // command or event (the group in bits 23:12, the first of a group is 1), the tags are positions in the firmware's tag list. No
 // code, comment or table of that tree is here.
 enum WmiStaCommand : uint32_t {
@@ -1141,7 +1141,7 @@ constexpr uint32_t kBgScanId = 0xa020;             // level 7's background scan 
 constexpr uint32_t kAssocScanId = 0xa010;          // level 7's own scans: clear of level 6's 0xa000 and 0xa002
 constexpr uint32_t kAssocFrameBuffers = 4, kAssocFrameBytes = 1024;
 
-// ---- level 7, the join as this chip's own host runs it (WifiSta.h; docs/drivers/wifi.md §13.3) ----
+// ---- level 7, the join as this chip's own host runs it (WifiSta.h) ----
 // Facts of the Ubuntu tree of §3 (mac.c, peer.c, dp.c, dp_rx.c, wifi7/hal_rx.c, wifi7/hal_desc.h, wmi.[ch], dp_htt.[ch]):
 // identifiers, tags, field places and bit positions, read for those facts only; no code, comment or table of it is here.
 // This chip family starts a station's virtual device only once its peer exists ("vdev_start_delay"): the order is the peer, the
@@ -1215,7 +1215,7 @@ constexpr uint16_t kDot11StatusSuccess = 0;
 constexpr uint32_t kStaFrameSeqShift = 4;
 constexpr uint32_t kStaListenInterval = kAssocListenInterval;   // what the association request and the peer's association say
 
-// ---- level 8, the data path (WifiDp.h; docs/drivers/wifi.md §13.6) ----
+// ---- level 8, the data path (WifiDp.h) ----
 // Facts of the Ubuntu tree of §3 for WCN7860, which takes QCC2072's HAL and registers and WCN7850's transmit-ring map
 // (wifi7/hal.c, wifi7/hal_qcc2072.c, wifi7/hal.h, wifi7/hal_desc.h, wifi7/hal_rx_desc.h, wifi7/dp_tx.c, wifi7/dp_rx.c, dp.c,
 // dp_htt.[ch], hal.h): register offsets, ring identifiers, field places and bit positions, read for those facts only.

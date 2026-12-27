@@ -7,7 +7,7 @@
 // Why: each kext's Sm8750Scm serialises only its own calls (its ops->lock), so two kexts could be in the secure world at once, and
 // a PAS load is several calls that belong together (init_image -> mem_setup -> the segments -> auth_and_reset). Linux holds one
 // global lock per call (qcom_scm's), and the K90 port never let two secure calls overlap; on piano an overlap of this kind is the
-// leading suspect of the whole-system stall of docs/drivers/charging.md §5a.
+// leading suspect of the whole-system stall of
 //
 // The word: `sm8750_scm_owner`, one 32-bit word in PianoA830 (board/PianoA830.cpp defines it, as PianoA830 owns the DRV-2 word
 // sm8750_rpmh_drv2_owner of adreno830/platform/sm8750/Sm8750Rpmh.h). PianoA830 links before every other user (configs/

@@ -7,7 +7,7 @@
 // The CPU copy of each swap's main IOSurface into the boot framebuffer, with the family hooks AppleParavirtDisplay (vma2) overrides
 // (provenance: UPSTREAM). There is no virtio-gpu scanout and no wait for a virtual GPU's 3D work; the defaults are the panel's.
 //
-// Since 2026-11-12 the copy is a composition (GopCompose.h, host-tested; docs/drivers/native-gop-display.md §5a): layer 0 (the frame)
+// Since 2026-11-12 the copy is a composition (GopCompose.h, host-tested): layer 0 (the frame)
 // with layer 1 (WindowServer's cursor, 'BGRA' premultiplied) blended over it at the layer's origin, and a cursor-only swap redraws only
 // the cursor's old and new rectangles. A swap that takes a surface off the screen while the copy thread still reads it completes only
 // once that read is done (the family hands the surface back to WindowServer at the completion, and WindowServer draws into it at once:
@@ -20,7 +20,7 @@
 // opt-in ADT's own node), not with boot-arg native-gop-display=0, and not when an /arm-io/virtio-gpu exists (a virtual machine's
 // ADT, where another display driver owns the nub); the refusal strings below still name the VM-era display kext of that case. One
 // display is published either way, unless PianoDp's D6 probe is armed (piano-dp=1 with piano-dp-fake=S or piano-dp-fake-boot=1,
-// package/PianoDp/DpFake.h, docs/drivers/soc/display/PianoDp/README.md D6): then the nub reports two display ports and a second instance of this
+// package/PianoDp/DpFake.h): then the nub reports two display ports and a second instance of this
 // class, matched by the personality NativeGopDisplayExternal, is a test display backed by a RAM surface, disconnected until its plug
 // schedule connects it, that touches no hardware. Without those arguments its probe refuses silently and nothing of it runs.
 //
@@ -436,7 +436,7 @@ public:
 private:
     // The timing published (ADT refresh-hz, boot-arg native-gop-display-hz, 30 to 240; default 60), or the active M3 mode.
     uint32_t fRefreshHz;
-    // native-gop-display-120=1 (default 0; GopRefresh.h, docs/drivers/native-gop-display.md "120 Hz"): the panel's own 120 Hz told
+    // native-gop-display-120=1 (default 0; GopRefresh.h): the panel's own 120 Hz told
     // through every interface WindowServer reads: the timing element at fRefreshHz (120 unless native-gop-display-hz says otherwise),
     // get_timing_attributes_gated at one fRefreshHz period (the family's answers 1/60 s whatever the mode), IOMFBDisplayRefresh published
     // from it before the service registers, and the VBL tick on absolute deadlines. Off: the family's slot and the relative tick, as before.
@@ -673,7 +673,7 @@ private:
     uint32_t fCursorLogs;
     uint32_t fGlyphW, fGlyphH;        // copy thread: the cursor surface's size last logged
     Rect fGlyphLogged;
-    // The GPU's fence rule (PianoA830, docs/drivers/gpu.md): WindowServer swaps a frame when its command buffer is scheduled, not when
+    // The GPU's fence rule (PianoA830): WindowServer swaps a frame when its command buffer is scheduled, not when
     // the GPU finished it, and the family's IOSurface fences do not see the A830's work. So a swap records the newest fence the GPU
     // had handed out when it was programmed, and its worker first waits until the GPU retired that fence.
     // PianoA830's registered service is found by class and asked with callPlatformFunction("native-adreno-fences"),
@@ -743,7 +743,7 @@ private:
     uint64_t fFramePropIntervalAbs = 0;
     uint64_t fFramesSelectedPublished = 0, fFramesSelectedPublishedAbs = 0;
     uint64_t fPresentedPublished = 0, fFramesShownPublishedAbs = 0;
-    // Damage copies (native-gop-display-damage, default 1, 2026-11-12; docs/drivers/native-gop-display.md §5c): a new frame whose
+    // Damage copies (native-gop-display-damage, default 1, 2026-11-12): a new frame whose
     // swap carries a dirty region (kSwapDirtyRegion) and whose GPU work was fence-covered recomposes only that region and the cursor's
     // rectangles, not 27 MB. After each such frame kAuditPoints panel pixels outside the region are compared with the new frame; one
     // that differs turns damage off for the boot and composes the whole panel at once. The whole panel is composed again at least every
@@ -777,7 +777,7 @@ private:
     bool fEarlyScreenHeld = false;
     bool fInVblTick = false;
     uint32_t fEarlyHoldMs = gopearly::kDefaultHoldMs;
-    // Zero-copy flips (boot-arg native-gop-display-flip=1, with PianoDpu's piano-dpu=2 piano-dpu-flip=4; docs/drivers/dpu.md §4.1;
+    // Zero-copy flips (boot-arg native-gop-display-flip=1, with PianoDpu's piano-dpu=2 piano-dpu-flip=4;
     // without the argument nothing of this runs): the copy thread hands a swap's surface, after the GPU fence wait, to PianoDpu's
     // "PianoDpuFlip" (package/PianoDpu/PianoDpuFlipClient.h), found by class like the GPU; refused, it copies the surface as before
     // and asks for the boot framebuffer back. The swap completes only then (native-gop-display-defer=2: on the work loop, fJobDone):
@@ -787,7 +787,7 @@ private:
     bool fFlipMode;
     // native-gop-display-builtin=1 (default 0): the panel published as a built-in display ("external" false, as a Mac's internal
     // panel), so System Settings and CGDisplayIsBuiltin call it built-in. Off by default: WindowServer treats a built-in display
-    // differently (CoreBrightness's backlight service, docs/drivers/backlight.md section 5), not yet tried on the tablet.
+    // differently (CoreBrightness's backlight service), not yet tried on the tablet.
     bool fBuiltin;
     IOService *fDpu;                  // retained once found
     const OSSymbol *fDpuFlipSymbol;
@@ -836,7 +836,7 @@ private:
     bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false,
                  const gopcompose::BaseGeometry *geometry = nullptr, const CursorFlipInfo *cursor = nullptr,
                  bool cursorOnlyReuse = false);
-    // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
+    // The PianoDpu callouts, each off without its boot argument (and then nothing of this runs):
     //   piano-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to PianoDpu's
     //                           PCC (PianoDpuColorMatrix / PianoDpuGammaTable); 2 also lets PianoDpu read a whole 0xc0c-byte table
     //   piano-dpu-panel=1|2     each display power change handed to PianoDpu (PianoDpuPanel: level 1 light / level 2 full cold)
@@ -970,7 +970,7 @@ private:
     // swapped before its work was done (a GPU) is shown complete once it finishes. Only while the family keeps it on screen (it does
     // not hand a surface on a layer back to WindowServer); a frame whose fence wait saw the GPU done needs only the last.
     unsigned fSwapInfoRead, fSwapInfoWrite;
-    // D6 (docs/drivers/soc/display/PianoDp/README.md, package/PianoDp/DpFake.h): the second instance, matched by the personality whose
+    // D6 (, package/PianoDp/DpFake.h): the second instance, matched by the personality whose
     // NativeGopDisplayRole is "piano-dp-fake". It has no framebuffer: a RAM surface stands in (its copies and thumbnails go there,
     // nothing scans it out), none of the panel's callouts run (backlight, PianoDpu), and it starts disconnected until the plug
     // schedule connects it (connected from the start with piano-dp-fake-boot=1). Its VBL timer stops while it is disconnected.

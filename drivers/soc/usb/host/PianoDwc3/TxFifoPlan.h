@@ -6,7 +6,7 @@
 // reset values are whatever coreConsultant chose; this plan only ever writes the FIFOs of endpoints in use, FIFO 0 (EP0) stays.
 // Facts from the controller's programming model as mainline Linux drivers/usb/dwc3 (core.h, gadget.c: TX FIFO resizing)
 // describes it, read as the specification only; the piano numbers (RAM1 3462 words of 8 bytes, 16 IN endpoints) from the T1
-// probe (docs/drivers/usb-device-debug.md section 14). Portable: the kext and tests/ncm_host.cpp.
+// probe. Portable: the kext and tests/ncm_host.cpp.
 #pragma once
 #include <stdint.h>
 

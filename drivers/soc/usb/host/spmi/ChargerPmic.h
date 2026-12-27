@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // piano's charger PMIC (PMIH010x, SID 7) as the application processor sees it: read only, through SpmiObserver.h. The buck charger is
-// driven by the audio DSP's firmware (docs/drivers/charging.md); this side can only look. Facts (Project-SunUEFI PianoUsbTypec.c,
+// driven by the audio DSP's firmware; this side can only look. Facts (Project-SunUEFI PianoUsbTypec.c,
 // BSD-2-Clause-Patent, from the stock PmicDxe; UPSTREAM):
 //   REVID 0x100: TYPE (+4) 0x51, SUBTYPE (+5) the PMIC model, 0x47 or 0x56 on piano;
 //   the charger block is the lowest SID 7 peripheral of TYPE 0x02 with SUBTYPE 0x7f, 0xa8 or 0xba; the other blocks are offsets from
 //   it, each moved by 0x300 for SUBTYPE 0xba..0xc4: DCDC +0x100, USBIN +0x300, Type-C +0x600;
 //   Type-C +0x06 sink status (a source's Rp seen: bits 1..3), +0x08 source status (a sink's Rd: bits 3, 2), +0x0b bit 0 attached,
 //   bit 1 the CC line (0 CC1, 1 CC2), +0x44 the port mode; DCDC/USBIN/Type-C +0x10 the real-time interrupt status.
-// The Rp bits of the sink status (Linux's qcom_pmic_typec_port.c register facts, GPL, read for facts only; docs/drivers/soc/usb/host/README.md
+// The Rp bits of the sink status (Linux's qcom_pmic_typec_port.c register facts, GPL, read for facts only
 // §facts): bit 3 default USB current, bit 2 1.5 A, bit 1 3.0 A (bit 0 a shorted CC). Until 2026-11-11 this file had the order
 // reversed (inferred), so the level-1 run's "Rp 0x2 = 500 mA" on the Mac's port was 3.0 A.
 #ifndef PIANO_POWER_CHARGER_PMIC_H

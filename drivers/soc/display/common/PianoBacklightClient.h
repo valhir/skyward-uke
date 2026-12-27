@@ -7,7 +7,7 @@
 //   "ErhaiBacklightAmbient"  param1 = a target of the ambient light policy, permille of the code range (intptr_t; -1 leaves
 //                            automatic mode), param2 = the caller's name, param3 = the lux it came from (uintptr_t); only with
 //                            piano-backlight-auto=1 (else kIOReturnUnsupported). PianoSensors' piano-sensors-light-target property is
-//                            read as well (docs/drivers/sensors.md 5a.4)
+//                            read as well ( 5a.4)
 // Both only record the request and wake the service's thread: they never wait for I2C, so a gated or interrupt-free caller is fine.
 // NativeGopDisplay also publishes "piano-display-power" (a boolean, on itself) with each change, which the service reads as well.
 //

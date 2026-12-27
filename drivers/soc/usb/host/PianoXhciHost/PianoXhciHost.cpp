@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoXhciHost: the smallest subclass of this kernel collection's generic Apple xHCI driver that a Qualcomm DWC3 controller needs
-// (path **A2** of docs/drivers/soc/usb/host/README.md §5.4; the owner approved the binary analysis behind it on 2026-11-14). It adds no
+// (path **A2** of; the owner approved the binary analysis behind it on 2026-11-14). It adds no
 // instance field and six behavioural overrides of the 427 virtual slots:
 //
 //   slot 260  the highest power state a power domain allows: off (0), once, when the domain comes back from a system sleep while
@@ -10,7 +10,7 @@
 //   slot 292  the desired/default power state: always on (3) for a bounded host session. Once the root ports exist, Apple's family
 //             leaves the controller's power to them, and an idle port would let it fall to off; what wakes it on Apple's hardware
 //             is the Type-C transport's cable report, which this provider does not have. Our role manager only creates this
-//             controller while a peripheral is on the cable (docs/drivers/soc/usb/host/README.md §6.1).
+//             controller while a peripheral is on the cable.
 //   slot 395  the primary interrupt: the original primary handler, then OSBitOrAtomic(1, isochronousWork()) +
 //             isochronousInterrupt(nullptr, 0). Only interrupter 0 is wired to GIC SPI 133 on this SoC, so with route-ir0
 //             isochronous transfer events arrive on interrupter 0 and require an explicit drain to finish UAC1/UAC2 requests.

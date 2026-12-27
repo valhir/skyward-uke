@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoDpu's writing slices B1c (refresh by the vertical front porch, DpuRefresh.h), B1d (Night Light in the DSPP's PCC, DpuPcc.h)
 // and B1e (panel sleep over the DSI command path, DpuPanel.h): what they share, portable (host tests in tests/dpu_*_host.cpp
-// against tests/dpu_model.h). docs/drivers/dpu.md §4.3-4.5 is the design, §8 the test plan.
+// against tests/dpu_model.h). is the design, §8 the test plan.
 //
 // Every hardware access goes through an Io (the kernel's in DpuSlices.cpp, a timed register model in the tests):
 //   uint32_t rd(uint64_t pa)              a 32-bit load

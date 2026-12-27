@@ -5,7 +5,7 @@
 // 40 and 80 MHz), what the association offers and what the firmware is told about the peer: the mode, the bandwidth and its
 // centre frequency, the peer's flags, its HT capabilities and rates, its VHT capabilities and rate maps, the rate-control
 // capabilities. The rules are 802.11's (the capability and operation elements) and the firmware's own (the facts of its peer
-// association command, read from the Ubuntu tree's behaviour: docs/drivers/wifi.md section 3); no code of that tree is here.
+// association command, read from the Ubuntu tree's behaviour); no code of that tree is here.
 //
 // The receive block-ack agreements these associations need are WifiBa.h's (boot 10s; 10r without them: 4.3 Mbit/s). What is
 // left for later: HE, 160 MHz.

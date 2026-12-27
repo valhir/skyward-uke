@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoDpu B1d: Night Light (macOS's Night Shift and colour filters) in the DSPPs' PCC (docs/drivers/dpu.md §4.4), portable
+// PianoDpu B1d: Night Light (macOS's Night Shift and colour filters) in the DSPPs' PCC, portable
 // (tests/dpu_pcc_host.cpp). No floating point: the kernel has none.
 //
 // The PCC is a 3x3 matrix in each DSPP (DpuHw.h: S3.15, 0x8000 = 1.0, input R to outputs R,G,B at +0x10/+0x14/+0x18, G at

@@ -45,7 +45,7 @@ facts and design only, no code:
     releases; Bluetooth-only start-up without the PCIe NoC vote); pairing keys need the keychain.
   reports/ipados27-bluetooth-startup.md: GENI UART protocol 2 (revision 0x204) and QUP 0x30090000 read on SM8550.
   package/WcnPower.h (sha256 2ae8cda83623ca7370f6bfcbe3f86eb48bc5be5d3433cabfe313a36021850039): the shape of the shared power
-    helper of docs/drivers/soc/bluetooth/README.md section 7.1, package/include/PianoWcnRails.h (one ownership vote per radio, idempotent until
+    helper of, package/include/PianoWcnRails.h (one ownership vote per radio, idempotent until
     put, the last owner releases).
   package/BluetoothProbe.cpp (sha256 2ae33391a94eadcb1f84dc13d1d4f33369cf91509d029aa0367ff45cbada8386): read for the bring-up
     order (clocks, pins, BT_EN, the 32 KiB DMA window through a bypass bank, the RX wake); its SM8550 pins and TLMM BT_EN are not
@@ -88,7 +88,7 @@ e8f4f6e4ab0d16d1e248073ce1409d935c3a1c4220dd259a8bd627cae02a06b9); drivers/pinct
 b94834a8364d8007d5c12af1b5ad2e0a74a80094fcecb6a583a6d0d6b2ada923) and sm8750-xiaomi-piano.dts (sha256
 79fe7c8009621e4fe00423a10218eacee6b92294ee978a5044026d0e05d127dd); the Bluetooth Core Specification (H4, HCI events). Not read
 and not used for anything: any Apple binary beyond the kernel collection's kext names, class names and Info.plist matching
-dictionaries (docs/drivers/soc/bluetooth/README.md section 5), any Qualcomm binary; the controller firmware is data loaded at run time.
+dictionaries, any Qualcomm binary; the controller firmware is data loaded at run time.
 
 Level 5 transport addition (2026-11-17):
   QcaBluetooth https://github.com/UniXNU/QcaBluetooth, commit

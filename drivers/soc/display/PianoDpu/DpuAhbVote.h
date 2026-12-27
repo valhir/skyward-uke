@@ -2,7 +2,7 @@
 // PianoDpu: piano-dpu-ahb-vote=N, GCC's display AHB branch (GCC_DISP_AHB_CBCR, GCC 0x27004) before the level 1 survey: the only
 // stores of level 1, all to that one register, under PianoA830's GCC vote lock word (sm8750_gcc_vote_owner, as PianoTouch, PianoDwc3,
 // PianoWifi and PianoBluetooth take it). Portable (host tests in tests/dpu_host.cpp): the hardware through Load / Store, the lock
-// through Lock (bool take(unsigned *tries), void give()). docs/drivers/dpu.md section 8.
+// through Lock (bool take(unsigned *tries), void give()).
 //
 // What the tablet showed (2026-11-12, queue5 P13, the dpu1 and dpu-c0 boots, the panel lit by NativeGopDisplay): the branch read
 // 0x88000003, CLK_ENABLE (bit 0) set, HW_CTL (bit 1) set, CLK_OFF (bit 31) set; hf-axi 0x08200001 (running). The software vote the

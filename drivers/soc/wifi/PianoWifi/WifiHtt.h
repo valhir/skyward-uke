@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi, the firmware's data interface (HTT) as far as the receive buffers need it (P23, docs/drivers/wifi.md §10.28): the
+// PianoWifi, the firmware's data interface (HTT) as far as the receive buffers need it (P23): the
 // version exchange, the receive rings in host memory with their buffers, the ring set-up messages that announce them, and the
 // turn that keeps the rings the hardware consumes from running dry. All as portable pieces the owner steps (host tests:
 // tests/wmi_host.cpp, against a firmware model that reads the rings back). New code for this repository; the message types,

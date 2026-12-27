@@ -64,8 +64,8 @@ class TestPerfGate(unittest.TestCase):
         failed_metrics = {c["metric"] for c in verdict["checks"] if not c["pass"]}
         self.assertEqual(failed_metrics, {"avg_fps", "long_frame_pct", "total_wakes_per_s"})
         hint_tools = {h["tool"] for h in verdict["attribution_hints"]}
-        self.assertIn("tools/trace/to_perfetto.py", hint_tools)
-        self.assertIn("tools/powertop/muyu-powertop", hint_tools)
+        self.assertIn("tools/lab/trace/to_perfetto.py", hint_tools)
+        self.assertIn("tools/lab/powertop/muyu-powertop", hint_tools)
         self.assertEqual(len(verdict["warnings"]), 5)
         self.assertTrue(any("subsystems: omitted" in w for w in verdict["warnings"]))
         self.assertTrue(any("kernel_wakes_per_s: omitted" in w for w in verdict["warnings"]))
@@ -94,7 +94,7 @@ class TestPerfGate(unittest.TestCase):
         self.assertFalse(verdict["gate_pass"])
         self.assertTrue(any("avg_fps:" in f for f in verdict["failures"]))
         self.assertTrue(
-            any(h["tool"] == "tools/trace/to_perfetto.py" for h in verdict["attribution_hints"])
+            any(h["tool"] == "tools/lab/trace/to_perfetto.py" for h in verdict["attribution_hints"])
         )
 
     def test_long_frame_and_dpu_reject(self) -> None:
@@ -118,7 +118,7 @@ class TestPerfGate(unittest.TestCase):
         self.assertFalse(v2["gate_pass"])
         self.assertTrue(any("total_wakes_per_s:" in f for f in v2["failures"]))
         self.assertTrue(
-            any(h["tool"] == "tools/powertop/muyu-powertop" for h in v2["attribution_hints"])
+            any(h["tool"] == "tools/lab/powertop/muyu-powertop" for h in v2["attribution_hints"])
         )
 
         # Phase 1 budget (< 3500) allows 300; kernel_wakes_per_s is non-gating in Phase 1

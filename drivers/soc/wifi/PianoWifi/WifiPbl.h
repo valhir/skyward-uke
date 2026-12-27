@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi level 4, what comes before the boot loader's doorbell and what tells afterwards why it refused (docs/drivers/wifi.md
+// PianoWifi level 4, what comes before the boot loader's doorbell and what tells afterwards why it refused (
 // §10.23, the fourth round of 2026-11-12). Portable over the owner's register callbacks; host tests: tests/bringup_host.cpp.
 //
 // The boot loader (the chip's PBL) took the image's address and refused 45 ms after the doorbell, `BHI status ffffffff, error code

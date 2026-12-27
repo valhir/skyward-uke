@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoDpu B1c: 120 <-> 60 Hz by the vertical front porch alone (docs/drivers/dpu.md §4.3), portable (tests/dpu_refresh_host.cpp).
+// PianoDpu B1c: 120 <-> 60 Hz by the vertical front porch alone, portable (tests/dpu_refresh_host.cpp).
 //
 // The panel's 120 Hz mode has 2310 lines; its 60 Hz mode is the same line with VFP + 2310 (4620 lines): no DCS command (the panel's
 // rate group B2/B3 is the same), no clock, DSC or link change. Two timing generators must agree on the frame length: each DSI

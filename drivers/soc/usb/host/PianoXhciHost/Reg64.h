@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The two 64-bit register accesses a DWC3 xHCI needs, as the only behaviour PianoXhciHost adds to Apple's generic xHCI driver
-// (docs/drivers/soc/usb/host/README.md §5.4, path A2). Templated on a register file so that the same code runs in the kext and in the host
+// (, path A2). Templated on a register file so that the same code runs in the kext and in the host
 // test (tests/reg64_host.cpp): REGS is anything with
 //
 //   uint32_t load(uint64_t offset);  void store(uint64_t offset, uint32_t value);  void barrier();

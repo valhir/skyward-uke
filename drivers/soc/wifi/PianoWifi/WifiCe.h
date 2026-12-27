@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoWifi level 6, the pipe: the chip's copy engine as a portable piece the owner steps (host tests: tests/wmi_host.cpp against
 // a copy-engine model). New code for this repository; the registers, the descriptors and the ring discipline are hardware facts
-// of WifiHw.h, read from the Ubuntu kernel of docs/drivers/wifi.md section 3 for the wire shapes only — no code, comment or table
+// of WifiHw.h, read from the Ubuntu kernel of for the wire shapes only — no code, comment or table
 // of it is here.
 //
 // A pipe is three rings in the DMA window level 4 holds, and the pipes are the ones level 5 described to the firmware

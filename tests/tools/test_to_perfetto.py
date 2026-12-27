@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Unit tests for tools/trace/to_perfetto.py."""
+"""Unit tests for tools/lab/trace/to_perfetto.py."""
 from __future__ import annotations
 
 import importlib.util
@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MOD_PATH = REPO_ROOT / "tools" / "trace" / "to_perfetto.py"
+MOD_PATH = REPO_ROOT / "tools" / "lab" / "trace" / "to_perfetto.py"
 SPEC = importlib.util.spec_from_file_location("to_perfetto", MOD_PATH)
 assert SPEC and SPEC.loader
 to_perfetto = importlib.util.module_from_spec(SPEC)

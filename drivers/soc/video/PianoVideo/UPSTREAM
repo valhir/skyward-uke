@@ -1,5 +1,5 @@
 PianoVideo is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). Level 1: a read-only survey; levels 2-4 (2026-11-11): the
-ladder's V1 power, V2 firmware through PAS 9, V3 the SMMU bank and the HFI handshake (docs/drivers/video.md section 12). What it
+ladder's V1 power, V2 firmware through PAS 9, V3 the SMMU bank and the HFI handshake. What it
 takes from other work, and from where:
 
 Levels 2-4, copied byte for byte but for their provenance lines (tooling/k27/build-native-piano-video.sh checks it; their owners
@@ -67,7 +67,7 @@ piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01):
     the VPU 3.5 power sequences and which registers belong to the controller and the codec), iris_firmware.c (sha256
     7d4df7ede4874adaa454e0892f115ee8f43057fef6eba77bc25d232b3afefeef; PAS 9 and the SCM calls), iris_hfi_queue.h/.c,
     iris_hfi_gen2_packet.h/.c, iris_hfi_gen2_defines.h, iris_hfi_common.h/.c, iris_hfi_gen2_command.c, iris_core.c, iris_vdec.c
-    (the HFI facts in VideoHw.h and docs/drivers/video.md);
+    (the HFI facts in VideoHw.h and);
   drivers/clk/qcom/videocc-sm8750.c (sha256 a502e56538759790626143313acb1564fa826030ddf00a1d1a4ac82f44a3c098; VIDEO_CC offsets,
     PLL0's configuration, the RCG tables, the GDSCs), gcc-sm8750.c (the video branches), clk-alpha-pll.c (the Taycan ELU register
     layout and rate), clk-rcg2.c, clk-branch.c, gdsc.c (field layouts);

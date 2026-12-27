@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi level 7: the join profile read from its root-only file by the kext itself (docs/drivers/wifi.md §13.2, §13.5), so
+// PianoWifi level 7: the join profile read from its root-only file by the kext itself (, §13.5), so
 // that a RAM probe whose Data has no piano-wifi-join helper still joins. The same rules as the helper: the directory
 // /private/var/db/piano-wifi must be root's with no group or other bits, the file a regular one of root's with none either
 // (like an ssh key), at most 4 KiB, not a symbolic link; the text is parsed by WifiProfile.h's piano_wifi_profile_parse, the

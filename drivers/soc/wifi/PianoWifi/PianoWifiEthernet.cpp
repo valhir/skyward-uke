@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifiEthernet: the macOS side of the Wi-Fi path as docs/drivers/wifi.md section 5.2 B settles it — **an Ethernet-like
+// PianoWifiEthernet: the macOS side of the Wi-Fi path as settles it — **an Ethernet-like
 // interface, not a Wi-Fi one**: an IOEthernetController that publishes the interface (en0 on the 27.3 line, boot 10b; en1 where
 // PianoNullEthernet takes en0), built in, carrying the networks PianoWifi's level 6 scan found as the registry property
 // `piano-wifi-scan`. With PianoWifi's level 8 it carries the station's frames (802.3 both ways) through PianoWifi's network
@@ -188,7 +188,7 @@ OSDefineMetaClassAndStructors(PianoWifiEthernet, IOEthernetController)
 
 // What level 6 found, copied onto this driver so that `ioreg -c PianoWifiEthernet` (and tooling/native/piano-wifi) finds the
 // list on the interface's own driver as well as on PianoWifi. The addresses are whole, as the list a later join needs; a log
-// line never carries them (docs/drivers/wifi.md section 11).
+// line never carries them.
 void PianoWifiEthernet::takeScanList(IOService *wifi)
 {
   if (!wifi) return;
@@ -686,6 +686,6 @@ void PianoWifiEthernet::stop(IOService *provider)
   IOEthernetController::stop(provider);
 }
 
-// piano-wifi-apple80211=1: the same controller as a Wi-Fi interface for airportd (docs/drivers/wifi-menu.md section 5): a
+// piano-wifi-apple80211=1: the same controller as a Wi-Fi interface for airportd: a
 // subclass of the class above, kept in its own file and compiled in this translation unit (it needs the class's declaration).
 #include "PianoWifi80211.h"

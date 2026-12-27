@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The apple80211 requests (docs/drivers/wifi-menu.md section 5, milestones M1/M2): the BSD ioctls SIOCSA80211 / SIOCGA80211 that
+// The apple80211 requests (, milestones M1/M2): the BSD ioctls SIOCSA80211 / SIOCGA80211 that
 // airportd and IO80211.framework send to a Wi-Fi interface ( section 2: the 40-byte
 // request, the 27.3 request numbers), their answers' layouts and the handler that answers from PianoWifi's own state: the
 // identity, power, channels, scan list, and (when sheng bit 0x100 is enabled) the supplicant association snapshot. Portable:
@@ -361,7 +361,7 @@ enum : uint32_t {
 };
 // Card capabilities, the bit numbers of the bitmap: AES, AES-CCM, power management, short slot, short preamble, WPA2, short
 // guard interval at 20 MHz, TSN — sheng's set (what this station does: WPA2-PSK with CCMP, power save, 11n). 27.3 (host analysis
-// 2026-11-14, docs/drivers/wifi-menu.md section 5.2): a raw 23-byte bitmap from offset 0, no version word, asked by
+// 2026-11-14): a raw 23-byte bitmap from offset 0, no version word, asked by
 // the bind (the only sanity request of the ioctl path: any error fails the bind); bit 46 would make airportd wait for a scan's
 // completion event and bit 73 choose SCAN_REQ_MULTIPLE for directed scans: neither is set.
 // Apple80211Associate2 also consumes these bytes directly.  Its RSN/TKIP branch at
@@ -391,7 +391,7 @@ constexpr int kErrNotAssociated = 2;  // ENOENT (sheng's answer for what needs a
 // EIO after the last scan result (sheng's; the cursor starts again). 27.3's synchronous scan ends its result loop well only on a
 // get that returns exactly 5: whether the ioctl path hands it errno (then this works) or ioctl()'s -1 (then a scan over ioctls
 // always fails and only a user client can end it) was not settled on the host: the M1 boot's first question
-// (docs/drivers/wifi-menu.md section 5.7).
+//.
 constexpr int kErrEndOfResults = 5;
 constexpr int kErrUnsupported = 102;  // EOPNOTSUPP on Darwin
 constexpr int kErrInval = 22, kErrFault = 14;
@@ -632,7 +632,7 @@ inline void fillScanResult(ScanResult &r, const Bss &b)
 
 // ----------------------------------------------------------------------------------------------------------- the handler
 // The accept modes (machdep.piano_wifi_a80211, piano-wifi-apple80211-accept=N): what the requests airportd asks on the tablet,
-// whose layouts we do not have, get. Each one switchable at run time, so one boot compares them (docs/drivers/wifi-menu.md 6).
+// whose layouts we do not have, get. Each one switchable at run time, so one boot compares them ( 6).
 enum : uint32_t {
   kAcceptInfraEnumerated = 0x1,   // INFRA_ENUMERATED (512) set: accepted (airportd's own value; its result was found ignored)
   kAcceptUnknownSets = 0x2,       // any other set without a handler: accepted (0), the value ignored
@@ -648,7 +648,7 @@ constexpr uint32_t kGapDefault = kGapAll;
 constexpr uint32_t kAcceptDefault = kAcceptInfraEnumerated;
 
 // The UniXNU-sheng binding bits (`piano-wifi-sheng=MASK` at boot, `machdep.piano_wifi_sheng` at run time; each bit its own
-// A/B, docs/drivers/wifi-menu.md section 9): what their macOS-27.3 en0 binding — hardware-verified on our exact OS build
+// A/B): what their macOS-27.3 en0 binding — hardware-verified on our exact OS build
 // 26C5035r — does that ours does not. Their WifiNet.cpp /
 // ShengEthernet.cpp are BSD-2-Clause-Patent prior art; nothing of their code is used here, the values and layouts are
 // calibration data. The kext implements 0x1/0x2/0x8/0x10/0x20 around this header; 0x4 is answered here (CARD_CAPABILITIES).

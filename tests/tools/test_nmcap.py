@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Unit tests for tools/metal-replay/nmcap.py."""
+"""Unit tests for tools/lab/metal-replay/nmcap.py."""
 from __future__ import annotations
 
 import importlib.util
@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MOD_PATH = REPO_ROOT / "tools" / "metal-replay" / "nmcap.py"
+MOD_PATH = REPO_ROOT / "tools" / "lab" / "metal-replay" / "nmcap.py"
 SPEC = importlib.util.spec_from_file_location("nmcap", MOD_PATH)
 assert SPEC and SPEC.loader
 nmcap = importlib.util.module_from_spec(SPEC)

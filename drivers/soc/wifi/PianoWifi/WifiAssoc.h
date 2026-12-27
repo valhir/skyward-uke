@@ -3,7 +3,7 @@
 // station started on one channel, a peer for the access point, that peer's association, the keys installed, and the management
 // frames of the handshake sent and received — all as portable pieces the owner steps (host tests: tests/assoc_host.cpp against
 // a firmware model). New code for this repository; the command and event identifiers, the tags, the order of the fields inside
-// a structure and which bits mean what are wire facts of WifiHw.h, read from the Ubuntu kernel of docs/drivers/wifi.md
+// a structure and which bits mean what are wire facts of WifiHw.h, read from the Ubuntu kernel of
 // section 3 for those facts only — no code, comment or table of it is here.
 //
 // The exchange, after level 6's scan (WifiSta.h drives it):

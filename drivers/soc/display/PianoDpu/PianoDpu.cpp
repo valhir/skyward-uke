@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoDpu: piano's display processor (SM8750 MDSS / DPU 12.0, two bonded DSI 6G controllers, the NT36532 panel) for macOS 27, native
 // at EL1. Design, the staged plan (zero-copy flips, refresh switching, Night Light, panel off/on) and the test plan:
-// docs/drivers/dpu.md. Facts and their sources: DpuHw.h. This is level 1 only:
+// Facts and their sources: DpuHw.h. This is level 1 only:
 //   piano-dpu=1  a read-only survey of what the boot stages left driving the panel, logged as "PianoDpu: ..." lines: the display
 //                clocks (the gate: nothing of MDSS is loaded while its AHB or core clock is off), every pipe's source address,
 //                size, position, stride and format, the CTL paths, the layer mixers' blend stages, the DSPPs' PCC/GC enables and
@@ -20,7 +20,7 @@
 //                CLK_ENABLE set if clear (under PianoA830's GCC vote lock) and the gate's GCC check by Linux's rule (enabled and
 //                hardware-gated counts as on), 2 also its HW_CTL cleared (forced on, CLK_OFF must read clear); the only stores of
 //                level 1, all to GCC_DISP_AHB_CBCR, undone after the survey unless a later stage reads MDSS.
-//   piano-dpu=2  level 1, then B1b, the zero-copy flips (DpuFlip.cpp: piano-dpu-flip=N, the ladder of docs/drivers/dpu.md section 8);
+//   piano-dpu=2  level 1, then B1b, the zero-copy flips (DpuFlip.cpp: piano-dpu-flip=N, the ladder of);
 //                the service is registered so that NativeGopDisplay (native-gop-display-flip=1) finds its "PianoDpuFlip" function.
 // The writing slices B1c (piano-dpu-refresh), B1d (piano-dpu-pcc) and B1e (piano-dpu-panel) are DpuSlices.cpp's: their own thread,
 // page maps and store guard, started here after the survey's thread and waiting for it (at any level >= 1); their platform functions

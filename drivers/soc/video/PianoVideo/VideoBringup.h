@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoVideo levels 2-4 (the ladder's V1-V3, docs/drivers/video.md sections 8 and 12) as one portable sequence over the owner's Hw:
+// PianoVideo levels 2-4 (the ladder's V1-V3 and 12) as one portable sequence over the owner's Hw:
 //   piano-video=2  V1: N power cycles (piano-video-cycles, default 1; the test plan's 20): on (VideoPower.h), the level 1 readout
 //                  with the gate open and its verdict, hold (piano-video-hold-ms), off; every cycle must pass
 //   piano-video=3  V2: N cycles of on, the firmware (VideoFirmware.h: the pinned file, PAS 9, MP_VIDEO_VAR), hold, PAS
@@ -76,7 +76,7 @@ struct Dma {
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
 };
 
-// "Off 1.5 s after the last frame" (docs/drivers/video.md section 4.5): the collapse decision, from the last activity.
+// "Off 1.5 s after the last frame": the collapse decision, from the last activity.
 struct IdleClock {
   uint64_t lastUs = 0;
   uint32_t delayMs = kIdleCollapseMs;

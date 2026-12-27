@@ -100,5 +100,5 @@ python3 tools/perf-gate.py /tmp/candidate.json --baseline docs/perf-history/base
 
 When a gate check fails, `tools/perf-gate.py` emits follow-up hints in `attribution_hints`:
 
-- Frame-rate / long-frame / DPU regressions → `tools/trace/to_perfetto.py`
-- Idle wake-budget / `l3-off` / thermal failures → `tools/powertop/muyu-powertop`
+- Frame-rate / long-frame / DPU regressions → `tools/lab/trace/to_perfetto.py`
+- Idle wake-budget / `l3-off` / thermal failures → `tools/lab/powertop/muyu-powertop`

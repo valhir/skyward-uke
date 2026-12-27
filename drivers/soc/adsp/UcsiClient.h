@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoUsbHost's UCSI client (docs/drivers/soc/usb/host/README.md H4): the OS policy manager's side of UCSI over the DSP's owner 0x800b, through
+// PianoUsbHost's UCSI client: the OS policy manager's side of UCSI over the DSP's owner 0x800b, through
 // PianoPower's USB-C relay (package/include/Sm8750UsbcContract.h). Portable: no I/O, no waits, no allocation; the kext hands in each
 // message and the time, sends what take() gives, and calls tick() at deadline(). Host-tested against a simulated PPM
 // (tests/ucsi_host.cpp). The data structures are Ucsi.h's.

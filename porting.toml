@@ -101,7 +101,7 @@ findings = [
   "CRITICAL: high RAM 0x0880000000..0x0B00000000 contains 3 non-granted ABL/Gunyah holes: 0x08AF900000..0x08B0000000 (7 MiB), 0x08B7F00000..0x08B8100000 (2 MiB), 0x08B9F00000..0x08C0000000 (97 MiB); 0x08C0000000..0x0B00000000 is 9.000 GiB contiguous.",
   "Device-verified ramoops_region=0xA7000000 (4 MiB), gunyah_hyp=0x80000000 (14 MiB), llcc_lpi=0xFF800000 (3.5 MiB), splash_region=0xE3940000 (43 MiB).",
   "Host-verified 12 GiB PianoVideo 4K session memory guard: VideoHw.h::isXnuDramPage() rejects all 3 non-granted high-RAM holes and VideoGeometry.h caps per-session wired memory to <=288 MiB Direct Output / <=320 MiB CPU-copy fallback (omitting/reclaiming unneeded Scratch0 and arena RAW tiers).",
-  "Host-verified P0-2 12 GB memory budget tightening (boot/darwin/tests/boot_args_test.py): tightened vm_compression_limit from 1572864 (6 GiB @ 4 KiB) to 655360 (2.5 GiB @ 4 KiB, matching UniXNU-sheng 163840@16K) in tools/build and tools/boot-build-kc.py, and added kern.maxvnodes = 32768 to boards/muyu/board.toml [adt.defaults.u32]. Pending pure-RAM vm_stat verification on <target-unit>.",
+  "Host-verified P0-2 12 GB memory budget tightening (boot/darwin/tests/boot_args_test.py): tightened vm_compression_limit from 1572864 (6 GiB @ 4 KiB) to 655360 (2.5 GiB @ 4 KiB, matching UniXNU-sheng 163840@16K) in tools/build and tools/boot/boot-build-kc.py (later switched default to mixed16k / 163840), and added kern.maxvnodes = 32768 to boards/muyu/board.toml [adt.defaults.u32]. Pending pure-RAM vm_stat verification on <target-unit>.",
 ]
 next_action = ["记录桌面负载下的 vm_stat 与 vnode 上限"]
 

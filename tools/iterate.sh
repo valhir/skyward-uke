@@ -8,9 +8,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERDICT_PY="${SCRIPT_DIR}/macos-lab/verdict.py"
-DELTA_PY="${SCRIPT_DIR}/macos-lab/delta.py"
-MUYU_LAB_LOCAL="${SCRIPT_DIR}/macos-lab/muyu-lab"
+VERDICT_PY="${SCRIPT_DIR}/lab/macos-lab/verdict.py"
+DELTA_PY="${SCRIPT_DIR}/lab/macos-lab/delta.py"
+MUYU_LAB_LOCAL="${SCRIPT_DIR}/lab/macos-lab/muyu-lab"
 
 TAG="iter-$(date +%Y%m%dT%H%M%S)"
 NCM_HOST="${MUYU_NCM_HOST:-169.254.77.2}"

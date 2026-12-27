@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoUsbNet: the tablet's end of PianoDwc3's CDC-NCM function (piano-usb-net=1) as an IOEthernetController. macOS gets an
 // Ethernet interface whose frames travel in NTB16s over the USB-C cable; the Mac's own NCM driver shows the other end as an
-// Ethernet interface (docs/drivers/usb-device-debug.md section 14).
+// Ethernet interface.
 //
 // Not built-in, and not the primary interface: PianoNullEthernet stays the built-in en0 whose MAC TimeSync takes at boot (with or
 // without a cable); configd names this one (en1, or the next free unit). Fixed address kNetDeviceMac (UsbDescriptors.h).

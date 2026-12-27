@@ -2,7 +2,7 @@
 // PianoWifi level 6, the host transport (HTC): the control protocol the firmware speaks on top of the copy engine, as a portable
 // piece the owner steps (host tests: tests/wmi_host.cpp against a firmware model). New code for this repository; the header, the
 // four messages, the trailer's credit records and the connection flags are wire facts of WifiHw.h, read from the Ubuntu kernel of
-// docs/drivers/wifi.md section 3 for those facts only — no code, comment or table of it is here.
+// for those facts only — no code, comment or table of it is here.
 //
 // What it is: every message on any pipe carries an 8-byte header naming an endpoint, and endpoint 0 is the transport's own.
 // The exchange, once the copy engine's rings run:

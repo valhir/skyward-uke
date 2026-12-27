@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoWifi: the Qualcomm WCN7850 (Hamilton 2.0, 17cb:1107) Wi-Fi of muyu (SM8635 cliffs, PCIe0) for macOS 27, native at EL1. Design, ladder and test plan:
-// docs/drivers/wifi.md. Facts and their sources: WifiHw.h. This is level 1 only:
+// Facts and their sources: WifiHw.h. This is level 1 only:
 //   piano-wifi=1   a read-only survey of what the boot stages left of the Wi-Fi path, logged as "PianoWifi: ..." lines: the PCIe0 and
 //                  PHY power domains, block resets, branch clocks and their votes (GCC), the PHY's reference clock gate (TCSR), the
 //                  WLAN_EN / SW_CTRL / PERST# / CLKREQ# / WAKE# pins (TLMM), the controller (PARF, DBI, iATU) and the PHY (PCS) only
@@ -291,7 +291,7 @@ void readArgs()
   // lines from the doorbell on and printed nothing for 30 minutes).
   gArgs.deadlineMs = bootArg("piano-wifi-deadline", 60000);
   if (gArgs.deadlineMs < 10000 || gArgs.deadlineMs > 600000) gArgs.deadlineMs = 60000;
-  // Level 7, the join (WifiSta.h, docs/drivers/wifi.md §13.3): piano-wifi-l7=N its switches (WifiSta.h kStaFlag*; default
+  // Level 7, the join (WifiSta.h): piano-wifi-l7=N its switches (WifiSta.h kStaFlag*; default
   // 0x3f), piano-wifi-l7wait=MS how long it waits for the join profile after the scan (default 600000: a RAM probe's profile
   // is written over the USB shell after the boot), piano-wifi-l7hold=MS how long an association is watched (default 30000; 0
   // until a suspend), piano-wifi-l7tries=N the tries of each frame (3), piano-wifi-l7scans=N the scans of its own when the
@@ -4248,7 +4248,7 @@ uint64_t gScanPublishGen;
 uint64_t gBgScanPublishedAt;
 
 // The scan's result in the registry: one entry per network, and a line for the log. The addresses are published whole (the
-// macOS side needs them to join later) and masked in the log unless piano-wifi-bssid=1 (docs/drivers/wifi.md section 11).
+// macOS side needs them to join later) and masked in the log unless piano-wifi-bssid=1.
 void publishScan(IOService *owner, const ScanList &list, bool full)
 {
   OSArray *array = OSArray::withCapacity(list.count ? list.count : 1);
@@ -4274,7 +4274,7 @@ void publishScan(IOService *owner, const ScanList &list, bool full)
     if (beacons) one->setObject("beacons", beacons);
     if (probes) one->setObject("probes", probes);
     one->setObject("hidden", entry.hidden ? kOSBooleanTrue : kOSBooleanFalse);
-    // For the apple80211 scan results (PianoWifi80211.h, docs/drivers/wifi-menu.md section 5): the name's own bytes, the
+    // For the apple80211 scan results (PianoWifi80211.h): the name's own bytes, the
     // capability field, the beacon interval, the rates and the RSN element as the frame carried them.
     OSData *ssidRaw = OSData::withBytes(entry.ssidRaw, entry.ssidLength <= kSsidMax ? entry.ssidLength : kSsidMax);
     OSNumber *capability = OSNumber::withNumber(uint64_t(entry.capability), 32);
@@ -6333,7 +6333,7 @@ void registerJoinSysctl()
 
 // ============================================================================================ level 7: the join (WifiSta.h)
 // On level 6's virtual device and transport: the profile's network chosen from the scan list and joined in this chip's own
-// order (docs/drivers/wifi.md §13.3). Polled from the ladder's thread like level 6; the log carries step names, status codes,
+// order. Polled from the ladder's thread like level 6; the log carries step names, status codes,
 // counts and lengths, never the network's name, an address or a key.
 Sta gSta;
 StaDma gStaFrames[kAssocFrameBuffers];
@@ -6871,7 +6871,7 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
 // kernel control socket, PianoWifiNet.h) and every other frame to en0 (PianoWifiEthernet, through piano_wifi_net_*). The keys
 // and the authorization come back through the port. Everything that touches the chip runs on the ladder's thread
 // (level8Turn); the boundary's other threads (en0's output, the port's client) only fill queues under short locks.
-// docs/drivers/wifi.md §13.6 (the data path) and §13.7 (the boundary). The log carries counts, lengths, states and the
+// (the data path) and §13.7 (the boundary). The log carries counts, lengths, states and the
 // handshake's message numbers, never an address, a frame's bytes or a key.
 IOLock *gNetLock;       // the client of en0 and the association's snapshot (gNetLink)
 IOLock *gNetCallLock;    // held while a callback of en0's client runs: a detach waits on it

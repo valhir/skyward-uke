@@ -14,11 +14,11 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MUYU_LAB = REPO_ROOT / "tools" / "macos-lab" / "muyu-lab"
-INSTALL_SH = REPO_ROOT / "tools" / "macos-lab" / "install.sh"
+MUYU_LAB = REPO_ROOT / "tools" / "lab" / "macos-lab" / "muyu-lab"
+INSTALL_SH = REPO_ROOT / "tools" / "lab" / "macos-lab" / "install.sh"
 ITERATE_SH = REPO_ROOT / "tools" / "iterate.sh"
-VERDICT_PY = REPO_ROOT / "tools" / "macos-lab" / "verdict.py"
-DELTA_PY = REPO_ROOT / "tools" / "macos-lab" / "delta.py"
+VERDICT_PY = REPO_ROOT / "tools" / "lab" / "macos-lab" / "verdict.py"
+DELTA_PY = REPO_ROOT / "tools" / "lab" / "macos-lab" / "delta.py"
 PROV_PY = REPO_ROOT / "tools" / "record-build-provenance.py"
 
 
@@ -721,8 +721,8 @@ class UsbNcmLabTests(unittest.TestCase):
             self.assertIn("endpoint=192.0.2.7 (kind=explicit", p3.stderr)
 
     def test_setup_ncm_host_and_tablet_dry_run_detection(self) -> None:
-        setup_host = REPO_ROOT / "tools" / "macos-lab" / "setup-ncm-host.sh"
-        setup_tablet = REPO_ROOT / "tools" / "macos-lab" / "setup-ncm-tablet.sh"
+        setup_host = REPO_ROOT / "tools" / "lab" / "macos-lab" / "setup-ncm-host.sh"
+        setup_tablet = REPO_ROOT / "tools" / "lab" / "macos-lab" / "setup-ncm-tablet.sh"
 
         other_mac = ":".join(("aa", "bb", "cc", "dd", "ee", "ff"))
         host_mac_short = ":".join(("2", "50", "49", "41", "4e", "3"))

@@ -34,17 +34,11 @@ Several driver directories and headers retain upstream origin prefixes intention
 | `Erhai*` | Ported from `yzddmr6/onepluspad-2pro-macos` (codename `erhai`) | `ErhaiBootMailbox`, `ErhaiBtHciShim.h`, `ErhaiBtUartIrq.h` |
 | `Muyu*` | Native Xiaomi Pad 7 Pro (`muyu` / SM8635) implementations and board glue | `MuyuAudio`, `MuyuBacklight`, `MuyuKeyboard`, `MuyuSensors`, `MuyuTouch`, `MuyuDevProxy`, `MuyuGpuGovernor.h`, `MuyuGpuTurnipBridge.*` |
 
-## Active Board Profiles (`boards/muyu/profiles/`)
+## Active Board Profile (`boards/muyu/profiles/`)
 
 | Profile | Boot-args Size | Console | `piano-sleep-max` | Notes |
 | --- | --- | --- | --- | --- |
-| `winZ38-16k-daily.plist` | 924 B | verbose | `3600` | `gdsc-sleep=0`, perf |
-| `winZ38-16k-ufs-gdsc-m5.plist` | 967 B | verbose | `45` | `gdsc-sleep=1 mask=5`, perf |
-| `winZ39-16k-daily-quiet.plist` | 738 B | quiet | `3600` | perf; checked by `tools/checks/check-bootargs-len.py` |
-| `winZ40-16k-daily-quiet.plist` | 699 B | quiet | `3600` | perf; checked by `tools/checks/check-bootargs-len.py` |
-| `winZ53-16k-daily-quiet.plist` | 723 B | quiet | `86400` | perf; checked by `check-bootargs-len.py` & `test_project_links.py` |
-
-Older profiles live under `boards/muyu/profiles/archive/`.
+| `daily-quiet.plist` | 723 B | quiet | `86400` | Default `mixed16k` quiet daily profile; checked by `tools/checks/check-bootargs-len.py` & `test_project_links.py` |
 
 ## Related Documents
 

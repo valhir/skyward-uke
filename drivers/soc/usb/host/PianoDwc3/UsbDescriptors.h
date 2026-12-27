@@ -15,7 +15,7 @@ namespace pianousb {
 constexpr unsigned kPorts = 3, kPortConsole = 0, kPortPipe = 1, kPortInput = 2;
 // pid.codes test VID/PID (1209:0001, "for private testing"); piano-usb-pid=<n> overrides the PID.
 constexpr uint16_t kVendor = 0x1209, kProduct = 0x0001, kRelease = 0x0100;
-// Fixed strings only: no unit serial (docs/drivers/README.md privacy rule). Port p's functions are named by string 4 + p. Strings 7
+// Fixed strings only: no unit serial ( privacy rule). Port p's functions are named by string 4 + p. Strings 7
 // and 8 exist only with the network function (the ACM-only device has exactly the strings it always had): its name and the MAC
 // address of the Mac's end of the link (iMACAddress: 12 hex digits, the first the high nibble of the first byte).
 constexpr const char *kStrings[] = {nullptr, "UniXNU", "piano macOS debug", "PIANODBG", "piano kernel console", "piano user pipe",

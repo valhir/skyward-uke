@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of the apple80211 requests (WifiApple80211.h, docs/drivers/wifi-menu.md section 5): the layouts' sizes and offsets,
+// Host test of the apple80211 requests (WifiApple80211.h): the layouts' sizes and offsets,
 // a model of user space (a buffer at a fake user address, copyin/copyout by memcpy, a fault for an address outside it) asking
 // what airportd's bind and the menu ask, and the answers read back field by field: the identity, the power off/on and what it
 // stops, the channel list, a scan and its results until the end, the cache clear, the not-associated answers, the unknown

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // NativeGopDisplay's composition and swap pipeline, portable and host-tested (tests/gop_host.cpp): no kernel header, no allocation,
 // surfaces are opaque pointers. NativeGopDisplay.cpp is the kernel side: it reads the family's swap request, maps the IOSurfaces, holds
-// the references and the lock, and calls these pieces (docs/drivers/native-gop-display.md §5a).
+// the references and the lock, and calls these pieces.
 //
 //   - Geometry: rectangles, clipping at the panel's edges, the damage of a cursor change (its old and new rectangles).
 //   - Pixels: the base formats ('BGRA', 'RGhA' half float, 'b3a8' extended range) into the panel's 0xAARRGGBB, premultiplied 'BGRA'
@@ -58,7 +58,7 @@ constexpr bool resolveHwCursorMode(bool flipMode, unsigned cursorMode, unsigned 
     return flipMode && (hwCursorArg != 0u) && (cursorMode != 0u);
 }
 
-// The layout a zero-copy flip offers PianoDpu (native-gop-display-flip-lossless=1, docs/drivers/dpu.md §4.1): an '&BGA' surface with
+// The layout a zero-copy flip offers PianoDpu (native-gop-display-flip-lossless=1): an '&BGA' surface with
 // one plane of 4-byte elements is offered as plain 'BGRA' at plane 0's offset and rows (the top-level row of such a surface is not its
 // pixel pitch: flip4 logged "row 3200" for a 3200-wide frame); every other surface keeps its top-level layout and format, which
 // PianoDpu refuses or takes exactly as before. Nothing is read or decoded here; PianoDpu's checks stay the bounds authority.

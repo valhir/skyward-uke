@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoDpu: the timing words of each panel refresh mode (144 / 120 / 90 / 60 Hz), per DSI link, as the INTF timing engine and the DSI
 // 6G controller hold them. Portable and store-free (host tests in tests/dpu_modes_host.cpp). B1 milestone 1 logs these words next to
-// the live ones (DpuSnapshot.h); milestone 3 writes them (docs/drivers/dpu.md §4.3).
+// the live ones (DpuSnapshot.h); milestone 3 writes them.
 //
 // Facts:
 //   - the modes are the Ubuntu piano panel driver's (DpuHw.h kModes, full-panel numbers): the link runs at a fixed 1197.5 Mbit/s per

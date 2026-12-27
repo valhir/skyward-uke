@@ -56,7 +56,7 @@
  * What is proven: nothing here has met a real DSP. Test/rpc.c holds the layouts to the facts above byte by byte; the first run with the
  * phone decides the rest (see build-userspace/a830-inputs/sensors/build-report.md).
  * Sm8750Sensors: piano's first run (2026-11-14, PAG's framing): attach, remotectl open, register and close answered 0; init2 answered
- * EBADPARM (docs/drivers/sensors.md section 8.2). */
+ * EBADPARM. */
 #ifndef SENSORS_RPC_H
 #define SENSORS_RPC_H
 #include <stdint.h>

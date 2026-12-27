@@ -11,7 +11,7 @@
 // endpoint, the root port's bus numbers and target speed, PERST# released at least 100 ms after it went low, the LTSSM, the wait for
 // L0, the configuration window and the endpoint's `17cb:110e`, then the memory window, BAR0's size and its address.
 //
-// The rules every step keeps (docs/drivers/wifi.md section 8):
+// The rules every step keeps:
 //   - a vote only ever adds: a rail gets its mode and its enable, and a voltage only when that is not below what the PMIC reports;
 //     `vreg_l3g_1p2` and `vreg_l1f_0p88` (the UFS PHY's PLL and refgen) are read, never voted, never lowered;
 //   - every register write goes through Hw::write with what it is and is read back where a read-back means anything;

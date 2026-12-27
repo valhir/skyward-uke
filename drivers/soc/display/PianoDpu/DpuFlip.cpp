@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoDpu B1b in the kernel (piano-dpu=2; docs/drivers/dpu.md sections 4.2, 6 and 8): DpuFlip.h's Hw (the MDSS/DPU block mapped
+// PianoDpu B1b in the kernel (piano-dpu=2.2, 6 and 8): DpuFlip.h's Hw (the MDSS/DPU block mapped
 // once; the apps SMMU's page 0 and the DPU bank's page, stores only to that bank; the MDSS SPI 83 through ArmCpu with PianoIrq.h's
 // storm guard; the table memory; the surfaces' wired pages and their cacheable aliases; level 3's test pattern), the boot arguments,
 // the ladder on the survey's thread, the watch while a surface is on the panel, and the "PianoDpuFlip" platform function.

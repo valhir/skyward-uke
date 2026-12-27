@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host unit tests for tools/autotune/ using synthetic objectives."""
+"""Host unit tests for tools/lab/autotune/ using synthetic objectives."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tools/lab"))
 
 from autotune.optimizer import (  # noqa: E402
     HARD_PAUSE_TEMP_C,

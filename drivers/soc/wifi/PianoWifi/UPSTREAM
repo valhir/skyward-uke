@@ -23,7 +23,7 @@ bb40a62361e06870348cd66eecca0634fb0e48d36a60afcb3f3acb0035ab3cd2):
   polynomial 7, high byte first) and the chip's BAR0 remap window register (0x3278 for 0x110e). Board values of the 13T (its rails,
   PPIDs, pin states) are not piano's and are not used: every rail, voltage range and pin of levels 2 and 3 comes from piano's own
   boot DT.
-  Also taken, with its provenance question recorded in WifiPhySeq.h and docs/drivers/wifi.md section 10.4:
+  Also taken, with its provenance question recorded in WifiPhySeq.h and:
     PaganiWifiTables.h phy::kSequence (the 128 writes of the QMP v7 PHY initialisation, which PaganiWifi read out of the 13T's
     running device tree property qcom,phy-sequence) -> WifiPhySeq.h kPhySequence, the same offsets and values in the same order.
     It is not mainline's GPL table (it differs in five writes, which PaganiWifi lists), it reached this repository through
@@ -70,7 +70,7 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
       and (WifiQrtr.c only, 2026-11-12 sixth round) the received header read by a helper that takes the protocol's version 2
         header as well as version 1 (qcom_qrtr_receive's first lines changed to call it; the rest of it as copied), since the
         chip's router may speak version 2 while this side sends version 1 (net/qrtr's two header layouts, facts only);
-      and one "PianoWifi change" (2026-11-12 seventh round, P21 in docs/drivers/wifi.md section 10.26): the flow-control answer.
+      and one "PianoWifi change" (2026-11-12 seventh round, P21 in): the flow-control answer.
         The copied qcom_qrtr_receive answered a data packet's confirm_rx with control(RESUME_TX, {sender's node, sender's port})
         from the control port; it now calls resume_tx, which sends RESUME_TX from our port to the sender's node:port with our
         node and port in the payload, and keeps an answer the link refuses for qcom_qrtr_poll (new, with the rx_confirms /
@@ -151,7 +151,7 @@ the step machine on top of them (WifiCe.h, WifiHtc.h, WifiWmi.h, WifiLink.h) are
     that a passive scan asks for no network by name.
 Not read and not used: any Qualcomm binary.
 
-Specifications only for level 4's fixes of 2026-11-12 (docs/drivers/wifi.md section 10.21; behaviour and register facts, no code,
+Specifications only for level 4's fixes of 2026-11-12 (; behaviour and register facts, no code,
 comment or table copied), the same Ubuntu kernel and commit:
   drivers/bus/mhi/host/boot.c and pm.c: that the host writes 0 to BHI's status before the image's address (high, then low), size
     and doorbell; that bits 31:30 at 3 are an error, with the error code and the three error debug words read then; that the
@@ -169,7 +169,7 @@ comment or table copied), the same Ubuntu kernel and commit:
   UniXNU-sheng package/WifiProbe.cpp (BSD-2-Clause-Patent, read, nothing copied): that its hardware-verified ladder votes the PCIe
     NoC's bus clock manager (SN7 on SM8550) when the link comes up, before the chip's first DMA.
 
-Specifications only for level 4's fourth round of 2026-11-12 (docs/drivers/wifi.md section 10.23; behaviour and register facts,
+Specifications only for level 4's fourth round of 2026-11-12 (; behaviour and register facts,
 no code, comment or table copied), the same Ubuntu kernel and commit:
   drivers/net/wireless/ath/ath12k/pci.c, pci.h, mhi.c, mhi.h, wifi7/pci.c, wifi7/hal.c, wifi7/hal_qcc2072.c: the whole power-on
     sw_reset and its order (the chip's PARF LTSSM word 0x1e081b0 := 0x111 retried five times, the GCC hot-reset bit 0x10 of the
@@ -198,7 +198,7 @@ This repository: package/PianoAudio/AudioSha256.c (sha256 d3a1a322ee462493b0eeaf
     chip power-up ran the same ath12k recipe including the QFPROM bit and enabled MSI into a sink page before its boot loader,
     and that its working window for this chip family's stream mapped IOVA 0x10000000 upward (the IOVA range is not the cause).
 
-Specifications only for the fifth round of 2026-11-12 (docs/drivers/wifi.md section 10.24: the crash after mission mode; behaviour,
+Specifications only for the fifth round of 2026-11-12 (: the crash after mission mode; behaviour,
 register and layout facts as these hosts are publicly known to behave, no code, comment or table copied), the same Ubuntu kernel:
   drivers/bus/mhi/host/boot.c, init.c, pm.c, main.c, internal.h and drivers/bus/mhi/common.h: that a controller with a crash dump
     size gets a BHIe receive vector table over segments of that size before the power-up, right after the receive block is zeroed,
@@ -229,7 +229,7 @@ register and layout facts as these hosts are publicly known to behave, no code, 
   either order of the first two words, since only the layout was taken, not the code.
 Not read and not used: any Qualcomm binary; no dump is kept, committed or printed beyond the decode's short lines.
 
-Specifications only for level 7, the join (2026-11-13; docs/drivers/wifi.md section 13.3; behaviour, identifiers, field
+Specifications only for level 7, the join (2026-11-13; behaviour, identifiers, field
 places and bit positions, no code, comment or table copied), the same Ubuntu kernel (unixnu-research/ubuntu-ref):
   drivers/net/wireless/ath/ath12k/wifi7/hw.c: the WCN7860 entry (vdev_start_delay, rx_mac_buf_ring, reoq_lut_support off, the
     QCC2072 operations); wifi7/hal.c: WCN7860 takes QCC2072's HAL and registers and WCN7850's transmit-ring map and parameters
@@ -272,7 +272,7 @@ disabled — re-expressed here with its link left **down**, the scan list of lev
 driver's own. PianoNullEthernet is not modified, and no kext from outside this repository is linked (the native kext rule,
 tooling/k27/check-native-kexts.py).
 
-WifiApple80211.h and PianoWifi80211.h (the apple80211 front end, docs/drivers/wifi-menu.md section 5) are new code for this
+WifiApple80211.h and PianoWifi80211.h (the apple80211 front end) are new code for this
 repository after UniXNU-sheng's package/WifiNet.cpp (main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af, sha256
 a4738ae766ded21d5a89a891c26f9a5604da37f8162ff24acc4d035776221cae; BSD-2-Clause-Patent, our own organisation's, LICENSE as above):
   Taken, re-expressed in this repository's structures and checked against the macOS 27.3 host facts (wifi-menu.md section 5.2,
@@ -283,7 +283,7 @@ a4738ae766ded21d5a89a891c26f9a5604da37f8162ff24acc4d035776221cae; BSD-2-Clause-P
   kev_post_msg symbol, and its link-event payload; the scan's completion posted a short while after an answer from the cache;
   EIO after the last scan record. Not taken: its own ifnet and registry stand-ins (piano uses IONetworkingFamily's interface and
   an interface filter), its association, keys and data path.
-  The wm4 binding bits (docs/drivers/wifi-menu.md section 9, piano-wifi-sheng; read at the 2026-11-15 clone e578007, the study
+  The wm4 binding bits (, piano-wifi-sheng; read at the 2026-11-15 clone e578007, the study
   private/host-checks/20261115-unixnu-sheng): the SIOCGIFMEDIA answer words (IFM_IEEE80211|IFM_AUTO, IFM_AVALID, count 1), their
   if_ioctl form re-expressed in this repository's interface filter; card capability bit 46 and what it makes the framework's scan
   wait for; the scan request's type field at 0x34 (3: the held results); SSID_CHANGED and BSSID_CHANGED beside every

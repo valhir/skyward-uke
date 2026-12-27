@@ -137,7 +137,7 @@ static uint32_t header(const uint8_t *p, uint32_t length, uint32_t *type, uint32
     return bytes;
 }
 
-/* PianoWifi change (2026-11-12, P21 in docs/drivers/wifi.md section 10.26): the flow-control answer as the router protocol has it.
+/* PianoWifi change (2026-11-12, P21 in): the flow-control answer as the router protocol has it.
  * A sender that sets confirm_rx counts the packets it has sent to one destination node:port and stops sending to it at its
  * high-water mark (net/qrtr: ten packets, the confirmation asked for on the fifth) until a RESUME_TX names that destination. The
  * payload's client node and port are therefore the *receiver's* own address (ours: the data packet's destination), and the packet

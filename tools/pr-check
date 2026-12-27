@@ -201,7 +201,7 @@ def build_steps(
         ),
         CheckStep(
             name="bootargs-len",
-            description="Validate active winZ29/winZ39/winZ40 boot-args ASCII and <= 1023 B merged length limit",
+            description="Validate active daily boot-args profiles ASCII and <= 1023 B merged length limit",
             cmd=(py, "-B", str(tools / "checks/check-bootargs-len.py")),
             required_path=tools / "checks/check-bootargs-len.py",
         ),

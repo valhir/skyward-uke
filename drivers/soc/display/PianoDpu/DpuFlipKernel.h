@@ -21,7 +21,7 @@ namespace flip { struct Stats; struct CleanQualification; }
 // (drivers/common/log/LogLine.h).
 inline void vlog(const char *fmt, va_list ap) { erhai_log::vlogf("PianoDpu: ", fmt, ap); }
 
-// piano-dpu=2: B1b's ladder (piano-dpu-flip=N, docs/drivers/dpu.md section 8) on the calling thread, after the survey s and m
+// piano-dpu=2: B1b's ladder (piano-dpu-flip=N) on the calling thread, after the survey s and m
 // (smmuLevel: piano-dpu-smmu, 3 lets a bank the boot loader translates be walked and taken over). Step 4 does not return while
 // it serves: the thread then watches the surface on the panel (piano-dpu-watch) and logs the summaries.
 void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel);

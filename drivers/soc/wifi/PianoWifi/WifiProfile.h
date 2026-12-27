@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoWifi level 7's join profile: the network to join and how, as it crosses from the tablet's root-only file into the
-// kernel (docs/drivers/wifi.md §13.2). New code for this repository.
+// kernel. New code for this repository.
 //
 // The path: /private/var/db/piano-wifi/profile (root:wheel, mode 600, directory 700; the owner places it, never a repository)
 // is read once at boot by /usr/local/libexec/piano-wifi-join (the LaunchDaemon com.unixnu.piano-wifi-join), which packs it into

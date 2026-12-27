@@ -2,7 +2,7 @@
 /* PianoWifi level 4: the chip's firmware read in place from the tablet's own firmware partition, never from this repository.
  * `modem_a` (else `modem_b`) is a FAT volume read through NativeUfs, read only; the files are under `image/peach/`, else `image/`.
  * Nothing is copied whole into the heap: the caller reads the ranges it needs straight into its DMA buffers (the image is about
- * 6.6 MiB). The firmware is proprietary and must not be redistributed (docs/drivers/wifi.md section 11). */
+ * 6.6 MiB). The firmware is proprietary and must not be redistributed. */
 #ifndef PIANO_WIFI_FIRMWARE_H
 #define PIANO_WIFI_FIRMWARE_H
 #include <stddef.h>

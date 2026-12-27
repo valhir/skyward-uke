@@ -3,7 +3,7 @@
 // it reads, and the scan list it builds — all as portable pieces the owner steps (host tests: tests/wmi_host.cpp against a
 // firmware model). New code for this repository; the command and event identifiers, every tag, the order of the fields inside a
 // structure and the resource configuration this chip's firmware wants are wire facts of WifiHw.h, read from the Ubuntu kernel of
-// docs/drivers/wifi.md section 3 for those facts only — no code, comment or table of it is here.
+// for those facts only — no code, comment or table of it is here.
 //
 // The shape: a command is a 4-byte header (the identifier in its low 24 bits) and then TLVs; an event is the same header and
 // then TLVs. A TLV is one 32-bit word — length in its low half, tag in its high half — and its value, padded to a whole number
@@ -939,7 +939,7 @@ inline const char *wmiScanReasonName(uint32_t reason)
 }
 
 // One network the scan found. The identifier and the address are kept so that the macOS side can list them; neither is ever
-// part of a committed file (docs/drivers/wifi.md section 11), and the driver's own log masks the address unless it is asked not
+// part of a committed file, and the driver's own log masks the address unless it is asked not
 // to (piano-wifi-bssid=1).
 // What a join needs of a network's elements (level 7, WifiSta.h): its RSN element read into suites (the 00-0F-AC types as bits;
 // a suite of another organisation sets the "other" bit), whether it also speaks WPA1 or HT, its rates as it announces them.

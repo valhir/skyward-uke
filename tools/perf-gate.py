@@ -84,10 +84,10 @@ for _sec, _fld, _tkey, _dir, _vkind, _unit, _is_audio in SUBSYSTEM_METRIC_SPECS:
     _SUBSYSTEM_TARGET_KINDS[_tkey] = _vkind
 
 PERFETTO_HINT = (
-    "python3 tools/trace/to_perfetto.py <trace-dir> -o /tmp/muyu-trace.perfetto.json"
+    "python3 tools/lab/trace/to_perfetto.py <trace-dir> -o /tmp/muyu-trace.perfetto.json"
 )
 POWERTOP_HINT = (
-    "tools/powertop/muyu-powertop sample --duration 30 --interval 1 --json --output /tmp/muyu-powertop.json"
+    "tools/lab/powertop/muyu-powertop sample --duration 30 --interval 1 --json --output /tmp/muyu-powertop.json"
 )
 
 
@@ -363,7 +363,7 @@ def evaluate(
             f"regresses > {fps_max_reg_pct:.1f}% vs baseline {base_fps:.3f} fps"
         )
         _add_hint(
-            "tools/trace/to_perfetto.py",
+            "tools/lab/trace/to_perfetto.py",
             PERFETTO_HINT,
             "Attribute frame-rate regression and per-frame jank spans",
         )
@@ -386,7 +386,7 @@ def evaluate(
             f"long_frame_pct: {cand_long:.3f}% exceeds threshold {long_frame_limit:.3f}%"
         )
         _add_hint(
-            "tools/trace/to_perfetto.py",
+            "tools/lab/trace/to_perfetto.py",
             PERFETTO_HINT,
             "Classify long frames and display/GPU serialization",
         )
@@ -407,7 +407,7 @@ def evaluate(
     if not dpu_pass:
         failures.append(f"dpu_us: {cand_dpu:.1f} us exceeds p50 limit {dpu_max_us:.1f} us")
         _add_hint(
-            "tools/trace/to_perfetto.py",
+            "tools/lab/trace/to_perfetto.py",
             PERFETTO_HINT,
             "Inspect FlipWork / SwapProgram DPU latency outliers",
         )
@@ -457,7 +457,7 @@ def evaluate(
             f"exceeds Phase {phase} budget < {wake_budget:.1f} wakes/s"
         )
         _add_hint(
-            "tools/powertop/muyu-powertop",
+            "tools/lab/powertop/muyu-powertop",
             POWERTOP_HINT,
             "Rank top idle timer/IPI wake sources and cluster residency",
         )
@@ -520,7 +520,7 @@ def evaluate(
                     f"exceeds Phase {phase} target <= {kernel_wake_budget:.1f} wakes/s"
                 )
                 _add_hint(
-                    "tools/powertop/muyu-powertop",
+                    "tools/lab/powertop/muyu-powertop",
                     POWERTOP_HINT,
                     "Isolate kernel timer/IPI wake sources separately from WindowServer cadence",
                 )
@@ -540,7 +540,7 @@ def evaluate(
     if not soc_pass:
         failures.append(f"soc_max_c: {cand_soc:.1f} C >= thermal ceiling {soc_limit_c:.1f} C")
         _add_hint(
-            "tools/powertop/muyu-powertop",
+            "tools/lab/powertop/muyu-powertop",
             POWERTOP_HINT,
             "Inspect power draw and thermal contributors",
         )

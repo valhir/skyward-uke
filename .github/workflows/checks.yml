@@ -38,7 +38,7 @@ jobs:
           python3 tools/checks/check-persist-plan.py --self-test
           python3 tools/repro.py --self-test
           python3 tools/muyu-audio-acf.py --self-test
-          python3 -m unittest discover -s tools/offline_models -v
+          python3 -m unittest discover -s tools/lab/offline_models -v
       - name: Whole tree privacy and artifact scan
         run: python3 tools/privacy-scan.py
       - name: Changed lines and commit messages

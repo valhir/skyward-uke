@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoWifi level 7, the join: after level 6's scan, on the virtual device level 6 created, the network of the join profile is
-// chosen and joined in the order this chip's own host uses (docs/drivers/wifi.md §13.3) — a portable step machine the owner
+// chosen and joined in the order this chip's own host uses — a portable step machine the owner
 // steps with a clock, exactly as WifiLink.h's (host tests: tests/sta_host.cpp, against a firmware model). New code for this
 // repository; the messages are WifiAssoc.h's, the frames WifiDot11.h's.
 //

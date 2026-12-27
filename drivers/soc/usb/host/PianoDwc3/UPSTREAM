@@ -8,7 +8,7 @@ Project-SunUEFI 4ef87402e9d58465af871e4c4f4a5de87599d81c (unixnu-research/Projec
                                SETUP stage of SET_ADDRESS, END TRANSFER with ForceRM and the 1 ms wait. Re-implemented, not copied.
   uefi/core/PianoUsbPhy.c      the M31 eUSB2 PHY init writes (PianoUsbHw.h kM31Init, piano-usb-phy=1) and the byte-wide
                                register note; the order of the PHY reset.
-  docs/archive/storage-usb/usb-link-audit.md   the piano measurements cited in docs/drivers/usb-device-debug.md.
+   the piano measurements cited in
 
 QcomDwc3 e4efe95c903a737e0f5955e5b50a8fb4d2a7d718 (unixnu-research/QcomDwc3)
   QcomDwc3.cpp (BSD-2-Clause-Patent): the SPMI v7 observer-read pattern for the eUSB2 repeater (SID 7, 0xfd), the GDSC enable

@@ -113,7 +113,7 @@ constexpr uint32_t kHfiQueueBytes = 0xc8000u;
 constexpr uint32_t kHfiCmdInit = 0x01000001, kHfiPropImageVersion = 0x03000001;
 
 // ============================================================================================================================
-// Levels 2-4 of piano-video (the ladder's V1-V3, docs/drivers/video.md section 8). The facts the writes take, each with its source.
+// Levels 2-4 of piano-video (the ladder's V1-V3). The facts the writes take, each with its source.
 // ============================================================================================================================
 
 // ------------------------------------------------------------------------------------------------- GCC: the video branches (V1)

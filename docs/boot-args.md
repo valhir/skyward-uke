@@ -17,7 +17,7 @@
 | `sm8750-bt-le-dedup` | 默认 `1`（启用 BLE 扫描去重） |
 | `muyu-audio=192` | 默认扬声器和麦克风双工，`0` 关闭 |
 | `muyu-thermal-shutdown` | 默认 `1`（≥107 °C 持续 1 s 应急关机保护）；传 `0` 仅用于调试 |
-| `piano-sleep-max` | `winZ53-16k-daily-quiet.plist` 设为 `86400`（24 小时）；切勿设为 `0` |
+| `piano-sleep-max` | `daily-quiet.plist` 设为 `86400`（24 小时）；切勿设为 `0` |
 | `piano-dpu-cursor` | 默认 `0`（软件光标）；传 `1` 启用实验性硬件光标 |
 | `piano-boot-args` | ADT 尾部由工具生成，请勿手工指定 |
 

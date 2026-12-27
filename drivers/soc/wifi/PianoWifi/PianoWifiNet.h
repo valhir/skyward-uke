@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* PianoWifi's network boundary (level 8, docs/drivers/wifi.md section 13.7): the two interfaces through which frames and keys
+/* PianoWifi's network boundary (level 8): the two interfaces through which frames and keys
  * cross between PianoWifi (the kext that owns the chip and its data path) and the rest of macOS. C, no other header than
  * <stdint.h>, so that user space includes the same file the kexts do.
  *

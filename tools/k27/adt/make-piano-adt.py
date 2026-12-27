@@ -8,15 +8,15 @@ macos-27.3 profile, the rest of board.toml as it is.
 
 --data / --trust: the payload carries a Data seed / trust cache (their /chosen/memory-map slots).
 --addon: the payload carries Payloads/kernel.macho.gpuaddon (the /chosen/memory-map GpuAddon slot DarwinBoot fills): a RAM test image
-  with the sensor pack (PIANO_SENSOR_PACK, docs/drivers/sensors.md section 5b). DarwinBoot refuses a slot without the file and a file
+  with the sensor pack (PIANO_SENSOR_PACK). DarwinBoot refuses a slot without the file and a file
   without the slot, so an ADT with it is never the installed system's (build-esp.py refuses it).
 --psci-method: override /psci method (default: the DTS's, "smc"; "hvc" only for a test inside the VM).
 The [arm-io.*] nodes of configs/k27-gop-display.toml go under /arm-io: /arm-io/gop-display, the display nub of NativeGopDisplay on
-  the boot framebuffer (docs/drivers/native-gop-display.md). --no-gop-display leaves them out (the ADT without a display).
+  the boot framebuffer. --no-gop-display leaves them out (the ADT without a display).
 --bt-address-file FILE: the unit's Bluetooth address (one line, six hex pairs separated by colons, most significant first), private:
   by default private/bluetooth-address when that file exists (never committed: .gitignore), --no-bt-address none. It goes into
   /arm-io/piano-bt as the six-byte property bt-address, which PianoBluetooth's level 4 writes to the controller
-  (docs/drivers/bluetooth.md section 8.3). No driver matches that node; the value is never printed.
+  No driver matches that node; the value is never printed.
 Environment: UNIXNU_RESEARCH (default: parent of the staged device directory).
 """
 import argparse
@@ -80,7 +80,7 @@ def main():
     p.add_argument('--no-gop-display', dest='gop_display', action='store_false', help='leave out /arm-io/gop-display')
     p.add_argument('--gop-display', dest='gop_display', action='store_true', help=argparse.SUPPRESS)   # the default; kept for old commands
     # A test ADT's /defaults vmm-present (configs/k27-adt.toml has 1; see its note). 0 is the truthful value natively: Core Animation then
-    # gives WindowServer 8-bit framebuffers instead of the half-float ones of a virtual machine (docs/drivers/soft-metal.md §9).
+    # gives WindowServer 8-bit framebuffers instead of the half-float ones of a virtual machine.
     p.add_argument('--vmm-present', type=int, choices=(0, 1))
     # XNU's RAM window (/chosen darwinboot-memory-size) instead of configs/k27-adt.toml's owned_memory_size: 0x200000000 for an image
     # or ESP booted by an FD whose DarwinBoot lacks firmware/patches/darwinboot/0001 (it refuses more than 8 GiB).

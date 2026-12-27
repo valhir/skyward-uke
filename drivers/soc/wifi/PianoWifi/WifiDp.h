@@ -2,7 +2,7 @@
 // PianoWifi level 8, the data path: the rings the host programs itself and the frames that go through them — a portable piece
 // the owner steps from the ladder's thread (host tests: tests/dp_host.cpp, against a model of the chip's rings). New code for
 // this repository; the registers, ring identifiers, descriptor layouts and bit positions are WifiHw.h's (§13.6), facts of the
-// Ubuntu tree of docs/drivers/wifi.md §3 for WCN7860 (QCC2072's HAL), read for those facts only — no code, comment or table of
+// Ubuntu tree of for WCN7860 (QCC2072's HAL), read for those facts only — no code, comment or table of
 // it is here.
 //
 // The rings (all in the 32-bit window; each the copy engine's register layout, programmed through the chip window):

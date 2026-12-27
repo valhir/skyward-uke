@@ -17,7 +17,7 @@
 // (a pass's restart powers it down and the pool starts again); when the pool is used up it starts again from its beginning,
 // counted and logged.
 //
-// Written from IEEE 802.11 (the action frames' fields) and the firmware's own behaviour (docs/drivers/wifi.md section 3); no code
+// Written from IEEE 802.11 (the action frames' fields) and the firmware's own behaviour; no code
 // of another driver is here. Nothing here allocates, logs or sleeps; addresses never leave it.
 #pragma once
 #include <stdint.h>

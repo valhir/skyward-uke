@@ -14,7 +14,7 @@ UniXNU-sheng (unixnu-research/UniXNU-sheng, main 00ba90984e831e4c6ce30ec3d8a56e6
 5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b; SM8550, its audio path hardware-verified there),
 porting.toml (sha256 8f3d462ea12a78e90ca6ee8ed182e3f6573178841589305b0a49142631598894) area "audio": facts only, no code: the audio
 streams' SMMU context banks belong to the hypervisor (programming one reset that board), which is why this survey reads no context
-bank. Its GPR / AudioReach / audio service code is the donor of later levels (docs/drivers/audio.md section 4), not used here.
+bank. Its GPR / AudioReach / audio service code is the donor of later levels, not used here.
 
 xiaomipad-8pro-mainline (main 4b853f8ae9770bc6fa9f9eec3bcc996e9bc86dbf; MIT, the topology files BSD-3-Clause), facts only:
 device/audio/README.md (sha256 1a0de4bf2ad1d3a261df258dbaef043318f7e6d0b44d31e7140ca3f41905db3d) and card.json (sha256
@@ -25,7 +25,7 @@ The piano boot DT (out/inputs/piano-boot.dtb, sha256 50636effb5f54306ec0ab9a3061
 running Ubuntu DT): every address, pin, bus address, stream ID and DSP service of AudioHw.h.
 
 Specifications only (no code, comment or table copied): none at this level beyond the DT. Later levels read Linux's q6apm, gpr,
-q6prm, lpass-va-macro and the FS19xx driver (GPL-2.0) as specifications only (docs/drivers/audio.md section 11). Not read and not
+q6prm, lpass-va-macro and the FS19xx driver (GPL-2.0) as specifications only. Not read and not
 used for anything: any Qualcomm or FourSemi binary, the amplifier preset (fs19xx.fsm), the DSP firmware, the ACDB, the topology.
 
 Levels 2+ (host-tested code, 2026-11-11; nothing of it runs on hardware yet):
@@ -82,7 +82,7 @@ The FS19xx amplifiers (Fs19xx.{h,c}, tests/fs19xx_host.c) and the preset identit
   not in this repository and was not read: tests/fs19xx_host.c builds a synthetic container with made-up register data.
 
 The speaker-safety chain, test tone, stream guard and PCM ring (AudioSafety.{h,c}, tests/pcm_host.c): new code. Limits from
-docs/drivers/audio.md 10.2 and Ubuntu's device/audio/README.md (tones <= -20 dBFS, <= 3 s, 5 s watchdog, 20 ms ramps as its
+ 10.2 and Ubuntu's device/audio/README.md (tones <= -20 dBFS, <= 3 s, 5 s watchdog, 20 ms ramps as its
 speaker-playback-check.py writes them); the slot order FL FR LS RS from its machine driver (specification only).
 
 The DSP link (AudioDspLink.{h,c}, AudioDsp.cpp, tests/dsplink_host.c): new code on PianoPower's client contract
@@ -188,7 +188,7 @@ Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
   prefix API is used by Bluetooth only; default strict mounts are unchanged.
   Local copies retain the existing byte-for-byte owner integrity checks.
 
-Speaker protection (2026-11-21, host-tested; docs/drivers/audio.md section 12):
+Speaker protection (2026-11-21, host-tested):
 
 New code, from facts: AudioSpkProt.{h,c}, the protection paths of AudioLive.c, the private-file loading and the battery voltage read
   in AudioBoard.cpp, the sysctls in AudioDsp.cpp, tests/spkprot_host.c and the protection runs of tests/live_host.c, and

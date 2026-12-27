@@ -13,7 +13,7 @@
 //   mode, every write read back (100 x 1 us); the trigger; completion polled every 1 ms for at most 100 ms (STATUS 1 and every
 //   CMD_STATUS issued + completed); the TCS put back (CONTROL, CMD_ENABLE, WAIT_FOR_CMPL 0, IRQ_CLEAR, IRQ_ENABLE as it was). A TCS
 //   that does not complete is left triggered with its interrupt masked, as evidence, and marked stuck.
-// - the votes this driver holds (docs/drivers/video.md section 12.1): MXC at svs and MMCX at max(low_svs, the display's floor)
+// - the votes this driver holds: MXC at svs and MMCX at max(low_svs, the display's floor)
 //   while the core is powered; MXC and PianoVideo's own MMCX back to 0 at power-off (the display owns its own MMCX vote while lit,
 //   so once the screen blanks MMCX can collapse; PianoVideo never pins the shared monotonic floor word in Sm8750MmVotes); MM1 on
 //   while powered, off after. Only what changes is sent. Since 2026-11-12 these needs go through the shared multimedia-vote helper
