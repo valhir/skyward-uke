@@ -654,6 +654,31 @@ static void testGovernorAndTurnipDcvs()
     assert(!gov.unhurried());
     gov.window(gt + period, 900000, 300, /*touch_active=*/false);
     assert(gov.unhurried());
+
+    /* Rapid synchronous submit burst (e.g. waitUntilCompleted loop with 60% busy, >=4 submits/16ms)
+     * ramps directly to top OPP (L11 1100 MHz), preserves real busyPermille for AB BW quantization,
+     * and drops cleanly back to floor after idleMs. */
+    MuyuGpuTurnipDcvs syncDcvs;
+    MuyuGpuTurnipDcvsConfig scfg{};
+    scfg.floorLevel = 1;
+    scfg.topLevel = 11;
+    scfg.windowMs = 16;
+    scfg.idleMs = 64;
+    uint64_t st = 1000000000ull;
+    syncDcvs.init(scfg, 5u, st); // start at L5 (684 MHz)
+    for (int i = 0; i < 6; ++i) syncDcvs.noteSubmit(st + uint64_t(i) * 2000000ull);
+    const auto sd1 = syncDcvs.step(st + 16000000ull, 16000000ull, 9600000ull, true); // 600 permille, 6 submits
+    assert(sd1.windowClosed && sd1.busyPermille == 600u);
+    assert(sd1.wantLevel == 11u && sd1.voteChanged);
+    syncDcvs.commitVote(sd1.wantLevel, st + 16000000ull, true);
+
+    /* Light 60 Hz UI (1 submit in 16 ms at 600 permille) does NOT trigger sync-burst ramp to L11. */
+    MuyuGpuTurnipDcvs lightDcvs;
+    lightDcvs.init(scfg, 5u, st);
+    lightDcvs.noteSubmit(st + 1000000ull);
+    const auto ld1 = lightDcvs.step(st + 16000000ull, 16000000ull, 9600000ull, true);
+    assert(ld1.windowClosed && ld1.busyPermille == 600u);
+    assert(ld1.wantLevel < 11u);
 }
 
 /* ---- Test 5: Wave Z53 B3-KMD (GpuBoNoCpu coherent WB-IS, Volatile skip restore) + B5 surface hash ---- */

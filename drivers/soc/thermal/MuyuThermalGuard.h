@@ -341,6 +341,7 @@ struct CoreActivityDelta {
     uint8_t eBusyPct = 0;
     uint8_t pBusyPct = 0;
     uint8_t xBusyPct = 0;
+    uint8_t pMaxBusyPct = 0; // peak single-core busy % across P-cluster (cpu3..6)
 };
 
 struct SmartCpuGovInput {
@@ -571,7 +572,7 @@ static inline void evalBusDemand(bool bootWarmup, bool touchActive, bool sustain
                                  const CoreActivityDelta &act, bool &highDemand, bool &midDemand) {
     if (act.hasBusyPct) {
         highDemand = bootWarmup || sustainedDrag || compositorBusy ||
-                     (act.pBusyPct >= 55u) || (act.xBusyPct >= 65u);
+                     (act.pBusyPct >= 55u) || (act.xBusyPct >= 65u) || (act.pMaxBusyPct >= 80u);
         midDemand = touchActive || (act.pBusyPct >= 25u) ||
                     (act.eBusyPct >= 55u) || (act.xBusyPct >= 25u);
         return;

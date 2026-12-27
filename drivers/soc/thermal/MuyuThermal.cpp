@@ -196,8 +196,8 @@ static inline uint64_t computeCpuBusVoteKbps(bool darkPark, bool high, bool mid,
                                              const muyu_thermal::CoreActivityDelta &act) {
     if (darkPark) return 0ull;
     if (high) {
-        if (act.hasBusyPct && act.pBusyPct >= 85u && act.xBusyPct >= 85u)
-            return 60000000ull; // saturated P+Prime -> 4224 MHz DDR headroom
+        if (act.hasBusyPct && (act.xBusyPct >= 80u || act.pBusyPct >= 80u || act.pMaxBusyPct >= 80u))
+            return 60000000ull; // saturated P-core / P-cluster / Prime -> 4224 MHz DDR headroom
         return 45000000ull;     // 3187 MHz alone; 3686/4224 MHz with concurrent display/GPU/UFS
     }
     if (mid) return 20000000ull; // 1555 MHz alone; 1708 MHz with display
@@ -2321,19 +2321,25 @@ static void governorThread(void *context, wait_result_t)
                 if (valid) {
                     if (havePrevIdle && curIdleNow > prevIdleNow && mach > prevMach && dtMs <= 2500ull) {
                         const uint64_t dtTicks = curIdleNow - prevIdleNow;
-                        auto clusterBusyPct = [&](unsigned lo, unsigned hi) -> uint8_t {
+                        auto clusterBusyPct = [&](unsigned lo, unsigned hi, uint8_t *outMax = nullptr) -> uint8_t {
                             uint64_t busySum = 0;
+                            uint8_t busyMax = 0;
                             const uint64_t count = uint64_t(hi - lo);
                             for (unsigned c = lo; c < hi; ++c) {
                                 const uint64_t dIdle = (curIdleTicks[c] >= prevIdleTicks[c]) ? (curIdleTicks[c] - prevIdleTicks[c]) : 0ull;
-                                busySum += adjustedBusy(dtTicks, dIdle, mach - prevMach, selfTicks[c]);
+                                const uint64_t b = adjustedBusy(dtTicks, dIdle, mach - prevMach, selfTicks[c]);
+                                busySum += b;
+                                if (b > busyMax) busyMax = static_cast<uint8_t>(b > 100ull ? 100ull : b);
                             }
+                            if (outMax) *outMax = busyMax;
                             return static_cast<uint8_t>(busySum / count);
                         };
+                        uint8_t pMaxBusy = 0;
                         actDelta.hasBusyPct = true;
                         actDelta.eBusyPct = clusterBusyPct(0u, 3u);
-                        actDelta.pBusyPct = clusterBusyPct(3u, 7u);
+                        actDelta.pBusyPct = clusterBusyPct(3u, 7u, &pMaxBusy);
                         actDelta.xBusyPct = clusterBusyPct(7u, 8u);
+                        actDelta.pMaxBusyPct = pMaxBusy;
                     }
                     prevMach = mach;
                     prevIdleNow = curIdleNow;

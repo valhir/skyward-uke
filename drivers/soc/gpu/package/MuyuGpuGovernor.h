@@ -190,6 +190,7 @@ public:
         refusedCount_=0;
         __atomic_store_n(&submits_,0u,__ATOMIC_RELEASE);
         seenSubmits_=0;
+        windowStartSubmits_=0;
         __atomic_store_n(&inputs_,0u,__ATOMIC_RELEASE);
         seenInputs_=0;
         __atomic_store_n(&frameHits_,0u,__ATOMIC_RELEASE);
@@ -281,6 +282,7 @@ public:
         windowSpanNs_=0;
         windowBusyNs_=0;
         khzNs_=0;
+        windowStartSubmits_=seenSubmits_;
         lastWindowNs_=nowNs;
     }
 
@@ -323,6 +325,7 @@ public:
             khzNs_=0;
             lastBusyPermille_=0;
             haveWindowBusy_=false;
+            windowStartSubmits_=curSubmits;
             lastWindowNs_=nowNs;
             __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
         }
@@ -348,6 +351,8 @@ public:
 
             const uint64_t submitted=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
             const uint64_t idleThresholdNs=uint64_t(config_.idleMs)*1000000ull;
+            const uint32_t windowSubmits=curSubmits-windowStartSubmits_;
+            windowStartSubmits_=curSubmits;
             if(!__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
                 if(!inFlight && !newSubmit && nowNs>submitted && nowNs-submitted>=idleThresholdNs) {
                     governor_.pause();
@@ -358,7 +363,13 @@ public:
                 } else {
                     lastBusyPermille_=permille;
                     haveWindowBusy_=true;
-                    governor_.window(nowNs,avgKhz?avgKhz:khzOf(curLevel_),permille,nowNs<touchUntilNs_);
+                    // Compensate for CPU waitUntilCompleted turnaround gaps inside rapid synchronous
+                    // compute/blit loops while keeping thermal/power ceilings and idle drop intact.
+                    const bool syncBurst=(windowSubmits>=4u && permille>=500u) ||
+                                         (windowSubmits>=2u && permille>=700u);
+                    const uint32_t effPermille=(syncBurst && permille<MuyuGpuGovernor::BusyFull)
+                        ? uint32_t(MuyuGpuGovernor::BusyFull) : permille;
+                    governor_.window(nowNs,avgKhz?avgKhz:khzOf(curLevel_),effPermille,nowNs<touchUntilNs_);
                 }
             }
         }
@@ -414,7 +425,7 @@ private:
     uint8_t refusedLevel_=0;
     uint64_t refusedWindow_=0;
     uint32_t refusedCount_=0;
-    uint32_t submits_=0,seenSubmits_=0;
+    uint32_t submits_=0,seenSubmits_=0,windowStartSubmits_=0;
     uint32_t inputs_=0,seenInputs_=0;
     uint64_t frameHits_=0;
     bool idle_=false;

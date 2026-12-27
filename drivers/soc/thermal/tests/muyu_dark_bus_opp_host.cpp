@@ -295,6 +295,29 @@ static void testBusOppEncoding() {
         CHECK(hyst.cur_ddr_idx == 8u && hyst.cur_llcc_idx == 5u);
         const auto v4224 = encodeBusOppVote(hyst.cur_ddr_idx, hyst.cur_llcc_idx);
         CHECK(v4224.ddrMhz == 4224u && (v4224.mc0Data & 0x3fffu) == 0x3edcu);
+
+        // Single saturated P-core (pBusyPct=25 cluster avg, pMaxBusyPct=95) triggers highDemand + 60 GB/s!
+        CoreActivityDelta singleP = makeBusyPct(5, 25, 0);
+        singleP.pMaxBusyPct = 95;
+        bool hiSingleP = false, midSingleP = false;
+        evalBusDemand(false, false, false, false, singleP, hiSingleP, midSingleP);
+        CHECK(hiSingleP);
+        CHECK(computeCpuBusVoteKbps(false, hiSingleP, midSingleP, singleP) == 60000000ull);
+
+        // Single saturated Prime-X4 core (xBusyPct=95) also unlocks 60 GB/s!
+        const CoreActivityDelta singleX = makeBusyPct(5, 5, 95);
+        bool hiSingleX = false, midSingleX = false;
+        evalBusDemand(false, false, false, false, singleX, hiSingleX, midSingleX);
+        CHECK(hiSingleX);
+        CHECK(computeCpuBusVoteKbps(false, hiSingleX, midSingleX, singleX) == 60000000ull);
+
+        // 4 lightly-loaded P-cores (pBusyPct=20, pMaxBusyPct=25) stay at light/mid, NOT 60 GB/s!
+        CoreActivityDelta spreadP = makeBusyPct(5, 20, 0);
+        spreadP.pMaxBusyPct = 25;
+        bool hiSpread = false, midSpread = false;
+        evalBusDemand(false, false, false, false, spreadP, hiSpread, midSpread);
+        CHECK(!hiSpread);
+        CHECK(computeCpuBusVoteKbps(false, hiSpread, midSpread, spreadP) == 10000000ull);
     }
 }
 
