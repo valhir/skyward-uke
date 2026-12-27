@@ -93,7 +93,7 @@ nir_shader *makeSimpleFragWithNonUniform(const nir_shader_compiler_options *opti
 
     const auto access = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
     nir_def *pc = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, shader::recordAddressOffset(shader::Stage::Fragment)),
-                                         .base = 0, .range = shader::pushConstantBytes);
+                                         .base = 0, .range = shader::pushConstantBytes(false));
     nir_def *recAddr = nir_pack_64_2x32(&b, pc);
     nir_deref_instr *arr = nir_build_deref_cast_with_alignment(&b, recAddr, nir_var_mem_global, glsl_array_type(glsl_uint_type(), 0, 4), 0, 16, 0);
     nir_def *texSlot = nir_load_deref_with_access(&b, nir_build_deref_array(&b, arr, nir_imm_int64(&b, texOff / 4)), access);
@@ -142,7 +142,7 @@ nir_shader *makeVariableBarrierCompute(const nir_shader_compiler_options *option
 
     nir_def *recAddr = nir_pack_64_2x32(
         &b, nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, shader::recordAddressOffset(shader::Stage::Compute)),
-                                   .base = 0, .range = shader::pushConstantBytes));
+                                   .base = 0, .range = shader::pushConstantBytes(false)));
     nir_deref_instr *rec = nir_build_deref_cast_with_alignment(&b, recAddr, nir_var_mem_global, glsl_array_type(glsl_uvec2_type(), 0, 4), 0, 16, 0);
     const auto ro = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
     nir_def *bufAddr = nir_pack_64_2x32(&b, nir_load_deref_with_access(&b, nir_build_deref_array(&b, rec, nir_imm_int64(&b, 0)), ro));

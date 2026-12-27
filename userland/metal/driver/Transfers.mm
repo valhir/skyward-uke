@@ -161,11 +161,39 @@ void Transfers::generateMipmaps(AdrenoTexture *texture) {
     }
 }
 
-// ---- indirect command buffers (CPU-replay on A735; GPU ICB ee5a05d1 intentionally skipped)
+// ---- indirect command buffers
+
+// Copies ROWS, one to each of COUNT commands of DESTINATION.
+void Transfers::copyRows(const adreno::CopiedRows &rows, uint32_t words, NSUInteger count, AdrenoIndirectCommands *source,
+                         AdrenoIndirectCommands *destination) {
+    adreno::Device *gpu = _recording.device->_gpu;
+    if (!adreno::canConvert(gpu)) return _recording.failWithoutMemoryFor(@"a pipeline");
+    Hazards &hazards = _recording.hazards;
+    if (_serial) hazards.beginScope();
+    _recording.upkeep.retain(source);
+    _recording.upkeep.retain(destination);
+    if (source) hazards.access(source->_memory, bit(UnitCompute), 0);
+    hazards.access(destination->_memory, 0, bit(UnitCompute));
+    _recording.recordBarrier();
+    _recording.conversions++;
+    adreno::convert(gpu, _recording.commands(), adreno::Conversion::Copy, _recording.upkeep.copy(&rows, sizeof rows).address, words, uint32_t(count));
+}
 
 bool Transfers::reset(AdrenoIndirectCommands *commands, NSRange range) {
     if (!commands || range.location > commands.size || range.length > commands.size - range.location) return false;
-    [commands resetWithRange:range];
+    if (!commands->_gpuPackets) {
+        [commands resetWithRange:range];
+        return true;
+    }
+    [commands forget:range];
+    if (!commands->_layout.count || !range.length) return true;
+    uint32_t nothing[shader::DrawCommands::drawWords];
+    std::ranges::fill(nothing, shader::nothing);
+    copyRows({
+        .from = _recording.upkeep.copy(nothing, sizeof nothing).address,
+        .to = [commands addressOfCommand:range.location] + commands->_layout.draw,
+        .bytesPerRowTo = commands->_layout.stride,
+    }, shader::DrawCommands::drawWords, range.length, nil, commands);
     return true;
 }
 bool Transfers::copy(AdrenoIndirectCommands *source, NSRange range, AdrenoIndirectCommands *destination, NSUInteger index) {
@@ -173,7 +201,22 @@ bool Transfers::copy(AdrenoIndirectCommands *source, NSRange range, AdrenoIndire
     if (range.location > source.size || range.length > source.size - range.location ||
         index > destination.size || range.length > destination.size - index)
         return false;
-    [source copyRange:range to:destination at:index];
+    if (!source->_gpuPackets || !destination->_gpuPackets) {
+        if (source->_gpuPackets != destination->_gpuPackets) return false;
+        [source copyRange:range to:destination at:index];
+        return true;
+    }
+    const shader::DrawCommands &layout = source->_layout;
+    if (!layout.isLike(destination->_layout)) return false;
+    [destination recall:range of:source at:index];
+    if (!layout.count || !range.length) return true;
+    const uint32_t copied = layout.copied();
+    copyRows({
+        .from = [source addressOfCommand:range.location] + copied,
+        .to = [destination addressOfCommand:index] + copied,
+        .bytesPerRowFrom = layout.stride,
+        .bytesPerRowTo = layout.stride,
+    }, shader::DrawCommands::drawWords + (layout.draw - copied) / 4, range.length, source, destination);
     return true;
 }
 

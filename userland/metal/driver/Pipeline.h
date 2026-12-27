@@ -34,6 +34,7 @@ struct VertexBuffers {
     bool _scalesFactors;
     float _mostFactor;
     uint8_t _usedColors;                               // the colour attachments its fragments read or may write
+    bool _takesCommands;                               // from GPU-written indirect command buffers
     MTL4RenderPipelineDescriptor *_Nullable _unspecialized;             // that leaves something of the attachments open
     MTLRenderPipelineReflection *_Nullable _reflection;                 // when Metal 4 was asked for it
 }

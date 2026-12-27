@@ -30,3 +30,4 @@
 0028-tu-lazy-patchpoints-ctx.patch
 0029-tu-lazy-patchpoints-dyn-rendering.patch
 0030-ir3-mark-loop-fmad-divergent.patch
+0031-tu-Draw-with-packets-from-memory.patch

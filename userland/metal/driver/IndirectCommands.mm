@@ -7,7 +7,7 @@
 
 namespace {
 
-// What a command can set, in the order it is set.
+// What a CPU-replayed command can set, in the order it is set.
 enum Setting : uint32_t {
     SetPipeline, SetRegion, SetVertexBuffer = 0x100, SetFragmentBuffer = 0x200, SetKernelBuffer = 0x300, SetThreadgroupMemory = 0x400,
 };
@@ -26,47 +26,107 @@ adreno::Memory bufferSlice(AdrenoBuffer *buffer, NSUInteger offset) {
 @end
 
 @implementation AdrenoIndirectCommands {
-    AdrenoDevice *__unsafe_unretained _device;
-    MTLResourceOptions _options;
+@package
+    std::vector<AdrenoRenderPipeline *> _pipelines;    // of each GPU-packet draw, unless they inherit the encoder's
 }
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device
                     descriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                          count:(NSUInteger)count
                        options:(MTLResourceOptions)options {
-    if (!(self = [super init])) return nil;
-    _device = device;
-    _options = options;
     constexpr MTLIndirectCommandType dispatches = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
-    if (descriptor.commandTypes & dispatches) _compute.resize(count);
+    const bool draws = !(descriptor.commandTypes & dispatches);
+    const bool gpuPackets = draws && icbMode() != IcbMode::Cpu;
+    if (gpuPackets) {
+        const auto layout = shader::DrawCommands::make(uint32_t(count), descriptor.inheritBuffers,
+                                                       uint32_t(descriptor.maxVertexBufferBindCount), uint32_t(descriptor.maxFragmentBufferBindCount));
+        // Private ones are the client's CPU's no more, but still this driver's.
+        const MTLResourceOptions onlyWritten = MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined;
+        AdrenoBuffer *buffer = [[AdrenoBuffer alloc] initWithDevice:device
+                                                             length:sizeof layout + NSUInteger(layout.count) * layout.stride
+                                                            options:onlyWritten | (options & MTLResourceHazardTrackingModeMask)];
+        if (!buffer || !(self = [super initWithDevice:device memory:buffer->_memory options:options])) return nil;
+        _gpuPackets = true;
+        _layout = layout;
+        _buffer = buffer;
+        adreno::clear(_layout, _buffer.contents, _buffer->_address);
+        if (!descriptor.inheritPipelineState) _pipelines.resize(count);
+        return self;
+    }
+    if (!(self = [super initWithDevice:device memory:nil options:options])) return nil;
+    _gpuPackets = false;
+    if (!draws) _compute.resize(count);
     else _render.resize(count);
     return self;
 }
 
-- (NSUInteger)size { return std::max(_render.size(), _compute.size()); }
+- (NSUInteger)size {
+    if (_gpuPackets) return _layout.count;
+    return std::max(_render.size(), _compute.size());
+}
+- (void *)commandAtIndex:(NSUInteger)index __attribute__((objc_direct)) {
+    return static_cast<char *>(_buffer.contents) + sizeof _layout + index * _layout.stride;
+}
+
+- (uint64_t)addressOfCommand:(NSUInteger)index {
+    return _gpuPackets && _buffer ? _buffer->_address + sizeof _layout + index * _layout.stride : 0;
+}
 
 - (id<MTLIndirectRenderCommand>)indirectRenderCommandAtIndex:(NSUInteger)index {
-    return index < _render.size() ? [[AdrenoIndirectRenderCommand alloc] initWithCommands:self index:index] : nil;
+    const NSUInteger limit = _gpuPackets ? _layout.count : _render.size();
+    return index < limit ? [[AdrenoIndirectRenderCommand alloc] initWithCommands:self index:index] : nil;
 }
 - (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)index {
     return index < _compute.size() ? [[AdrenoIndirectComputeCommand alloc] initWithCommands:self index:index] : nil;
 }
 
 - (void)resetWithRange:(NSRange)range {
+    [self forget:range];
+    if (_gpuPackets) {
+        for (NSUInteger i = range.location; i < std::min<NSUInteger>(NSMaxRange(range), _layout.count); i++)
+            adreno::setDraw(_layout, [self commandAtIndex:i], nullptr);
+    }
+}
+
+- (void)forget:(NSRange)range {
     for (NSUInteger i = range.location; i < NSMaxRange(range); i++) {
+        if (i < _pipelines.size()) _pipelines[i] = nil;
         if (i < _render.size()) _render[i] = {};
         if (i < _compute.size()) _compute[i] = {};
     }
 }
-
-- (void)copyRange:(NSRange)range to:(AdrenoIndirectCommands *)other at:(NSUInteger)index {
+- (void)recall:(NSRange)range of:(AdrenoIndirectCommands *)other at:(NSUInteger)index {
     const auto copy = [&](const auto &from, auto &to) {
         if (NSMaxRange(range) <= from.size() && index + range.length <= to.size())
             std::copy_n(from.begin() + range.location, range.length, to.begin() + index);
     };
-    copy(_render, other->_render);
-    copy(_compute, other->_compute);
-    other->_refused = other->_refused ?: _refused;
+    copy(other->_pipelines, _pipelines);
+    copy(other->_render, _render);
+    copy(other->_compute, _compute);
+    _refused = _refused ?: other->_refused;
+}
+- (void)copyRange:(NSRange)range to:(AdrenoIndirectCommands *)other at:(NSUInteger)index {
+    [other recall:range of:self at:index];
+}
+
+- (bool)forEachPartOf:(NSRange)range draw:(NS_NOESCAPE void (^)(AdrenoRenderPipeline *, NSRange))draw {
+    if (_refused || NSMaxRange(range) > _layout.count) return false;
+    if (_pipelines.empty()) {
+        if (range.length) draw(nil, range);
+        return true;
+    }
+    // One without a pipeline does nothing, so it can be in any part.
+    AdrenoRenderPipeline *__unsafe_unretained current = nil;
+    NSUInteger start = range.location;
+    for (NSUInteger i = range.location; i < NSMaxRange(range); i++) {
+        AdrenoRenderPipeline *__unsafe_unretained next = _pipelines[i];
+        if (!next || next == current) continue;
+        if (current) draw(current, NSMakeRange(start, i - start));
+        current = next;
+        start = i;
+    }
+    if (current) draw(current, NSMakeRange(start, NSMaxRange(range) - start));
+    return true;
 }
 
 - (bool)executeRange:(NSRange)range withDraws:(Draws &)draws {
@@ -92,32 +152,15 @@ adreno::Memory bufferSlice(AdrenoBuffer *buffer, NSUInteger offset) {
     return true;
 }
 
-- (id<MTLDevice>)device { return _device; }
-- (MTLResourceOptions)resourceOptions { return _options; }
-- (MTLStorageMode)storageMode { return MTLStorageMode((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift); }
-- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheMode(_options & MTLResourceCPUCacheModeMask); }
-- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeUntracked; }
-- (NSUInteger)allocatedSize { return 0; }              // on the GPU
-- (id<MTLHeap>)heap { return nil; }
-- (NSUInteger)heapOffset { return 0; }
-- (void)makeAliasable {}
-- (BOOL)isAliasable { return NO; }
-- (BOOL)doesAliasResource:(id<MTLResource>)resource { return NO; }
-- (BOOL)doesAliasAnyResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count { return NO; }
-- (BOOL)doesAliasAllResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count { return NO; }
-// The GPU never holds it: its commands are copied into those of the encoder that executes them.
-- (BOOL)isComplete { return YES; }
-- (BOOL)isWriteComplete { return YES; }
-- (void)waitUntilComplete {}
-- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
-- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return KERN_NOT_SUPPORTED; }
+- (NSUInteger)allocatedSize { return _buffer ? _buffer.allocatedSize : 0; }
 
 - (MTLResourceID)gpuResourceID {
+    if (_gpuPackets && _buffer) return {_buffer->_address};
     logRefusal(@"an indirect command buffer in an argument buffer");
     return {0};
 }
 - (uint64_t)gpuHandle { return self.gpuResourceID._impl; }
-- (uint64_t)uniqueIdentifier { return 0; }
+- (uint64_t)uniqueIdentifier { return _gpuPackets && _buffer ? self.gpuResourceID._impl : 0; }
 - (void)getHeader:(void **)header headerSize:(NSUInteger *)size {
     *header = nullptr;
     *size = 0;
@@ -130,12 +173,14 @@ adreno::Memory bufferSlice(AdrenoBuffer *buffer, NSUInteger offset) {
 @implementation AdrenoIndirectRenderCommand {
     AdrenoIndirectCommands *_commands;
     NSUInteger _index;
+    void *_packets;
 }
 
 - (instancetype)initWithCommands:(AdrenoIndirectCommands *)commands index:(NSUInteger)index {
     if ((self = [super init])) {
         _commands = commands;
         _index = index;
+        _packets = commands->_gpuPackets ? [commands commandAtIndex:index] : nullptr;
     }
     return self;
 }
@@ -148,28 +193,37 @@ using RenderCall = IndirectCommand<Draws>::Call;
     logRefusal([@"indirect command buffer: " stringByAppendingString:_commands->_refused]);
 }
 
-- (void)reset { _commands->_render[_index] = {}; }
-- (void)setBarrier { _commands->_render[_index].barrier = true; }        // for mesh draws alone
-- (void)clearBarrier { _commands->_render[_index].barrier = false; }
+- (void)reset { [_commands resetWithRange:NSMakeRange(_index, 1)]; }
+// Draws keep their order without them; they are for mesh draws.
+- (void)setBarrier {}
+- (void)clearBarrier {}
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline {
+    if (_commands->_gpuPackets) {
+        if (_index >= _commands->_pipelines.size()) return [self refuse:_cmd];
+        _commands->_pipelines[_index] = (AdrenoRenderPipeline *)pipeline;
+        return;
+    }
     [self set:SetPipeline to:[=](Draws &draws) { draws.setPipeline((AdrenoRenderPipeline *)pipeline); }];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_commands->_gpuPackets) {
+        if (index >= _commands->_layout.vertexBuffers) return [self refuse:_cmd];
+        adreno::setVertexBuffer(_packets, uint32_t(index), buffer ? buffer.gpuAddress + offset : 0);
+        return;
+    }
     [self set:SetVertexBuffer + index to:[=](Draws &draws) {
         AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
         draws.upkeep.retain(bound);
         draws.vertex.setBuffer(bound, offset, index);
     }];
 }
-- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    [self set:SetVertexBuffer + index to:[=](Draws &draws) {
-        AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
-        draws.upkeep.retain(bound);
-        draws.vertex.setBuffer(bound, offset, index, stride);
-    }];
-}
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_commands->_gpuPackets) {
+        if (index >= _commands->_layout.fragmentBuffers) return [self refuse:_cmd];
+        adreno::setFragmentBuffer(_commands->_layout, _packets, uint32_t(index), buffer ? buffer.gpuAddress + offset : 0);
+        return;
+    }
     [self set:SetFragmentBuffer + index to:[=](Draws &draws) {
         AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
         draws.upkeep.retain(bound);
@@ -182,6 +236,17 @@ using RenderCall = IndirectCommand<Draws>::Call;
            vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances
           baseInstance:(NSUInteger)base {
+    if (_commands->_gpuPackets) {
+        const adreno::CommandDraw draw = {
+            .type = uint32_t(type),
+            .count = uint32_t(count),
+            .instances = uint32_t(instances),
+            .baseVertex = uint32_t(start),
+            .baseInstance = uint32_t(base),
+        };
+        adreno::setDraw(_commands->_layout, _packets, &draw);
+        return;
+    }
     [self run:[=](Draws &draws) { draws.draw(type, start, count, instances, base); }];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
@@ -192,12 +257,35 @@ using RenderCall = IndirectCommand<Draws>::Call;
                 instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
+    if (_commands->_gpuPackets) {
+        if (!buffer) return [self refuse:_cmd];
+        const adreno::CommandDraw draw = {
+            .type = uint32_t(type),
+            .count = uint32_t(count),
+            .instances = uint32_t(instances),
+            .baseVertex = uint32_t(baseVertex),
+            .baseInstance = uint32_t(baseInstance),
+            .indexBytes = indices == MTLIndexTypeUInt16 ? 2u : 4u,
+            .indices = buffer.gpuAddress + offset,
+        };
+        adreno::setDraw(_commands->_layout, _packets, &draw);
+        return;
+    }
     [self run:[=](Draws &draws) {
         AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
         if (!bound) return;
         draws.upkeep.retain(bound);
         draws.use(bound->_memory, bit(UnitVertex), false);
         draws.drawIndexed(type, bufferSlice(bound, offset), indices, count, instances, baseVertex, baseInstance);
+    }];
+}
+
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    if (_commands->_gpuPackets) return [self refuse:_cmd];
+    [self set:SetVertexBuffer + index to:[=](Draws &draws) {
+        AdrenoBuffer *bound = (AdrenoBuffer *)buffer;
+        draws.upkeep.retain(bound);
+        draws.vertex.setBuffer(bound, offset, index, stride);
     }];
 }
 - (void)drawPatches:(NSUInteger)controlPoints
@@ -210,6 +298,7 @@ using RenderCall = IndirectCommand<Draws>::Call;
            tessellationFactorBuffer:(id<MTLBuffer>)factors
      tessellationFactorBufferOffset:(NSUInteger)factorOffset
 tessellationFactorBufferInstanceStride:(NSUInteger)stride {
+    if (_commands->_gpuPackets) return [self refuse:_cmd];
     [self run:[=](Draws &draws) {
         AdrenoBuffer *factorBuf = (AdrenoBuffer *)factors;
         draws.upkeep.retain(factorBuf);

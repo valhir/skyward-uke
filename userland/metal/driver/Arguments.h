@@ -104,7 +104,7 @@ public:
         if (!bytes) return 0;
         const Slice record = upkeep.allocate(bytes);
         auto *address = static_cast<uint64_t *>(record.contents);
-        forEachBit(arguments.buffers, [&](unsigned i) { *address++ = _buffers[i].address(); });
+        if (!arguments.buffersApart) forEachBit(arguments.buffers, [&](unsigned i) { *address++ = _buffers[i].address(); });
         auto *word = reinterpret_cast<uint32_t *>(address);
         for (int half = 0; half < 2; half++) forEachBit(arguments.textures[half], [&](unsigned i) { *word++ = _textures[64 * half + i].slot; });
         for (int half = 0; half < 2; half++)
@@ -131,6 +131,17 @@ public:
         if (kernel && arguments.readsGrid) memcpy(word, &kernel->grid, sizeof kernel->grid);
         if (factors) memcpy(static_cast<char *>(record.contents) + arguments.factorsOffset(), factors, sizeof *factors);
         return record.address;
+    }
+
+    // Writes the table of buffers of a function that has them apart (DrawCommands), and returns its address.
+    uint64_t writeBuffers(Upkeep &upkeep, const shader::Arguments &arguments) const {
+        const uint32_t count = std::bit_width(arguments.buffers);
+        if (!count) return 0;
+        struct Entry { uint64_t address, unused; };
+        static_assert(sizeof(Entry) == shader::bufferTableStride);
+        const Slice table = upkeep.allocate(count * sizeof(Entry));
+        for (uint32_t i = 0; i < count; i++) static_cast<Entry *>(table.contents)[i] = {_buffers[i].address(), 0};
+        return table.address;
     }
 
     // Calls VISIT(memory, written) for what the function can reach through its arguments, as far as it is known.

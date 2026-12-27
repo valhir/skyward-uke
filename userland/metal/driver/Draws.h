@@ -46,7 +46,7 @@ public:
     void drawIndirect(MTLPrimitiveType type, uint64_t arguments);
     void drawIndexedIndirect(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, uint64_t arguments);
     void drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory &indices, NSUInteger instances, NSUInteger baseInstance);
-    // False for commands that cannot be executed. The second takes their range from memory (unsupported on A735 without GPU ICB).
+    // False for commands that cannot be executed. The second takes their range from memory (gated by TURNIP_METAL_ICB_MODE=2).
     bool execute(AdrenoIndirectCommands *_Nullable commands, NSRange range);
     bool execute(AdrenoIndirectCommands *_Nullable commands, uint64_t range);
 
@@ -68,6 +68,7 @@ private:
     void bindVertexBuffers();
     void writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const shader::TessellationFactors *_Nullable factors);
     bool prepare(const Topology &topology);
+    bool prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipeline *_Nullable pipeline);
 
     Recording &_recording;
     RenderPass *_pass;

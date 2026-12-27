@@ -231,9 +231,15 @@ void Draws::writeArguments(BoundArguments &bound, const StageInterface &function
     const Units unit = bit(stage == shader::Stage::Vertex ? UnitVertex : UnitFragment);
     bound->forEachMemory(arguments, [&](AdrenoMemory *__unsafe_unretained memory, bool written) { use(memory, unit, written); });
     bound->forEachCopy(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { _part->copies.add(texture, written); });
-    const uint64_t record = bound->write(upkeep, function, nullptr, factors);
-    vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(stage), sizeof record, &record);
+    const auto push = [&](uint32_t offset, const auto &constants) {
+        vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, offset, sizeof constants, &constants);
+    };
+    push(shader::recordAddressOffset(stage), bound->write(upkeep, function, nullptr, factors));
     bound.written();
+    if (arguments.buffersApart) {
+        push(shader::bufferTableOffset(stage), bound->writeBuffers(upkeep, arguments));
+        if (stage == shader::Stage::Vertex) push(shader::baseVertexOffset, uint64_t(0));       // and baseInstanceOffset
+    }
     // Preserve MUYU A735 SP_FS_PREFETCH direct descriptor set 1 emission (works for both Metal 3 and Metal 4 ArgumentTable!).
     if (stage == shader::Stage::Fragment && (function.directTextures | function.directSamplers)) {
         const uint64_t texSampVer = bound->texSampVersion();
@@ -379,8 +385,36 @@ void Draws::drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory
     vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), 0, uint32_t(baseInstance));
 }
 
+// Everything draws of COMMANDS need besides themselves, with the encoder's pipeline or another. They bring their own topology.
+bool Draws::prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipeline *pipeline) {
+    if (pipeline) setPipeline(pipeline);
+    if (_pipeline && !_pipeline->_takesCommands) {
+        _recording.fail(@"a render pipeline without supportIndirectCommandBuffers, or of patches, for an indirect command buffer");
+        return false;
+    }
+    if (!prepare(topologies[MTLPrimitiveTypeTriangle])) return false;
+    upkeep.retain(commands);
+    use(commands->_memory, bit(UnitCommand) | bit(UnitVertex) | bit(UnitFragment), false);
+    if (_pipeline && (_pipeline->_vertex.arguments.writtenBuffers || _pipeline->_fragment.arguments.writtenBuffers)) {
+        // GPU-written ICB commands bind buffers by raw GPU address in PM4 packets without per-buffer Hazards writes.
+        _part->hasIndirectWrites = true;
+        _recording.hasIndirectWrites = true;
+        _recording.hazards.markIndirectWrites(bit(UnitVertex) | bit(UnitFragment));
+    }
+    return true;
+}
 bool Draws::execute(AdrenoIndirectCommands *commands, NSRange range) {
     if (!commands) return false;
+    if (commands->_gpuPackets) {
+        AdrenoRenderPipeline *own = _pipeline;
+        const bool executed = [commands forEachPartOf:range draw:[&](AdrenoRenderPipeline *pipeline, NSRange part) {
+            if (prepareToExecute(commands, pipeline))
+                adreno::draw(_commands, commands->_buffer->_address, commands->_layout.stride, uint32_t(part.location), uint32_t(part.length));
+        }];
+        setPipeline(own);
+        return executed;
+    }
+    // Safe CPU-replay fallback (TURNIP_METAL_ICB_MODE=0 / cpu).
     upkeep.retain(commands);
     AdrenoRenderPipeline *ownPipeline = _pipeline;
     const StageArguments &prevVertexTable = _vertex.table();
@@ -402,9 +436,25 @@ bool Draws::execute(AdrenoIndirectCommands *commands, NSRange range) {
     setPipeline(ownPipeline);
     return executed;
 }
-bool Draws::execute(AdrenoIndirectCommands *, uint64_t) {
-    // GPU-driven ICB range execution requires A8XX GPU ICB packets (ee5a05d1), intentionally skipped on A735.
-    return false;
+bool Draws::execute(AdrenoIndirectCommands *commands, uint64_t range) {
+    // Stage 2 (0x57 CP_INDIRECT_BUFFER_CHAIN + 0x73 3-src CP_MEM_TO_MEM) gated by TURNIP_METAL_ICB_MODE=2.
+    if (!commands || !commands->_gpuPackets || icbMode() != IcbMode::Stage2) return false;
+    static_assert(sizeof(MTLIndirectCommandBufferExecutionRange) == 2 * sizeof(uint32_t));
+    const shader::DrawCommands &layout = commands->_layout;
+    AdrenoRenderPipeline *own = _pipeline, *used = nil;
+    int parts = 0;
+    const bool executable = [commands forEachPartOf:NSMakeRange(0, layout.count) draw:[&](AdrenoRenderPipeline *pipeline, NSRange part) {
+        used = pipeline;
+        parts++;
+    }];
+    // The GPU knows neither pipelines nor a way to jump further than that.
+    if (!executable || parts > 1 || uint64_t(layout.count) * layout.stride > adreno::mostCommandBytes) return false;
+    if (!parts || !prepareToExecute(commands, used)) return true;
+    const Slice scratch = upkeep.allocate(adreno::rangeScratchBytes);
+    memset(scratch.contents, 0, adreno::rangeScratchBytes);
+    adreno::draw(_commands, commands->_buffer->_address, layout.stride, range, {scratch.contents, scratch.address});
+    setPipeline(own);
+    return true;
 }
 
 // ---- order

@@ -279,11 +279,12 @@ void testMetal4OpenGLAndA735Identity() {
     static_assert(shader::chipID == 0x43030b00u);
     static_assert(shader::openGLServiceFlags == (shader::serviceFlags | (1ull << 5)));
     static_assert(shader::directDescriptorCount == 12);
-    static_assert(shader::pushConstantBytes == 16);
+    static_assert(shader::pushConstantBytes(false) == 16);
+    static_assert(shader::pushConstantBytes(true) == 48);
     static_assert(std::has_unique_object_representations_v<shader::CompileKey>);
     shader::CompileKey k{};
     k.flipsPointCoord = 1;
-    assert(k.flipsPointCoord == 1 && k.zero == 0);
+    assert(k.flipsPointCoord == 1 && k.takesCommands == 0);
 
     // A735 identity & Metal 4 / OpenGL capabilities
     const std::string capsMm = readFile("userland/metal/driver/Capabilities.mm");

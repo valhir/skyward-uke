@@ -50,7 +50,7 @@ nir_shader *makeTexturedFs(const nir_shader_compiler_options *options, bool useD
                                             .desc_set = 1, .access = ACCESS_CAN_SPECULATE);
     } else {
         nir_def *recAddr = nir_pack_64_2x32(&b, nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 8),
-                                                                       .base = 0, .range = shader::pushConstantBytes));
+                                                                       .base = 0, .range = shader::pushConstantBytes(false)));
         nir_deref_instr *rec = nir_build_deref_cast_with_alignment(
             &b, recAddr, nir_var_mem_global, glsl_array_type(glsl_uint_type(), 0, 4), 0, 16, 0);
         auto access = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
@@ -90,7 +90,7 @@ const struct ir3_shader_variant *compileFs(tu_compiler *compiler, nir_shader *fs
     tu_preprocess_nir(compiler, fs, &keys[MESA_SHADER_FRAGMENT]);
 
     tu_pipeline_layout layout{};
-    layout.push_constant_size = shader::pushConstantBytes;
+    layout.push_constant_size = shader::pushConstantBytes(false);
     tu_shader *compiled[MESA_SHADER_STAGES]{};
     VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES]{};
     const VkResult res = tu_compile_nir(compiler, nir, keys, &layout, nullptr, false, compiled, nullptr, feedback);

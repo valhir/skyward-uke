@@ -51,13 +51,13 @@ nir_shader *makeFragWithSource(const nir_shader_compiler_options *options, SlotS
     switch (source) {
     case SlotSource::FragmentRecordPack: {
         nir_def *pc = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, shader::recordAddressOffset(shader::Stage::Fragment)),
-                                             .base = 0, .range = shader::pushConstantBytes);
+                                             .base = 0, .range = shader::pushConstantBytes(false));
         baseAddr = nir_pack_64_2x32(&b, pc);
         break;
     }
     case SlotSource::FragmentRecordSplit: {
         nir_def *pc = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, shader::recordAddressOffset(shader::Stage::Fragment)),
-                                             .base = 0, .range = shader::pushConstantBytes);
+                                             .base = 0, .range = shader::pushConstantBytes(false));
         baseAddr = nir_pack_64_2x32_split(&b, nir_channel(&b, pc, 0), nir_channel(&b, pc, 1));
         break;
     }
@@ -66,7 +66,7 @@ nir_shader *makeFragWithSource(const nir_shader_compiler_options *options, SlotS
         // from that dereferenceable constant argument buffer at offsets matching texOffset/sampOffset!
         nir_def *recAddr = nir_pack_64_2x32(
             &b, nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, shader::recordAddressOffset(shader::Stage::Fragment)),
-                                       .base = 0, .range = shader::pushConstantBytes));
+                                       .base = 0, .range = shader::pushConstantBytes(false)));
         nir_deref_instr *rec = nir_build_deref_cast_with_alignment(
             &b, recAddr, nir_var_mem_global, glsl_array_type(glsl_uvec2_type(), 0, 4), 0, 16, 0);
         nir_def *bufWords = nir_load_deref_with_access(&b, nir_build_deref_array(&b, rec, nir_imm_int64(&b, 0)), access);
@@ -75,13 +75,13 @@ nir_shader *makeFragWithSource(const nir_shader_compiler_options *options, SlotS
     }
     case SlotSource::VertexRecordOffset0: {
         nir_def *pc = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, shader::recordAddressOffset(shader::Stage::Vertex)),
-                                             .base = 0, .range = shader::pushConstantBytes);
+                                             .base = 0, .range = shader::pushConstantBytes(false));
         baseAddr = nir_pack_64_2x32(&b, pc);
         break;
     }
     case SlotSource::WrongStrideCast: {
         nir_def *pc = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, shader::recordAddressOffset(shader::Stage::Fragment)),
-                                             .base = 0, .range = shader::pushConstantBytes);
+                                             .base = 0, .range = shader::pushConstantBytes(false));
         baseAddr = nir_pack_64_2x32(&b, pc);
         stride = 8;
         break;
@@ -138,7 +138,7 @@ nir_shader *makeComputeWithLiveRegs(const nir_shader_compiler_options *options, 
 
     nir_def *recAddr = nir_pack_64_2x32(
         &b, nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, shader::recordAddressOffset(shader::Stage::Compute)),
-                                   .base = 0, .range = shader::pushConstantBytes));
+                                   .base = 0, .range = shader::pushConstantBytes(false)));
     nir_deref_instr *rec = nir_build_deref_cast_with_alignment(
         &b, recAddr, nir_var_mem_global, glsl_array_type(glsl_uvec2_type(), 0, 4), 0, 16, 0);
     const auto ro = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);

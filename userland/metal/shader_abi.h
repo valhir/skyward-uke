@@ -47,7 +47,7 @@ struct CompileKey {
     uint8_t samples;               // fragment: the raster sample count
     uint8_t amplification;         // vertex, fragment: the most views one vertex may go to
     uint8_t flipsPointCoord : 4;   // fragment: a point's coordinate goes up, not down
-    uint8_t zero : 4;
+    uint8_t takesCommands : 4;     // vertex, fragment: takes buffers and base vertex/instance from DrawCommands
     Tessellation tessellation;     // vertex
     uint16_t threads[3];           // compute: the threadgroup size the pipeline requires, or zero
     uint16_t colorCodes;           // fragment: a ColorCode of two bits per colour attachment
@@ -91,6 +91,8 @@ struct Grid {
 // Metal index n. The record holds, for used indices only and in this order, a GPU address per buffer (uint64_t), then a heap slot
 // per texture and per sampler and a byte offset per threadgroup buffer (uint32_t each), then the coded textures, the grid and the
 // tessellation factors.
+constexpr uint32_t bufferTableStride = 16;             // address n of a table lies n times this in
+
 struct Arguments {
     uint32_t buffers, writtenBuffers;
     uint64_t textures[2], writtenTextures[2];
@@ -99,10 +101,11 @@ struct Arguments {
     uint32_t readsGrid;            // compute: the record has a Grid
     uint32_t tessellated;          // vertex: the record has TessellationFactors
     uint64_t codedTextures;        // a TextureCodes each
+    uint64_t buffersApart;         // the buffers are not in the record but in a table, see DrawCommands
 
-    constexpr uint32_t bufferOffset(unsigned n) const { return 8 * below(buffers, n); }
+    constexpr uint32_t bufferOffset(unsigned n) const { return buffersApart ? bufferTableStride * n : 8 * below(buffers, n); }
     constexpr uint32_t textureOffset(unsigned n) const {
-        return 8 * std::popcount(buffers) + 4 * (n < 64 ? below(textures[0], n) : std::popcount(textures[0]) + below(textures[1], n - 64));
+        return 8 * (buffersApart ? 0 : std::popcount(buffers)) + 4 * (n < 64 ? below(textures[0], n) : std::popcount(textures[0]) + below(textures[1], n - 64));
     }
     constexpr uint32_t samplerOffset(unsigned n) const { return textureOffset(128) + 4 * below(samplers, n); }
     constexpr uint32_t threadgroupOffset(unsigned n) const { return samplerOffset(32) + 4 * below(threadgroupBuffers, n); }
@@ -117,9 +120,13 @@ private:
 
 constexpr unsigned mostThreads = 1024;                 // of a threadgroup
 
-// Push constants: one record address per stage, so a graphics pipeline's stages never share one.
-constexpr uint32_t pushConstantBytes = 16;
+// Push constants: one record address per stage, so a graphics pipeline's stages never share one. The functions of a pipeline that takes
+// commands have more: the addresses of their tables of buffers, and what to add to the first vertex and instance they are told.
 constexpr uint32_t recordAddressOffset(Stage stage) { return stage == Stage::Fragment ? 8 : 0; }
+constexpr uint32_t bufferTableOffset(Stage stage) { return stage == Stage::Fragment ? 16 : 24; }
+constexpr uint32_t baseVertexOffset = 32, baseInstanceOffset = 36;
+constexpr uint32_t mostPushConstantBytes = 48;
+constexpr uint32_t pushConstantBytes(bool takesCommands) { return takesCommands ? mostPushConstantBytes : 16; }
 
 // One heap of 64-byte descriptors holds every texture and sampler of the process; MTLResourceID is the slot. A texture is a slot to
 // sample or read, followed by one to write each of the levels it was made to be written at. Those show a cube as an array of its faces.
@@ -152,6 +159,74 @@ struct SamplerState {
     float lodMin, lodMax, lodBias;
     bool operator==(const SamplerState &) const = default;
 };
+
+// ---- indirect command buffers of draws (A7XX / SM8635 Adreno 735 gen7_11_0)
+
+// The packets of the command processor that a command is made of, by the names of Mesa's registers and opcodes.
+constexpr uint32_t oddParity(uint32_t value) { return ~std::popcount(value) & 1; }
+constexpr uint32_t registerPacket(uint32_t first, uint32_t count) { return 4u << 28 | count | oddParity(count) << 7 | first << 8 | oddParity(first) << 27; }
+constexpr uint32_t packet(uint32_t opcode, uint32_t words) { return 7u << 28 | words | oddParity(words) << 15 | opcode << 16 | oddParity(opcode) << 23; }
+constexpr uint32_t CP_NOP = 0x10, CP_DRAW_INDX_OFFSET = 0x38;
+// A7XX register offsets verified against Mesa 410402205e a6xx.xml (adapted from A8XX: 0x9b01/0x930f/0x9b15/0xab30):
+//   PC_CNTL=0x9b00 (A6XX-A7XX), VPC_PC_CNTL=0x9109 (A7XX), PC_RESTART_INDEX=0x9803 (A6XX-A7XX),
+//   SP_SHARED_CONSTANT_GFX=0xab40 (A7XX, length 64 dwords = 256 B; mostPushConstantBytes=48 uses 12 dwords).
+// SQE runtime behaviors (H1: IB3+SDS depth, H2: 0x57 chain at IB3, H3: 3-src 64-bit 0x73 under BV+BR,
+// H4: mid-IB3 Type4 SP_SHARED_CONSTANT_GFX updates with OPC_STSC) 待对照 muyu 实时 FDT/厂商模块核实.
+constexpr uint32_t PC_CNTL = 0x9b00, VPC_PC_CNTL = 0x9109, PC_RESTART_INDEX = 0x9803, VFD_INDEX_OFFSET = 0xa00e, VFD_VERTEX_BUFFER = 0xa010,
+                   SP_SHARED_CONSTANT_GFX = 0xab40;
+constexpr uint32_t nothing = packet(CP_NOP, 0);
+
+// An MTLResourceID is the address of this, and the commands follow it. A command is packets, which the CPU and shaders write alike and the
+// command processor runs where they lie: they set the addresses of its two tables of buffers and the vertex buffers to fetch from, then
+// draw. The tables are the packets' own words, an address in every fourth. A command that inherits its buffers only draws.
+struct DrawCommands {
+    uint32_t count, stride;                            // of the commands, in bytes
+    uint32_t fragmentTable, draw;                      // where they lie in a command
+    uint32_t vertexBuffers, fragmentBuffers;           // how many a command has of each
+    uint32_t unused[9];
+    uint32_t last;                                     // nothing, as the last word of every command: a range starts one word early
+
+    static constexpr uint32_t vertexTable = 24;
+    // Where what a copy of a command takes along starts: after the addresses of its own tables.
+    constexpr uint32_t copied() const { return draw ? vertexTable - 4 : 0; }
+    constexpr bool isLike(const DrawCommands &other) const {
+        return draw == other.draw && fragmentTable == other.fragmentTable;
+    }
+
+    // A command starts with these, unless it inherits its buffers. A vertex buffer is a VFD_VERTEX_BUFFER packet of an address and a size.
+    static constexpr uint32_t tablesPacket = registerPacket(SP_SHARED_CONSTANT_GFX + bufferTableOffset(Stage::Fragment) / 4, 4);
+    static constexpr uint32_t vertexPacket(uint32_t n) { return registerPacket(VFD_VERTEX_BUFFER + 4 * n, 3); }
+
+    static constexpr DrawCommands make(uint32_t count, bool inheritsBuffers, uint32_t vertexBuffers, uint32_t fragmentBuffers) {
+        DrawCommands commands = {.count = count, .last = nothing};
+        if (!inheritsBuffers) {
+            commands.vertexBuffers = vertexBuffers;
+            commands.fragmentBuffers = fragmentBuffers;
+            commands.fragmentTable = vertexTable + bufferTableStride * vertexBuffers;
+            commands.draw = commands.fragmentTable + bufferTableStride * fragmentBuffers;
+        }
+        commands.stride = commands.draw + 4 * (drawWords + 2);
+        return commands;
+    }
+
+    static constexpr uint32_t drawWords = 20;
+    enum DrawWord : uint32_t {                         // those that differ between draws
+        Restarts = 1, RestartsVertices = 3, RestartIndex = 5, BaseVertex = 7, BaseInstance = 8, VertexAdded = 10, InstanceAdded = 11,
+        Initiator = 13, Instances = 14, Count = 15, Indices = 17, MostIndices = 19,
+    };
+    static constexpr uint32_t drawPackets[drawWords] = {
+        registerPacket(PC_CNTL, 1), 0, registerPacket(VPC_PC_CNTL, 1), 0, registerPacket(PC_RESTART_INDEX, 1), 0, registerPacket(VFD_INDEX_OFFSET, 2), 0, 0,
+        registerPacket(SP_SHARED_CONSTANT_GFX + baseVertexOffset / 4, 2), 0, 0, packet(CP_DRAW_INDX_OFFSET, 7),
+    };
+    // Without indices the draw is shorter, and what is left of it does nothing.
+    static constexpr uint32_t plainDraw = packet(CP_DRAW_INDX_OFFSET, 3), plainRest = packet(CP_NOP, 3), drawAt = 12, restAt = 16;
+
+    // The initiator for MTLPrimitiveType TYPE is primitives >> 4 * TYPE & 15, with one of these.
+    static constexpr uint32_t primitives = 0x64329;
+    static constexpr uint32_t plain = 1 << 8 | 2 << 6, indices16 = 1 << 8 | 1 << 10, indices32 = 1 << 8 | 2 << 10;
+    static constexpr uint32_t strips = 0b10100;        // the types that an index of all ones starts again
+};
+static_assert(sizeof(DrawCommands) == 64);
 
 // What the compiler returns for a function: this, then the code of each hardware stage in turn.
 struct CompiledStage {

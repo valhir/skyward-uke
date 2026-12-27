@@ -131,13 +131,19 @@ void nanoseconds(const Rows &rows) {
     nir_store_global(b, nir_unpack_64_2x32(b, time), to, .align_mul = 4);       // Metal's minConstantBufferAlignmentBytes
 }
 
+void copy(const Rows &rows) {
+    nir_def *from = rows.texel(offsetof(adreno::CopiedRows, from), offsetof(adreno::CopiedRows, bytesPerRowFrom), 4);
+    nir_def *to = rows.texel(offsetof(adreno::CopiedRows, to), offsetof(adreno::CopiedRows, bytesPerRowTo), 4);
+    nir_store_global(rows.b, nir_load_global(rows.b, 1, 32, from, .align_mul = 4), to, .align_mul = 4);
+}
+
 nir_shader *conversion(const nir_shader_compiler_options *options, void (*convert)(const Rows &)) {
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, "conversion");
     b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = adreno::conversionThreads;
     b.shader->info.workgroup_size[2] = 1;
     b.shader->info.api_subgroup_size = b.shader->info.max_subgroup_size = b.shader->info.min_subgroup_size = 64;
     nir_def *record = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, shader::recordAddressOffset(shader::Stage::Compute)), .base = 0,
-                                             .range = shader::pushConstantBytes);
+                                             .range = shader::pushConstantBytes(false));
     nir_def *at = nir_iadd(&b, nir_imul_imm(&b, nir_load_workgroup_id(&b), adreno::conversionThreads), nir_load_local_invocation_id(&b));
     convert({&b, nir_pack_64_2x32(&b, record), nir_trim_vector(&b, at, 2)});
     return b.shader;
@@ -169,7 +175,7 @@ size_t printConversion(struct tu_compiler &compiler, unsigned index, void (*conv
     struct tu_shader *compiled[MESA_SHADER_STAGES] = {nullptr};
     VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES] = {};
     struct tu_pipeline_layout layout = {};
-    layout.push_constant_size = shader::pushConstantBytes;
+    layout.push_constant_size = shader::pushConstantBytes(false);
     stages[MESA_SHADER_COMPUTE] = nir;
     tu_shader_key_subgroup_size(&keys[MESA_SHADER_COMPUTE], false, false, nullptr, &compiler);
     tu_preprocess_nir(&compiler, nir, &keys[MESA_SHADER_COMPUTE]);
@@ -208,7 +214,7 @@ int main() {
         printf("{tu_builtin_shader_%u, %zu},\n", i, sizes[i]);
     printf("};\n");
 
-    void (*const conversions[])(const Rows &) = {decode, encode, nanoseconds};
+    void (*const conversions[])(const Rows &) = {decode, encode, nanoseconds, copy};
     size_t conversionSizes[std::size(conversions)];
     for (unsigned i = 0; i < std::size(conversions); i++) {
         conversionSizes[i] = printConversion(compiler, i, conversions[i]);

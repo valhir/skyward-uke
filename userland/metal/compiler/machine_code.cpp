@@ -194,9 +194,9 @@ struct Compiled {
 
     Compiled() = default;
     // Consumes the shaders. THREADS are the most that a threadgroup of variable size may have.
-    Compiled(tu_compiler &compiler, nir_shader **shaders, const tu_shader_key *keys, unsigned threads) {
+    Compiled(tu_compiler &compiler, nir_shader **shaders, const tu_shader_key *keys, unsigned threads, uint32_t pushConstantBytes) {
         tu_pipeline_layout layout{};
-        layout.push_constant_size = shader::pushConstantBytes;
+        layout.push_constant_size = pushConstantBytes;
         VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES]{};
         compiler.ir3->max_variable_workgroup_size = threads;
         failed = tu_compile_nir(&compiler, shaders, keys, &layout, nullptr, false, stages, nullptr, feedback) != VK_SUCCESS;
@@ -355,8 +355,9 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
     // All waves of a threadgroup that has barriers are on the core at once: with 1024 threads each has 12 registers, with 256 the 48 that code
     // can name. What does not fit goes to private memory, which is many times slower. So a function that leaves the limit open and does not
     // fit gets the registers it needs, and its limit is the threads that leaves room for. The driver compiles it again for a wider dispatch.
+    const uint32_t pushConstantBytes = shader::pushConstantBytes(key.takesCommands);
     unsigned activeMost = most;
-    Compiled best(compiler, nir, keys, activeMost);
+    Compiled best(compiler, nir, keys, activeMost, pushConstantBytes);
     if (openBarrierCompute && saved.clones[MESA_SHADER_COMPUTE] && (best.failed || best.barrierSpills() > 0)) {
         nir_shader *roomyNir[MESA_SHADER_STAGES]{};
         tu_shader_key roomyKeys[MESA_SHADER_STAGES]{};
@@ -364,7 +365,7 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
         roomyNir[MESA_SHADER_COMPUTE] = nir_shader_clone(nullptr, saved.clones[MESA_SHADER_COMPUTE]);
         roomyKeys[MESA_SHADER_COMPUTE] = keys[MESA_SHADER_COMPUTE];
         prepareStage(roomyNir[MESA_SHADER_COMPUTE], roomyKeys[MESA_SHADER_COMPUTE], roomyStage);
-        Compiled roomy(compiler, roomyNir, roomyKeys, 256);
+        Compiled roomy(compiler, roomyNir, roomyKeys, 256, pushConstantBytes);
         if (!roomy.failed && (best.failed || roomy.barrierSpills() < best.barrierSpills())) {
             std::swap(best, roomy);
             activeMost = 256;
@@ -396,7 +397,7 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
                     retryKeys[i].api_wavesize = retryKeys[i].real_wavesize = IR3_SINGLE_ONLY;
                 prepareStage(retryNir[i], retryKeys[i], retryStage);
             }
-            Compiled retry(compiler, retryNir, retryKeys, activeMost);
+            Compiled retry(compiler, retryNir, retryKeys, activeMost, pushConstantBytes);
             uint32_t retrySpill = 0;
             for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) retrySpill += Compiled::stageSpills(retry.stages[i]);
             bool computeFits = true;

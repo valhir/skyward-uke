@@ -53,7 +53,7 @@ static bool makeLayout(Device *d) {
         vkDestroyDescriptorSetLayout(d->handle, sets[0], nullptr);
         return false;
     }
-    const VkPushConstantRange constants = {VK_SHADER_STAGE_ALL, 0, shader::pushConstantBytes};
+    const VkPushConstantRange constants = {VK_SHADER_STAGE_ALL, 0, shader::mostPushConstantBytes};
     const VkPipelineLayoutCreateInfo info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = sets,
                                              .pushConstantRangeCount = 1, .pPushConstantRanges = &constants};
     const bool made = vkCreatePipelineLayout(d->handle, &info, nullptr, &d->layout) == VK_SUCCESS;
