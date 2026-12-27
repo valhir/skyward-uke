@@ -107,29 +107,38 @@ bool Transfers::copy(const Place &source, const Rows &destination, MTLSize size,
     return true;
 }
 
-void Transfers::copy(AdrenoTexture *source, AdrenoTexture *destination, const std::vector<VkImageCopy> &regions) {
+void Transfers::copy(AdrenoTexture *source, AdrenoTexture *destination, const VkImageCopy *regions, uint32_t count) {
     order(source, destination);
     vkCmdCopyImage(_recording.commands(), source->_image, VK_IMAGE_LAYOUT_GENERAL, destination->_image, VK_IMAGE_LAYOUT_GENERAL,
-                   uint32_t(regions.size()), regions.data());
+                   count, regions);
 }
 bool Transfers::copy(const Place &source, const Place &destination, MTLSize size) {
     if (!isPlain(source.texture) || !isPlain(destination.texture)) return false;
-    copy(source.texture, destination.texture, {{
+    const VkImageCopy region = {
         [source.texture layersOfLevel:source.level slice:source.slice count:1], offset(source.origin),
         [destination.texture layersOfLevel:destination.level slice:destination.slice count:1], offset(destination.origin), extent(size),
-    }});
+    };
+    copy(source.texture, destination.texture, &region, 1);
     return true;
 }
 bool Transfers::copy(const Place &source, const Place &destination, NSUInteger slices, NSUInteger levels) {
     if (!isPlain(source.texture) || !isPlain(destination.texture)) return false;
-    std::vector<VkImageCopy> regions;
-    for (NSUInteger i = 0; i < levels; i++)
-        regions.push_back({
+    constexpr NSUInteger kStackRegions = 16;
+    VkImageCopy stackRegions[kStackRegions];
+    std::vector<VkImageCopy> heapRegions;
+    VkImageCopy *dst = stackRegions;
+    if (levels > kStackRegions) {
+        heapRegions.resize(levels);
+        dst = heapRegions.data();
+    }
+    for (NSUInteger i = 0; i < levels; i++) {
+        dst[i] = {
             [source.texture layersOfLevel:source.level + i slice:source.slice count:slices], {0, 0, 0},
             [destination.texture layersOfLevel:destination.level + i slice:destination.slice count:slices], {0, 0, 0},
             extent(source.texture->_shape.sizeOfLevel(source.level + i)),
-        });
-    copy(source.texture, destination.texture, regions);
+        };
+    }
+    copy(source.texture, destination.texture, dst, uint32_t(levels));
     return true;
 }
 // From the first level of each that has the size of the other's first.

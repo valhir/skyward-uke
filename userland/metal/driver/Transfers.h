@@ -40,7 +40,7 @@ public:
 private:
     void refresh(AdrenoResource *_Nullable resource, bool written);
     void order(AdrenoResource *_Nullable source, AdrenoResource *destination);
-    void copy(AdrenoTexture *source, AdrenoTexture *destination, const std::vector<VkImageCopy> &regions);
+    void copy(AdrenoTexture *source, AdrenoTexture *destination, const VkImageCopy *regions, uint32_t count);
     void copyRows(const adreno::CopiedRows &rows, uint32_t words, NSUInteger count, AdrenoIndirectCommands *_Nullable source,
                   AdrenoIndirectCommands *destination);
 

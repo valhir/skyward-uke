@@ -98,10 +98,35 @@ struct Streams {
     struct Group { size_t start; const uint32_t *words; };
     std::vector<GpuIb> ibs;
     std::vector<Group> groups;                         // of a command buffer, or of Turnip's own
+    bool heap = false;
+    bool in_use = false;
 };
 
-static void *submit_create(struct tu_device *) { return new Streams; }
-static void submit_finish(struct tu_device *, void *streams) { delete static_cast<Streams *>(streams); }
+static void *submit_create(struct tu_device *) {
+    thread_local Streams tls;
+    if (!tls.in_use) {
+        tls.in_use = true;
+        tls.ibs.clear();
+        tls.groups.clear();
+        if (tls.ibs.capacity() < 32) tls.ibs.reserve(32);
+        if (tls.groups.capacity() < 16) tls.groups.reserve(16);
+        return &tls;
+    }
+    auto *heap = new Streams;
+    heap->heap = true;
+    return heap;
+}
+
+static void submit_finish(struct tu_device *, void *streams) {
+    auto *s = static_cast<Streams *>(streams);
+    if (s->heap) {
+        delete s;
+        return;
+    }
+    s->ibs.clear();
+    s->groups.clear();
+    s->in_use = false;
+}
 
 static void submit_add_entries(struct tu_device *, void *submit, struct tu_cs_entry *entries, unsigned count) {
     auto *streams = static_cast<Streams *>(submit);
