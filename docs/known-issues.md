@@ -4,7 +4,7 @@
 ## 当前限制
 
 - **刷新率选项**：显示面板默认 **120 Hz**，支持在系统设置中切换 **60 Hz / 120 Hz**；90 Hz 存在切组失锁风险已移除，144 Hz 尚未开放（`待对照 muyu 实时 FDT/厂商模块核实`）。
-- **硬件光标**：`piano-dpu-cursor` 默认 `0`（软件光标）。硬件光标（`DMA0/DMA1`）在跨 LM 边界可能触发 `underrun` 或 UBWC 错误，待对照 SM8635 DPU 10.x 原厂目录核实混合模式与 QoS LUT。
+- **硬件光标**：`piano-dpu-cursor` 默认 `1`（DMA0 硬件光标）；若遇跨 LM 边界 `underrun` 或花屏，可传 `piano-dpu-cursor=0` 应急退回软件光标。
 - **系统睡眠**：`s2idle` 最深层（`aosd`/`cxsd`/`ddr`）与部分唤醒源仍未收口；板级默认允许定时唤醒上限 `piano-sleep-max=86400`，常规验证建议保持屏幕常亮或先做短时休眠测试。
 - **尚未带起的外设**：前后摄像头（`MuyuCamera` 仅骨架，后续走 CMIOExtension）、USB-C 外接显示 DP Alt-Mode（`PianoDp` 仅骨架未注册）、小米焦点触控笔。
 - **官方底包厂商输入**：`pins/firmware.lock.toml` 的 `[unverified_vendor]` 段仅记录文件名，不伪造上游提交或 SHA-256。

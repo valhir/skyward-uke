@@ -66,7 +66,7 @@ Phase 2 deep-idle residency targets (reported as warnings if below target when `
 - X cluster (`CPU 7`): `l3-off >= 80%`
 
 Idle power targets (reference in `baseline.json`):
-- Target range: `600–1200 mW` (Android M1 lit 120 Hz: `1470–1490 mW`; macOS `winW` known: `5086 mW`).
+- Target range: `600–1200 mW` (prior `5086 mW` / `1470 mW` entries invalidated in `baseline.json`).
 
 ## Subsystem Functional Performance Gates
 

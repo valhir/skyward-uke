@@ -30,7 +30,7 @@ XNU 内核直接驱动 SM8635 硬件，无虚拟机、无模拟层。默认 **`m
 | ✅ | **CPU 与存储** | 八核 SM8635（`E` / `P` / `X4`）与 UFS 4.0（含 iowait CPU 频率拉升与 DDR 带宽投票） |
 | ✅ | **GPU 与图形栈** | Adreno 735 硬件加速，默认 **TurnipMetal**（保留 **NativeMetal V2** 作为回退/对照）；详见 [GRAPHICS.md](docs/GRAPHICS.md) |
 | ✅ | **屏幕刷新率** | CSOT 双 DSI DSC（`3200×2136`），默认 **120 Hz**，支持在「系统设置 → 显示器」切换 **60 Hz / 120 Hz** |
-| 🟡 | **硬件光标** | `piano-dpu-cursor` 默认 `0`（软件光标）；跨 LM 边界硬件光标仍待对照 SM8635 DPU 10.x 核实 |
+| 🟡 | **硬件光标** | `piano-dpu-cursor` 默认 `1`（已启用单管 DMA0 硬件光标；若异常可传 `piano-dpu-cursor=0` 退回软件光标） |
 
 ### 交互与传感器
 

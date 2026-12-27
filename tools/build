@@ -878,7 +878,7 @@ def build_boot_args(console, console_size, *, reset_after=60, persistent=False, 
         args += f' piano-reset-after={reset_after}'
     # Seeded boots use the NativeMetal/DPU zero-copy display path and the
     # Wi-Fi endpoint's translated DMA window. piano-dpu-ubwc=2 and
-    # piano-dpu-cursor=0 reuse the matching driver defaults (DpuFlip.cpp,
+    # piano-dpu-cursor=1 reuse the matching driver defaults (DpuFlip.cpp,
     # NativeGopDisplay.cpp); piano-dpu=2 stays explicit for DpuSliceArgs.h, and
     # piano-wifi-iova=1 stays explicit for low-level overrides. Explicit boot args still win.
     if seeded:

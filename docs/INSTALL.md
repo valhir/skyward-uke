@@ -44,7 +44,7 @@ flowchart TD
 
 ### 1. 设备与运存确认
 - 目标设备须为 Xiaomi Pad 7 Pro（`muyu`，`24091RPADC`，SM8635）。
-- 仓库默认按 **12 GB** 运存标定；**8 GB** 版可以做纯 RAM 验证，但必须使用自身实时 FDT 并通过 `--boot-arg` 收紧内存预算（详见 [README.md](../README.md#8-gb-内存机型说明)）。
+- 仓库默认按 **12 GB** 运存标定；**8 GB** 版可以做纯 RAM 验证，但必须使用自身实时 FDT 并通过 `--boot-arg` 收紧内存预算（详见 [README.md](../README.md#硬件与基线)）。
 - 准备好与平板当前版本一致的**小米官方线刷底包**和恢复方法，确保异常时能退回原系统。
 - **解锁 Bootloader（BL）**：必须已解锁 BL；**禁止回锁 BL**，也不要执行 `flash`、`erase`、切槽位或修改受保护原厂分区。
 
@@ -152,7 +152,7 @@ python3 --version                 # check-host.sh 要求 Python 3.11+（老版 U
   git clone https://github.com/UniXNU/NativeMetal.git "$MUYU_INPUTS/git/NativeMetal"
   git clone https://gitlab.freedesktop.org/mesa/mesa.git "$MUYU_INPUTS/git/mesa-nativemetal"
   ```
-  构建脚本会自动检出锁文件中的固定提交（`NativeMetal` `9ab2d5afa41a32601cbdb9a6d870a22409c403e9` 与 `mesa` `85fda3b36405bcaea8bffc64aa4f2651dc90770d`）并按顺序应用 7 个本地补丁。
+  构建脚本会自动检出锁文件中的固定提交（`NativeMetal` `7b8620cbd28a257d87d67d1ce3298dd4ad7f8911` 与 `mesa` `85fda3b36405bcaea8bffc64aa4f2651dc90770d`）并按顺序应用 23 个 NativeMetal 补丁与 9 个 Mesa `ir3` 补丁。
 
 ### 3. 拉取并校验 Apple IPSW 成员（含 `cryptography` 与首次联网说明）
 [fetch-inputs.py](../tools/fetch-inputs.py) 解密 `.aea` 镜像依赖 Python `cryptography` 包（[apple_aea.py](../tools/apple_aea.py)），且 `tools/build` 会优先调用 `$MUYU_INPUTS/.venv/bin/python3`。按 [apple.lock.toml](../pins/apple.lock.toml) 拉取构建所需 IPSW 成员（约 13 GB，支持断点续传与 CRC-32 / SHA-256 校验，已存在且匹配的文件自动跳过）：
@@ -284,7 +284,7 @@ echo "BOOT_IMG=$out/boot.img"
 
 ### 按机型与场景调整 `--boot-arg`
 - **默认基线（12 GB，`bringup`）**：上例默认附带 `vm_compression_limit=163840`（`mixed16k` 16K 页下 2.5 GiB；`--page-profile 4k` 下为 `655360`）、`data-volatile-mib=3072`、`data-volatile-reserve-mib=512`、`piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1 piano-wifi-iova=1`。
-- **8 GB 运存机型**：不要修改仓库默认 16K 基线，在 `tools/build boot` 命令行追加以下覆写以降低 OOM 风险（完整说明见 [README.md](../README.md#8-gb-内存机型说明)）：
+- **8 GB 运存机型**：不要修改仓库默认 16K 基线，在 `tools/build boot` 命令行追加以下覆写以降低 OOM 风险（完整说明见 [README.md](../README.md#硬件与基线)）：
   ```bash
   --boot-arg data-volatile-mib=1536 --boot-arg data-volatile-reserve-mib=256 \
   --boot-arg vm_compression_limit=98304 --boot-arg piano-video=0 \
@@ -358,7 +358,7 @@ sudo dmesg | grep -Ei 'Muyu|GOP|GMU|HFI|Piano|WS-Metal|SMMU|fault|timeout|panic'
 
 ### 3. 从旧 `/Library/GPUBundles` 布局升级到方案 A（`/System/Library/Extensions`）
 
-持久化 `macos_data` 卷若遗留旧版 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`，会抢先遮蔽方案 A 在 `/System/Library/Extensions/` 挂载的新 bundle（导致 `WebKit.GPU` 被沙盒拒绝 `file-map-executable` 或仍加载旧驱动）。升级至 `winW`（或任意方案 A 镜像）并确认 `/System/Library/Extensions/NativeAdrenoMetalV2.bundle` 已就绪后，运行：
+持久化 `macos_data` 卷若遗留旧版 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`，会抢先遮蔽方案 A 在 `/System/Library/Extensions/` 挂载的新 bundle（导致 `WebKit.GPU` 被沙盒拒绝 `file-map-executable` 或仍加载旧驱动）。升级至方案 A 镜像并确认 `/System/Library/Extensions/NativeAdrenoMetalV2.bundle` 已就绪后，运行：
 
 ```sh
 sudo sh tools/migrations/retire-legacy-gpubundles.sh --data-root / --sys-root /

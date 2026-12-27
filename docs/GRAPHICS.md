@@ -15,7 +15,7 @@ Xiaomi Pad 7 Pro (`muyu`) pairs a Qualcomm **Adreno 735** GPU (`chip_id = 0x4303
 - **Shared ABI contracts (L0, frozen from `erhai` `c5dee36`)**: [`drivers/soc/gpu/gpu_abi.h`](../drivers/soc/gpu/gpu_abi.h), [`drivers/soc/gpu/GpuFrame.h`](../drivers/soc/gpu/GpuFrame.h), and [`drivers/common/include/SurfacePixels.h`](../drivers/common/include/SurfacePixels.h).
 - **TurnipMetal kernel bridge & core**: `drivers/soc/gpu/core/`, `drivers/soc/gpu/kits/ArmSmmu4K/`, `drivers/soc/gpu/package/MuyuGpuGovernor.h`, and `drivers/soc/gpu/package/MuyuGpuTurnipBridge.{h,cpp}` (plus `MuyuGpuTurnipRings.h`).
 - **Adreno740 KMD fork (for NativeMetal V2 / dual-ring sync)**: `drivers/soc/gpu/drivers/Adreno740/` (upstream provenance in [`ORIGIN.toml`](../drivers/soc/gpu/drivers/Adreno740/ORIGIN.toml)).
-- **Display & scanout**: `drivers/soc/display/NativeGopDisplay/` and `drivers/soc/display/PianoDpu/` (default `120 Hz` with `60 Hz` / `120 Hz` picker support; hardware cursor defaults off).
+- **Display & scanout**: `drivers/soc/display/NativeGopDisplay/` and `drivers/soc/display/PianoDpu/` (default `120 Hz` with `60 Hz` / `120 Hz` picker support; `piano-dpu-cursor` defaults to `1`, pass `=0` for software fallback).
 
 ## Related Documents
 
