@@ -55,12 +55,15 @@ static void testVscAndRxFramerAcrossSessions()
 
   Fifo txIn;
   txIn.push({0x01, 0x03, 0x0c, 0x00});              // HCI_Reset -> forwarded
-  txIn.push({0x01, 0x79, 0xfc, 0x00});              // Broadcom verbose config -> 0x85
+  txIn.push({0x01, 0x79, 0xfc, 0x00});              // Broadcom verbose config -> 0xb8 (BCM4388C2)
   txIn.push({0x01, 0x5a, 0x0c, 0x00});              // Read_Default_Erroneous_Data_Reporting -> 0x00 (disabled)
   txIn.push({0x01, 0x5b, 0x0c, 0x01, 0x01});        // Write_Default_Erroneous_Data_Reporting -> 0x00
-  txIn.push({0x01, 0x5a, 0xfc, 0x00});              // Broadcom extended config -> 0x85
+  txIn.push({0x01, 0x5a, 0xfc, 0x00});              // Broadcom extended config -> 0xb8 (BCM4388C2)
   txIn.push({0x01, 0x01, 0xfc, 0x06, 1, 2, 3, 4, 5, 6});  // Broadcom Write_BD_ADDR -> 0x00
-  txIn.push({0x01, 0x2e, 0xfc, 0x00});              // Broadcom Download_Minidriver -> 0x01 Unknown Command
+  txIn.push({0x01, 0xd0, 0xfd, 0x02, 0x01, 0x17});        // SRS ReadVerboseConfigVersionInfo -> 0x79b8 rev 1
+  txIn.push({0x01, 0xd0, 0xfd, 0x04, 0x02, 0x99, 0xaa, 0xbb});  // Other SRS 0xfdd0 -> 0x01 echoing [sub1, sub2]
+  txIn.push({0x01, 0xd0, 0xfd, 0x01, 0x05});              // Short SRS 0xfdd0 (<2 B) -> 0x01 padded
+  txIn.push({0x01, 0x2e, 0xfc, 0x00});              // Broadcom Download_Minidriver -> 0x01 Unknown Command + [0, 0]
   txIn.push({0x01, 0x01, 0x10, 0x00});              // Read_Local_Version_Information -> forwarded
 
   std::vector<std::vector<uint8_t>> toCtrl;
@@ -70,15 +73,18 @@ static void testVscAndRxFramerAcrossSessions()
   assert(toCtrl.size() == 2);
   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x03, 0x0c, 0x00}));
   assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x01, 0x10, 0x00}));
-  assert(shim.vscCount == 6);
+  assert(shim.vscCount == 9);
 
   const std::vector<uint8_t> expectedVsc = {
-      0x04, 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0x85, 0x01, 0x00, 0x01, 0x01, 0x00,
+      0x04, 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0xb8, 0x01, 0x00, 0x01, 0x01, 0x00,
       0x04, 0x0e, 0x05, 0x01, 0x5a, 0x0c, 0x00, 0x00,
       0x04, 0x0e, 0x04, 0x01, 0x5b, 0x0c, 0x00,
-      0x04, 0x0e, 0x0c, 0x01, 0x5a, 0xfc, 0x00, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x04, 0x0e, 0x0c, 0x01, 0x5a, 0xfc, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x04, 0x0e, 0x04, 0x01, 0x01, 0xfc, 0x00,
-      0x04, 0x0e, 0x04, 0x01, 0x2e, 0xfc, 0x01,
+      0x04, 0x0e, 0x09, 0x01, 0xd0, 0xfd, 0x00, 0x01, 0x17, 0xb8, 0x79, 0x01,
+      0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x02, 0x99,
+      0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x05, 0x00,
+      0x04, 0x0e, 0x06, 0x01, 0x2e, 0xfc, 0x01, 0x00, 0x00,
   };
   assert(toHost == expectedVsc);
 
@@ -294,12 +300,13 @@ static void testHfpScoVscRoutingAndFraming()
   std::vector<uint8_t> toHost;
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.empty());
-  assert(toHost.size() == 8u * 7u);
+  assert(toHost.size() == 8u * 9u);
   for (size_t i = 0; i < 8u; ++i) {
-    const uint8_t *ev = toHost.data() + i * 7u;
-    assert(ev[0] == 0x04 && ev[1] == 0x0e && ev[2] == 0x04 && ev[3] == 0x01);
+    const uint8_t *ev = toHost.data() + i * 9u;
+    assert(ev[0] == 0x04 && ev[1] == 0x0e && ev[2] == 0x06 && ev[3] == 0x01);
     assert(ev[4] == uint8_t(liveUnknowns[i].op & 0xffu) && ev[5] == uint8_t(liveUnknowns[i].op >> 8));
     assert(ev[6] == 0x01u);  // Unknown HCI Command
+    assert(ev[7] == (liveUnknowns[i].plen ? 0x11u : 0u) && ev[8] == ev[7]);
   }
 
   // 2. Documented Broadcom SCO/WBS VSCs (0xfc1c/0xfc1e/0xfc7e): valid lengths return 0x00, bad lengths return 0x12.
@@ -1156,9 +1163,11 @@ static void testMultiAdv0xfd48RandomAddrCaptureAndVscIntercept()
   drainAllTx(shim, txIn, toCtrl, toHost);
 
   assert(toCtrl.empty());
-  assert(toHost.size() == 14u); // two 7-byte synthetic Command Complete events
-  assert(toHost[0] == 0x04u && toHost[1] == 0x0eu && toHost[4] == 0x48u && toHost[5] == 0xfdu);
-  assert(toHost[7] == 0x04u && toHost[8] == 0x0eu && toHost[11] == 0x00u && toHost[12] == 0xfcu);
+  assert(toHost.size() == 18u); // two 9-byte synthetic Command Complete events echoing first 2 param bytes
+  assert((toHost == std::vector<uint8_t>{
+      0x04u, 0x0eu, 0x06u, 0x01u, 0x48u, 0xfdu, 0x01u, 0x01u, 0x11u,
+      0x04u, 0x0eu, 0x06u, 0x01u, 0x00u, 0xfcu, 0x01u, 0x00u, 0x00u,
+  }));
   assert(shim.hasMultiAdvRandomAddr && shim.multiAdvRandCaptured == 1u);
   assert(shim.multiAdvRandomAddr[0] == 0x11u && shim.multiAdvRandomAddr[1] == 0x22u &&
          shim.multiAdvRandomAddr[2] == 0x33u && shim.multiAdvRandomAddr[3] == 0x44u &&
@@ -1176,7 +1185,7 @@ static void testMultiAdv0xfd48RandomAddrCaptureAndVscIntercept()
   txIn.push({0x01, 0x48, 0xfd, 0x06, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0xee});
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x03u && toCtrl[0][2] == 0x0cu);
-  assert(toHost.size() == 7u && toHost[4] == 0x48u && toHost[5] == 0xfdu);
+  assert((toHost == std::vector<uint8_t>{0x04u, 0x0eu, 0x06u, 0x01u, 0x48u, 0xfdu, 0x01u, 0x01u, 0xaau}));
   assert(!shim.hasMultiAdvRandomAddr && !shim.buildMultiAdvSetRandomAddrCmd(cmd2005));
   assert(shim.multiAdvRandCaptured == 1u);
 }
@@ -1200,6 +1209,290 @@ static void testConnectionSubratingIsNotOffered()
 
 }  // namespace
 
+static void testUnknownVscEchoAndChipId()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // plen = 0, 1, 2, 4 on unknown Broadcom/Apple VSCs + malformed 0xfd02.
+  txIn.push({0x01, 0xaa, 0xfc, 0x00});
+  txIn.push({0x01, 0xbb, 0xfc, 0x01, 0x42});
+  txIn.push({0x01, 0xcc, 0xfc, 0x02, 0x13, 0x37});
+  txIn.push({0x01, 0xdd, 0xfd, 0x04, 0xde, 0xad, 0xbe, 0xef});
+  txIn.push({0x01, 0x02, 0xfd, 0x02, 0x01, 0x02});
+  // Chip ID 0xb8 on 0xfc79, 0xfc5a, and 0xfdd0 sub (0x01, 0x17).
+  txIn.push({0x01, 0x79, 0xfc, 0x00});
+  txIn.push({0x01, 0x5a, 0xfc, 0x00});
+  txIn.push({0x01, 0xd0, 0xfd, 0x02, 0x01, 0x17});
+  // Malformed 0xfe29 (plen != 9) falls through to unknownVsc echoing first 2 bytes.
+  txIn.push({0x01, 0x29, 0xfe, 0x03, 0x43, 0x02, 0x01});
+  // Short 0xfdd0 04 39 (plen < 20) falls through to unknownVsc echoing [0x04, 0x39].
+  txIn.push({0x01, 0xd0, 0xfd, 0x04, 0x04, 0x39, 0x02, 0x01});
+  // Direct handleVsc() with null params pointer must safely zero-pad.
+  assert(shim.handleVsc(0xfe99u, 3u, nullptr));
+  std::vector<uint8_t> nullReply;
+  shim.drainRx([&](const uint8_t *p, size_t n) { nullReply.insert(nullReply.end(), p, p + n); return n; });
+  assert((nullReply == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0x99, 0xfe, 0x01, 0x00, 0x00}));
+
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  const std::vector<uint8_t> expected = {
+      0x04, 0x0e, 0x06, 0x01, 0xaa, 0xfc, 0x01, 0x00, 0x00,
+      0x04, 0x0e, 0x06, 0x01, 0xbb, 0xfc, 0x01, 0x42, 0x00,
+      0x04, 0x0e, 0x06, 0x01, 0xcc, 0xfc, 0x01, 0x13, 0x37,
+      0x04, 0x0e, 0x06, 0x01, 0xdd, 0xfd, 0x01, 0xde, 0xad,
+      0x04, 0x0e, 0x06, 0x01, 0x02, 0xfd, 0x01, 0x01, 0x02,
+      0x04, 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0xb8, 0x01, 0x00, 0x01, 0x01, 0x00,
+      0x04, 0x0e, 0x0c, 0x01, 0x5a, 0xfc, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x04, 0x0e, 0x09, 0x01, 0xd0, 0xfd, 0x00, 0x01, 0x17, 0xb8, 0x79, 0x01,
+      0x04, 0x0e, 0x06, 0x01, 0x29, 0xfe, 0x01, 0x43, 0x02,
+      0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x04, 0x39,
+  };
+  assert(toHost == expected);
+}
+
+static void testSrsAtomicScanTranslationAnd0xfe29()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  std::vector<uint8_t> rxOut;
+  const uint8_t cc2041Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
+  const uint8_t cc2042Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x00};
+  const uint8_t cc2041Err[7] = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x12};
+  const uint8_t cc2042Err[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x0c};
+  auto takeAll = [&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; };
+  auto drainSynth = [&]() { rxOut.clear(); shim.drainRx(takeAll); };
+
+  // 1. Start scan via 0xfdd0 04 01 with no random addr (oat 1 -> 0) and sub-min interval/window (0 -> 0x0010).
+  //    A queued follow-up HCI_Reset must NOT be pulled while scanTrans != Idle.
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x01, 0x10, 0x00, 0x10, 0x00}));
+  assert(shim.scanTrans == ErhaiBtHciShim::ScanTrans::WaitParams && shim.txPending());
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), takeAll) == 7u);
+  toCtrl.clear();
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+  assert(shim.leScanActive && shim.scanTrans == ErhaiBtHciShim::ScanTrans::Idle);
+  drainSynth();
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x01}));
+  // Follow-up HCI_Reset now drains and clears leScanActive.
+  toCtrl.clear();
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x03u && toCtrl[0][2] == 0x0cu);
+  assert(!shim.leScanActive);
+
+  // 2. 0x2041 error clears leScanActive and completes with status 0x12.
+  toCtrl.clear();
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x60, 0x00, 0x90, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  // window > interval clamped to interval (0x0060).
+  assert(toCtrl[0][8] == 0x60 && toCtrl[0][9] == 0x00 && toCtrl[0][10] == 0x60 && toCtrl[0][11] == 0x00);
+  assert(shim.forwardRealRx(cc2041Err, sizeof(cc2041Err), takeAll) == 7u);
+  drainSynth();
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x12, 0x04, 0x01}));
+  assert(!shim.leScanActive && !shim.txPending());
+
+  // 3. Reconfigure while active:
+  //    3a. Failed intermediate 0x2042(0) aborts WaitDisable, preserves leScanActive=true, does NOT stage 0x2041.
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x60, 0x00, 0x30, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), takeAll) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+  assert(shim.leScanActive);
+  drainSynth();
+
+  toCtrl.clear();
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x60, 0x00, 0x30, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x42u && toCtrl[0][4] == 0x00u);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), takeAll) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  drainSynth();
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x0c, 0x04, 0x01}));
+  assert(shim.leScanActive && !shim.txPending());
+
+  //    3b. Rejected standalone disable keeps leScanActive=true.
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), takeAll) == 7u);
+  drainSynth();
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x0c, 0x04, 0x01}));
+  assert(shim.leScanActive && !shim.txPending());
+
+  //    3c. Successful reconfigure passes through 0x2042(0) -> 0x2041 -> 0x2042(1), with unrelated RX events
+  //        (0x3e, wrong-opcode 0x0e, extra-byte 0x0e, wrong-opcode 0x0f) flushing intact under 1-byte delivery.
+  txIn.push({0x01, 0x05, 0x20, 0x06, 0xc1, 0x01, 0x02, 0x03, 0x04, 0xc5});  // random address set
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  std::vector<uint8_t> mcStart(4 + 38, 0x00);
+  mcStart[0] = 0x01u; mcStart[1] = 0xd0u; mcStart[2] = 0xfdu; mcStart[3] = 38u;
+  mcStart[4 + 0] = 0x04u; mcStart[4 + 1] = 0x39u; mcStart[4 + 2] = 0x02u;
+  mcStart[4 + 3] = 0x01u;   // filter_dup = 1 (byte 3!)
+  mcStart[4 + 9] = 0x01u;   // core 0 enabled
+  mcStart[4 + 13] = 0x02u;  // priority = 2 (MUST NOT be mistaken for filter_dup!)
+  mcStart[4 + 16] = 0x01u;  // own_addr_type = 1 (preserved because random addr is set)
+  mcStart[4 + 17] = 0x00u;  // filter_policy = 0
+  mcStart[4 + 18] = 0x01u;  // scanning_phys = 1M
+  mcStart[4 + 20] = 0x01u;  // active scan
+  mcStart[4 + 21] = 0x50u; mcStart[4 + 22] = 0x00u;  // interval = 0x0050
+  mcStart[4 + 23] = 0x28u; mcStart[4 + 24] = 0x00u;  // window = 0x0028
+  txIn.push(mcStart.data(), mcStart.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x42u && toCtrl[0][4] == 0x00u);
+
+  const uint8_t noiseEvents[] = {
+      0x04, 0x3e, 0x02, 0x02, 0x00,
+      0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00,
+      0x04, 0x0e, 0x05, 0x01, 0x5a, 0x0c, 0x00, 0x00,
+      0x04, 0x0f, 0x04, 0x00, 0x01, 0x01, 0x04,
+  };
+  rxOut.clear();
+  for (size_t i = 0; i < sizeof(noiseEvents); ++i) {
+    assert(shim.forwardRealRx(noiseEvents + i, 1u, takeAll) == 1u);
+    while (shim.rxFramer.evFlush) (void)shim.forwardRealRx(nullptr, 0u, takeAll);
+  }
+  assert(rxOut.size() == sizeof(noiseEvents));
+  assert(std::memcmp(rxOut.data(), noiseEvents, sizeof(noiseEvents)) == 0);
+  assert(shim.scanTrans == ErhaiBtHciShim::ScanTrans::WaitDisable);
+
+  // Also test short-write backpressure on WaitDisable reply delivery path.
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+  assert(!shim.leScanActive);
+  toCtrl.clear();
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x41, 0x20, 0x08, 0x01, 0x00, 0x01, 0x01, 0x50, 0x00, 0x28, 0x00}));
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), takeAll) == 7u);
+  toCtrl.clear();
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  // Byte-3 dedup = 1 (NOT priority=2 from byte 13!).
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+  drainSynth();
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
+  assert(shim.leScanActive && !shim.txPending());
+
+  // 4. Verify 0xfdd0 04 39 byte-3 dedup=0 with byte-13 priority=2 emits filter_dup=0 (not 2!).
+  mcStart[4 + 3] = 0x00u;
+  mcStart[4 + 13] = 0x02u;
+  toCtrl.clear();
+  txIn.push(mcStart.data(), mcStart.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), takeAll) == 7u);
+  toCtrl.clear();
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+  drainSynth();
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
+
+  // 4b. Verify 0xfdd0 04 39 byte-3 dedup=2 with byte-13 priority=0 emits filter_dup=2.
+  mcStart[4 + 3] = 0x02u;
+  mcStart[4 + 13] = 0x00u;
+  toCtrl.clear();
+  txIn.push(mcStart.data(), mcStart.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), takeAll) == 7u);
+  toCtrl.clear();
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00}));
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+  drainSynth();
+
+  // 5. 0xfdd0 04 39 with core0_en=0 or plen in [20, 26) -> single 0x2042(0) replying with sub2=0x39.
+  for (size_t plen : {size_t(20), size_t(38)}) {
+    std::vector<uint8_t> mcStop(4 + plen, 0x00);
+    mcStop[0] = 0x01u; mcStop[1] = 0xd0u; mcStop[2] = 0xfdu; mcStop[3] = uint8_t(plen);
+    mcStop[4 + 0] = 0x04u; mcStop[4 + 1] = 0x39u;
+    mcStop[4 + 9] = (plen == 20u) ? 0x01u : 0x00u;
+    mcStop[4 + 18] = 0x01u;
+    toCtrl.clear();
+    txIn.push(mcStop.data(), mcStop.size());
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    assert(toCtrl.size() == 1u);
+    assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+    assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+    drainSynth();
+    assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
+    assert(!shim.leScanActive && !shim.txPending());
+  }
+
+  // 6. _BCM_OlympicLESetScanEnable (0xfe29) -> single 0x2042 with its own 7-byte CC reply.
+  for (const bool on : {true, false}) {
+    toCtrl.clear();
+    txIn.push({0x01, 0x29, 0xfe, 0x09, uint8_t(on ? 0x43 : 0x00), 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    assert(toCtrl.size() == 1u);
+    assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, on, on, 0x00, 0x00, 0x00, 0x00}));
+    assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+    drainSynth();
+    assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x29, 0xfe, 0x00}));
+    assert(shim.leScanActive == on && !shim.txPending());
+  }
+
+  // 6b. 0xfe29 error reply via Command Status preserves leScanActive=false; out-of-range filterDup clamps to 1.
+  toCtrl.clear();
+  txIn.push({0x01, 0x29, 0xfe, 0x09, 0x01, 0x02, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][5] == 0x01u);
+  const uint8_t cs2042Err[7] = {0x04, 0x0f, 0x04, 0x0c, 0x01, 0x42, 0x20};
+  assert(shim.forwardRealRx(cs2042Err, sizeof(cs2042Err), takeAll) == 7u);
+  drainSynth();
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x29, 0xfe, 0x0c}));
+  assert(!shim.leScanActive && !shim.txPending());
+
+  // 6c. 0xfe29 disable rejected while active preserves leScanActive=true.
+  txIn.push({0x01, 0x29, 0xfe, 0x09, 0x01, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), takeAll) == 7u);
+  assert(shim.leScanActive);
+  drainSynth();
+  txIn.push({0x01, 0x29, 0xfe, 0x09, 0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), takeAll) == 7u);
+  drainSynth();
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x29, 0xfe, 0x0c}));
+  assert(shim.leScanActive && !shim.txPending());
+
+  // 7. Coex swallow interacts cleanly with scanHold mismatch, and resetSession() clears in-flight scanTrans.
+  shim.coex.swallowOpcode = 0x200bu;
+  txIn.push({0x01, 0x29, 0xfe, 0x09, 0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  const uint8_t coexCc[8] = {0x04, 0x0e, 0x05, 0x01, 0x0b, 0x20, 0x00, 0x99};
+  rxOut.clear();
+  assert(shim.forwardRealRx(coexCc, sizeof(coexCc), takeAll) == sizeof(coexCc));
+  assert(rxOut.empty() && shim.coex.swallowOpcode == 0u && shim.coexSwallowed == 1u);
+  const uint8_t partialHold[4] = {0x04, 0x0e, 0x04, 0x01};
+  assert(shim.forwardRealRx(partialHold, sizeof(partialHold), takeAll) == sizeof(partialHold));
+  assert(shim.scanHoldLen == 4u);
+  shim.resetSession();
+  assert(shim.scanTrans == ErhaiBtHciShim::ScanTrans::Idle && shim.scanHoldLen == 0u && shim.rxFramer.pos == 4u);
+  shim.resetController();
+  assert(!shim.leScanActive && shim.rxFramer.pos == 0u);
+}
+
 int main()
 {
   testVscAndRxFramerAcrossSessions();
@@ -1213,6 +1506,8 @@ int main()
   testLeScanDedupOverride();
   testCoexClampCacheAndEventSwallow();
   testMultiAdv0xfd48RandomAddrCaptureAndVscIntercept();
+  testUnknownVscEchoAndChipId();
+  testSrsAtomicScanTranslationAnd0xfe29();
   std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, coex clamp/swallow, LE dedup, oversized drop and A2DP MTU PASS");
   return 0;
 }

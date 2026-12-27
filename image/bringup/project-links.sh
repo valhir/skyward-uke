@@ -113,6 +113,12 @@ NVRAM_PERSIST_DATA_PLIST="${MUYU_NVRAM_PERSIST_DATA_PLIST:-${DATA_ROOT}/Library/
 STATE_WATCH_SYS_PLIST="${MUYU_STATE_WATCH_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.muyu.state-watch.plist}"
 STATE_WATCH_OVERLAY_PLIST="${MUYU_STATE_WATCH_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.muyu.state-watch.plist}"
 STATE_WATCH_DATA_PLIST="${MUYU_STATE_WATCH_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.muyu.state-watch.plist}"
+WIFI_SUPPLICANT_BIN_SRC="${MUYU_WIFI_SUPPLICANT_BIN_SRC:-${SYS_ROOT}/Library/Application Support/Muyu/libexec/piano-wifi-supplicant}"
+WIFI_SUPPLICANT_BIN_LINK="${MUYU_WIFI_SUPPLICANT_BIN_LINK:-${DATA_ROOT}/usr/local/libexec/piano-wifi-supplicant}"
+WIFI_SUPPLICANT_BIN_TARGET="${MUYU_WIFI_SUPPLICANT_BIN_TARGET:-/Library/Application Support/Muyu/libexec/piano-wifi-supplicant}"
+WIFI_SUPPLICANT_SYS_PLIST="${MUYU_WIFI_SUPPLICANT_SYS_PLIST:-${SYS_ROOT}/System/Library/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist}"
+WIFI_SUPPLICANT_OVERLAY_PLIST="${MUYU_WIFI_SUPPLICANT_OVERLAY_PLIST:-${SYS_ROOT}/Library/Application Support/Muyu/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist}"
+WIFI_SUPPLICANT_DATA_PLIST="${MUYU_WIFI_SUPPLICANT_DATA_PLIST:-${DATA_ROOT}/Library/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist}"
 TOUCH_KB_SRC="${MUYU_TOUCH_KB_SRC:-${SYS_ROOT}/Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app}"
 TOUCH_KB_LINK="${MUYU_TOUCH_KB_LINK:-${DATA_ROOT}/Library/Input Methods/MuyuTouchKeyboard.app}"
 TOUCH_KB_TARGET="${MUYU_TOUCH_KB_TARGET:-/Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app}"
@@ -656,6 +662,81 @@ wire_state_watch() {
     fi
 }
 
+# Step D4: Idempotent piano-wifi-supplicant symlink and org.muyu.piano-wifi-supplicant
+# LaunchDaemon wiring. No-op unless staged in the overlay (and absent from /System/Library/LaunchDaemons).
+wire_wifi_supplicant() {
+    if [ -f "$WIFI_SUPPLICANT_BIN_SRC" ] && [ -r "$WIFI_SUPPLICANT_BIN_SRC" ]; then
+        ws_bin_dir="$(dirname "$WIFI_SUPPLICANT_BIN_LINK")"
+        if mkdir -p "$ws_bin_dir" 2>/dev/null; then
+            cur_target=""
+            if [ -L "$WIFI_SUPPLICANT_BIN_LINK" ]; then
+                cur_target="$(readlink "$WIFI_SUPPLICANT_BIN_LINK" 2>/dev/null || true)"
+            fi
+            if [ "$cur_target" != "$WIFI_SUPPLICANT_BIN_TARGET" ]; then
+                if ln -sfn "$WIFI_SUPPLICANT_BIN_TARGET" "$WIFI_SUPPLICANT_BIN_LINK" 2>/dev/null; then
+                    if [ "$(id -u)" -eq 0 ]; then
+                        chown -h 0:0 "$WIFI_SUPPLICANT_BIN_LINK" 2>/dev/null || true
+                    fi
+                    printf 'muyu-project-links: linked %s -> %s\n' "$WIFI_SUPPLICANT_BIN_LINK" "$WIFI_SUPPLICANT_BIN_TARGET" >&2
+                else
+                    printf 'muyu-project-links: failed to link %s -> %s\n' "$WIFI_SUPPLICANT_BIN_LINK" "$WIFI_SUPPLICANT_BIN_TARGET" >&2
+                fi
+            fi
+        else
+            printf 'muyu-project-links: failed to create %s\n' "$ws_bin_dir" >&2
+        fi
+    fi
+
+    # If System/Library/LaunchDaemons already provides org.muyu.piano-wifi-supplicant.plist,
+    # launchd loads it directly at boot; avoid duplicating it in /Library/LaunchDaemons.
+    if [ -f "$WIFI_SUPPLICANT_SYS_PLIST" ] || [ ! -f "$WIFI_SUPPLICANT_OVERLAY_PLIST" ]; then
+        return 0
+    fi
+
+    ws_dir="$(dirname "$WIFI_SUPPLICANT_DATA_PLIST")"
+    if ! mkdir -p "$ws_dir" 2>/dev/null; then
+        printf 'muyu-project-links: failed to create %s\n' "$ws_dir" >&2
+        return 0
+    fi
+
+    ws_need_copy=1
+    if [ -f "$WIFI_SUPPLICANT_DATA_PLIST" ] && [ ! -L "$WIFI_SUPPLICANT_DATA_PLIST" ] && \
+        cmp -s "$WIFI_SUPPLICANT_OVERLAY_PLIST" "$WIFI_SUPPLICANT_DATA_PLIST"; then
+        ws_need_copy=0
+    fi
+    if [ "$ws_need_copy" -eq 1 ]; then
+        ws_tmp="${WIFI_SUPPLICANT_DATA_PLIST}.tmp.$$"
+        if cp "$WIFI_SUPPLICANT_OVERLAY_PLIST" "$ws_tmp" 2>/dev/null && \
+            chmod 0644 "$ws_tmp" 2>/dev/null; then
+            if [ "$(id -u)" -eq 0 ]; then
+                chown 0:0 "$ws_tmp" 2>/dev/null || true
+            fi
+            if mv -f "$ws_tmp" "$WIFI_SUPPLICANT_DATA_PLIST" 2>/dev/null; then
+                printf 'muyu-project-links: installed %s\n' "$WIFI_SUPPLICANT_DATA_PLIST" >&2
+            else
+                rm -f "$ws_tmp" 2>/dev/null || true
+                printf 'muyu-project-links: failed to install %s\n' "$WIFI_SUPPLICANT_DATA_PLIST" >&2
+                return 0
+            fi
+        else
+            rm -f "$ws_tmp" 2>/dev/null || true
+            printf 'muyu-project-links: failed to stage %s\n' "$WIFI_SUPPLICANT_DATA_PLIST" >&2
+            return 0
+        fi
+    fi
+
+    if [ -x "$LAUNCHCTL" ]; then
+        "$LAUNCHCTL" enable system/org.muyu.piano-wifi-supplicant >/dev/null 2>&1 || true
+        if ! "$LAUNCHCTL" print system/org.muyu.piano-wifi-supplicant >/dev/null 2>&1; then
+            if "$LAUNCHCTL" bootstrap system "$WIFI_SUPPLICANT_DATA_PLIST" >/dev/null 2>&1; then
+                printf 'muyu-project-links: bootstrapped system/org.muyu.piano-wifi-supplicant\n' >&2
+            else
+                printf 'muyu-project-links: launchctl bootstrap system %s failed\n' "$WIFI_SUPPLICANT_DATA_PLIST" >&2
+            fi
+        fi
+    fi
+}
+
 # Step E: Idempotent org.unixnu.spotlight-off LaunchDaemon wiring.
 # No-op unless staged in the overlay and not opted back in via .unixnu-spotlight-enable.
 wire_spotlight_off() {
@@ -1112,6 +1193,7 @@ install_lab_ssh_keys
 wire_boot_healthy
 wire_nvram_persist
 wire_state_watch
+wire_wifi_supplicant
 wire_spotlight_off
 wire_display_override
 wire_rotate_agent

@@ -20,6 +20,9 @@ PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.project-links.plist"
 SPOTLIGHT_PLIST = REPO_ROOT / "image" / "bringup" / "org.unixnu.spotlight-off.plist"
 NVRAM_PERSIST_PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.nvram-persist.plist"
 STATE_WATCH_PLIST = REPO_ROOT / "image" / "bringup" / "org.muyu.state-watch.plist"
+WIFI_SUPPLICANT_PLIST = (
+    REPO_ROOT / "userland" / "wifi-services" / "piano-wifi-supplicant" / "org.muyu.piano-wifi-supplicant.plist"
+)
 DISABLED_JOBS = REPO_ROOT / "image" / "disabled-jobs"
 ROTATE_PLIST = REPO_ROOT / "userland" / "rotationsync" / "org.muyu.rotate.plist"
 LEGACY_REENABLE_SYSTEM_CALLS = [
@@ -925,8 +928,8 @@ class ProjectLinksTests(unittest.TestCase):
         perf_args = doc["Misc"]["Profiles"]["Performance"]["BootArgs"]
         delete_args = doc["NVRAM"]["Delete"][guid]
         tokens = boot_args.split()
-        # Promoted after Wave Z54b live short power-key wake proof (pon:1, r:1).
-        self.assertIn("piano-sleep-max=3600", tokens)
+        # Promoted to 24 h overnight ceiling (never 0, which pd-fix caps to 15 s).
+        self.assertIn("piano-sleep-max=86400", tokens)
         self.assertNotIn("piano-sleep-max=45", tokens)
         # Anti-regression & quiet defaults preserved.
         for forbidden in (
@@ -1247,6 +1250,82 @@ class ProjectLinksTests(unittest.TestCase):
             manifest["runtime_links"]["/Library/Input Methods/MuyuTouchKeyboard.app"],
             "/Library/Application Support/Muyu/Input Methods/MuyuTouchKeyboard.app",
         )
+
+    def test_wire_wifi_supplicant_links_installs_bootstraps_and_skips_sys_plist(self) -> None:
+        if shutil.which("plutil"):
+            subprocess.run(["plutil", "-lint", str(WIFI_SUPPLICANT_PLIST)], check=True, capture_output=True)
+        pl = plistlib.loads(WIFI_SUPPLICANT_PLIST.read_bytes())
+        self.assertEqual(pl["Label"], "org.muyu.piano-wifi-supplicant")
+        self.assertEqual(pl["ProgramArguments"], ["/usr/local/libexec/piano-wifi-supplicant"])
+        self.assertTrue(pl["RunAtLoad"])
+        self.assertEqual(pl["KeepAlive"], {"SuccessfulExit": False})
+        self.assertEqual(pl["ThrottleInterval"], 10)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            sandbox_root = state_dir.parent / "_sandbox"
+            sys_root = sandbox_root / "sys"
+            data_root = sandbox_root / "data"
+            log = root / "calls.log"
+            log.write_text("")
+            empty_jobs = root / "empty-jobs"
+            empty_jobs.write_text("")
+            lctl = _make_fake_launchctl(root, log, gui_session_up=True)
+            data_plist = data_root / "Library/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist"
+            bin_link = data_root / "usr/local/libexec/piano-wifi-supplicant"
+
+            # 1) Absent from overlay -> no symlink, no Data plist, no launchctl calls.
+            res0 = self._run(empty_jobs, state_dir, lctl)
+            self.assertEqual(res0.returncode, 0, res0.stderr)
+            self.assertFalse(bin_link.exists() or bin_link.is_symlink())
+            self.assertFalse(data_plist.exists())
+            self.assertFalse(any("piano-wifi-supplicant" in ln for ln in log.read_text().splitlines()))
+
+            # 2) Staged in overlay -> links binary, installs plist, enables & bootstraps.
+            overlay_bin = sys_root / "Library/Application Support/Muyu/libexec/piano-wifi-supplicant"
+            overlay_bin.parent.mkdir(parents=True, exist_ok=True)
+            overlay_bin.write_bytes(b"fake-bin")
+            overlay_plist = sys_root / "Library/Application Support/Muyu/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist"
+            overlay_plist.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(WIFI_SUPPLICANT_PLIST, overlay_plist)
+            log.write_text("")
+            res1 = self._run(empty_jobs, state_dir, lctl)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertTrue(bin_link.is_symlink())
+            self.assertEqual(os.readlink(bin_link), "/Library/Application Support/Muyu/libexec/piano-wifi-supplicant")
+            self.assertTrue(data_plist.is_file() and not data_plist.is_symlink())
+            self.assertEqual(data_plist.read_bytes(), overlay_plist.read_bytes())
+            self.assertEqual(stat.S_IMODE(data_plist.stat().st_mode), 0o644)
+            calls1 = log.read_text().splitlines()
+            self.assertIn("enable system/org.muyu.piano-wifi-supplicant", calls1)
+            self.assertIn(f"bootstrap system {data_plist}", calls1)
+
+            # 3) Second run with job running -> idempotent (no rewrite, no re-bootstrap).
+            log.write_text("")
+            lctl_running = _make_fake_launchctl(
+                root,
+                log,
+                gui_session_up=True,
+                print_states={"system/org.muyu.piano-wifi-supplicant": "state = running"},
+            )
+            res2 = self._run(empty_jobs, state_dir, lctl_running)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertNotIn("org.muyu.piano-wifi-supplicant.plist", res2.stderr)
+            calls2 = log.read_text().splitlines()
+            self.assertIn("enable system/org.muyu.piano-wifi-supplicant", calls2)
+            self.assertFalse(any(ln.startswith("bootstrap system ") for ln in calls2))
+
+            # 4) System/Library/LaunchDaemons present -> skip Data plist installation.
+            data_plist.unlink()
+            sys_plist = sys_root / "System/Library/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist"
+            sys_plist.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(WIFI_SUPPLICANT_PLIST, sys_plist)
+            log.write_text("")
+            res3 = self._run(empty_jobs, state_dir, lctl)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertFalse(data_plist.exists())
+            self.assertFalse(any("piano-wifi-supplicant" in ln for ln in log.read_text().splitlines()))
 
 
 if __name__ == "__main__":

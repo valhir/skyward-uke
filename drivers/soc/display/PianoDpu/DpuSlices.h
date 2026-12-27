@@ -438,5 +438,54 @@ inline WakeSettleResult settleAfterColdWake(Io &io, ClearSticky clearSticky,
   return res;
 }
 
+// Synchronous DRAM/MM0 bandwidth vote & settle before restarting INTF1/2 scanout on wake.
+// Mirrors erhai's beforeScanout() ordering ("the DRAM first, then what fetches from it"),
+// calling MuyuThermal's DRV-2-serialized "muyu-mm0-vote" path (piano_rpmh_write_batch wait=1).
+// NOTE: MuyuThermal.cpp:2596-2607 scales MM0 asynchronously after panelDark clears and
+// MuyuThermal.cpp:3271-3274 clamps effective vote to (0, 0) -> 0x40000000 while gPanelDark != 0.
+// Early-wake MM0 reachability & RPMh AMC settle timing on SM8635: 待对照 muyu 实时 FDT/厂商模块核实.
+constexpr unsigned kDefaultScanoutHz = 120u;
+constexpr uint32_t kMm0CommitOnlyWord = 0x40000000u;
+
+struct BeforeScanoutResult {
+  bool attempted = false;
+  bool optedOut = false;
+  bool settled = false;
+  bool deferredDark = false;   // MuyuThermal stored the floor but returned 0x40000000 while gPanelDark != 0
+  unsigned hz = 0;
+  uint64_t avgBps = 0;
+  uint64_t peakBps = 0;
+  uint32_t addr = 0;
+  uint32_t word = 0;
+  int32_t status = 0;
+};
+
+inline void scanoutBandwidthBps(unsigned hz, uint64_t &avgBps, uint64_t &peakBps)
+{
+  const uint64_t frameBytes = uint64_t(kPanelWidth) * kPanelHeight * 4ull;
+  avgBps = frameBytes * hz;
+  peakBps = (avgBps * 3ull + 1ull) / 2ull;
+}
+
+template <class VoteFn>
+inline BeforeScanoutResult runBeforeScanout(unsigned hz, bool mm0Enabled, VoteFn vote)
+{
+  BeforeScanoutResult r{};
+  r.hz = hz ? hz : kDefaultScanoutHz;
+  scanoutBandwidthBps(r.hz, r.avgBps, r.peakBps);
+  if (!mm0Enabled) {
+    r.optedOut = true;
+    r.settled = true;
+    return r;
+  }
+  r.attempted = true;
+  r.status = vote(r.avgBps, r.peakBps, &r.word, &r.addr);
+  if (r.status == 0) {
+    r.deferredDark = (r.word == kMm0CommitOnlyWord);
+    r.settled = !r.deferredDark;
+  }
+  return r;
+}
+
 }  // namespace slices
 }  // namespace pianodpu

@@ -26,7 +26,7 @@
 | `muyu-bus-dcvs` | 0 | 1 从第 6 秒开始对 MC0、SH1、SH0 投票 |
 | `muyu-rpmh-unproxy` | 0 | 1 显式解除启动代理并投 MXC/MX/CX，2 另允许随总线档位调整 CX/MX |
 | `muyu-thermal-off` | 0 | 1 跳过 TSENS 及热限制，CPU 与总线仍按各自参数工作 |
-| `muyu-thermal-shutdown` | 0 | 0 记录临界事件，1 允许满足持续条件时执行一次有序停机 |
+| `muyu-thermal-shutdown` | 1 | 1 允许 ≥107°C 持续 1s 时执行一次有序停机，0 仅记录临界事件（调试关闭） |
 | `muyu-thermal-performance` | 1 | 1 在有效外接电源下选择高性能上限，仍服从温控、低电量和用户设置 |
 
 ## 热保护与降频

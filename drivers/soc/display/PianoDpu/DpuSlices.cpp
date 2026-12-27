@@ -132,6 +132,36 @@ uintptr_t pageVa(uint64_t pa)
   return gPages[gPageCount++].va;
 }
 
+// Issue a synchronous live-cmd-db MM0 BCM active vote via MuyuThermal's "muyu-mm0-vote"
+// platform function (serialized through DRV-2 piano_rpmh_write_batch with wait=1).
+// Does not touch DISPCC/MDSS registers so cold wake can call it before powering MDSS on.
+// Early-wake reachability: MuyuThermal.cpp:2596-2607 scales MM0 asynchronously after
+// panelDark clears, and MuyuThermal.cpp:3271-3274 clamps the immediate vote to (0, 0) ->
+// 0x40000000 (COMMIT-only release) while gPanelDark != 0. 待对照 muyu 实时 FDT/厂商模块核实.
+IOReturn callMuyuMm0Vote(uint64_t avgBps, uint64_t peakBps, uint32_t *wordOut, uint32_t *addrOut)
+{
+  if (wordOut) *wordOut = 0u;
+  if (addrOut) *addrOut = 0u;
+  OSDictionary *match = IOService::serviceMatching("MuyuThermal");
+  IOService *thermal = match ? IOService::copyMatchingService(match) : nullptr;
+  if (match) match->release();
+  if (!thermal) return kIOReturnNotFound;
+  IOReturn mm0Rc = kIOReturnNotReady;
+  if (!thermal->isInactive()) {
+    if (const OSSymbol *sym = OSSymbol::withCStringNoCopy("muyu-mm0-vote")) {
+      mm0Rc = thermal->callPlatformFunction(sym, false,
+                                            reinterpret_cast<void *>(uintptr_t(avgBps)),
+                                            reinterpret_cast<void *>(uintptr_t(peakBps)),
+                                            wordOut, addrOut);
+      sym->release();
+    } else {
+      mm0Rc = kIOReturnNoMemory;
+    }
+  }
+  thermal->release();
+  return mm0Rc;
+}
+
 struct KernelIo {
   uint32_t rd(uint64_t pa)
   {
@@ -206,32 +236,9 @@ struct KernelIo {
     uint32_t mm0Enabled = 1u;
     readBootNumber("muyu-mm0-vote", &mm0Enabled, sizeof mm0Enabled);
     uint32_t mm0Word = 0u, mm0Addr = 0u;
-    bool mm0Ok = (mm0Enabled == 0u);
     IOReturn mm0Rc = kIOReturnSuccess;
-    if (mm0Enabled != 0u) {
-      OSDictionary *match = IOService::serviceMatching("MuyuThermal");
-      IOService *thermal = match ? IOService::copyMatchingService(match) : nullptr;
-      if (match) match->release();
-      if (thermal) {
-        if (!thermal->isInactive()) {
-          if (const OSSymbol *sym = OSSymbol::withCStringNoCopy("muyu-mm0-vote")) {
-            mm0Rc = thermal->callPlatformFunction(sym, false,
-                                                  reinterpret_cast<void *>(uintptr_t(needBytesPerSec)),
-                                                  reinterpret_cast<void *>(uintptr_t(peakBytesPerSec)),
-                                                  &mm0Word, &mm0Addr);
-            sym->release();
-            mm0Ok = (mm0Rc == kIOReturnSuccess);
-          } else {
-            mm0Rc = kIOReturnNoMemory;
-          }
-        } else {
-          mm0Rc = kIOReturnNotReady;
-        }
-        thermal->release();
-      } else {
-        mm0Rc = kIOReturnNotFound;
-      }
-    }
+    if (mm0Enabled != 0u) mm0Rc = callMuyuMm0Vote(needBytesPerSec, peakBytesPerSec, &mm0Word, &mm0Addr);
+    const bool mm0Ok = (mm0Enabled == 0u) || (mm0Rc == kIOReturnSuccess);
     if (mode.hz == modes::kHighModeHz || !mm0Ok) {
       note("mode: bw-vote %u Hz need=%llu MB/s peak=%llu MB/s cap=%u MB/s mdp-cbcr=%08x rcg-cfg=%08x scaled-floor=%u kHz mm0=%s(addr=%#x word=%#x rc=%#x) -> %s",
            mode.hz, (unsigned long long)((needBytesPerSec + 999999) / 1000000),
@@ -264,6 +271,7 @@ bool premap()
 IOService *gService = nullptr;
 IOLock *gLock = nullptr;
 volatile uint32_t gIdleRefreshLive = 0u;
+bool gIdlePinnedByUser = false;
 struct sysctl_oid gIdleRefreshOid;
 bool gIdleRefreshRegistered = false;
 bool gIdleCountersChecked = false;
@@ -501,6 +509,8 @@ bool reread(const char *after)
   const unsigned matchedHz = refresh::hzForVtotal(p.link[0].vtotal);
   if (matchedHz == 30u || matchedHz == 60u) {
     gHz = matchedHz;
+  } else if (p.link[0].vtotal == 3080u) {
+    gHz = 90u;
   } else {
     const uint32_t h120 = kBoardLinkHtotal120;
     gHz = (p.link[0].htotal && p.link[0].htotal < h120 - 40u) ? 144u : 120u;
@@ -792,6 +802,13 @@ IOReturn doModeSwitch(unsigned hz, unsigned &verifiedHz)
   opts.db = refresh::Db(gA.refreshDb);
   opts.hwGatedAhb = gA.ahbVote == 1;
   opts.fixedHz = hz;
+  const unsigned prevHz = gHz;
+  // Raise the MM0 bandwidth floor synchronously before stepping up to a higher refresh rate
+  // (e.g. 60 -> 90/120 Hz). 144 Hz enforces its own fail-closed vote inside modes::switchTiming().
+  if (hz > prevHz && hz != modes::kHighModeHz) {
+    if (const Mode *target = modes::modeByHz(hz))
+      (void)gIo.voteModeBandwidth(*target);
+  }
   modes::Result r;
   {
     ScopedFlipLock guard;
@@ -801,7 +818,7 @@ IOReturn doModeSwitch(unsigned hz, unsigned &verifiedHz)
         []() {});
   }
   if (!reread("mode switch")) return kIOReturnOffline;
-  if (gHz != modes::kHighModeHz && (hz == modes::kHighModeHz || !r.why)) {
+  if (gHz != modes::kHighModeHz && (hz == modes::kHighModeHz || hz > prevHz || !r.why)) {
     if (const Mode *cur = modes::modeByHz(gHz))
       (void)gIo.voteModeBandwidth(*cur);
   }
@@ -1043,6 +1060,45 @@ bool panelSleep()
   return r.ok;
 }
 
+// The DRAM first, then what fetches from it (mirrors erhai DpuSlices.cpp:beforeScanout()).
+// Called synchronously on BOTH cold-wake and light-wake paths BEFORE restarting INTF1/2.
+// MuyuThermal early-wake reachability (panelDark gating at MuyuThermal.cpp:2596-2607,3271):
+// 待对照 muyu 实时 FDT/厂商模块核实.
+BeforeScanoutResult beforeScanout(const char *path)
+{
+  uint32_t mm0Enabled = 1u;
+  readBootNumber("muyu-mm0-vote", &mm0Enabled, sizeof mm0Enabled);
+  const BeforeScanoutResult bs = runBeforeScanout(
+      gHz, mm0Enabled != 0u,
+      [](uint64_t avgBps, uint64_t peakBps, uint32_t *wordOut, uint32_t *addrOut) -> int32_t {
+        return int32_t(callMuyuMm0Vote(avgBps, peakBps, wordOut, addrOut));
+      });
+  if (bs.optedOut) {
+    note("scanout(%s): MM0 vote opted out (muyu-mm0-vote=0)", path ? path : "wake");
+  } else if (bs.status != 0) {
+    note("scanout(%s): MM0 vote/settle failed for %u Hz (avg=%llu MB/s peak=%llu MB/s rc=%#x)",
+         path ? path : "wake", bs.hz,
+         (unsigned long long)((bs.avgBps + 999999ull) / 1000000ull),
+         (unsigned long long)((bs.peakBps + 999999ull) / 1000000ull),
+         unsigned(bs.status));
+  } else if (bs.deferredDark) {
+    // MuyuThermal stored gMm0ModeFloorAvgBps/PeakBps but emitted COMMIT-only 0x40000000 while gPanelDark != 0.
+    // 待对照 muyu 实时 FDT/厂商模块核实.
+    note("scanout(%s): MM0 floor stored for %u Hz (avg=%llu MB/s peak=%llu MB/s) but vote deferred while panelDark (addr=%#x word=%#x)",
+         path ? path : "wake", bs.hz,
+         (unsigned long long)((bs.avgBps + 999999ull) / 1000000ull),
+         (unsigned long long)((bs.peakBps + 999999ull) / 1000000ull),
+         bs.addr, bs.word);
+  } else {
+    note("scanout(%s): MM0 settled for %u Hz (avg=%llu MB/s peak=%llu MB/s addr=%#x word=%#x)",
+         path ? path : "wake", bs.hz,
+         (unsigned long long)((bs.avgBps + 999999ull) / 1000000ull),
+         (unsigned long long)((bs.peakBps + 999999ull) / 1000000ull),
+         bs.addr, bs.word);
+  }
+  return bs;
+}
+
 bool panelWake()
 {
   if (!gAsleep) return false;
@@ -1050,6 +1106,7 @@ bool panelWake()
     piano_s2idle_set_display_quiesced(false);
     gColdRt.lastMmcxBusy = false;
     gColdRt.lastError = "";
+    (void)beforeScanout("cold-wake");
     cold::Report on = cold::powerOn(gColdIo, gColdCfg, *gColdSnap, gColdSnap->depth);
     cold::formatDsi01d4Probe(on, gColdDsiProbeBuf, sizeof gColdDsiProbeBuf);
     gColdActiveSleep = false;
@@ -1151,6 +1208,7 @@ bool panelWake()
     publish();
     return false;
   }
+  (void)beforeScanout("light-wake");
   const panel::Result r = panel::panelOn(gIo, gPath, gPanelOptions, gEnginesStopped, gPanelFetch);
   gPanelFetch = {};
   gAsleep = false;
@@ -1243,7 +1301,7 @@ void serve()
       gS.panelResult = reply;
       gS.panelDone = true;
       if (want && ok) {
-        (void)idlerefresh::applySysctlMode(gS.idle, gS.idleMode, gA.vrrMinHz, gHz == modes::kHighModeHz, nowMs());
+        (void)idlerefresh::applySysctlMode(gS.idle, gS.idleMode, gA.vrrMinHz, gIdlePinnedByUser || gHz == modes::kHighModeHz, nowMs());
         gS.idle.onSwitchApplied(gHz, nowMs());
       }
       IOLockWakeup(gLock, &gS.panelDone, true);
@@ -1274,10 +1332,11 @@ void serve()
       gS.modeResult = mr;
       gS.modeVerifiedHz = verifiedHz;
       gS.modeDone = modeSeq;
-      // Auto refresh uses VFP only. Never apply its 120 Hz porch to 144 Hz.
+      // Auto refresh uses VFP only. Keep ProMotion active only when the user picked 120 Hz.
       if (!mr) {
+        gIdlePinnedByUser = (gHz != modes::kInheritedModeHz);
         if (gHz != modes::kHighModeHz) gS.policy.applied(gHz, nowMs());
-        (void)idlerefresh::applySysctlMode(gS.idle, gS.idleMode, gA.vrrMinHz, gHz == modes::kHighModeHz, nowMs());
+        (void)idlerefresh::applySysctlMode(gS.idle, gS.idleMode, gA.vrrMinHz, gIdlePinnedByUser || gHz == modes::kHighModeHz, nowMs());
         gS.idle.onSwitchApplied(gHz, nowMs());
       }
       IOLockWakeup(gLock, &gS.modeDone, true);
@@ -1285,7 +1344,7 @@ void serve()
     }
     if ((replay || displayWake || colorDirty) && (gA.pcc || gA.nightShift))
       pccUpdate(replay || displayWake, displayWake ? "display wake" : "macOS matrices");
-    if (!modeWant && idleMode && gHz != modes::kHighModeHz && !gRefreshBroken && !gAsleep &&
+    if (!modeWant && (idleMode || id.reason == idlerefresh::WakeReason::Disabled) && !gIdlePinnedByUser && gHz != modes::kHighModeHz && !gRefreshBroken && !gAsleep &&
         id.action == idlerefresh::Action::SwitchNow && id.targetHz != gHz) {
       if (ensureIdleReady()) {
         const char *reason = id.reason == idlerefresh::WakeReason::DirtyFrame ? "idle-wake-swap"
@@ -1445,7 +1504,7 @@ int idleRefreshSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
     IOLockLock(lock);
     gS.idleMode = next;
     gS.idle.onSwitchApplied(gHz, nowMs());
-    (void)idlerefresh::applySysctlMode(gS.idle, next, gA.vrrMinHz, gHz == modes::kHighModeHz, nowMs());
+    (void)idlerefresh::applySysctlMode(gS.idle, next, gA.vrrMinHz, gIdlePinnedByUser || gHz == modes::kHighModeHz, nowMs());
     gS.wake = true;
     IOLockWakeup(lock, &gS, false);
     IOLockUnlock(lock);
@@ -1597,7 +1656,11 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
       return true;
     }
     IOLockLock(gLock);
-    if (!gA.modesEnabled() || !modes::modeByHz(reqHz) || gS.modeWaiting) {
+    // Default picker modes (60/90/120 Hz) are enabled without requiring piano-dpu-modes
+    // boot-arg (saves boot-args headroom) as long as DSI timing shadow (refreshDb) is active.
+    // 144 Hz and other modes remain gated behind explicit piano-dpu-modes opt-in.
+    const bool pickerAllowed = gA.refreshDb != 0u && modes::isPickerModeHz(reqHz);
+    if (!modes::modeByHz(reqHz) || (!gA.modesEnabled() && !pickerAllowed) || gS.modeWaiting) {
       *result = gS.modeWaiting ? kIOReturnBusy : kIOReturnUnsupported;
       IOLockUnlock(gLock);
       return true;

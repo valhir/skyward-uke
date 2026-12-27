@@ -481,7 +481,7 @@ void testTwoLevelPanelSleepArgsAndGates()
   CHECK(resolvePanelSleepLevel(99u) == kPanelSleepLight);
 
   // Verify SM8635 daily defaults in SliceArgs: vrrMinHz defaults to 0 when piano-dpu-idle-refresh=0
-  // (matching erhai fixedAttributes(120)) and 30 when piano-dpu-idle-refresh is enabled.
+  // (matching erhai fixedAttributes(120)), 60 for mode 1 (120<->60), and 30 for mode 2 (120<->60<->30).
   auto readNoneNum = [](const char *, void *, uint32_t) { return false; };
   auto readNoneStr = [](const char *, char *, uint32_t) { return false; };
   const slices::SliceArgs def = slices::readStartupArgs(readNoneNum, readNoneStr);
@@ -493,7 +493,7 @@ void testTwoLevelPanelSleepArgsAndGates()
   CHECK(def.panelTrace);
   CHECK(def.idleRefresh == 0u);
 
-  auto readIdleOn = [](const char *name, void *buf, uint32_t bytes) {
+  auto readIdleOne = [](const char *name, void *buf, uint32_t bytes) {
     if (strcmp(name, "piano-dpu-idle-refresh") == 0 && bytes == sizeof(uint32_t)) {
       uint32_t one = 1u;
       memcpy(buf, &one, sizeof(one));
@@ -501,8 +501,19 @@ void testTwoLevelPanelSleepArgsAndGates()
     }
     return false;
   };
-  const slices::SliceArgs idleDef = slices::readStartupArgs(readIdleOn, readNoneStr);
-  CHECK(idleDef.idleRefresh == 1u && idleDef.vrrMinHz == 30u);
+  const slices::SliceArgs idleOne = slices::readStartupArgs(readIdleOne, readNoneStr);
+  CHECK(idleOne.idleRefresh == 1u && idleOne.vrrMinHz == 60u);
+
+  auto readIdleTwo = [](const char *name, void *buf, uint32_t bytes) {
+    if (strcmp(name, "piano-dpu-idle-refresh") == 0 && bytes == sizeof(uint32_t)) {
+      uint32_t two = 2u;
+      memcpy(buf, &two, sizeof(two));
+      return true;
+    }
+    return false;
+  };
+  const slices::SliceArgs idleTwo = slices::readStartupArgs(readIdleTwo, readNoneStr);
+  CHECK(idleTwo.idleRefresh == 2u && idleTwo.vrrMinHz == 30u);
 
   auto makeReader = [](uint32_t panelVal) {
     return [panelVal](const char *name, void *buf, uint32_t bytes) {
@@ -525,7 +536,8 @@ void testTwoLevelPanelSleepArgsAndGates()
   // Explicit =0 boot-args must override all sunk display defaults back to 0.
   auto readAllZero = [](const char *name, void *buf, uint32_t bytes) {
     if (bytes == sizeof(uint32_t) &&
-        (!strcmp(name, "piano-dpu") || !strcmp(name, "native-gop-display-vrr-min-hz") ||
+        (!strcmp(name, "piano-dpu") || !strcmp(name, "piano-dpu-idle-refresh") ||
+         !strcmp(name, "native-gop-display-vrr-min-hz") ||
          !strcmp(name, "piano-dpu-pcc") || !strcmp(name, "piano-dpu-panel"))) {
       uint32_t zero = 0u;
       memcpy(buf, &zero, sizeof(zero));
@@ -1641,6 +1653,239 @@ void testZ53bHotDisplayDrainAndTransientFallback()
   }
 }
 
+void testZ62aBeforeScanoutAndWakeOrdering()
+{
+  // 1. Bandwidth math for 60/90/120/144 Hz and hz=0 fallback to kDefaultScanoutHz (120 Hz).
+  {
+    const uint64_t frameBytes = uint64_t(kPanelWidth) * kPanelHeight * 4ull;
+    const unsigned rates[] = {60u, 90u, 120u, 144u};
+    for (unsigned hz : rates) {
+      uint64_t calledAvg = 0, calledPeak = 0;
+      const auto r = slices::runBeforeScanout(
+          hz, true, [&](uint64_t avg, uint64_t peak, uint32_t *word, uint32_t *addr) -> int32_t {
+            calledAvg = avg;
+            calledPeak = peak;
+            if (word) *word = 0x60123456u;
+            if (addr) *addr = 0x30058u;
+            return 0;
+          });
+      CHECK(r.attempted && !r.optedOut && r.settled && !r.deferredDark && r.status == 0);
+      CHECK(r.hz == hz && r.avgBps == frameBytes * hz && calledAvg == r.avgBps);
+      CHECK(r.peakBps == (r.avgBps * 3ull + 1ull) / 2ull && calledPeak == r.peakBps);
+      CHECK(r.word == 0x60123456u && r.addr == 0x30058u);
+    }
+    const auto def = slices::runBeforeScanout(
+        0u, true, [](uint64_t, uint64_t, uint32_t *word, uint32_t *addr) -> int32_t {
+          if (word) *word = 0x60000111u;
+          if (addr) *addr = 0x30058u;
+          return 0;
+        });
+    CHECK(def.hz == slices::kDefaultScanoutHz && def.avgBps == frameBytes * 120ull && def.settled);
+  }
+
+  // 2. Opt-out (muyu-mm0-vote=0), vote failure, and MuyuThermal panelDark deferral (0x40000000).
+  {
+    bool invoked = false;
+    const auto opt = slices::runBeforeScanout(
+        120u, false, [&](uint64_t, uint64_t, uint32_t *, uint32_t *) -> int32_t {
+          invoked = true;
+          return -1;
+        });
+    CHECK(!invoked && !opt.attempted && opt.optedOut && opt.settled && !opt.deferredDark);
+
+    const auto fail = slices::runBeforeScanout(
+        120u, true, [](uint64_t, uint64_t, uint32_t *, uint32_t *) -> int32_t { return -5; });
+    CHECK(fail.attempted && !fail.settled && !fail.deferredDark && fail.status == -5);
+
+    const auto dark = slices::runBeforeScanout(
+        120u, true, [](uint64_t, uint64_t, uint32_t *word, uint32_t *addr) -> int32_t {
+          if (word) *word = slices::kMm0CommitOnlyWord;
+          if (addr) *addr = 0x30058u;
+          return 0;
+        });
+    CHECK(dark.attempted && dark.status == 0 && dark.deferredDark && !dark.settled);
+    CHECK(dark.word == 0x40000000u && dark.addr == 0x30058u);
+  }
+
+  // 3. Cold-wake ordering: runBeforeScanout() votes & settles MM0 strictly BEFORE cold::powerOn()
+  //    restarts INTF1/2 via INTF_TIMING_ENGINE_EN.
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(off.ok && off.reached == kMdssDepth);
+
+    io.intfEnWriteIdx[0] = io.intfEnWriteIdx[1] = 0u;
+    uint64_t mm0VoteSeq = 0u;
+    const auto bs = slices::runBeforeScanout(
+        120u, true, [&](uint64_t, uint64_t, uint32_t *word, uint32_t *addr) -> int32_t {
+          mm0VoteSeq = ++io.writeSeq;
+          if (word) *word = 0x61230456u;
+          if (addr) *addr = 0x30058u;
+          return 0;
+        });
+    CHECK(bs.settled && mm0VoteSeq > 0u);
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(on.ok && !on.snapshotMismatch);
+    CHECK(io.intfEnWriteIdx[0] > mm0VoteSeq && io.intfEnWriteIdx[1] > mm0VoteSeq);
+  }
+
+  // 4. Light-wake ordering: runBeforeScanout() votes & settles MM0 strictly BEFORE panel::panelOn()
+  //    restarts INTF1/2 via INTF_TIMING_ENGINE_EN.
+  {
+    struct LightWakeIo {
+      std::map<uint64_t, uint32_t> regs;
+      uint64_t seq = 0u, us = 0u, enUs = 0u, frame = 10u, line = 100u;
+      uint64_t mm0VoteSeq = 0u, intfEnWriteSeq[2] = {};
+      uint32_t rd(uint64_t pa) {
+        if (pa == kGcc + kGccDispAhb || pa == kDispCc + kCcAhb || pa == kDispCc + kCcNonGdscAhb ||
+            pa == kDispCc + kCcMdp || pa == kDispCc + kCcPclk0 || pa == kDispCc + kCcPclk1 ||
+            pa == kDispCc + kCcByte0 || pa == kDispCc + kCcByte1 || pa == kDispCc + kCcEsc0)
+          return 1u;
+        if (pa == kDispCc + kCcMdssGdsc) return 0x80000000u;
+        if (pa == slices::intfReg(1u, kIntfStatus))
+          return (regs[slices::intfReg(1u, kIntfEn)] & 1u) ? slices::kIntfStatusOn : 0u;
+        if (pa == slices::intfReg(2u, kIntfStatus))
+          return (regs[slices::intfReg(2u, kIntfEn)] & 1u) ? slices::kIntfStatusOn : 0u;
+        if (pa == slices::intfReg(1u, kIntfFrameCount) || pa == slices::intfReg(2u, kIntfFrameCount)) {
+          const unsigned idx = pa == slices::intfReg(1u, kIntfFrameCount) ? 1u : 2u;
+          if (regs[slices::intfReg(idx, kIntfEn)] & 1u) return uint32_t(frame + ((us - enUs) / 8333u));
+          return uint32_t(frame);
+        }
+        if (pa == slices::intfReg(1u, kIntfLineCount) || pa == slices::intfReg(2u, kIntfLineCount)) {
+          const unsigned idx = pa == slices::intfReg(1u, kIntfLineCount) ? 1u : 2u;
+          if (regs[slices::intfReg(idx, kIntfEn)] & 1u) return uint32_t((line + ((us - enUs) / 4u)) % slices::kVtotal120);
+          return uint32_t(line);
+        }
+        for (unsigned l = 0; l < 2u; ++l) {
+          if (pa == kDsi[l] + kDsiIntrCtrl) return regs[pa] | panel::kIntDmaDone;
+          if (pa == kDsi[l] + kDsiStatus0) return 0u;
+        }
+        return regs[pa];
+      }
+      bool wr(uint64_t pa, uint32_t v, int panelCtl = -1) {
+        if (!slices::storeAllowed(pa, v, false, panelCtl)) return false;
+        ++seq;
+        if (pa == slices::intfReg(1u, kIntfEn) && v == 1u) {
+          intfEnWriteSeq[0] = seq;
+          if (!enUs) enUs = us;
+        }
+        if (pa == slices::intfReg(2u, kIntfEn) && v == 1u) {
+          intfEnWriteSeq[1] = seq;
+          if (!enUs) enUs = us;
+        }
+        if (pa == slices::ctlReg(0u, kCtlFlush)) {
+          regs[pa] = 0u;
+          return true;
+        }
+        if (pa == slices::ctlReg(0u, kCtlSwReset) || pa == kDsi[0] + slices::kDsiSwReset ||
+            pa == kDsi[1] + slices::kDsiSwReset) {
+          regs[pa] = 0u;
+          return true;
+        }
+        regs[pa] = v;
+        return true;
+      }
+      void delayUs(uint32_t d) { us += d; }
+      void sleepMs(uint32_t ms) { us += uint64_t(ms) * 1000u; }
+      uint64_t nowUs() { return us; }
+      uint64_t pollDeadline(uint32_t d) { return us + d; }
+      void pollWait(uint64_t deadline, bool) {
+        if (deadline > us) us = deadline;
+      }
+      uintptr_t irqOff() { return 0; }
+      void irqRestore(uintptr_t) {}
+    } lio;
+    lio.regs[slices::ctlReg(0u, kCtlIntfActive)] = slices::kIntfFlushDsi;
+    lio.regs[slices::ctlReg(0u, kCtlIntfMaster)] = slices::kDsiIntfMaster;
+    lio.regs[slices::ctlReg(0u, kCtlTop)] = 0u;
+    lio.regs[slices::ctlReg(0u, kCtlLayerBase)] = 0x0100002du;
+    lio.regs[slices::intfReg(1u, kIntfEn)] = 0u;
+    lio.regs[slices::intfReg(2u, kIntfEn)] = 0u;
+    lio.regs[slices::intfReg(1u, kIntfHsyncCtl)] = (kBoardLinkHtotal120 << 16) | 16u;
+    lio.regs[slices::intfReg(2u, kIntfHsyncCtl)] = (kBoardLinkHtotal120 << 16) | 16u;
+    lio.regs[slices::intfReg(1u, kIntfVsyncPeriod)] = kBoardLinkHtotal120 * kBoardVtotal120;
+    lio.regs[slices::intfReg(2u, kIntfVsyncPeriod)] = kBoardLinkHtotal120 * kBoardVtotal120;
+    for (unsigned l = 0; l < 2u; ++l) {
+      lio.regs[kDsi[l] + kDsiCtrl] = panel::kCtrlEnable | panel::kCtrlVideo;
+      lio.regs[kDsi[l] + kDsiTotal] = ((kBoardVtotal120 - 1u) << 16) | (kBoardLinkHtotal120 - 1u);
+      lio.regs[kDsi[l] + panel::kDsiTrigCtrl] = panel::kTrigDmaSw;
+      lio.regs[kDsi[l] + kDsiClkCtrl] = 0u;
+    }
+    slices::LivePath path;
+    path.ok = true;
+    path.ctl = 0;
+    path.intfActive = slices::kIntfFlushDsi;
+    path.intfMaster = slices::kDsiIntfMaster;
+    path.link[0].dsiCtrl = path.link[1].dsiCtrl = panel::kCtrlEnable | panel::kCtrlVideo;
+    path.link[0].vtotal = path.link[1].vtotal = kBoardVtotal120;
+    panel::Options opts;
+    opts.engines = true;
+    opts.sleepOutMs = 1u;
+    opts.displayOnMs = 1u;
+    panel::Fetch fetch{};
+    const auto bs = slices::runBeforeScanout(
+        120u, true, [&](uint64_t, uint64_t, uint32_t *word, uint32_t *addr) -> int32_t {
+          lio.mm0VoteSeq = ++lio.seq;
+          if (word) *word = 0x61230456u;
+          if (addr) *addr = 0x30058u;
+          return 0;
+        });
+    CHECK(bs.settled && lio.mm0VoteSeq > 0u);
+    const panel::Result wake = panel::panelOn(lio, path, opts, true, fetch);
+    CHECK(wake.ok && wake.scanoutRestored);
+    CHECK(lio.intfEnWriteSeq[0] > lio.mm0VoteSeq && lio.intfEnWriteSeq[1] > lio.mm0VoteSeq);
+  }
+
+  // 5. Z61d regression guard: reflushActiveCtlsAfterAbort() still re-flushes active CTLs after
+  //    CTL_SW_RESET and before INTF1/2 restart on rollback from kLink.
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    io.forceVbifHaltTimeout = true;
+    io.lastCtlFlushWriteIdx = io.ctlDspp0FlushWriteIdx = 0u;
+    io.intfEnWriteIdx[0] = io.intfEnWriteIdx[1] = 0u;
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(!off.ok && off.ctlResetAttempted && off.rollbackAttempted && off.rollbackOk);
+    CHECK(io.ctlDspp0FlushWriteIdx > io.lastCtlSwResetWriteIdx);
+    CHECK(io.lastCtlFlushWriteIdx > io.ctlDspp0FlushWriteIdx);
+    CHECK(io.intfEnWriteIdx[0] > io.lastCtlFlushWriteIdx && io.intfEnWriteIdx[1] > io.lastCtlFlushWriteIdx);
+    CHECK(io.regs[slices::ctlReg(0u, kCtlFlush)] == 0u);
+  }
+
+  // 6. Source regression guard: DpuSlices.cpp wires beforeScanout() before BOTH wake entry points,
+  //    raises MM0 before mode-switch timing changes, and carries the SM8635 verification note.
+  {
+    std::ifstream in("drivers/soc/display/PianoDpu/DpuSlices.cpp");
+    CHECK(in.good());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    const size_t coldBs = src.find("beforeScanout(\"cold-wake\")");
+    const size_t coldOn = src.find("cold::powerOn(");
+    const size_t lightBs = src.find("beforeScanout(\"light-wake\")");
+    const size_t lightOn = src.find("panel::panelOn(");
+    const size_t modePre = src.find("if (hz > prevHz && hz != modes::kHighModeHz)");
+    const size_t modeCall = src.find("modes::switchTo(");
+    CHECK(coldBs != std::string::npos && coldOn != std::string::npos && coldBs < coldOn);
+    CHECK(lightBs != std::string::npos && lightOn != std::string::npos && lightBs < lightOn);
+    CHECK(modePre != std::string::npos && modeCall != std::string::npos && modePre < modeCall);
+    CHECK(src.find("待对照 muyu 实时 FDT/厂商模块核实") != std::string::npos);
+  }
+}
+
 }  // namespace
 
 int main()
@@ -1659,6 +1904,7 @@ int main()
   testLivenessSelfCheckStallFails();
   testZ47VbifHaltRecoveryAndCleanRollback();
   testZ53bHotDisplayDrainAndTransientFallback();
+  testZ62aBeforeScanoutAndWakeOrdering();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

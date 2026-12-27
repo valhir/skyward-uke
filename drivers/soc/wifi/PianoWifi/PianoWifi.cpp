@@ -390,8 +390,8 @@ void readArgs()
   // crash dump environment (MHI's SoC reset request, as the MHI host forces a dump), so that one boot shows a crash's restart.
   gArgs.restart = bootArg("piano-wifi-restart", gArgs.level >= 8 ? 1 : 0);
   gArgs.cal = bootArg("piano-wifi-cal", 1);
-  // Daily default matches winZ28-16k-daily.plist (piano-wifi-boot-on=1); explicit =0 disables.
-  gBootPower.enabled = bootArg("piano-wifi-boot-on", 1) != 0;
+  // Align with erhai: let macOS UI freely toggle Wi-Fi when native-boot is active; explicit =1 forces boot-on.
+  gBootPower.enabled = bootArg("piano-wifi-boot-on", gArgs.nativeBoot ? 0 : 1) != 0;
   gArgs.restartCap = bootArg("piano-wifi-restarts", 6);
   if (!gArgs.restartCap || gArgs.restartCap > 100) gArgs.restartCap = 6;
   gArgs.crashTest = bootArg("piano-wifi-crashtest", 0);

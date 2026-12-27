@@ -21,6 +21,9 @@
 #ifndef kIOPMSettingSilentRunningKey
 #define kIOPMSettingSilentRunningKey "SilentRunning"
 #endif
+#ifndef kIOPMSettingAutoWakeCalendarKey
+#define kIOPMSettingAutoWakeCalendarKey "WakeByCalendarDate"
+#endif
 #include <LogLine.h>
 #include <MuyuConfig.h>
 #include <Sm8750DisplayFollow.h>
@@ -48,6 +51,7 @@ static_assert(kSleepNow == kIOPMSleepNow && kClamshellClosed == kIOPMClamshellCl
 extern "C" {
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 uint64_t native_gop_display_swaps(void) __attribute__((weak));
+void piano_sleep_alarm(uint32_t utc) __attribute__((weak));
 volatile int32_t sm8750_policy_stage = 0;
 }
 
@@ -83,8 +87,8 @@ void readArgs()
   gArgs.lid = bootArg("sm8750-policy-lid", "piano-policy-lid", 0u) != 0u ? 1u : 0u;
   gArgs.sleep = bootArg("sm8750-sleep", "piano-sleep", 0u);
   gArgs.sleepWake = bootArg("sm8750-sleep-wake", "piano-sleep-wake", kWakePowerKey);
-  // Opt-in policy integrations (default 0 pending live verification).
-  gArgs.pmSettings = bootArg("sm8750-policy-pmsettings", "piano-policy-pmsettings", 0u) != 0u ? 1u : 0u;
+  // Expose the 5 battery/power settings to IOPMrootDomain by default (explicit =0 disables).
+  gArgs.pmSettings = bootArg("sm8750-policy-pmsettings", "piano-policy-pmsettings", 1u) != 0u ? 1u : 0u;
   gArgs.btnStretch = bootArg("sm8750-policy-btn-stretch", "piano-policy-btn-stretch", 0u) != 0u ? 1u : 0u;
   gArgs.antiFlash = bootArg("sm8750-policy-antiflash", "piano-policy-antiflash", 0u) != 0u ? 1u : 0u;
 }
@@ -256,6 +260,7 @@ class Sm8750Policy : public IOService {
   static void refreshCall(thread_call_param_t self, thread_call_param_t);
   static void antiFlashCall(thread_call_param_t self, thread_call_param_t);
   static IOReturn pmSettingCallback(OSObject *target, const OSSymbol *type, OSObject *val, uintptr_t refcon);
+  static IOReturn wakeDateCallback(OSObject *target, const OSSymbol *type, OSObject *val, uintptr_t refcon);
   static void lidPollThread(void *self, wait_result_t);
   static bool powerPublished(void *target, void *ref, IOService *service, IONotifier *notifier);
   static IOReturn powerInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
@@ -275,6 +280,8 @@ class Sm8750Policy : public IOService {
   void executeActions(const Actions &out);
   void refreshState();
   void registerPmSettings();
+  void registerAutoWake();
+  void applyAutoWake(OSObject *val);
   void applyPmSetting(uint32_t bit, OSObject *val);
   void armAntiFlashUnblank();
   void pollAntiFlash();
@@ -285,6 +292,7 @@ class Sm8750Policy : public IOService {
   thread_call_t fRefreshCall = nullptr;
   thread_call_t fAntiFlashCall = nullptr;
   OSObject *fPmSettingHandle = nullptr;
+  OSObject *fWakeDateHandle = nullptr;
   PowerPolicyState fPowerPolicy{};
   PowerButtonStretch fBtnStretch{};
   WakeAntiFlashGate fAntiFlash{};
@@ -682,6 +690,113 @@ void Sm8750Policy::registerPmSettings()
   }
 }
 
+namespace {
+// BEGIN_AUTOWAKE_EPOCH
+// Convert IOPMCalendarStruct UTC fields to a 32-bit Unix epoch second (0 clears/none or invalid).
+// Rejects dates outside [1970-01-01 00:00:00, 2106-02-07 06:28:15] to prevent 32-bit wraparound.
+inline bool isLeapYear(uint32_t year)
+{
+  return (year % 4u == 0u && year % 100u != 0u) || (year % 400u == 0u);
+}
+
+inline uint32_t daysInMonth(uint32_t year, uint32_t month)
+{
+  static const uint8_t kDays[12] = {31u, 28u, 31u, 30u, 31u, 30u, 31u, 31u, 30u, 31u, 30u, 31u};
+  if (month < 1u || month > 12u) return 0u;
+  if (month == 2u && isLeapYear(year)) return 29u;
+  return kDays[month - 1u];
+}
+
+inline uint32_t wakeSecond(uint32_t year, uint32_t month, uint32_t day,
+                           uint32_t hour, uint32_t minute, uint32_t second)
+{
+  if (year < 1970u || month < 1u || month > 12u) return 0u;
+  const uint32_t maxDay = daysInMonth(year, month);
+  if (day < 1u || day > maxDay || hour >= 24u || minute >= 60u || second >= 60u) return 0u;
+  const uint64_t y = month <= 2u ? uint64_t(year) - 1u : uint64_t(year);
+  const uint64_t m = (uint64_t(month) + 9u) % 12u;
+  const uint64_t days = y * 365ULL + y / 4ULL - y / 100ULL + y / 400ULL +
+                        (m * 153ULL + 2ULL) / 5ULL + uint64_t(day) - 1ULL - 719468ULL;
+  const uint64_t sec = days * 86400ULL + uint64_t(hour) * 3600ULL + uint64_t(minute) * 60ULL + uint64_t(second);
+  return sec <= UINT32_MAX ? uint32_t(sec) : 0u;
+}
+// END_AUTOWAKE_EPOCH
+}  // namespace
+
+void Sm8750Policy::applyAutoWake(OSObject *val)
+{
+  if (&piano_sleep_alarm == nullptr) return;
+  uint32_t utc = 0u;
+  bool clear = false;
+  if (!val) {
+    clear = true;
+  } else if (OSData *data = OSDynamicCast(OSData, val)) {
+    if (data->getLength() == 0u) {
+      clear = true;
+    } else if (data->getLength() == sizeof(IOPMCalendarStruct)) {
+      const auto *c = static_cast<const IOPMCalendarStruct *>(data->getBytesNoCopy());
+      if (!c) return;
+      if (c->year == 0u) {
+        clear = true;
+      } else {
+        utc = wakeSecond(c->year, c->month, c->day, c->hour, c->minute, c->second);
+        if (utc == 0u) {
+          note("auto-wake ignored invalid calendar: %u-%02u-%02u %02u:%02u:%02u UTC",
+               unsigned(c->year), c->month, c->day, c->hour, c->minute, c->second);
+          return;
+        }
+        note("auto-wake scheduled: %u-%02u-%02u %02u:%02u:%02u UTC (epoch %u)",
+             unsigned(c->year), c->month, c->day, c->hour, c->minute, c->second, utc);
+      }
+    } else {
+      return;
+    }
+  } else {
+    return;
+  }
+  // SM8635 RTC wake alarm behavior 待对照 muyu 实时 FDT/厂商模块核实.
+  piano_sleep_alarm(clear ? 0u : utc);
+  setProperty("sm8750-policy-autowake-utc", uint64_t(clear ? 0u : utc), 32);
+  if (clear) note("auto-wake cleared");
+}
+
+IOReturn Sm8750Policy::wakeDateCallback(OSObject *target, const OSSymbol *type, OSObject *val, uintptr_t)
+{
+  auto *self = OSDynamicCast(Sm8750Policy, target);
+  if (!self || !type || __atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnSuccess;
+  if (!type->isEqualTo(kIOPMSettingAutoWakeCalendarKey)) return kIOReturnSuccess;
+  self->applyAutoWake(val);
+  return kIOReturnSuccess;
+}
+
+void Sm8750Policy::registerAutoWake()
+{
+  // Do not register kIOPMSettingMaintenanceWakeCalendarKey (avoids waking all night for maintenance).
+  IOPMrootDomain *root = getPMRootDomain();
+  if (!root || &piano_sleep_alarm == nullptr) return;
+  const OSSymbol *sym = OSSymbol::withCString(kIOPMSettingAutoWakeCalendarKey);
+  if (!sym) return;
+  const OSSymbol *syms[2] = {sym, nullptr};
+  const IOReturn rc = root->registerPMSettingController(
+      syms, kIOPMSupportedOnAC | kIOPMSupportedOnBatt, &Sm8750Policy::wakeDateCallback, this, 0u, &fWakeDateHandle);
+  if (rc == kIOReturnSuccess) {
+#if defined(IOKIT_ENABLE_SHARED_PTR)
+    if (OSSharedPtr<OSObject> cur = root->copyPMSetting(const_cast<OSSymbol *>(sym))) {
+      applyAutoWake(cur.get());
+    }
+#else
+    if (OSObject *cur = root->copyPMSetting(const_cast<OSSymbol *>(sym))) {
+      applyAutoWake(cur);
+      cur->release();
+    }
+#endif
+    note("registered %s for pmset scheduled wake", kIOPMSettingAutoWakeCalendarKey);
+  } else {
+    note("auto-wake registerPMSettingController failed (%#x)", unsigned(rc));
+  }
+  sym->release();
+}
+
 void Sm8750Policy::antiFlashCall(thread_call_param_t self, thread_call_param_t)
 {
   auto *p = static_cast<Sm8750Policy *>(self);
@@ -948,6 +1063,7 @@ bool Sm8750Policy::start(IOService *provider)
     fRootInterest = root->registerInterest(gIOGeneralInterest, &Sm8750Policy::rootInterest, this, nullptr);
   }
   registerPmSettings();
+  registerAutoWake();
 
   fillOid(gOidStatus, "sm8750_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &Sm8750Policy::sysctlStatus, "A",
           "Sm8750Policy: short-press power key, display blank, and sleep status");
@@ -1129,6 +1245,7 @@ void Sm8750Policy::stop(IOService *provider)
   if (fAntiFlashCall) {
     thread_call_cancel_wait(fAntiFlashCall);
   }
+  OSSafeReleaseNULL(fWakeDateHandle);
   OSSafeReleaseNULL(fPmSettingHandle);
   if (gStatusLock) IOLockLock(gStatusLock);
   IOService *ps = __atomic_exchange_n(&fPowerSource, nullptr, __ATOMIC_ACQ_REL);

@@ -1727,22 +1727,7 @@ void encProperties(Client *c, const Header &h, EncSession *s, const char *key, b
   Plist *p = new Plist(); if (!p) { status(c, h, kNoMemory); return; }
   uint8_t b[768]; int root = -1;
   if (!copy) {
-    const int k0 = p->string("PropertyType"), k1 = p->string("ReadWriteStatus");
-    const int kk[2] = {k0, k1};
-    const int vBool[2] = {p->string("Boolean"), p->string("ReadOnly")};
-    const int vInt[2] = {p->string("Number"), p->string("ReadWrite")};
-    const int vBoolRW[2] = {p->string("Boolean"), p->string("ReadWrite")};
-    const int vStrRW[2] = {p->string("String"), p->string("ReadWrite")};
-    const int n[6] = {
-      p->string("UsingHardwareAcceleratedVideoEncoder"), p->string("AverageBitRate"),
-      p->string("ExpectedFrameRate"), p->string("MaxKeyFrameInterval"), p->string("RealTime"),
-      p->string("ProfileLevel")
-    };
-    const int v[6] = {
-      p->dict(kk, vBool, 2), p->dict(kk, vInt, 2), p->dict(kk, vInt, 2),
-      p->dict(kk, vInt, 2), p->dict(kk, vBoolRW, 2), p->dict(kk, vStrRW, 2)
-    };
-    root = p->dict(n, v, 6);
+    root = pianovideo::vtenc::buildEncSupportedProperties(*p);
   } else {
     bool hasCfg = false, running = false;
     pianovideo::native::EncConfig cfgSnap{};
@@ -2014,14 +1999,8 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
           else if(!strcmp(key,"MaxKeyFrameInterval")&&pianovideo::vtenc::readBplistNumber(vp.value,vp.size,iv)&&iv>0)es->cfg.gop=uint32_t(iv);
           else if(!strcmp(key,"RealTime")&&plistBool(vp.value,vp.size,bv))es->cfg.realTime=bv;
           else if(!strcmp(key,"ProfileLevel")&&plistString(vp.value,vp.size,sv,sizeof sv)){
-            if(pianovideo::vtenc::isHevcMain10ProfileLevel(sv)){
-              if(es->cfg.codec!=3u||!piano_video_native_enc10_enabled()) setErr=kUnsupported;
-              else if(es->nativeStarted&&!es->cfg.tenBit) setErr=kBadState;
-              else es->cfg.tenBit=true;
-            }else if(pianovideo::vtenc::isHevcMain8ProfileLevel(sv)){
-              if(es->nativeStarted&&es->cfg.tenBit) setErr=kBadState;
-              else es->cfg.tenBit=false;
-            }
+            setErr=pianovideo::vtenc::applyEncProfileLevel(
+                es->cfg.codec,piano_video_native_enc10_enabled(),es->nativeStarted,es->cfg.tenBit,sv);
           }
           IOLockUnlock(es->lock);
           status(c,h,setErr);
@@ -2042,14 +2021,9 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
           else if(!strcmp(key,"MaxKeyFrameInterval")&&br.asNumber(vRef,iv)&&iv>0)es->cfg.gop=uint32_t(iv);
           else if(!strcmp(key,"RealTime")&&br.asBool(vRef,bv))es->cfg.realTime=bv;
           else if(!strcmp(key,"ProfileLevel")&&br.asString(vRef,sv,sizeof sv)){
-            if(pianovideo::vtenc::isHevcMain10ProfileLevel(sv)){
-              if(es->cfg.codec!=3u||!piano_video_native_enc10_enabled()) mulErr=kUnsupported;
-              else if(es->nativeStarted&&!es->cfg.tenBit) mulErr=kBadState;
-              else es->cfg.tenBit=true;
-            }else if(pianovideo::vtenc::isHevcMain8ProfileLevel(sv)){
-              if(es->nativeStarted&&es->cfg.tenBit) mulErr=kBadState;
-              else es->cfg.tenBit=false;
-            }
+            const int plErr=pianovideo::vtenc::applyEncProfileLevel(
+                es->cfg.codec,piano_video_native_enc10_enabled(),es->nativeStarted,es->cfg.tenBit,sv);
+            if(plErr && !mulErr) mulErr=plErr;
           }
           return true;
         });

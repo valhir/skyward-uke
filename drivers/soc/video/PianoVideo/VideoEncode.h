@@ -32,7 +32,7 @@ constexpr uint32_t kPayloadNone = 0u, kPayloadU32 = 1u, kPayloadBuffer = 5u, kPa
 constexpr uint32_t kPropDebugConfig = 0x0300000au;
 constexpr uint32_t kPropDebugLogLevel = 0x0300000bu;
 constexpr uint32_t kDebugConfigDefault = 0u;
-constexpr uint32_t kDebugLogErrFatalHigh = 0x0000000bu; // ERROR | FATAL | HIGH
+constexpr uint32_t kDebugLogErrFatalHigh = 0x0000001cu; // FATAL(0x10) | ERROR(0x08) | HIGH(0x04); MEDIUM is 0x02, LOW 0x01; 待对照 muyu 实时 FDT/厂商模块核实 VPU30 Q2 位掩码定义
 
 constexpr uint32_t kPropCodec = 0x03000100u;
 constexpr uint32_t kPropColorFormat = 0x03000101u;
@@ -100,7 +100,7 @@ struct Config {
   uint32_t diagStage = 0;                       // 0 = auto (2), 1..2 explicit
   int32_t diagProfile = -1;                     // -1 = auto (HEVC Main=0, AVC High=4), >=0 explicit
   int32_t diagLevel = -1;                       // -1 = auto (bitrate-aware), >=0 explicit
-  uint32_t diagDbgMask = kDebugLogErrFatalHigh; // Q2 firmware debug log mask (default 0x0b)
+  uint32_t diagDbgMask = kDebugLogErrFatalHigh; // Q2 firmware debug log mask (default 0x1c; 待对照 muyu 实时 FDT/厂商模块核实)
   uint32_t diagFlags = 0;                       // kEncFlag* bitmask
 };
 

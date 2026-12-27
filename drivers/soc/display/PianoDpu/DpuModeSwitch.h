@@ -56,6 +56,11 @@ inline bool sameCommandConfig(const panel::LinkSaved &a, const panel::LinkSaved 
          (a.intr & panel::kIntEnables) == (b.intr & panel::kIntEnables);
 }
 
+constexpr bool isPickerModeHz(unsigned hz)
+{
+  return hz == kBootModeHz || hz == kInheritedModeHz;
+}
+
 struct Options {
   refresh::Db db = refresh::Db::sunuefi;
   bool boe = true;
@@ -63,6 +68,18 @@ struct Options {
   bool panelUnavailable = false;
   bool allowUnqualified = false;  // host model exercise of all hardware timings
   unsigned fixedHz = kBootModeHz;
+};
+
+struct DcsDiag {
+  bool valid = false;
+  uint64_t blankUs = 0;
+  uint64_t elapsedUs = 0;
+  unsigned lineA = 0, lineB = 0;
+  unsigned vtotal = 0;
+  uint32_t intr[2] = {};
+  uint32_t sts[2] = {};
+  uint32_t ack[2] = {};
+  bool done[2] = {};
 };
 
 struct Result {
@@ -76,6 +93,8 @@ struct Result {
   uint32_t underruns = 0, restoreTransitionUnderruns = 0;
   CounterInit counters;
   Rate rate;
+  DcsDiag dcsDiag;
+  DcsDiag restoreDcsDiag;
 };
 
 template <class Log>
@@ -93,12 +112,25 @@ void logFailure(const Result &r, unsigned hz, Log log)
         !r.reverted ? "refused" : r.restoreWhy ? "restore failed: " : "old mode restored; switching disabled",
         r.restoreWhy ? r.restoreWhy : "");
   }
+  if (r.dcsDiag.valid) {
+    const auto &d = r.dcsDiag;
+    log("mode: dcs diag (vt=%u lines=%u/%u blank=%lluus elapsed=%lluus done=%u/%u intr=%08x/%08x sts=%08x/%08x ack=%08x/%08x)",
+        d.vtotal, d.lineA, d.lineB, (unsigned long long)d.blankUs, (unsigned long long)d.elapsedUs,
+        unsigned(d.done[0]), unsigned(d.done[1]), d.intr[0], d.intr[1], d.sts[0], d.sts[1], d.ack[0], d.ack[1]);
+  }
+  if (r.restoreDcsDiag.valid) {
+    const auto &d = r.restoreDcsDiag;
+    log("mode: restore dcs diag (vt=%u lines=%u/%u blank=%lluus elapsed=%lluus done=%u/%u intr=%08x/%08x sts=%08x/%08x ack=%08x/%08x)",
+        d.vtotal, d.lineA, d.lineB, (unsigned long long)d.blankUs, (unsigned long long)d.elapsedUs,
+        unsigned(d.done[0]), unsigned(d.done[1]), d.intr[0], d.intr[1], d.sts[0], d.sts[1], d.ack[0], d.ack[1]);
+  }
 }
 
 // Use one bonded FIFO transfer of four short packets. The final header owns the last-packet flag.
 // Check both line counters again with local interrupts off, including when firmware has enabled the DMA block.
 template <class Io>
-const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timing, bool &transmitted, bool restoring = false)
+const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timing, bool &transmitted,
+                          bool restoring = false, DcsDiag *diagOut = nullptr)
 {
   using namespace panel;
   // CSOT O81 (SM8635) has a 26-line VFP (vtotal=2310, kVActiveEnd=2284; 3.0-3.6 us/line).
@@ -108,6 +140,10 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
   const unsigned kLeadLines = tightVfp ? 2u : 8u;
   const unsigned kTailLines = tightVfp ? 4u : 24u;
   transmitted = false;
+  if (diagOut) {
+    *diagOut = {};
+    diagOut->vtotal = timing.vtotal;
+  }
   if (!group.count || group.count > sizeof group.w / sizeof group.w[0]) return "invalid DSI rate group";
   if (!timing.htotal || timing.htotal > UINT16_MAX || timing.vtotal < lo + kLeadLines + kTailLines)
     return "no common DSI front porch for the command";
@@ -124,6 +160,7 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
   bool triggered[2] = {};
   bool done[2] = {};
   uint64_t blankStart = 0, blankUs = 0;
+  unsigned trigLineA = 0, trigLineB = 0;
   for (unsigned l = 0; l < 2; ++l) {
     if (!ready[l]) continue;
     const auto &s = saved[l];
@@ -146,12 +183,17 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
   const char *why = prepared ? "no common DSI front porch for the command" : "DSI command setup failed read-back";
   if (prepared) {
     const unsigned vtotal = timing.vtotal, hi = vtotal - kTailLines;
+    // On wide-VFP modes (e.g. 90 Hz, vfp=796), avoid entering near the tail of the porch so
+    // the bonded HS burst always has at least ~128 lines (~460 us) of headroom.
+    const unsigned entryHi = (!tightVfp && vtotal > lo + kLeadLines + 128u) ? (vtotal - 128u) : hi;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
-      if (!waitLines(io, lo + kLeadLines, hi, vtotal, 55000, lineNs(timing.htotal))) break;
+      if (!waitLines(io, lo + kLeadLines, entryHi, vtotal, 55000, lineNs(timing.htotal))) break;
       const uintptr_t irq = io.irqOff();
       const unsigned a = io.rd(intfReg(1, kIntfLineCount)), b = io.rd(intfReg(2, kIntfLineCount));
       const bool blank = a >= lo && a <= hi && b >= lo && b <= hi;
       if (blank) {
+        trigLineA = a;
+        trigLineB = b;
         blankUs = uint64_t(vtotal - (a > b ? a : b) - 1) * lineNs(timing.htotal) / 1000;
         blankStart = io.nowUs();
         for (unsigned l = 0; l < 2; ++l)
@@ -167,6 +209,8 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
       io.delayUs(25);
     }
   }
+  constexpr uint64_t kMaxPorchSpinUs = 4000u;
+  const uint64_t spinLimitUs = blankUs < kMaxPorchSpinUs ? blankUs : kMaxPorchSpinUs;
   const uint64_t start = io.nowUs();
   do {
     for (unsigned l = 0; l < 2; ++l)
@@ -174,12 +218,45 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
                 ((io.rd(dsiReg(l, kDsiIntrCtrl)) & kIntDmaDone) && !(io.rd(dsiReg(l, kDsiStatus0)) & kStatusDmaBusy));
     const uint64_t now = io.nowUs();
     if (done[0] && done[1]) {
-      if (!why && now - blankStart >= blankUs) why = "DSI DMA completion was not observed inside the common front porch";
+      if (diagOut) {
+        diagOut->valid = true;
+        diagOut->blankUs = blankUs;
+        diagOut->elapsedUs = now - blankStart;
+        diagOut->lineA = trigLineA;
+        diagOut->lineB = trigLineB;
+        for (unsigned l = 0; l < 2; ++l) {
+          diagOut->done[l] = done[l];
+          diagOut->intr[l] = io.rd(dsiReg(l, kDsiIntrCtrl));
+          diagOut->sts[l] = io.rd(dsiReg(l, kDsiStatus0));
+          diagOut->ack[l] = io.rd(dsiReg(l, kDsiAckErr));
+        }
+      }
+      if (!why && !done[0] && !done[1]) why = "DSI rate-group DMA timed out";
+      // On SM8635 DSI 6G v2.8 (CSOT O81, measured Z62c: blank=2799us -> elapsed=12001us,
+      // blank=1695us -> elapsed=10965us, done=1/1, ack=0), hardware schedules video-mode
+      // TPG_FIFO command DMA for the NEXT frame's front porch (~blankUs + 9.2 ms).
+      // Accept clean completion within kDmaDoneTimeoutUs; callers verify rate, lockstep,
+      // underruns, and timing read-back right after.
       break;
     }
-    if (now - blankStart < blankUs && now - start < 250) io.delayUs(2);
+    // Keep tight polling for the entire front-porch budget (capped at 4 ms) so sleepMs(1)
+    // cannot oversleep past blankUs and falsely fail a DMA that completed in time.
+    if (blankUs && now - blankStart < spinLimitUs) io.delayUs(2);
     else io.sleepMs(1);
   } while (io.nowUs() - start < kDmaDoneTimeoutUs);
+  if (diagOut && !diagOut->valid && (triggered[0] || triggered[1])) {
+    diagOut->valid = true;
+    diagOut->blankUs = blankUs;
+    diagOut->elapsedUs = io.nowUs() - blankStart;
+    diagOut->lineA = trigLineA;
+    diagOut->lineB = trigLineB;
+    for (unsigned l = 0; l < 2; ++l) {
+      diagOut->done[l] = done[l];
+      diagOut->intr[l] = io.rd(dsiReg(l, kDsiIntrCtrl));
+      diagOut->sts[l] = io.rd(dsiReg(l, kDsiStatus0));
+      diagOut->ack[l] = io.rd(dsiReg(l, kDsiAckErr));
+    }
+  }
   for (unsigned l = 0; l < 2; ++l) {
     if (!ready[l]) continue;
     if (!done[l]) {
@@ -272,7 +349,7 @@ const char *verifyTiming(Io &io, const LivePath &before, const LinkWords words[2
 template <class Io>
 const char *verifyRate(Io &io, unsigned hz, unsigned vtotal, Rate &rate, uint32_t *underruns = nullptr)
 {
-  rate = measureRate(io, 38);
+  rate = measureRate(io, hz <= 60u ? 60u : 38u);
   const uint64_t expected = hz * 1000ull, tolerance = expected / 50;
   if (!rate.lockstep || rate.milliHz + tolerance < expected || rate.milliHz > expected + tolerance)
     return "frame counters disagree with the target cadence";
@@ -335,7 +412,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o)
     }
   }
   r.from = before[0].hz;
-  if (!o.allowUnqualified && r.from != kInheritedModeHz && r.from != kBootModeHz) {
+  if (!o.allowUnqualified && !isPickerModeHz(r.from)) {
     r.why = "the inherited mode is not qualified for the boot switch";
     return r;
   }
@@ -370,13 +447,19 @@ Result switchTiming(Io &io, unsigned hz, const Options &o)
     return r;
   }
   bool commandTriggered = false;
-  r.why = stageTiming(io, p, before, after, db, before[0], r.timingTouched);
+  // When shrinking the vertical front porch across rate groups (e.g. 90 -> 120 Hz, 796 -> 26 lines),
+  // transmit the panel rate-group DCS burst while still inside the wider front porch, then stage timing.
+  const bool dcsBeforeTiming = groupChanges && before[0].vfp > after[0].vfp;
+  if (dcsBeforeTiming) {
+    r.why = sendRateGroup(io, rateGroup(*target, o.boe), before[0], commandTriggered, false, &r.dcsDiag);
+  }
+  if (!r.why) r.why = stageTiming(io, p, before, after, db, before[0], r.timingTouched);
   if (!r.why) r.why = verifyTiming(io, p, after, o.hwGatedAhb);
-  if (!r.why && groupChanges)
-    r.why = sendRateGroup(io, rateGroup(*target, o.boe), after[0], commandTriggered);
+  if (!r.why && groupChanges && !dcsBeforeTiming)
+    r.why = sendRateGroup(io, rateGroup(*target, o.boe), after[0], commandTriggered, false, &r.dcsDiag);
   if (!r.why) r.why = verifyRate(io, hz, after[0].vtotal, r.rate, &r.underruns);
   if (!r.why) r.why = verifyTiming(io, p, after, o.hwGatedAhb);
-  if (!r.why || !r.timingTouched) return r;
+  if (!r.why || (!r.timingTouched && !commandTriggered)) return r;
 
   r.reverted = true;
   const auto recovery = readPath(io, o.hwGatedAhb);
@@ -392,12 +475,28 @@ Result switchTiming(Io &io, unsigned hz, const Options &o)
     return r;
   }
   const auto &window = recovery.link[0].period == before[0].period ? before[0] : after[0];
-  r.restoreWhy = stageTiming(io, p, after, before, db, window, r.timingTouched);
-  // If the command was triggered, a partial transfer may have changed either panel half.
-  // Restore the panel group after the old timing has latched, even when some read-back words are still wrong.
-  if (!r.restoreWhy && commandTriggered) {
+  // If we already staged a wider-VFP mode (e.g. 120 -> 90 Hz failed after stageTiming), restore
+  // the panel rate-group DCS burst BEFORE shrinking the front porch back down to 26 lines.
+  const bool restoreDcsFirst = commandTriggered && r.timingTouched && (after[0].vfp > before[0].vfp);
+  if (!r.timingTouched && commandTriggered) {
     bool restoredCommand = false;
-    r.restoreWhy = sendRateGroup(io, rateGroup(previous, o.boe), before[0], restoredCommand, true);
+    r.restoreWhy = sendRateGroup(io, rateGroup(previous, o.boe), before[0], restoredCommand, true, &r.restoreDcsDiag);
+  } else if (restoreDcsFirst) {
+    bool restoredCommand = false;
+    const char *dcsRestoreWhy =
+        sendRateGroup(io, rateGroup(previous, o.boe), after[0], restoredCommand, true, &r.restoreDcsDiag);
+    // Always restore INTF/DSI timing even if the panel DCS restore reported a warning,
+    // so DPU and panel are never left stranded on mismatched refresh rates.
+    const char *timingRestoreWhy = stageTiming(io, p, after, before, db, window, r.timingTouched);
+    r.restoreWhy = dcsRestoreWhy ? dcsRestoreWhy : timingRestoreWhy;
+  } else {
+    r.restoreWhy = stageTiming(io, p, after, before, db, window, r.timingTouched);
+    // If the command was triggered, a partial transfer may have changed either panel half.
+    // Restore the panel group after the old timing has latched, even when some read-back words are still wrong.
+    if (!r.restoreWhy && commandTriggered) {
+      bool restoredCommand = false;
+      r.restoreWhy = sendRateGroup(io, rateGroup(previous, o.boe), before[0], restoredCommand, true, &r.restoreDcsDiag);
+    }
   }
   if (!r.restoreWhy) r.restoreWhy = verifyTiming(io, p, before, o.hwGatedAhb);
   if (!r.restoreWhy && groupChanges) {

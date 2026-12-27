@@ -89,14 +89,14 @@ static int analyze_raw_buffers(const uint8_t *gbuf, size_t glen,
     ErhaiTraceEntry *ge = NULL, *de = NULL;
     size_t gn = 0, dn = 0;
     int gw = 0, dw = 0;
-    if (gbuf && glen) {
+    if (gbuf) {
         int rc = erhaiTraceDecode(gbuf, glen, &gh, &ge, &gn, &gw);
         if (rc != 0) {
             fprintf(stderr, "muyu-trace: invalid GPU trace buffer (err %d)\n", rc);
             return 1;
         }
     }
-    if (dbuf && dlen) {
+    if (dbuf) {
         int rc = erhaiTraceDecode(dbuf, dlen, &dh, &de, &dn, &dw);
         if (rc != 0) {
             free(ge);

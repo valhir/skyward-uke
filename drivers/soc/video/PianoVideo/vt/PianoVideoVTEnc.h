@@ -286,11 +286,68 @@ inline bool readBplistNumber(const uint8_t *p, uint32_t n, int64_t &out) {
 // -----------------------------------------------------------------------------
 // Epba / Efds / sbuf / fragmented Eemt builders
 // -----------------------------------------------------------------------------
+constexpr int kVtInvalidParam = -12902; // kVTParameterErr
+constexpr int kVtBadState = -12903;     // kVTVideoEncoderNotAvailableNowErr / bad state
+constexpr int kVtUnsupported = -12910;  // kVTPropertyNotSupportedErr
+
+// Accept "AutoLevel" or any of the 13 H.265 Table A.8 level names (1.0 through 6.2).
+// Ref: erhai cc27f7df (BSD-2-Clause-Patent).
+inline bool isHevcTableA8Level(const char *p) {
+  if (!p) return false;
+  if (!strcmp(p, "AutoLevel")) return true;
+  static const uint8_t kLevels[] = {10, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62};
+  for (const uint8_t l : kLevels) {
+    if (p[0] == char('0' + l / 10) && p[1] == '_' && p[2] == char('0' + l % 10) && p[3] == '\0')
+      return true;
+  }
+  return false;
+}
+
 inline bool isHevcMain10ProfileLevel(const char *s) {
-  return s && strncmp(s, "HEVC_Main10", 11) == 0;
+  return s && strncmp(s, "HEVC_Main10_", 12) == 0 && isHevcTableA8Level(s + 12);
 }
 inline bool isHevcMain8ProfileLevel(const char *s) {
-  return s && strncmp(s, "HEVC_Main_", 10) == 0;
+  return s && strncmp(s, "HEVC_Main_", 10) == 0 && isHevcTableA8Level(s + 10);
+}
+
+inline int applyEncProfileLevel(uint32_t codec, bool enc10Enabled, bool nativeStarted,
+                                bool &tenBit, const char *sv) {
+  if (!sv) return kVtInvalidParam;
+  if (isHevcMain10ProfileLevel(sv)) {
+    if (codec != 3u || !enc10Enabled) return kVtUnsupported;
+    if (nativeStarted && !tenBit) return kVtBadState;
+    tenBit = true;
+    return 0;
+  }
+  if (isHevcMain8ProfileLevel(sv)) {
+    if (nativeStarted && tenBit) return kVtBadState;
+    tenBit = false;
+    return 0;
+  }
+  if (codec != 3u && strncmp(sv, "H264_", 5) == 0) return 0;
+  return kVtInvalidParam;
+}
+
+// Supported encoder properties dictionary for esup replies.
+// VideoToolbox does not define a "String" PropertyType; omit PropertyType for ProfileLevel.
+inline int buildEncSupportedProperties(vtwire::Plist &p) {
+  const int k0 = p.string("PropertyType"), k1 = p.string("ReadWriteStatus");
+  const int kk[2] = {k0, k1};
+  const int vRO = p.string("ReadOnly"), vRW = p.string("ReadWrite");
+  const int vBool[2] = {p.string("Boolean"), vRO};
+  const int vInt[2] = {p.string("Number"), vRW};
+  const int vBoolRW[2] = {p.string("Boolean"), vRW};
+  const int vProfileRW = p.dict(&k1, &vRW, 1);
+  const int n[6] = {
+    p.string("UsingHardwareAcceleratedVideoEncoder"), p.string("AverageBitRate"),
+    p.string("ExpectedFrameRate"), p.string("MaxKeyFrameInterval"), p.string("RealTime"),
+    p.string("ProfileLevel")
+  };
+  const int v[6] = {
+    p.dict(kk, vBool, 2), p.dict(kk, vInt, 2), p.dict(kk, vInt, 2),
+    p.dict(kk, vInt, 2), p.dict(kk, vBoolRW, 2), vProfileRW
+  };
+  return p.dict(n, v, 6);
 }
 
 inline int buildEpbaAttributes(vtwire::Plist &p, uint32_t w, uint32_t h, bool tenBit = false) {

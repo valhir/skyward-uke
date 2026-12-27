@@ -295,6 +295,25 @@ static void test_decoder_robustness(void) {
           "empty unallocated ring decodes cleanly");
     free(buf);
 
+    // Empty and short buffers rejected.
+    uint8_t dummy = 0;
+    CHECK(erhaiTraceDecode(NULL, 0, &hdr, &out, &n, &wrapped) == -1, "null empty buffer rejected");
+    CHECK(erhaiTraceDecode(&dummy, 0, &hdr, &out, &n, &wrapped) == -1, "zero-length buffer rejected");
+    buf = pack_ring(0, 0, 125, 3, NULL, &blen);
+    CHECK(erhaiTraceDecode(buf, sizeof(ErhaiTraceHeader) - 1, &hdr, &out, &n, &wrapped) == -1,
+          "truncated header rejected");
+    free(buf);
+
+    // Unused ring (next=0) with truncated capacity slots rejected; full-size succeeds.
+    buf = pack_ring(4, 0, 125, 3, NULL, &blen);
+    CHECK(erhaiTraceDecode(buf, sizeof(ErhaiTraceHeader), &hdr, &out, &n, &wrapped) == -3,
+          "unused ring header-only truncated rejected");
+    CHECK(erhaiTraceDecode(buf, blen - 1, &hdr, &out, &n, &wrapped) == -3,
+          "unused ring one-byte-short truncated rejected");
+    CHECK(erhaiTraceDecode(buf, blen, &hdr, &out, &n, &wrapped) == 0 && n == 0 && out == NULL,
+          "unused full-size ring decodes cleanly");
+    free(buf);
+
     // Wrapped ring with a zero-kind slot (skipped) and chronological ordering.
     ErhaiTraceEntry slots[4] = {
         mk(500, kErhaiTraceGpuSubmit, 5, 0, 0),

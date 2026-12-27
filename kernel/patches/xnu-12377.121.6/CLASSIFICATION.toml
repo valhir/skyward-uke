@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 157
+local = 158
 platform = 3
 
 [categories]
@@ -1361,3 +1361,9 @@ classification = "sm8635_cliffs"
 summary = "[PATCH] arm64: export unified sm8750_spmi_words lock shared with native kexts"
 risk = "洁净室 APSL-2.0 适配自 erhai ac71efbb；以 XNU 导出的 56B sm8750_spmi_words 原子锁替代私有 piano_spmi_lock，消除内核与 kext 并发访问 SPMI 触发 status 0x9 丢包（SM8635 PMIC arbiter v7 并发通道行为待对照 muyu 实时 FDT/厂商模块核实）"
 duplicate_check = "与 local/muyu-deep-audit-fixes.patch 互补"
+
+[patches."local/muyu-sm8635-s2idle-autowake.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: forward kIOPMSettingAutoWakeCalendarKey to s2idle RTC alarm"
+risk = "洁净室 APSL-2.0 适配自 erhai 6472a90d；新增 piano_sleep_alarm(uint32_t utc) 与 piano_pm_timer()，复用 PMK8550 RTC 闹钟（PPID 0x062，WDT feed 交错及回读校验）支持 pmset schedule wake，过去/等于/清零闹钟均安全忽略或撤防（SM8635 RTC 闹钟唤醒细节待对照 muyu 实时 FDT/厂商模块核实）"
+duplicate_check = "与 local/muyu-sm8635-s2idle-rtc-wdt-feed.patch、local/muyu-sm8635-s2idle-pon-rtc-hardening.patch 互补"

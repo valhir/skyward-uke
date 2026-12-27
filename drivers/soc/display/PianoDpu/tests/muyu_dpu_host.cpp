@@ -1755,6 +1755,235 @@ static void testSm8635RefreshAnd144HzModes() {
   CHECK(modes::classify(liveRestored).hz == 144u);
 }
 
+static void testZ62aPicker120_90_60_120RoundTrip() {
+  // Verify default picker modes {60, 120} round-trip cleanly with allowUnqualified=false
+  // and allowModeTiming=false (no piano-dpu-modes boot-arg required when refreshDb != 0).
+  // 90 Hz is excluded from the default picker (removed after Z62c/Z62d CSOT O81 panel blanking).
+  CHECK(modes::isPickerModeHz(60u));
+  CHECK(!modes::isPickerModeHz(90u));
+  CHECK(modes::isPickerModeHz(120u));
+  CHECK(!modes::isPickerModeHz(144u));
+  CHECK(!modes::isPickerModeHz(48u));
+  CHECK(!modes::isPickerModeHz(30u));
+
+  Sm8635Model m;
+  seedCsotO81Timings(m);
+  Sm8635SlicesIo io{m, false, false, {}};
+  io.allowModeTiming = false;  // matches default storeAllowed() with piano-dpu-modes omitted
+
+  auto doStep = [&](unsigned toHz, unsigned expectFrom, size_t expectDcs, uint8_t b2, uint8_t b3, bool allowUnqual = false) {
+    io.dcsWrites[0].clear();
+    io.dcsWrites[1].clear();
+    modes::Options mo{};
+    mo.hwGatedAhb = true;
+    mo.allowUnqualified = allowUnqual;
+    mo.fixedHz = toHz;
+    bool invalidated = false;
+    const modes::Result r = modes::switchTo(io, toHz, mo, [&]() { invalidated = true; }, []() {});
+    CHECK(!r.why && !r.reverted && r.from == expectFrom && invalidated);
+    const slices::LivePath lp = slices::readPath(io, true);
+    modes::LinkLive live[2] = {modes::readTiming(io, lp.link[0], 0), modes::readTiming(io, lp.link[1], 1)};
+    CHECK(modes::classify(live).hz == toHz);
+    for (unsigned l = 0; l < 2; ++l) {
+      CHECK(io.dcsWrites[l].size() == expectDcs);
+      if (expectDcs == 4u && io.dcsWrites[l].size() == 4u) {
+        CHECK(io.dcsWrites[l][0] == modes::shortWrite(0xffu, 0x10u));
+        CHECK(io.dcsWrites[l][1] == modes::shortWrite(0xfbu, 0x01u));
+        CHECK(io.dcsWrites[l][2] == modes::shortWrite(0xb2u, b2));
+        CHECK(io.dcsWrites[l][3] == (modes::shortWrite(0xb3u, b3) | 0x80000000u));
+      }
+    }
+  };
+
+  // Default picker round-trip: 120 -> 60 -> 120 (pure VFP, zero DCS).
+  doStep(60u, 120u, 0u, 0x00u, 0x00u);
+  doStep(120u, 60u, 0u, 0x00u, 0x00u);
+  // Explicit allowUnqualified still exercises 90 Hz hardware model cleanly.
+  doStep(90u, 120u, 4u, 0x00u, 0x80u, true);
+  doStep(60u, 90u, 4u, 0x91u, 0x40u, true);
+  doStep(120u, 60u, 0u, 0x00u, 0x00u);
+  doStep(60u, 120u, 0u, 0x00u, 0x00u);
+  doStep(90u, 60u, 4u, 0x00u, 0x80u, true);
+  doStep(120u, 90u, 4u, 0x91u, 0x40u, true);
+
+  // 144 Hz remains fail-closed / opt-in: unqualified from=144 stays rejected.
+  {
+    io.allowModeTiming = true;
+    modes::Options mo{};
+    mo.hwGatedAhb = true;
+    mo.allowUnqualified = false;
+    mo.fixedHz = 144u;
+    const modes::Result mr144 = modes::switchTo(io, 144u, mo, []() {}, []() {});
+    CHECK(!mr144.why);
+    mo.fixedHz = 120u;
+    const modes::Result mrFrom144 = modes::switchTo(io, 120u, mo, []() {}, []() {});
+    CHECK(mrFrom144.why && strcmp(mrFrom144.why, "the inherited mode is not qualified for the boot switch") == 0);
+  }
+}
+
+struct WidePorchSlicesIo : Sm8635SlicesIo {
+  uint64_t dmaDelayUs = 0;
+  uint64_t dmaReadyAtUs[2] = {};
+  bool dmaPending[2] = {};
+  unsigned sleepCountDuringDma = 0;
+  bool failFirstDma = false;
+  bool failFirstAck = false;
+  std::vector<uint32_t> dsiTotalAtTrig;
+
+  uint32_t rd(uint64_t pa) {
+    for (unsigned l = 0; l < 2; ++l) {
+      if (dmaPending[l] && m.nowUs() >= dmaReadyAtUs[l]) {
+        dmaPending[l] = false;
+        m.mmio[slices::dsiReg(l, kDsiIntrCtrl)] |= panel::kIntDmaDone;
+        if (failFirstAck && l == 0) {
+          m.mmio[slices::dsiReg(l, panel::kDsiAckErr)] |= 1u;
+          failFirstAck = false;
+        }
+      }
+    }
+    return Sm8635SlicesIo::rd(pa);
+  }
+  bool wr(uint64_t pa, uint32_t v) {
+    for (unsigned l = 0; l < 2; ++l) {
+      if (pa == slices::dsiReg(l, slices::kDsiTrigDma) && v == 1u) {
+        if (l == 0) dsiTotalAtTrig.push_back(m.rd(slices::dsiReg(0, kDsiTotal)));
+        if (dmaDelayUs || failFirstDma) {
+          dmaPending[l] = true;
+          const uint64_t d = failFirstDma ? 60000u : dmaDelayUs;
+          dmaReadyAtUs[l] = m.nowUs() + d;
+          if (l == 1) failFirstDma = false;
+          return true;
+        }
+      }
+    }
+    return Sm8635SlicesIo::wr(pa, v);
+  }
+  void sleepMs(uint32_t ms) {
+    if (dmaPending[0] || dmaPending[1]) {
+      ++sleepCountDuringDma;
+      // Model XNU IOSleep(1) oversleeping by 4 ms under load.
+      m.advanceTo(m.nowUsVal + uint64_t(ms) * 4000ull);
+      return;
+    }
+    Sm8635SlicesIo::sleepMs(ms);
+  }
+};
+
+static void testZ62cModeSwitchWidePorchAndSpin() {
+  // 1. 120 -> 90 Hz: DMA takes 500 us (> old 250 us spin cutoff). Must keep tight-polling
+  //    inside the 90 Hz porch without calling sleepMs(1), and succeed cleanly.
+  {
+    Sm8635Model m;
+    seedCsotO81Timings(m);
+    WidePorchSlicesIo io{{m, false, false, {}}};
+    io.dmaDelayUs = 500u;
+    modes::Options mo{};
+    mo.hwGatedAhb = true;
+    mo.allowUnqualified = true;
+    mo.fixedHz = 90u;
+    const modes::Result r = modes::switchTo(io, 90u, mo, []() {}, []() {});
+    CHECK(!r.why && !r.reverted && r.from == 120u);
+    CHECK(io.sleepCountDuringDma == 0u);
+    CHECK(io.dsiTotalAtTrig.size() == 1u && (io.dsiTotalAtTrig[0] >> 16) == 3079u);
+    CHECK(r.dcsDiag.valid && r.dcsDiag.elapsedUs >= 500u && r.dcsDiag.elapsedUs < r.dcsDiag.blankUs);
+
+    // 2. 90 -> 120 Hz: must send 120 Hz DCS while STILL in 90 Hz wide porch (vtotal=3080),
+    //    BEFORE shrinking timing down to 2310 (26-line VFP).
+    io.dsiTotalAtTrig.clear();
+    io.sleepCountDuringDma = 0u;
+    mo.fixedHz = 120u;
+    const modes::Result rBack = modes::switchTo(io, 120u, mo, []() {}, []() {});
+    CHECK(!rBack.why && !rBack.reverted && rBack.from == 90u);
+    CHECK(io.sleepCountDuringDma == 0u);
+    CHECK(io.dsiTotalAtTrig.size() == 1u && (io.dsiTotalAtTrig[0] >> 16) == 3079u);
+    const slices::LivePath lp = slices::readPath(io, true);
+    modes::LinkLive live[2] = {modes::readTiming(io, lp.link[0], 0), modes::readTiming(io, lp.link[1], 1)};
+    CHECK(modes::classify(live).hz == 120u);
+  }
+
+  // 3. SM8635 DSI 6G v2.8 next-frame completion: DMA finishes cleanly at ~blankUs + 9.2 ms
+  //    (inside the following frame's VFP) with done=1/1, ack=0. Must succeed cleanly.
+  {
+    Sm8635Model m;
+    seedCsotO81Timings(m);
+    WidePorchSlicesIo io{{m, false, false, {}}};
+    io.dmaDelayUs = 11500u;
+    modes::Options mo{};
+    mo.hwGatedAhb = true;
+    mo.allowUnqualified = true;
+    mo.fixedHz = 90u;
+    const modes::Result r = modes::switchTo(io, 90u, mo, []() {}, []() {});
+    CHECK(!r.why && !r.reverted && r.dcsDiag.valid && r.dcsDiag.done[0] && r.dcsDiag.done[1]);
+    CHECK(r.dcsDiag.elapsedUs >= r.dcsDiag.blankUs);
+    const slices::LivePath lp = slices::readPath(io, true);
+    modes::LinkLive live[2] = {modes::readTiming(io, lp.link[0], 0), modes::readTiming(io, lp.link[1], 1)};
+    CHECK(modes::classify(live).hz == 90u);
+  }
+
+  // 4. 120 -> 90 Hz failure rollback (ACK error): restore must send 120 Hz DCS while STILL
+  //    in 90 Hz wide porch (vtotal=3080), THEN shrink back to 2310, populating both diags.
+  {
+    Sm8635Model m;
+    seedCsotO81Timings(m);
+    WidePorchSlicesIo io{{m, false, false, {}}};
+    io.dmaDelayUs = 400u;
+    io.failFirstAck = true;
+    modes::Options mo{};
+    mo.hwGatedAhb = true;
+    mo.allowUnqualified = true;
+    mo.fixedHz = 90u;
+    const modes::Result r = modes::switchTo(io, 90u, mo, []() {}, []() {});
+    CHECK(r.why && r.reverted && !r.restoreWhy);
+    CHECK(r.dcsDiag.valid && r.restoreDcsDiag.valid);
+    CHECK(io.dsiTotalAtTrig.size() == 2u);
+    if (io.dsiTotalAtTrig.size() == 2u) {
+      CHECK((io.dsiTotalAtTrig[0] >> 16) == 3079u);
+      CHECK((io.dsiTotalAtTrig[1] >> 16) == 3079u);
+    }
+    const slices::LivePath lp = slices::readPath(io, true);
+    modes::LinkLive live[2] = {modes::readTiming(io, lp.link[0], 0), modes::readTiming(io, lp.link[1], 1)};
+    CHECK(modes::classify(live).hz == 120u);
+  }
+
+  // 5. 120 -> 90 Hz hard timeout (50 ms): controller still owns FIFO so restore skips DCS,
+  //    yet stageTiming() MUST still restore INTF/DSI timing back to 120 Hz.
+  {
+    Sm8635Model m;
+    seedCsotO81Timings(m);
+    WidePorchSlicesIo io{{m, false, false, {}}};
+    io.dmaDelayUs = 400u;
+    io.failFirstDma = true;
+    modes::Options mo{};
+    mo.hwGatedAhb = true;
+    mo.allowUnqualified = true;
+    mo.fixedHz = 90u;
+    const modes::Result r = modes::switchTo(io, 90u, mo, []() {}, []() {});
+    CHECK(r.why && r.reverted && r.restoreWhy);
+    const slices::LivePath lp = slices::readPath(io, true);
+    modes::LinkLive live[2] = {modes::readTiming(io, lp.link[0], 0), modes::readTiming(io, lp.link[1], 1)};
+    CHECK(modes::classify(live).hz == 120u);
+  }
+
+  // 4. 120 -> 60 -> 120 Hz: pure VFP (0 DCS packets) and 60 Hz rate verification spans >= 50 ms.
+  {
+    Sm8635Model m;
+    seedCsotO81Timings(m);
+    Sm8635SlicesIo io{m, false, false, {}};
+    modes::Options mo{};
+    mo.hwGatedAhb = true;
+    mo.allowUnqualified = false;
+    mo.fixedHz = 60u;
+    const modes::Result r60 = modes::switchTo(io, 60u, mo, []() {}, []() {});
+    CHECK(!r60.why && !r60.reverted && r60.from == 120u);
+    CHECK(io.dcsWrites[0].empty() && io.dcsWrites[1].empty());
+    CHECK(r60.rate.lockstep && r60.rate.frames[0] >= 3u && r60.rate.us >= 48000u);
+    mo.fixedHz = 120u;
+    const modes::Result r120 = modes::switchTo(io, 120u, mo, []() {}, []() {});
+    CHECK(!r120.why && !r120.reverted && r120.from == 60u);
+    CHECK(io.dcsWrites[0].empty() && io.dcsWrites[1].empty());
+  }
+}
+
 static void testVig2xQseedScaling() {
   // 0. Live winZ22-16k SM8635 QSEED version 0x3003 is accepted while unknown versions remain rejected.
   CHECK(scale::isSupportedQseed4Version(scale::kQseed4Sm8635Version));
@@ -4331,6 +4560,8 @@ int main() {
   testDpuCursorModuleAndFaultGrading();
   testRevertFullRestoreAndReadbackMismatch();
   testSm8635RefreshAnd144HzModes();
+  testZ62aPicker120_90_60_120RoundTrip();
+  testZ62cModeSwitchWidePorchAndSpin();
   testVig2xQseedScaling();
   testPageGranularity4kAnd16k();
   testDpuSmmuDirtyCleanAndTlb();

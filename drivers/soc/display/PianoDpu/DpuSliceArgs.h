@@ -47,7 +47,7 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   }
   args.refreshDb = argNumber("piano-dpu-refresh-db", 1, 0, 2);
   args.idleRefresh = argNumber("piano-dpu-idle-refresh", 0, 0, 2);
-  args.vrrMinHz = argNumber("native-gop-display-vrr-min-hz", args.idleRefresh != 0u ? 30u : 0u, 0, 240);
+  args.vrrMinHz = argNumber("native-gop-display-vrr-min-hz", args.idleRefresh >= 2u ? 30u : (args.idleRefresh != 0u ? 60u : 0u), 0, 240);
   args.modeHz = modes::bootModeHz(argNumber("piano-dpu-modes", 0, 0, UINT32_MAX));
   args.refreshTest = argNumber("piano-dpu-refresh-test", 0, 0, 1000);
   args.policy.idleMs = argNumber("piano-dpu-refresh-idle", 1000, 100, 60000);

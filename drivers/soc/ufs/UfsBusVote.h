@@ -166,3 +166,102 @@ static inline void sync (Port &port, VoteState &st, bool active, bool force = fa
 }
 
 }  // namespace ufs_bus
+
+// Freestanding SM8635 (muyu) UFS CPU iowait boost client state machine.
+// Mirrors ufs_bus::sync() lock-free drain-loop + cooldown + forceRelease guarantees
+// for MuyuThermal's "muyu-storage-boost" platform function.
+namespace ufs_cpu_boost {
+
+struct BoostState {
+  bool enabled = true;
+  uint32_t desired = 0u;       // 1 = boost engaged, 0 = released
+  uint32_t sent = 0u;          // last successfully delivered state
+  uint32_t forceRelease = 0u;  // bypass cooldown on quiesce/suspend/stop
+  uint32_t sending = 0u;       // serialized sender flag (lock-free drain loop)
+  uint64_t lastSentTick = 0ull;
+  uint64_t lastFailTick = 0ull;
+  uint64_t boostsUp = 0ull;
+  uint64_t boostsDown = 0ull;
+  uint64_t refreshes = 0ull;
+  uint64_t sendErrors = 0ull;
+};
+
+// Port:
+//   uint64_t now();
+//   uint64_t retryCooldownTicks();
+//   uint64_t refreshIntervalTicks();  // 0 disables periodic lease refresh
+//   bool sendBoost(bool active);
+template <class Port>
+static inline void sync (Port &port, BoostState &st, bool active, bool force = false)
+{
+  const bool enabled = __atomic_load_n (&st.enabled, __ATOMIC_ACQUIRE);
+  const uint32_t want = (enabled && active) ? 1u : 0u;
+
+  __atomic_store_n (&st.desired, want, __ATOMIC_SEQ_CST);
+  if (force && want == 0u) {
+    __atomic_store_n (&st.forceRelease, 1u, __ATOMIC_SEQ_CST);
+  } else {
+    const uint32_t curSent = __atomic_load_n (&st.sent, __ATOMIC_ACQUIRE);
+    if (curSent == want && __atomic_load_n (&st.forceRelease, __ATOMIC_RELAXED) == 0u) {
+      if (want == 0u) return;
+      const uint64_t refresh = port.refreshIntervalTicks ();
+      const uint64_t last = __atomic_load_n (&st.lastSentTick, __ATOMIC_RELAXED);
+      const uint64_t now = port.now ();
+      if (refresh == 0ull || (now >= last && (now - last) < refresh)) return;
+    }
+  }
+
+  for (;;) {
+    if (__atomic_exchange_n (&st.sending, 1u, __ATOMIC_ACQ_REL) != 0u) {
+      return;
+    }
+    bool hadFail = false;
+    for (;;) {
+      const uint32_t d = __atomic_load_n (&st.desired, __ATOMIC_SEQ_CST);
+      const uint32_t s = __atomic_load_n (&st.sent, __ATOMIC_ACQUIRE);
+      const uint32_t f = __atomic_exchange_n (&st.forceRelease, 0u, __ATOMIC_SEQ_CST);
+      const uint64_t now = port.now ();
+      const uint64_t refresh = port.refreshIntervalTicks ();
+      const uint64_t last = __atomic_load_n (&st.lastSentTick, __ATOMIC_RELAXED);
+      const bool needRefresh = (d != 0u && s != 0u && refresh != 0ull && now >= last && (now - last) >= refresh);
+      if (d == s && f == 0u && !needRefresh) {
+        break;
+      }
+      const uint64_t failTick = __atomic_load_n (&st.lastFailTick, __ATOMIC_RELAXED);
+      if (f == 0u && failTick != 0ull) {
+        const uint64_t cool = port.retryCooldownTicks ();
+        if (now >= failTick && (now - failTick) < cool) {
+          hadFail = true;
+          break;
+        }
+      }
+      const bool isUp = (d != 0u);
+      const bool ok = port.sendBoost (isUp);
+      if (ok) {
+        __atomic_store_n (&st.lastSentTick, now ? now : 1ull, __ATOMIC_RELAXED);
+        __atomic_store_n (&st.sent, isUp ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n (&st.lastFailTick, 0ull, __ATOMIC_RELAXED);
+        if (isUp) {
+          if (needRefresh) __atomic_fetch_add (&st.refreshes, 1ull, __ATOMIC_RELAXED);
+          else __atomic_fetch_add (&st.boostsUp, 1ull, __ATOMIC_RELAXED);
+        } else {
+          __atomic_fetch_add (&st.boostsDown, 1ull, __ATOMIC_RELAXED);
+        }
+      } else {
+        __atomic_store_n (&st.lastFailTick, now ? now : 1ull, __ATOMIC_RELAXED);
+        __atomic_fetch_add (&st.sendErrors, 1ull, __ATOMIC_RELAXED);
+        hadFail = true;
+        break;
+      }
+    }
+    __atomic_store_n (&st.sending, 0u, __ATOMIC_SEQ_CST);
+
+    const uint32_t dAfter = __atomic_load_n (&st.desired, __ATOMIC_SEQ_CST);
+    const uint32_t sAfter = __atomic_load_n (&st.sent, __ATOMIC_SEQ_CST);
+    const uint32_t fAfter = __atomic_load_n (&st.forceRelease, __ATOMIC_SEQ_CST);
+    if (fAfter != 0u) continue;
+    if (dAfter == sAfter || hadFail) return;
+  }
+}
+
+}  // namespace ufs_cpu_boost

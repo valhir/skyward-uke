@@ -81,7 +81,7 @@ public:
     };
     enum : uint32_t {
         PreemptSwitchTimeoutUs=1000000,   /* switch watchdog 1 s (never lengthened) */
-        PreemptStrandedUs=2000000,        /* a ring-1 job unreached for 2 s */
+        PreemptStrandedUs=5000000,        /* a ring-1 job unreached for 5 s (one workgroup may take seconds) */
         PreemptAgingUs=24000,
         PreemptAgingDefaultUs=24000,
         PreemptAgingMinUs=1000,

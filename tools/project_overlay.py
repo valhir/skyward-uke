@@ -371,6 +371,32 @@ DAILY_DRIVER_SUITE_SPECS: tuple[dict[str, object], ...] = (
         ),
     },
     {
+        "name": "piano-wifi-supplicant",
+        "source_dir": "userland/wifi-services/piano-wifi-supplicant",
+        "build_cmd": (
+            "env",
+            "PAGESIZE=16384",
+            "OUT_DIR=<out>/piano-wifi-supplicant",
+            "bash",
+            "userland/wifi-services/piano-wifi-supplicant/build.sh",
+        ),
+        "signed_macho": True,
+        "entries": (
+            {
+                "artifact": "piano-wifi-supplicant/install/usr/local/libexec/piano-wifi-supplicant",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/libexec/piano-wifi-supplicant",
+                "mode": "0755",
+                "runtime_link": "/usr/local/libexec/piano-wifi-supplicant",
+            },
+            {
+                "artifact": "piano-wifi-supplicant/install/Library/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist",
+                "target": f"{DAILY_DRIVER_SUPPORT_ROOT}/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist",
+                "mode": "0644",
+                "runtime_link": "/Library/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist",
+            },
+        ),
+    },
+    {
         "name": "PianoVideoService.bundle",
         "source_dir": "userland/video-service",
         "build_cmd": (

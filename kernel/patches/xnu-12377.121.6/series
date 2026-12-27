@@ -231,3 +231,4 @@ local/arm64-suspend-CPUs-only-from-launchd-on.patch
 local/muyu-sm8635-s2idle-pon-diag-and-latch.patch
 local/muyu-sm8635-rpmh-proxy-slots.patch
 local/muyu-sm8635-share-spmi-lock.patch
+local/muyu-sm8635-s2idle-autowake.patch

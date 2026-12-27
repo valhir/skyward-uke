@@ -145,7 +145,7 @@ void readArgs()
   gArgs.encStage = clampArg("piano-video-enc-stage", 0u, 2u);
   gArgs.encProfile = bootArgI32("piano-video-enc-profile", -1);
   gArgs.encLevel = bootArgI32("piano-video-enc-level", -1);
-  gArgs.encDbgMask = bootArg("piano-video-enc-dbg-mask", encode::kDebugLogErrFatalHigh);
+  gArgs.encDbgMask = bootArg("piano-video-enc-dbg-mask", encode::kDebugLogErrFatalHigh); // default 0x1c (FATAL|ERROR|HIGH); 待对照 muyu 实时 FDT/厂商模块核实
   gArgs.encFlags = bootArg("piano-video-enc-flags", 0u);
   gArgs.enc10Bit = bootArg("piano-video-enc-10bit", 1u) ? 1u : 0u;
 }
@@ -176,7 +176,7 @@ EncSysctlEntry gEncSysctls[7] = {
     {{}, "piano_video_enc_stage", "PianoVideo enc kPropStage override (0=auto, 1..2)", reinterpret_cast<int32_t *>(&gArgs.encStage), 0, 2},
     {{}, "piano_video_enc_profile", "PianoVideo enc kPropProfile override (-1=auto)", &gArgs.encProfile, -1, 0x7fffffff},
     {{}, "piano_video_enc_level", "PianoVideo enc kPropLevel override (-1=auto)", &gArgs.encLevel, -1, 0x7fffffff},
-    {{}, "piano_video_enc_dbg_mask", "PianoVideo enc Q2 debug log mask (default 0x0b)", reinterpret_cast<int32_t *>(&gArgs.encDbgMask), 0, 0x7fffffff},
+    {{}, "piano_video_enc_dbg_mask", "PianoVideo enc Q2 debug log mask (default 0x1c)", reinterpret_cast<int32_t *>(&gArgs.encDbgMask), 0, 0x7fffffff},
     {{}, "piano_video_enc_flags", "PianoVideo enc diag skip/mode bitmask (0=default)", reinterpret_cast<int32_t *>(&gArgs.encFlags), 0, 0x7fffffff},
     {{}, "piano_video_enc_10bit", "PianoVideo enc HEVC Main10 (x420/P010) enable (0..1)", reinterpret_cast<int32_t *>(&gArgs.enc10Bit), 0, 1},
 };

@@ -66,8 +66,8 @@ volatile int32_t sm8750_bt_stage = 0;
 bool qbt_bt_trace_enabled = false;
 bool qbt_bt_wait_baseline = false;
 volatile uint32_t qbt_bt_lemask = 1;
-volatile uint32_t qbt_bt_coex_clamp = 0;
-volatile uint32_t qbt_bt_le_dedup = 0;
+volatile uint32_t qbt_bt_coex_clamp = 1;
+volatile uint32_t qbt_bt_le_dedup = 1;
 
 uint64_t qbt_bt_uptime_ms(void)
 {
@@ -939,8 +939,8 @@ bool Sm8750Bluetooth::start(IOService *provider)
   qbt_bt_wait_baseline = gArgs.level == 5 && qbt_bt_trace_enabled &&
                         bootArg("sm8750-bt-wait-baseline", 0) == 1;
   qbt_bt_lemask = bootArg("sm8750-bt-lemask", 1) == 1 ? 1 : 0;
-  qbt_bt_coex_clamp = bootArg("sm8750-bt-coex-clamp", 0) == 1 ? 1u : 0u;
-  qbt_bt_le_dedup = bootArg("sm8750-bt-le-dedup", 0) == 1 ? 1u : 0u;
+  qbt_bt_coex_clamp = bootArg("sm8750-bt-coex-clamp", 1) == 1 ? 1u : 0u;
+  qbt_bt_le_dedup = bootArg("sm8750-bt-le-dedup", 1) == 1 ? 1u : 0u;
   if (gArgs.level == 5) {
     note("bt-lemask1: sm8750-bt-lemask=%u sm8750-bt-sco-mode=%u (1=hw mSBC<->PCM over HCI, 0=transparent) "
          "sm8750-bt-coex-clamp=%u sm8750-bt-le-dedup=%u",

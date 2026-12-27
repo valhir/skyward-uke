@@ -630,13 +630,15 @@ static void testEncHfiGen2ContractForCodec(pianovideo::encode::Codec codec, uint
   CHECK(owner.gotOpen && !owner.sawSubscribe);
   CHECK(owner.bsQueuedBeforeStartAck == 0u && owner.bsQueuedAfterStartAck == enc::kEncSlots);
 
-  // Verify Q2 debug config (0x0300000a=0, 0x0300000b=0x0b) sent on sid=0 port=0 before CmdOpen.
+  // Verify Q2 debug config (0x0300000a=0, 0x0300000b=0x1c) sent on sid=0 port=0 before CmdOpen.
+  static_assert(enc::kDebugLogErrFatalHigh == 0x0000001cu, "FATAL|ERROR|HIGH must be 0x1c");
+  CHECK(cfg.diagDbgMask == 0x0000001cu);
   auto *pDbgCfg = owner.findProp(enc::kPropDebugConfig, enc::kPortNone);
   auto *pDbgLvl = owner.findProp(enc::kPropDebugLogLevel, enc::kPortNone);
   CHECK(pDbgCfg && pDbgCfg->headerSid == 0u && pDbgCfg->payloadInfo == enc::kPayloadU32Enum &&
         pDbgCfg->data.size() == 1u && pDbgCfg->data[0] == enc::kDebugConfigDefault);
   CHECK(pDbgLvl && pDbgLvl->headerSid == 0u && pDbgLvl->payloadInfo == enc::kPayloadU32Enum &&
-        pDbgLvl->data.size() == 1u && pDbgLvl->data[0] == enc::kDebugLogErrFatalHigh);
+        pDbgLvl->data.size() == 1u && pDbgLvl->data[0] == 0x0000001cu);
   CHECK(owner.sent.size() >= 3u && owner.sent[0].type == enc::kPropDebugConfig &&
         owner.sent[1].type == enc::kPropDebugLogLevel && owner.sent[2].type == enc::CmdOpen);
 
@@ -1050,13 +1052,79 @@ static void testHevc10BitAndAdaptivePipe()
     CHECK(cfg[1] == 0x02u && cfg[16] == 0xfdu && cfg[17] == 0xfau && cfg[18] == 0xfau);
   }
 
-  // 5. Epba 10-bit attributes advertise x420 + BytesPerRowAlignment=256 + ProfileLevel matchers.
+  // 5. Epba 10-bit attributes + ProfileLevel (13 H.265 Table A.8 levels, -12902 reject) + no "String" PropertyType.
   {
-    CHECK(vte::isHevcMain10ProfileLevel("HEVC_Main10_AutoLevel"));
-    CHECK(vte::isHevcMain10ProfileLevel("HEVC_Main10_5_1"));
-    CHECK(!vte::isHevcMain10ProfileLevel("HEVC_Main_AutoLevel"));
-    CHECK(vte::isHevcMain8ProfileLevel("HEVC_Main_AutoLevel"));
-    CHECK(!vte::isHevcMain8ProfileLevel("HEVC_Main10_AutoLevel"));
+    const char *const kAllLevels[] = {
+        "1_0", "2_0", "2_1", "3_0", "3_1", "4_0", "4_1", "5_0", "5_1", "5_2", "6_0", "6_1", "6_2",
+        "AutoLevel",
+    };
+    for (const char *lvl : kAllLevels) {
+      char s8[48] = {}, s10[48] = {};
+      snprintf(s8, sizeof s8, "HEVC_Main_%s", lvl);
+      snprintf(s10, sizeof s10, "HEVC_Main10_%s", lvl);
+      CHECK(vte::isHevcMain8ProfileLevel(s8));
+      CHECK(!vte::isHevcMain10ProfileLevel(s8));
+      CHECK(vte::isHevcMain10ProfileLevel(s10));
+      CHECK(!vte::isHevcMain8ProfileLevel(s10));
+
+      bool tenBit = false;
+      CHECK(vte::applyEncProfileLevel(3u, true, false, tenBit, s10) == 0 && tenBit);
+      CHECK(vte::applyEncProfileLevel(3u, true, false, tenBit, s8) == 0 && !tenBit);
+    }
+
+    const char *const kInvalidLevels[] = {
+        "HEVC_Main_7_0", "HEVC_Main10_7_0", "HEVC_Main_1_1", "HEVC_Main10_4_2",
+        "HEVC_Main10", "HEVC_Main_", "HEVC_Main_3_0_extra", "HEVC_Main10_6_2x",
+        "HEVC_Main12_AutoLevel", "HEVC_Main444_AutoLevel", "", "Bogus",
+    };
+    for (const char *bad : kInvalidLevels) {
+      CHECK(!vte::isHevcMain8ProfileLevel(bad));
+      CHECK(!vte::isHevcMain10ProfileLevel(bad));
+      bool tenBit = false;
+      CHECK(vte::applyEncProfileLevel(3u, true, false, tenBit, bad) == -12902 && !tenBit);
+      tenBit = true;
+      CHECK(vte::applyEncProfileLevel(3u, true, false, tenBit, bad) == -12902 && tenBit);
+    }
+    {
+      bool tenBit = false;
+      CHECK(vte::applyEncProfileLevel(3u, true, false, tenBit, nullptr) == -12902);
+      CHECK(vte::applyEncProfileLevel(3u, true, false, tenBit, "H264_High_AutoLevel") == -12902);
+      CHECK(vte::applyEncProfileLevel(1u, true, false, tenBit, "H264_High_AutoLevel") == 0);
+      CHECK(vte::applyEncProfileLevel(1u, true, false, tenBit, "HEVC_Main10_5_1") == -12910);
+      CHECK(vte::applyEncProfileLevel(3u, false, false, tenBit, "HEVC_Main10_5_1") == -12910);
+      CHECK(vte::applyEncProfileLevel(3u, true, true, tenBit, "HEVC_Main10_5_1") == -12903);
+      tenBit = true;
+      CHECK(vte::applyEncProfileLevel(3u, true, true, tenBit, "HEVC_Main_5_1") == -12903);
+    }
+
+    // Supported encoder properties must not emit invalid PropertyType "String".
+    {
+      vtwire::Plist sp;
+      const int spTop = vte::buildEncSupportedProperties(sp);
+      uint8_t spBuf[768] = {};
+      const uint32_t spLen = sp.write(spTop, spBuf, sizeof spBuf);
+      CHECK(spLen > 40u);
+      vte::BplistReader sbr;
+      CHECK(sbr.parse(spBuf, spLen));
+      bool sawProfileLevel = false, profileHasRW = false, profileHasPT = false, sawStringPT = false;
+      sbr.forEachDict(sbr.topObject, [&](const char *propKey, uint64_t propValRef) {
+        char pt[32] = {}, rw[32] = {};
+        bool hasPT = false, hasRW = false;
+        sbr.forEachDict(propValRef, [&](const char *ak, uint64_t avRef) {
+          if (!strcmp(ak, "PropertyType") && sbr.asString(avRef, pt, sizeof pt)) hasPT = true;
+          if (!strcmp(ak, "ReadWriteStatus") && sbr.asString(avRef, rw, sizeof rw)) hasRW = true;
+          return true;
+        });
+        if (hasPT && !strcmp(pt, "String")) sawStringPT = true;
+        if (!strcmp(propKey, "ProfileLevel")) {
+          sawProfileLevel = true;
+          profileHasPT = hasPT;
+          profileHasRW = (hasRW && !strcmp(rw, "ReadWrite"));
+        }
+        return true;
+      });
+      CHECK(sawProfileLevel && profileHasRW && !profileHasPT && !sawStringPT);
+    }
 
     vtwire::Plist p;
     const int top = vte::buildEpbaAttributes(p, 3840, 2160, true);

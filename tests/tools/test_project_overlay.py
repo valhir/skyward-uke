@@ -1280,6 +1280,7 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
                 "boot-switch",
                 "nvram-persist",
                 "state-watch",
+                "piano-wifi-supplicant",
                 "PianoVideoService.bundle",
             ],
         )
@@ -1367,6 +1368,19 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
         self.assertEqual(
             manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.state-watch.plist"],
             "/Library/Application Support/Muyu/LaunchDaemons/org.muyu.state-watch.plist",
+        )
+        self.assertIn("Library/Application Support/Muyu/libexec/piano-wifi-supplicant", paths)
+        self.assertIn(
+            "Library/Application Support/Muyu/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist",
+            paths,
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/usr/local/libexec/piano-wifi-supplicant"],
+            "/Library/Application Support/Muyu/libexec/piano-wifi-supplicant",
+        )
+        self.assertEqual(
+            manifest["runtime_links"]["/Library/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist"],
+            "/Library/Application Support/Muyu/LaunchDaemons/org.muyu.piano-wifi-supplicant.plist",
         )
         self.assertNotIn("Library/Input Methods", manifest["mounts"])
         self.assertIn(

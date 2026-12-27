@@ -97,7 +97,6 @@ tokens = [
   "piano-wifi-apple80211=1",
   "piano-wifi-sheng=511",
   "piano-wifi-native-boot=1",
-  "piano-wifi-boot-on=1",
   "piano-wifi-phy=3",
   "native-gop-display-flip-lossless=1",
   "native-gop-display-copy-threads=6",
@@ -105,7 +104,7 @@ tokens = [
   "piano-dpu-clean-threads=2",
   "sheng-gpu-frame-hold=6",
   "muyu-thermal-off=0",
-  "muyu-thermal-shutdown=0",
+  "muyu-thermal-shutdown=1",
   "muyu-thermal-performance=1",
 ]
 

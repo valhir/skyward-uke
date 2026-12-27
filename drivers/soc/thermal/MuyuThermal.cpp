@@ -206,6 +206,89 @@ static inline uint64_t computeCpuBusVoteKbps(bool darkPark, bool high, bool mid,
     return 0ull;
 }
 
+// SM8635 (muyu/cliffs) modest storage-I/O iowait boost floor assumptions
+// (APC1 SRB=1 safe interactive/handoff knees; does NOT reuse input-boost or touch gTouchEvents):
+//   dom0 (E-A520, cpu 0..2): 1478.4 MHz (~73% of 2016.0 MHz max)
+//   dom1 (P-A720, cpu 3..6): 1593.6 MHz (~57% of 2803.2 MHz max)
+//   dom2 (Prime-X4, cpu 7):  1651.2 MHz (~55% of 3014.4 MHz max)
+// 待对照 muyu 实时 FDT/厂商模块核实 (live SM8635 OPP table / SRB rail floor / vendor iowait boost tuning).
+static constexpr uint32_t kStorageBoostFloorKhz[3] = {1478400u, 1593600u, 1651200u};
+static constexpr uint32_t kStorageBoostFloorPct[3] = {73u, 57u, 55u};
+static constexpr uint64_t kStorageBoostDefaultTimeoutMs = 500ull; // safety lease; normal release is immediate via active=0
+static constexpr uint64_t kStorageBoostMaxTimeoutMs = 5000ull;
+
+struct StorageBoostPolicy {
+    uint64_t untilMs = 0ull;   // 0 = disengaged; >0 = engaged until uptime ms deadline
+    uint64_t engages = 0ull;
+    uint64_t releases = 0ull;
+    uint64_t expiries = 0ull;
+    uint64_t rejectedSleep = 0ull;
+
+    static inline uint64_t resolveTimeoutMs(uint64_t reqMs) {
+        if (reqMs == 0ull) return kStorageBoostDefaultTimeoutMs;
+        return reqMs > kStorageBoostMaxTimeoutMs ? kStorageBoostMaxTimeoutMs : reqMs;
+    }
+
+    // Returns true if state transitioned from disengaged/expired -> engaged.
+    bool engage(uint64_t nowMs, bool blockedByPowerOrThermal, uint64_t reqTimeoutMs = 0ull) {
+        if (blockedByPowerOrThermal) {
+            __atomic_fetch_add(&rejectedSleep, 1ull, __ATOMIC_RELAXED);
+            return false;
+        }
+        const uint64_t timeoutMs = resolveTimeoutMs(reqTimeoutMs);
+        const uint64_t deadline = (nowMs > UINT64_MAX - timeoutMs) ? UINT64_MAX : (nowMs + timeoutMs);
+        const uint64_t nonZeroDeadline = deadline ? deadline : 1ull;
+        const uint64_t prev = __atomic_exchange_n(&untilMs, nonZeroDeadline, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&engages, 1ull, __ATOMIC_RELAXED);
+        return prev == 0ull || nowMs >= prev;
+    }
+
+    // Returns true if a previously engaged boost was cleared.
+    bool release() {
+        const uint64_t prev = __atomic_exchange_n(&untilMs, 0ull, __ATOMIC_ACQ_REL);
+        if (prev != 0ull) {
+            __atomic_fetch_add(&releases, 1ull, __ATOMIC_RELAXED);
+            return true;
+        }
+        return false;
+    }
+
+    // Returns active deadline ms, or 0 if disengaged/blocked/expired (clearing lazily via CAS).
+    uint64_t activeUntilMs(uint64_t nowMs, bool blockedByPowerOrThermal) {
+        uint64_t u = __atomic_load_n(&untilMs, __ATOMIC_ACQUIRE);
+        if (u == 0ull) return 0ull;
+        if (blockedByPowerOrThermal) {
+            release();
+            return 0ull;
+        }
+        if (nowMs >= u) {
+            if (__atomic_compare_exchange_n(&untilMs, &u, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_fetch_add(&expiries, 1ull, __ATOMIC_RELAXED);
+            }
+            return 0ull;
+        }
+        return u;
+    }
+
+    uint32_t floorKhz(unsigned domain, uint64_t nowMs, uint32_t thermalCapKhz,
+                      bool blockedByPowerOrThermal) {
+        if (domain >= 3u) return 0u;
+        if (!activeUntilMs(nowMs, blockedByPowerOrThermal)) return 0u;
+        const uint32_t floor = kStorageBoostFloorKhz[domain];
+        if (thermalCapKhz != 0u && thermalCapKhz < floor) return thermalCapKhz;
+        return floor;
+    }
+
+    uint32_t floorPct(unsigned domain, uint64_t nowMs, uint32_t thermalCapPct,
+                      bool blockedByPowerOrThermal) {
+        if (domain >= 3u) return 0u;
+        if (!activeUntilMs(nowMs, blockedByPowerOrThermal)) return 0u;
+        const uint32_t floor = kStorageBoostFloorPct[domain];
+        if (thermalCapPct != 0u && thermalCapPct < floor) return thermalCapPct;
+        return floor;
+    }
+};
+
 } // namespace muyu_thermal_policy
 
 #ifndef MUYU_THERMAL_POLICY_HOST_TEST
@@ -438,6 +521,9 @@ static int gEdgeFrameRole = 0;   // 0 = off (default), 1 = work-interval thread-
 static int gEdgeThreePset = 0;   // 0 = off (default), 1 = diagnostic-only selectCluster() telemetry (csw cannot migrate threads)
 static int gBgQosEcorePin = 0;   // 0 = off (default), 1 = diagnostic-only BG/Util E-core pin telemetry (csw cannot migrate threads)
 static int gBgOffPrime = 1;      // 1 = on (default), sched_perfcontrol_inherit_recommendation_from_tg(UTILITY/BACKGROUND, false); 0 = off
+static int gStorageBoostEnabled = 1; // 1 = on (default), "muyu-storage-boost" modest CPU floor during active UFS I/O (boot-arg muyu-storage-boost=0 disables)
+static muyu_thermal_policy::StorageBoostPolicy gStorageBoost;
+static struct sysctl_oid gStorageBoostOid;
 static int gCpuidleGovEnable = 0;    // A4: 0 = legacy/disabled (default), 1 = predictive mode in gCpuidleGov (boot-arg piano-cpuidle-gov)
 static int gTimerRegistryEnable = 1; // A3: 1 = record periodic timer fires in gTimerRegistry by default (boot-arg muyu-timer-registry=0 disables)
 static int gTimerGovLoopSlot = -1;
@@ -1586,6 +1672,59 @@ struct PublishCache {
 
 static PublishCache gPublishCache;
 
+static void raiseToStorageBoost(uint64_t nowMs)
+{
+    if (!__atomic_load_n(&gStorageBoostEnabled, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gPanelDark, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u) return;
+    if (!__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+        !schedGovernorActive()) return;
+    CallbackScope scope;
+    if (!scope.admitted) return;
+    // Note: Immediate RiseOnly commit holds across kMinDownHoldUs + kDownRateLimitUs;
+    // controlThread also applies effRoleFloor while engaged. Follow-up can plumb
+    // StorageBoostPolicy directly into SchedulerCallbacks.inc if csw dips show up on HW.
+    for (unsigned d = 0; d < schedState.domainCount && d < SchedState::kMaxDomains; ++d) {
+        const auto &dom = schedState.domains[d];
+        if (!__atomic_load_n(&dom.count, __ATOMIC_ACQUIRE) || !schedState.ep[d].ready() || !schedState.fcLock[d])
+            continue;
+        auto &ds = schedState.sched[d];
+        const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
+        const uint32_t capKhz = capIdx < dom.count ? dom.levels[capIdx].khz : schedState.maxKhz[d];
+        const uint32_t floorKhz = gStorageBoost.floorKhz(d, nowMs, capKhz, false);
+        if (!floorKhz) continue;
+        const unsigned target = ds.clampLevel(governor::slowestAtLeast(dom, floorKhz));
+        if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) continue;
+        if (!ds.shouldUpdate(mach_absolute_time(), true)) continue;
+        FcGuard guard(schedState.fcLock[d]);
+        if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
+            !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gPanelDark, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u ||
+            !__atomic_load_n(&gStorageBoostEnabled, __ATOMIC_ACQUIRE) ||
+            !schedGovernorActive() ||
+            !schedState.ep[d].ready()) continue;
+        const uint32_t lockedCapIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
+        const uint32_t lockedCapKhz = lockedCapIdx < dom.count ? dom.levels[lockedCapIdx].khz : schedState.maxKhz[d];
+        const uint32_t lockedFloor = gStorageBoost.floorKhz(d, nowMs, lockedCapKhz, false);
+        if (!lockedFloor) continue;
+        const unsigned lockedTarget = ds.clampLevel(governor::slowestAtLeast(dom, lockedFloor));
+        governor::CommitResult res = governor::CommitResult::Skipped;
+        const int appliedTarget = ds.commitEpss(schedState.ep[d], dom, lockedTarget,
+                                                mach_absolute_time, governor::FastRequest::RiseOnly, &res);
+        if (appliedTarget >= 0) {
+            __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+        } else if (res == governor::CommitResult::Failed) {
+            __atomic_fetch_add(&schedState.commitFail[d], 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&schedState.commitSkip[d], 1u, __ATOMIC_RELAXED);
+        }
+    }
+}
+
 static void publish(IOService *svc, const Snapshot &s)
 {
     auto &c = gPublishCache;
@@ -1842,6 +1981,9 @@ static void governorThread(void *context, wait_result_t)
     const bool busArbiterEnabled = bootArg("muyu-bus-arbiter", 1) >= 1u;
     __atomic_store_n(&gBusArbiterEnabled, busArbiterEnabled ? 1 : 0, __ATOMIC_RELEASE);
     const bool thermalChargeEnabled = MuyuConfig::get("muyu-thermal-charge", uint32_t(1)) != 0u;
+    const int storageBoostBoot = MuyuConfig::get("muyu-storage-boost", uint32_t(1)) != 0u ? 1 : 0;
+    __atomic_store_n(&gStorageBoostEnabled, storageBoostBoot, __ATOMIC_RELEASE);
+    service->setProperty("muyu-storage-boost", uint64_t(storageBoostBoot), 32);
 
     IOLock *wakeLock = __atomic_load_n(&gCpuWakeLock, __ATOMIC_ACQUIRE);
 
@@ -2056,7 +2198,7 @@ static void governorThread(void *context, wait_result_t)
     }
 
     Snapshot status{};
-    status.shutdown = thermalEnabled && bootArg("muyu-thermal-shutdown", 0) == 1;
+    status.shutdown = thermalEnabled && bootArg("muyu-thermal-shutdown", 1) == 1;
     const bool performance = bootArg("muyu-thermal-performance", 1) == 1;
     Protection protection{};
     ThermalStatePublisher thermalStatePub{};
@@ -2136,6 +2278,7 @@ static void governorThread(void *context, wait_result_t)
                 __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&tracker.bootWarmupUntilAbs, 0ull, __ATOMIC_RELEASE);
+                gStorageBoost.release();
                 frameRoleTracker.resetLeases();
                 tracker.resetDeadlineActive();
             } else {
@@ -2218,6 +2361,7 @@ static void governorThread(void *context, wait_result_t)
         }
         darkPark = darkParkPolicy.update(panelDark, sysSleeping, nowMs, actDelta, maxPeltPermille);
         const bool enteringDarkPark = darkPark && !wasDarkPark;
+        if (enteringDarkPark) gStorageBoost.release();
         __atomic_store_n(&gParked, uint32_t(darkPark), __ATOMIC_RELEASE);
         if (darkPark != wasDarkPark) {
             nextLoad = 0;
@@ -2392,6 +2536,10 @@ static void governorThread(void *context, wait_result_t)
                 probePendingEpssDomains(service, epssMaps);
             }
         }
+        const bool storageBoostEnabled = __atomic_load_n(&gStorageBoostEnabled, __ATOMIC_ACQUIRE) != 0;
+        const bool storageBoostBlocked =
+            !storageBoostEnabled || protection.missingHot != 0 || status.stage >= 3u || panelDark || darkPark || sysSleeping;
+        const uint64_t storageBoostUntilMs = gStorageBoost.activeUntilMs(nowMs, storageBoostBlocked);
         muyu_thermal::CpuEpssTargets desired{};
         if (govMode == 1 && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE)) {
             const uint32_t effEff = resolveCpuCapOverride(capEffOvr, effBasePct);
@@ -2434,10 +2582,12 @@ static void governorThread(void *context, wait_result_t)
                 const uint32_t roleFloor = (!critical && !panelDark && edgeFrameRoleActive())
                     ? frameRoleTracker.activeFloorKhz(d, nowAbs, schedState.maxKhz[d], thermalCapKhz)
                     : 0u;
+                const uint32_t storageFloor = gStorageBoost.floorKhz(d, nowMs, thermalCapKhz, storageBoostBlocked);
+                const uint32_t effRoleFloor = storageFloor > roleFloor ? storageFloor : roleFloor;
                 const uint32_t reqKhz = (!critical && !darkPark)
                     ? tracker.domainDemandKhz(schedState.domainMask[d], nowAbs, curKhz,
                                               schedState.maxKhz[d], thermalCapKhz, d,
-                                              deadlineDvfsActive(), roleFloor)
+                                              deadlineDvfsActive(), effRoleFloor)
                     : 0u;
                 bool shouldDumpFloor = false;
                 const volatile uint32_t *regs = nullptr;
@@ -2508,6 +2658,12 @@ static void governorThread(void *context, wait_result_t)
             const bool coolInteractiveBoost =
                 !protection.missingHot && status.stage == 0u && status.band == 0u &&
                 (touchActive || sustainedDrag || compositorBusy);
+            if (!storageBoostBlocked && storageBoostUntilMs != 0ull) {
+                for (unsigned d = 0; d < 3u; ++d) {
+                    const uint32_t sPct = gStorageBoost.floorPct(d, nowMs, thermalDomainCaps.pct[d], false);
+                    if (sPct > desired.pct[d]) desired.pct[d] = sPct;
+                }
+            }
             desired = limitTargets(desired, mode, coolInteractiveBoost);
             const bool forceReapply = __atomic_exchange_n(&gForceLegacyReapply, 0u, __ATOMIC_ACQ_REL) != 0;
             const bool govStillLegacy = __atomic_load_n(&gCpuGovernor, __ATOMIC_ACQUIRE) == 0;
@@ -2680,6 +2836,7 @@ static void governorThread(void *context, wait_result_t)
         }
         // nextSample uses Protection::intervalMs(): 15 ms emergency, 100 ms Band >= 1, 500 ms active, 1000 ms darkPark.
         if (thermalEnabled && deadline > nextSample) deadline = nextSample;
+        if (storageBoostUntilMs > nowMs && deadline > storageBoostUntilMs) deadline = storageBoostUntilMs;
         // Only attribute runtime to a core when both endpoints agree. Never bind or wake remote CPUs.
         const uint64_t end = thread_get_runtime_self();
         if (runningCpu < 8 && runningCpu == unsigned(cpu_number()) && end >= began)
@@ -2956,6 +3113,31 @@ bool MuyuThermal::start(IOService *provider)
     gBgOffPrimeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gBgOffPrimeOid);
 
+    auto storageBoostCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
+        auto *slot = static_cast<int *>(arg1);
+        int value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        const int error = sysctl_handle_int(oidp, &value, 0, req);
+        if (error || !req->newptr)
+            return error;
+        if (value < 0 || value > 1)
+            return EINVAL;
+        __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+        if (!value) gStorageBoost.release();
+        signalChange();
+        return 0;
+    };
+    gStorageBoostOid.oid_parent = &sysctl__machdep_children;
+    gStorageBoostOid.oid_number = OID_AUTO;
+    gStorageBoostOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gStorageBoostOid.oid_name = "muyu_storage_boost";
+    gStorageBoostOid.oid_arg1 = &gStorageBoostEnabled;
+    gStorageBoostOid.oid_arg2 = 0;
+    gStorageBoostOid.oid_handler = storageBoostCtl;
+    gStorageBoostOid.oid_fmt = "I";
+    gStorageBoostOid.oid_descr = "SM8635 modest CPU iowait frequency floor for muyu-storage-boost (0=off, 1=on)";
+    gStorageBoostOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gStorageBoostOid);
+
     auto cpuidleGovCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
         auto *slot = static_cast<int *>(arg1);
         int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
@@ -3147,6 +3329,7 @@ IOReturn MuyuThermal::setPowerState(unsigned long state, IOService *)
     IOLockLock(lk);
     if (state == sm8750power::kOff) {
         __atomic_store_n(&gSystemSleeping, 1u, __ATOMIC_RELEASE);
+        gStorageBoost.release();
         __atomic_add_fetch(&gGeneration, 1u, __ATOMIC_RELEASE);
         IOLockWakeup(lk, &gCpuWakeEvt, true);
         uint64_t deadline = 0;
@@ -3291,6 +3474,27 @@ IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void
             return kIOReturnBadArgument;
         if (!__atomic_load_n(&gParked, __ATOMIC_ACQUIRE))
             signalChange();
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("muyu-storage-boost")) {
+        const uintptr_t active = reinterpret_cast<uintptr_t>(p1);
+        if (active > 1u) return kIOReturnBadArgument;
+        const uint64_t reqTimeoutMs = uint64_t(reinterpret_cast<uintptr_t>(p2));
+        if (active == 0u) {
+            if (gStorageBoost.release())
+                signalChange();
+            return kIOReturnSuccess;
+        }
+        const bool blocked =
+            __atomic_load_n(&gStorageBoostEnabled, __ATOMIC_ACQUIRE) == 0 ||
+            __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gPanelDark, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u;
+        const uint64_t nowMs = uptimeMs();
+        if (gStorageBoost.engage(nowMs, blocked, reqTimeoutMs)) {
+            if (schedGovernorActive()) raiseToStorageBoost(nowMs);
+            signalChange();
+        }
         return kIOReturnSuccess;
     }
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);

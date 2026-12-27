@@ -635,9 +635,36 @@ static UfsCpuQos gCpuQos;
 static IOSimpleLock *gCpuQosLock = nullptr;
 static thread_call_t gCpuQosCall = nullptr;
 static ufs_bus::VoteState gUfsBusVote;
+static ufs_cpu_boost::BoostState gUfsCpuBoost;
 static IOLock *gBusVoteLookupLock = nullptr;
 static IOService *gThermalBusSvc = nullptr;
 static const OSSymbol *gSymBusVote = nullptr;
+static const OSSymbol *gSymStorageBoost = nullptr;
+
+static bool acquireThermalService (const OSSymbol **symSlot, const char *symName,
+                                   IOService **svcOut, const OSSymbol **symOut)
+{
+  if (!gBusVoteLookupLock || !symSlot || !svcOut || !symOut) return false;
+  *svcOut = nullptr;
+  *symOut = nullptr;
+  IOLockLock (gBusVoteLookupLock);
+  if (!*symSlot) *symSlot = OSSymbol::withCStringNoCopy (symName);
+  if (!gThermalBusSvc || gThermalBusSvc->isInactive ()) {
+    if (gThermalBusSvc) { gThermalBusSvc->release (); gThermalBusSvc = nullptr; }
+    if (OSDictionary *match = IOService::serviceMatching ("MuyuThermal")) {
+      gThermalBusSvc = IOService::copyMatchingService (match);
+      match->release ();
+    }
+  }
+  if (gThermalBusSvc && !gThermalBusSvc->isInactive () && *symSlot) {
+    *svcOut = gThermalBusSvc;
+    *symOut = *symSlot;
+    (*svcOut)->retain ();
+    (*symOut)->retain ();
+  }
+  IOLockUnlock (gBusVoteLookupLock);
+  return *svcOut != nullptr;
+}
 
 struct XnuUfsBusPort {
   uint64_t now () { return mach_absolute_time (); }
@@ -647,26 +674,9 @@ struct XnuUfsBusPort {
     return abs;
   }
   bool sendVote (uint32_t client, uint64_t avgKbps, uint64_t peakKbps, bool llccNeeded, bool active) {
-    if (!gBusVoteLookupLock) return false;
     IOService *svc = nullptr;
     const OSSymbol *sym = nullptr;
-    IOLockLock (gBusVoteLookupLock);
-    if (!gSymBusVote) gSymBusVote = OSSymbol::withCStringNoCopy ("muyu-bus-vote");
-    if (!gThermalBusSvc || gThermalBusSvc->isInactive ()) {
-      if (gThermalBusSvc) { gThermalBusSvc->release (); gThermalBusSvc = nullptr; }
-      if (OSDictionary *match = IOService::serviceMatching ("MuyuThermal")) {
-        gThermalBusSvc = IOService::copyMatchingService (match);
-        match->release ();
-      }
-    }
-    if (gThermalBusSvc && !gThermalBusSvc->isInactive () && gSymBusVote) {
-      svc = gThermalBusSvc;
-      sym = gSymBusVote;
-      svc->retain ();
-      sym->retain ();
-    }
-    IOLockUnlock (gBusVoteLookupLock);
-    if (!svc) return false;
+    if (!acquireThermalService (&gSymBusVote, "muyu-bus-vote", &svc, &sym)) return false;
     const uintptr_t flags = (active ? 1u : 0u) | (llccNeeded ? 2u : 0u);
     const IOReturn kr = svc->callPlatformFunction (sym, false,
                                                    reinterpret_cast<void *> (uintptr_t (client)),
@@ -679,6 +689,32 @@ struct XnuUfsBusPort {
   }
 };
 static XnuUfsBusPort gUfsBusPort;
+
+struct XnuStorageBoostPort {
+  uint64_t now () { return mach_absolute_time (); }
+  uint64_t retryCooldownTicks () {
+    uint64_t abs = 0;
+    clock_interval_to_absolutetime_interval (1000U, kMillisecondScale, &abs);
+    return abs;
+  }
+  uint64_t refreshIntervalTicks () {
+    uint64_t abs = 0;
+    clock_interval_to_absolutetime_interval (250U, kMillisecondScale, &abs);
+    return abs;
+  }
+  bool sendBoost (bool active) {
+    IOService *svc = nullptr;
+    const OSSymbol *sym = nullptr;
+    if (!acquireThermalService (&gSymStorageBoost, "muyu-storage-boost", &svc, &sym)) return false;
+    const IOReturn kr = svc->callPlatformFunction (sym, false,
+                                                   reinterpret_cast<void *> (uintptr_t (active ? 1u : 0u)),
+                                                   nullptr, nullptr, nullptr);
+    sym->release ();
+    svc->release ();
+    return kr == kIOReturnSuccess;
+  }
+};
+static XnuStorageBoostPort gUfsCpuBoostPort;
 
 struct XnuCpuQosPort {
   uint64_t now () { return mach_absolute_time (); }
@@ -715,33 +751,43 @@ static void hostCpuQosTimerFn (thread_call_param_t, thread_call_param_t)
 {
   if (gCpuQosLock) {
     ufsCpuQosTimer (gCpuQosPort, gCpuQos);
-    ufs_bus::sync (gUfsBusPort, gUfsBusVote, hostCpuQosBusActive ());
+    const bool active = hostCpuQosBusActive ();
+    ufs_bus::sync (gUfsBusPort, gUfsBusVote, active);
+    ufs_cpu_boost::sync (gUfsCpuBoostPort, gUfsCpuBoost, active);
   }
 }
 static void hostCpuQosBegin (void)
 {
   if (gCpuQosLock) {
     ufsCpuQosBegin (gCpuQosPort, gCpuQos);
-    ufs_bus::sync (gUfsBusPort, gUfsBusVote, hostCpuQosBusActive ());
+    const bool active = hostCpuQosBusActive ();
+    ufs_bus::sync (gUfsBusPort, gUfsBusVote, active);
+    ufs_cpu_boost::sync (gUfsCpuBoostPort, gUfsCpuBoost, active);
   }
 }
 static void hostCpuQosEnd (void)
 {
   if (gCpuQosLock) {
     ufsCpuQosEnd (gCpuQosPort, gCpuQos);
-    if (!hostCpuQosBusActive ()) ufs_bus::sync (gUfsBusPort, gUfsBusVote, false);
+    if (!hostCpuQosBusActive ()) {
+      ufs_bus::sync (gUfsBusPort, gUfsBusVote, false);
+      ufs_cpu_boost::sync (gUfsCpuBoostPort, gUfsCpuBoost, false);
+    }
   }
 }
 static void hostCpuQosQuiesce (void)
 {
   if (gCpuQosLock) ufsCpuQosQuiesce (gCpuQosPort, gCpuQos);
   ufs_bus::sync (gUfsBusPort, gUfsBusVote, false, true);
+  ufs_cpu_boost::sync (gUfsCpuBoostPort, gUfsCpuBoost, false, true);
 }
 static void hostCpuQosResume (void)
 {
   if (gCpuQosLock) {
     ufsCpuQosResume (gCpuQosPort, gCpuQos);
-    ufs_bus::sync (gUfsBusPort, gUfsBusVote, hostCpuQosBusActive ());
+    const bool active = hostCpuQosBusActive ();
+    ufs_bus::sync (gUfsBusPort, gUfsBusVote, active);
+    ufs_cpu_boost::sync (gUfsCpuBoostPort, gUfsCpuBoost, active);
   }
 }
 
@@ -4355,17 +4401,19 @@ bool NativeUfs::start (IOService *provider)
   gGear5Arg = MuyuConfig::get ("native-ufs-gear5", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gWbArg = MuyuConfig::get ("native-ufs-wb", uint32_t(1), ufsOpts) == 1 ? 1 : 0;
   const uint32_t busVoteArg = MuyuConfig::get ("native-ufs-bus-vote", uint32_t(1), ufsOpts);
+  const uint32_t cpuBoostArg = MuyuConfig::get ("native-ufs-cpu-boost", uint32_t(1), ufsOpts);
   gBusKbpsArg = MuyuConfig::get ("native-ufs-bus-kbps", uint32_t(0), ufsOpts);
   __atomic_store_n (&gUfsBusVote.enabled, busVoteArg == 1, __ATOMIC_RELEASE);
+  __atomic_store_n (&gUfsCpuBoost.enabled, cpuBoostArg == 1, __ATOMIC_RELEASE);
   if (!gBusVoteLookupLock) gBusVoteLookupLock = IOLockAlloc ();
   gWaitMode = ufsWaitModeNorm (MuyuConfig::get ("native-ufs-wait", kUfsWaitSpin, ufsOpts));
   gSpinUs = ufsClampSpinUs (MuyuConfig::get ("native-ufs-spin-us", kUfsDefaultSpinUs, ufsOpts));
   if (!gPowerArg) gPowerJoin = -1;
-  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u gdsc-mask=%u phy-cold=%u phy-probe=%u esp=%u gear5=%u wb=%u bus-vote=%u bus-kbps=%u wait=%u spin-us=%u\n",
+  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u gdsc-mask=%u phy-cold=%u phy-probe=%u esp=%u gear5=%u wb=%u bus-vote=%u bus-kbps=%u cpu-boost=%u wait=%u spin-us=%u\n",
          provider ? provider->getName () : "?", rootMode, kRootName,
          gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gGdscSleepArg, gGdscMaskArg,
          gPhyColdArg, gPhyProbeArg, gEspArg, gGear5Arg, gWbArg,
-         busVoteArg == 1 ? 1U : 0U, gBusKbpsArg,
+         busVoteArg == 1 ? 1U : 0U, gBusKbpsArg, cpuBoostArg == 1 ? 1U : 0U,
          gWaitMode, gSpinUs);
   // Default: active for root mount (native-ufs-root=0 reverts to observation-only). Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
@@ -4616,6 +4664,7 @@ void NativeUfs::stop (IOService *provider)
     IOLockLock (gBusVoteLookupLock);
     if (gThermalBusSvc) { gThermalBusSvc->release (); gThermalBusSvc = nullptr; }
     if (gSymBusVote) { gSymBusVote->release (); gSymBusVote = nullptr; }
+    if (gSymStorageBoost) { gSymStorageBoost->release (); gSymStorageBoost = nullptr; }
     IOLockUnlock (gBusVoteLookupLock);
   }
   hostAsyncDisarmTimeout ();
