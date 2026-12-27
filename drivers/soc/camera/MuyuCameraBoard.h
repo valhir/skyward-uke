@@ -127,6 +127,8 @@ inline constexpr uint64_t kCamCpasPa           = 0x0AC13000ULL;
 inline constexpr uint64_t kCamNocPa            = 0x0AC19000ULL;
 inline constexpr uint64_t kCamRpmhPa           = 0x0BBF0000ULL;
 inline constexpr uint64_t kCamCestaPa          = 0x0ADD7000ULL;
+inline constexpr uint64_t kCmdDbPa             = 0x81C60000ULL;
+inline constexpr uint32_t kCmdDbSize           = 0x00020000U;
 inline constexpr uint32_t kCamCpasSpi          = 0x1CBU; // 459
 
 // ---------------------------------------------------------------------------
@@ -239,30 +241,31 @@ inline constexpr const char *kFrontEepromName  = "P24C64E";    // qcom,eeprom1 (
 struct SensorSupplySpec {
     const char *supplyName;    // regulator-names entry
     const char *regulatorName; // resolved PMIC regulator node name
+    const char *cmdDbName;     // qcom,resource-name verified from muyu-stock-dtb.dtb
     uint32_t    minUv;         // rgltr-min-voltage (uV)
     uint32_t    maxUv;         // rgltr-max-voltage (uV)
     uint32_t    loadUa;        // rgltr-load-current (uA)
 };
 
-// Exact voltage/current specs from android-live-fdt.dtb (qcom,cam-sensor0 / cam-sensor1).
+// Exact voltage/current specs and cmd-db VRM resource names from muyu-stock-dtb.dtb.
 // Note: cam_clk (phandle 0x1c4, cam_cc_titan_top_gdsc) is 0 uV / 0 uA and managed via GDSCs.
 inline constexpr SensorSupplySpec kRearSupplySpecs[] = {
-    { "cam_vana",      "pm8010n_l3",   2800000U, 2800000U,   90000U }, // 2.8V / 90mA
-    { "cam_vio",       "pm8010n_l4",   1800000U, 1800000U,    3000U }, // 1.8V / 3mA
-    { "cam_vdig",      "pm8010n_l1",   1050000U, 1050000U,  290000U }, // 1.05V / 290mA
-    { "cam_vaf",       "pm8010n_l7",   2800000U, 2800000U,  120000U }, // 2.8V / 120mA
-    { "cam_v_custom1", "pmxr2230_s2",  1256000U, 1256000U,  454000U }, // 1.256V / 454mA
-    { "cam_bob",       "pmxr2230_bob", 3296000U, 3296000U,  103000U }, // 3.296V / 103mA
+    { "cam_vana",      "pm8010n_l3",   "ldon3", 2800000U, 2800000U,   90000U }, // 2.8V / 90mA
+    { "cam_vio",       "pm8010n_l4",   "ldon4", 1800000U, 1800000U,    3000U }, // 1.8V / 3mA
+    { "cam_vdig",      "pm8010n_l1",   "ldon1", 1050000U, 1050000U,  290000U }, // 1.05V / 290mA
+    { "cam_vaf",       "pm8010n_l7",   "ldon7", 2800000U, 2800000U,  120000U }, // 2.8V / 120mA
+    { "cam_v_custom1", "pmxr2230_s2",  "smpb2", 1256000U, 1256000U,  454000U }, // 1.256V / 454mA
+    { "cam_bob",       "pmxr2230_bob", "bobb1", 3296000U, 3296000U,  103000U }, // 3.296V / 103mA
 };
 inline constexpr size_t kRearSupplySpecCount = sizeof(kRearSupplySpecs) / sizeof(kRearSupplySpecs[0]);
 
 inline constexpr SensorSupplySpec kFrontSupplySpecs[] = {
-    { "cam_vana",      "pm8010n_l6",   2800000U, 2800000U,   42000U }, // 2.8V / 42mA
-    { "cam_vio",       "pm8010n_l5",   1800000U, 1800000U,    2000U }, // 1.8V / 2mA
-    { "cam_vdig",      "pm8010n_l2",   1200000U, 1200000U,   67000U }, // 1.2V / 67mA
-    { "cam_v_custom1", "pmxr2230_s2",  1256000U, 1256000U,  454000U }, // 1.256V / 454mA
-    { "cam_v_custom2", "pmxr2230_s1",  1856000U, 1856000U, 6340000U }, // 1.856V / 6.34A
-    { "cam_bob",       "pmxr2230_bob", 3296000U, 3296000U,  103000U }, // 3.296V / 103mA
+    { "cam_vana",      "pm8010n_l6",   "ldon6", 2800000U, 2800000U,   42000U }, // 2.8V / 42mA
+    { "cam_vio",       "pm8010n_l5",   "ldon5", 1800000U, 1800000U,    2000U }, // 1.8V / 2mA
+    { "cam_vdig",      "pm8010n_l2",   "ldon2", 1200000U, 1200000U,   67000U }, // 1.2V / 67mA
+    { "cam_v_custom1", "pmxr2230_s2",  "smpb2", 1256000U, 1256000U,  454000U }, // 1.256V / 454mA
+    { "cam_v_custom2", "pmxr2230_s1",  "smpb1", 1856000U, 1856000U, 6340000U }, // 1.856V / 6.34A
+    { "cam_bob",       "pmxr2230_bob", "bobb1", 3296000U, 3296000U,  103000U }, // 3.296V / 103mA
 };
 inline constexpr size_t kFrontSupplySpecCount = sizeof(kFrontSupplySpecs) / sizeof(kFrontSupplySpecs[0]);
 
@@ -306,7 +309,7 @@ inline constexpr BoardSensorRoute kRearSensorRoute = {
     kCamCci0Pa,
     kCamCci0Spi,
     static_cast<uint8_t>(kRearCciMaster),
-    0x00U, // I2C/CCI address not listed in live FDT; determined once chip IDs are verified
+    kRearSensorI2cAddr7, // 7-bit 0x10 (8-bit 0x20 verified live from Android dmesg)
     0x00U,
     static_cast<uint16_t>(kRearCciM1SdaGpio),
     static_cast<uint16_t>(kRearCciM1SclGpio),

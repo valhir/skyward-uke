@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "CciMaster.h"
 #include "MuyuCameraBoard.h"
 #include "MuyuCameraCore.h"
 #include "Sm8750MmVotes.h"
@@ -41,6 +42,12 @@ static void testBoardConstants()
     assert(strcmp(kRearEepromName, "GT24O128E") == 0);
     assert(kRearFlashPhandle == 0x5DBU);
     assert(kRearSupplySpecCount == 6U);
+    assert(strcmp(kRearSupplySpecs[0].cmdDbName, "ldon3") == 0);
+    assert(strcmp(kRearSupplySpecs[1].cmdDbName, "ldon4") == 0);
+    assert(strcmp(kRearSupplySpecs[2].cmdDbName, "ldon1") == 0);
+    assert(strcmp(kRearSupplySpecs[3].cmdDbName, "ldon7") == 0);
+    assert(strcmp(kRearSupplySpecs[4].cmdDbName, "smpb2") == 0);
+    assert(strcmp(kRearSupplySpecs[5].cmdDbName, "bobb1") == 0);
     assert(kRearSupplySpecs[0].minUv == 2800000U && kRearSupplySpecs[0].loadUa == 90000U);
     assert(kRearSupplySpecs[2].minUv == 1050000U && kRearSupplySpecs[2].loadUa == 290000U);
     assert(kRearSupplySpecs[3].minUv == 2800000U && kRearSupplySpecs[3].loadUa == 120000U);
@@ -50,6 +57,15 @@ static void testBoardConstants()
     assert(strcmp(kFrontSensorName, "OV32D40") == 0);
     assert(strcmp(kFrontEepromName, "P24C64E") == 0);
     assert(kFrontSupplySpecCount == 6U);
+    assert(strcmp(kFrontSupplySpecs[0].cmdDbName, "ldon6") == 0);
+    assert(strcmp(kFrontSupplySpecs[1].cmdDbName, "ldon5") == 0);
+    assert(strcmp(kFrontSupplySpecs[2].cmdDbName, "ldon2") == 0);
+    assert(strcmp(kFrontSupplySpecs[3].cmdDbName, "smpb2") == 0);
+    assert(strcmp(kFrontSupplySpecs[4].cmdDbName, "smpb1") == 0);
+    assert(strcmp(kFrontSupplySpecs[5].cmdDbName, "bobb1") == 0);
+    assert(kCmdDbPa == 0x81C60000ULL && kCmdDbSize == 0x20000U);
+    assert(kRearSensorI2cAddr7 == 0x10U && kRearExpectedChipId == 0x38E1U);
+    assert(kFrontExpectedChipId == 0x5632U);
     assert(kFrontSupplySpecs[0].minUv == 2800000U && kFrontSupplySpecs[0].loadUa == 42000U);
     assert(kFrontSupplySpecs[2].minUv == 1200000U && kFrontSupplySpecs[2].loadUa == 67000U);
     assert(kFrontSupplySpecs[4].minUv == 1856000U && kFrontSupplySpecs[4].loadUa == 6340000U);
@@ -100,6 +116,9 @@ static void testCciAndSensorProbeFailClosed()
     uint32_t words[5]{};
     const uint8_t payload[2] = { 0x30U, 0x0AU };
     assert(cciEncodeWrite(0x20U, payload, 2U, words) == 3U);
+    // CCI WRITE encodes count directly in bits [7:4] (2 << 4 | 9 = 0x29), NOT (count - 1).
+    assert((words[1] & 0xFFU) == (kCci2OpWrite | (2U << 4)));
+    assert(((words[1] >> 8) & 0xFFU) == 0x30U && ((words[1] >> 16) & 0xFFU) == 0x0AU);
     assert(cciEncodeWrite(0x20U, payload, 0U, words) == 0U);
     assert(cciEncodeWrite(0x80U, payload, 2U, words) == 0U);
     uint32_t rwords[2]{};
@@ -494,10 +513,135 @@ static void testSharedMmVotesCoexistence()
     assert(env.sentMm1 == SM8750_MM_BCM_OFF);
 }
 
+static void testCciMaster()
+{
+    struct MockCci {
+        uint32_t irqStatus = 0U;
+        uint32_t qCount[2] = { 0U, 0U };
+        uint32_t execCount[2] = { 0U, 0U };
+        std::vector<uint32_t> qWords[2];
+        std::vector<uint32_t> readFifo;
+        size_t readIdx = 0U;
+        uint32_t readLevel = 0U;
+        uint32_t hwVersion = 0x20000001U;
+        uint32_t resets = 0U;
+        uint32_t halts = 0U;
+        uint32_t nackNext = 0U;
+        bool hangNext = false;
+        uint32_t badReadLevel = 0U;
+        uint32_t irqMask = 0U;
+        uint32_t delayUs = 0U;
+    } mc;
+
+    CciIo io{};
+    io.ctx = &mc;
+    io.rd = [](void *ctx, uint32_t off) -> uint32_t {
+        auto *m = static_cast<MockCci *>(ctx);
+        if (off == kCciHwVersion) return m->hwVersion;
+        if (off == kCciIrqStatus) return m->irqStatus;
+        if (off == cciCurCount(kRearCciMaster, 0U)) return m->qCount[0];
+        if (off == cciCurCount(kRearCciMaster, 1U)) return m->qCount[1];
+        if (off == cciReadLevel(kRearCciMaster)) return m->badReadLevel ? m->badReadLevel : m->readLevel;
+        if (off == cciReadData(kRearCciMaster)) {
+            if (m->readIdx < m->readFifo.size()) return m->readFifo[m->readIdx++];
+            return 0U;
+        }
+        return 0U;
+    };
+    io.wr = [](void *ctx, uint32_t off, uint32_t val) {
+        auto *m = static_cast<MockCci *>(ctx);
+        if (off == kCciIrqMask) {
+            m->irqMask = val;
+        } else if (off == kCciIrqClear) {
+            m->irqStatus &= ~val;
+        } else if (off == kCciResetCmd) {
+            ++m->resets;
+            m->qCount[0] = m->qCount[1] = 0U;
+            m->qWords[0].clear();
+            m->qWords[1].clear();
+            m->irqStatus |= kCciRstDone;
+        } else if (off == kCciHaltReq) {
+            ++m->halts;
+            m->irqStatus |= cciHaltAck(kRearCciMaster);
+        } else if (off == cciLoad(kRearCciMaster, 0U)) {
+            m->qWords[0].push_back(val);
+            ++m->qCount[0];
+        } else if (off == cciLoad(kRearCciMaster, 1U)) {
+            m->qWords[1].push_back(val);
+            ++m->qCount[1];
+        } else if (off == cciExecCount(kRearCciMaster, 0U)) {
+            m->execCount[0] = val;
+        } else if (off == cciExecCount(kRearCciMaster, 1U)) {
+            m->execCount[1] = val;
+        } else if (off == kCciQueueStart) {
+            if (m->hangNext) {
+                m->hangNext = false;
+                return;
+            }
+            if (m->nackNext) {
+                m->irqStatus |= m->nackNext;
+                m->nackNext = 0U;
+                return;
+            }
+            if (val & (1U << (2U * kRearCciMaster))) {
+                m->qCount[0] = 0U;
+                m->irqStatus |= cciQReport(kRearCciMaster, 0U);
+            }
+            if (val & (1U << (2U * kRearCciMaster + 1U))) {
+                m->qCount[1] = 0U;
+                m->irqStatus |= cciRdDone(kRearCciMaster);
+            }
+        }
+    };
+    io.udelay = [](void *ctx, unsigned us) {
+        static_cast<MockCci *>(ctx)->delayUs += us;
+    };
+
+    CciMaster cci(io);
+    const uint8_t regAddr[2] = { 0x00U, 0x00U };
+    assert(cci.write(0x10U, regAddr, 2U) == CciResult::kNotReady);
+
+    assert(cci.init(*cciTiming(false, CciMode::kFast)) == CciResult::kOk);
+    assert(cci.ready && cci.version == 0x20000001U && mc.resets == 1U);
+    assert(mc.irqMask != 0U);
+
+    // Read 2-byte big-endian chip ID 0x38E1 from rear S5KJN1SQ03 (7-bit 0x10).
+    // FIFO word 0 packs [addr_echo, MSB, LSB, 0].
+    mc.readFifo = { 0x00E13810U };
+    mc.readIdx = 0U;
+    mc.readLevel = 1U;
+    uint8_t out[2]{};
+    assert(cci.readReg(kRearSensorI2cAddr7, kRearChipIdRegProvisional, 2U, out, 2U) == CciResult::kOk);
+    assert(parseBeChipId(out, 2U) == kRearExpectedChipId);
+    assert(mc.execCount[0] == 3U && mc.execCount[1] == 2U);
+
+    // NACK triggers halt + master 1 reset recovery.
+    mc.nackNext = cciNack(kRearCciMaster, 0U);
+    assert(cci.write(0x10U, regAddr, 2U) == CciResult::kNack);
+    assert(mc.halts == 1U && mc.resets == 2U && cci.resets == 1U && cci.failures == 1U);
+
+    // Queue timeout triggers halt + master 1 reset recovery.
+    mc.hangNext = true;
+    assert(cci.write(0x10U, regAddr, 2U) == CciResult::kTimeout);
+    assert(mc.halts == 2U && mc.resets == 3U && cci.resets == 2U && cci.failures == 2U);
+
+    // Bad read FIFO level drains and reports kBadRead.
+    mc.badReadLevel = 3U;
+    mc.readFifo = { 0x11U, 0x22U, 0x33U };
+    mc.readIdx = 0U;
+    assert(cci.readReg(0x10U, 0x0000U, 2U, out, 2U) == CciResult::kBadRead);
+    assert(mc.readIdx == 3U && cci.failures == 3U);
+    mc.badReadLevel = 0U;
+
+    cci.quiesce(0x55AAU);
+    assert(!cci.ready && mc.irqMask == 0x55AAU);
+}
+
 int main()
 {
     testBoardConstants();
     testCciAndSensorProbeFailClosed();
+    testCciMaster();
     testStateMachineAndOptInGate();
     testPowerUpSleepWakeAndRollback();
     testSharedMmVotesCoexistence();

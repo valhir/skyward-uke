@@ -124,7 +124,8 @@ inline uint32_t cciEncodeWrite(uint8_t addr7, const uint8_t *buf, uint32_t len,
     if (!buf || !outWords || len == 0U || len > kCci2MaxWriteLen || addr7 > 0x7FU) return 0U;
     outWords[0] = kCci2OpSetParam | (static_cast<uint32_t>(addr7) << 4);
     uint32_t nWords = 1U;
-    uint32_t cur = kCci2OpWrite | ((len - 1U) << 4);
+    // Qualcomm CCI WRITE command encodes byte count directly in bits [7:4] (matches i2c-qcom-cci).
+    uint32_t cur = kCci2OpWrite | (len << 4);
     uint32_t shift = 8U;
     for (uint32_t i = 0U; i < len; ++i) {
         cur |= static_cast<uint32_t>(buf[i]) << shift;
