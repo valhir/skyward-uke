@@ -32,8 +32,13 @@ struct piano_rpmh_cmd {
 };
 int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
 void piano_rpmh_adsp_handover(void);
+int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
+int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
+void thread_set_thread_name(thread_t thread, const char *name);
 #include "MuyuAdspHw.h"
 #include "MuyuAdspFirmware.h"
+#include "MuyuSensorsBoard.h"
+#include "FatVolume.h"
 #include "QcomFastrpcProto.h"
 #include "QcomGlink.h"
 #include "QcomMdt.h"
@@ -42,8 +47,12 @@ void piano_rpmh_adsp_handover(void);
 #include "QcomRpmh.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
+#include "SensorsLoad.h"
+#include "SensorsRpc.h"
 #include "Sm8750Scm.h"
 }
+#include <Sm8750SmmuLock.h>
+#include "SmmuStream.h"
 
 namespace muyuadsp {
 
@@ -765,13 +774,16 @@ void serviceSmp2p()
 QcomGlinkChannel *gAudioChannel = nullptr;
 uint8_t gAudioStorage[20 * 512];
 
-// ---- Opt-in IPCRTR / QRTR / servloc / FastRPC compute_cb12 (muyu-sensors=1, default 0) ----
+// ---- Opt-in IPCRTR / QRTR / servloc / FastRPC compute_cb12 (MUYU_SENSORS_DEFAULT: 0 on 4K, 1 on mixed16k) ----
+#ifndef MUYU_SENSORS_DEFAULT
+#define MUYU_SENSORS_DEFAULT 0
+#endif
 constexpr uint32_t kQrtrLocalNode = 1u;
 constexpr uint32_t kQrtrServlocPort = 1u;
 constexpr uint32_t kQrtrIntentSize = 2048u;   // live-fdt.dts: intents = <0x800 5, 0x2000 3, 0x4400 2>
 constexpr uint32_t kQrtrIntentCount = 5u;
-constexpr uint32_t kFastrpcIntentSize = 256u; // live-fdt.dts: intents = <0x64 0x40>
-constexpr uint32_t kFastrpcIntentCount = 4u;
+constexpr uint32_t kFastrpcIntentSize = 0x188u; // 392 B (8-byte aligned >= SSR_INTENT_SIZE 0x181)
+constexpr uint32_t kFastrpcIntentCount = 16u;   // leaves 8 slots free for dynamic intents (max 24)
 
 const char *const kDomainAudio[] = {"avs/audio", nullptr};
 const char *const kDomainRoot[] = {"kernel/elf_loader", "diag/diag", nullptr};
@@ -928,6 +940,455 @@ QcomGlinkChannel *gFastrpcChannel = nullptr;
 uint8_t gFastrpcStorage[kFastrpcIntentSize * kFastrpcIntentCount];
 QcomFastrpcState gFastrpc;
 
+// ---- FastRPC adsp_default_listener reverse file service (muyu-sensors=1 only) ----
+constexpr uint32_t kSsrTableCap = 256u * 1024u;
+constexpr uint32_t kSsrSmmuTag = 0x53454e31u; // 'SEN1'
+
+struct SsrPartition {
+  uint32_t lun;
+  uint64_t first;
+  uint64_t cached;
+  uint8_t block[4096];
+};
+
+IOLock *gSsrLock = nullptr;
+uint32_t gSsrWakeSeq = 0;
+uint32_t gSsrInitOk = 0;
+uint32_t gSsrRunning = 0;
+uint32_t gSsrStarted = 0;
+uint32_t gSsrBank = PS_CONTEXT_BANK;
+uint32_t gSsrFrame = SSR_FRAME_DEFAULT;
+uint32_t gSsrLadder = 1u;
+uint32_t gSsrDeadlineS = SSR_DEADLINE_MS / 1000u;
+uint32_t gSsrSmmuEnable = 1u;
+uint64_t gSsrArenaPa = PS_ARENA_DEFAULT;
+IOMemoryMap *gSsrArenaMap = nullptr;
+uint8_t *gSsrArenaVa = nullptr;
+uint8_t *gSsrBounce = nullptr;
+uint8_t *gSsrShadow = nullptr;
+uint8_t *gSsrTableBuf = nullptr;
+uint32_t gSsrTableUsed = 0;
+uint8_t *gSsrPack = nullptr;
+uint32_t gSsrPackSize = 0;
+int32_t gSsrPackState = -1;
+char gSsrPackText[128] = "not read";
+char gSsrLastLine[160] = {};
+IOMemoryMap *gSsrSmmuMap = nullptr;
+uintptr_t gSsrSmmuVa = 0;
+SsrCore gSsr;
+
+inline uint32_t ssrSmmuRd32(uint32_t off)
+{
+  uint32_t v;
+  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(gSsrSmmuVa + off) : "memory");
+  return v;
+}
+
+inline void ssrSmmuWr32(uint32_t off, uint32_t v)
+{
+  __asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(gSsrSmmuVa + off) : "memory");
+  __asm__ volatile("dsb sy" : : : "memory");
+}
+
+void ssrWake()
+{
+  IOLock *lock = __atomic_load_n(&gSsrLock, __ATOMIC_ACQUIRE);
+  if (!lock) return;
+  IOLockLock(lock);
+  gSsrWakeSeq++;
+  IOLockWakeup(lock, &gSsrWakeSeq, false);
+  IOLockUnlock(lock);
+}
+
+uint64_t ssrNowMs(void *) { return nowMs(); }
+
+void ssrWait(void *, uint32_t ms)
+{
+  IOLock *lock = __atomic_load_n(&gSsrLock, __ATOMIC_ACQUIRE);
+  if (!lock || !ms) return;
+  uint64_t deadline = 0;
+  clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+  IOLockLock(lock);
+  const uint32_t seen = gSsrWakeSeq;
+  if (gSsrWakeSeq == seen && !stopRequested()) {
+    IOLockSleepDeadline(lock, &gSsrWakeSeq, deadline, THREAD_UNINT);
+  }
+  IOLockUnlock(lock);
+}
+
+char gSsrLog[1024] = {};
+uint32_t gSsrLogLen = 0;
+
+void ssrTrace(void *, const char *line)
+{
+  if (!line) return;
+  IOLock *lock = __atomic_load_n(&gSsrLock, __ATOMIC_ACQUIRE);
+  if (lock) {
+    IOLockLock(lock);
+    strlcpy(gSsrLastLine, line, sizeof gSsrLastLine);
+    if (gSsrLogLen + 2u < sizeof gSsrLog) {
+      const char *shortLine = line;
+      if (strncmp(shortLine, "[sensors] rpc ", 14) == 0) shortLine += 14;
+      const size_t n = strlcpy(gSsrLog + gSsrLogLen, shortLine, sizeof gSsrLog - gSsrLogLen - 1u);
+      gSsrLogLen += (n < sizeof gSsrLog - gSsrLogLen - 1u) ? static_cast<uint32_t>(n) : static_cast<uint32_t>(sizeof gSsrLog - gSsrLogLen - 2u);
+      if (gSsrLogLen + 1u < sizeof gSsrLog) {
+        gSsrLog[gSsrLogLen++] = '\n';
+        gSsrLog[gSsrLogLen] = '\0';
+      }
+    }
+    IOLockUnlock(lock);
+  }
+  say("%s", line);
+}
+
+void ssrPublish(void *)
+{
+  __asm__ volatile("dsb sy" : : : "memory");
+}
+
+int ssrSend(void *, const uint8_t *msg, uint32_t len)
+{
+  IOLock *lock = __atomic_load_n(&gStateLock, __ATOMIC_ACQUIRE);
+  if (!lock) return -1;
+  IOLockLock(lock);
+  int rc = -1;
+  if (gFastrpcChannel && gFastrpcChannel->up && !gGlink.broken &&
+      !__atomic_load_n(&gSensorsPaused, __ATOMIC_ACQUIRE)) {
+    rc = qcom_glink_send(&gGlink, gFastrpcChannel, msg, len) == QcomGlinkOk ? 0 : -1;
+    if (rc == 0) {
+      gFastrpc.tx_count++;
+      if (len >= 24u) {
+        uint32_t h = 0, sc = 0;
+        memcpy(&h, msg + 16, 4);
+        memcpy(&sc, msg + 20, 4);
+        gFastrpc.last_handle = h;
+        gFastrpc.last_sc = sc;
+      }
+    }
+  }
+  IOLockUnlock(lock);
+  if (rc == 0) wake(kEvSend);
+  return rc;
+}
+
+int ssrPartitionRead(void *context, uint64_t offset, void *to, size_t length)
+{
+  SsrPartition *p = static_cast<SsrPartition *>(context);
+  uint8_t *out = static_cast<uint8_t *>(to);
+  while (length) {
+    const uint64_t lba = offset / 4096u;
+    const size_t within = static_cast<size_t>(offset % 4096u);
+    if (!within && length >= 4096u) {
+      const uint32_t n = (length / 4096u > 256u) ? 256u : static_cast<uint32_t>(length / 4096u);
+      if (!native_ufs_part_read(p->lun, p->first + lba, n, out)) return -1;
+      out += static_cast<size_t>(n) * 4096u;
+      offset += static_cast<uint64_t>(n) * 4096u;
+      length -= static_cast<size_t>(n) * 4096u;
+      continue;
+    }
+    if (p->cached != lba) {
+      p->cached = ~0ull;
+      if (!native_ufs_part_read(p->lun, p->first + lba, 1u, p->block)) return -1;
+      p->cached = lba;
+    }
+    const size_t take = (4096u - within < length) ? (4096u - within) : length;
+    memcpy(out, p->block + within, take);
+    out += take;
+    offset += take;
+    length -= take;
+  }
+  return 0;
+}
+
+int ssrLoadPackOnce()
+{
+  if (gSsrPackState == SL_OK && gSsrPack) return SsrPackOk;
+  uint32_t lun = 0;
+  uint64_t first = 0, blocks = 0;
+  if (!native_ufs_part_find(SL_PARTITION, &lun, &first, &blocks)) {
+    strlcpy(gSsrPackText, "no macos_esp yet", sizeof gSsrPackText);
+    return SsrPackNotYet;
+  }
+  SsrPartition *part = IOMallocType(SsrPartition);
+  FatVolume *vol = IOMallocType(FatVolume);
+  int rc = SL_READ;
+  if (part && vol) {
+    part->lun = lun;
+    part->first = first;
+    part->cached = ~0ull;
+    FatFile f{};
+    if (fat_mount(vol, blocks * 4096ull, ssrPartitionRead, part)) {
+      rc = SL_NOT_FAT;
+    } else if (fat_open(vol, SL_PATH, &f) || f.directory) {
+      rc = SL_NOT_FOUND;
+    } else if (f.size > SL_MAX_BYTES || f.size < SSP_HEADER) {
+      rc = f.size > SL_MAX_BYTES ? SL_TOO_BIG : SL_INVALID;
+    } else {
+      uint8_t *buf = static_cast<uint8_t *>(IOMallocData(f.size));
+      if (!buf) {
+        rc = SL_READ;
+      } else {
+        SspPack table{};
+        uint32_t size = 0;
+        rc = sl_load(vol, SL_PATH, buf, f.size, &size, &table);
+        if (rc == SL_OK) {
+          gSsrPack = buf;
+          gSsrPackSize = size;
+          const uint32_t bits = sl_contents(&table);
+          snprintf(gSsrPackText, sizeof gSsrPackText, "ok:%u/%uB rc=%d jl=%d reg=%d soc=%d",
+                   table.count, size, (bits & SL_HAS_REG_CONFIG) != 0,
+                   (bits & SL_HAS_JSON_LIST) != 0, (bits & SL_HAS_REGISTRY) != 0,
+                   (bits & SL_HAS_SOC0) != 0);
+        } else {
+          IOFreeData(buf, f.size);
+        }
+      }
+    }
+  }
+  if (part) IOFreeType(part, SsrPartition);
+  if (vol) IOFreeType(vol, FatVolume);
+  gSsrPackState = rc;
+  if (rc != SL_OK) {
+    snprintf(gSsrPackText, sizeof gSsrPackText, "err:%s (%s)", sl_error_name(rc), SL_PATH);
+    return (rc == SL_NOT_FOUND) ? SsrPackAbsent : SsrPackError;
+  }
+  say("FastRPC pack: %s", gSsrPackText);
+  return SsrPackOk;
+}
+
+int ssrPackSize(void *, uint64_t *size)
+{
+  if (!size) return SsrPackError;
+  const int rc = ssrLoadPackOnce();
+  if (rc == SsrPackOk) *size = gSsrPackSize;
+  return rc;
+}
+
+int ssrPackRead(void *, uint64_t offset, void *to, uint32_t length)
+{
+  if (!gSsrPack || !to || offset > gSsrPackSize || length > gSsrPackSize - offset) return -1;
+  memcpy(to, gSsrPack + offset, length);
+  return 0;
+}
+
+void *ssrAlloc(void *, uint32_t bytes)
+{
+  const uint32_t aligned = (bytes + 7u) & ~7u;
+  if (!gSsrTableBuf || aligned > kSsrTableCap - gSsrTableUsed) return nullptr;
+  void *p = gSsrTableBuf + gSsrTableUsed;
+  gSsrTableUsed += aligned;
+  return p;
+}
+
+int ssrPrepare(void *)
+{
+  if (!gSsrSmmuEnable) {
+    say("FastRPC SMMU: left alone (muyu-sensors-smmu=0)");
+    return 0;
+  }
+  if (!gSsrSmmuVa) {
+    IODeviceMemory *m = IODeviceMemory::withRange(PS_SMMU_BASE, PS_SMMU_BYTES);
+    IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (m) m->release();
+    if (!map) return -12;
+    gSsrSmmuMap = map;
+    gSsrSmmuVa = map->getVirtualAddress();
+  }
+  Sm8750AppsSmmuGuard guard(kSsrSmmuTag);
+  if (!guard.held) return -16;
+  const uint16_t sids[4] = {
+      PS_STREAM_A,
+      static_cast<uint16_t>(PS_STREAM_A | PS_STREAM_A_MASK),
+      PS_STREAM_B,
+      static_cast<uint16_t>(PS_STREAM_B | PS_STREAM_B_MASK),
+  };
+  int required = -19;
+  for (unsigned i = 0; i < 4u; ++i) {
+    const pianowifi::SmmuPlan p = pianowifi::planSmmuStream(sids[i], PS_SMMU_BYTES, ssrSmmuRd32);
+    const uint64_t deadline = nowMs() + 100u;
+    const char *err = pianowifi::applySmmuStream(
+        p, sids[i], ssrSmmuRd32, ssrSmmuWr32, [deadline] { return nowMs() >= deadline; });
+    say("FastRPC SMMU stream %#x: %s (slot %u bank %u)", sids[i],
+        err ? err : p.keep ? "kept bypass" : "bypass set", p.slot, p.bank);
+    if (i == 0u) required = err ? -16 : 0;
+  }
+  return required;
+}
+
+int ssrTellable(void *)
+{
+  if (__atomic_load_n(&gSensorsPaused, __ATOMIC_ACQUIRE)) return 0;
+  if (stopRequested()) return 0;
+  IOLock *lock = __atomic_load_n(&gStateLock, __ATOMIC_ACQUIRE);
+  if (!lock) return 0;
+  IOLockLock(lock);
+  const bool ok = gFastrpcChannel && gFastrpcChannel->up && !gGlink.broken &&
+                  gStatus.slave >= 0 && !(gStatus.slave & MUYU_ADSP_SMP2P_FATAL);
+  IOLockUnlock(lock);
+  return ok ? 1 : 0;
+}
+
+const SsrOps gSsrOps = {
+    nullptr,
+    ssrNowMs,
+    ssrSend,
+    ssrWait,
+    ssrTrace,
+    ssrPublish,
+    ssrPrepare,
+    ssrPackSize,
+    ssrPackRead,
+    ssrAlloc,
+    nullptr,
+    ssrTellable,
+};
+
+void ssrThread(void *, wait_result_t)
+{
+  thread_set_thread_name(current_thread(), "muyu-fastrpc");
+  __atomic_store_n(&gSsrRunning, 1u, __ATOMIC_RELEASE);
+  // Defer touching the arena/SMMU only if explicitly requested via muyu-sensors-rpc-delay=S.
+  const uint32_t delayS = adspBootArg("muyu-sensors-rpc-delay", 0u);
+  for (uint32_t i = 0; i < delayS && !stopRequested(); ++i) {
+    ssrWait(nullptr, 1000u);
+  }
+  IOLock *sl = __atomic_load_n(&gStateLock, __ATOMIC_ACQUIRE);
+  if (sl) {
+    IOLockLock(sl);
+    const int up = (gFastrpc.ch_up != 0u) ? 1 : 0;
+    IOLockUnlock(sl);
+    if (up) ssr_core_channel(&gSsr, 1);
+  }
+  while (!stopRequested()) {
+    if (__atomic_load_n(&gSensorsPaused, __ATOMIC_ACQUIRE)) {
+      if (ssr_core_bringing_up(&gSsr)) ssr_core_abort(&gSsr, "paused for sleep");
+      ssrWait(nullptr, 500u);
+      continue;
+    }
+    if (!ssr_core_step(&gSsr)) break;
+  }
+  if (stopRequested() && ssr_core_bringing_up(&gSsr)) {
+    ssr_core_abort(&gSsr, "stop requested");
+  }
+  __atomic_store_n(&gSsrRunning, 0u, __ATOMIC_RELEASE);
+  thread_terminate(current_thread());
+}
+
+uint32_t gSsrStepDone = 0;
+
+int ssrDoStep(int target)
+{
+  if (target >= 1 && gSsrStepDone < 1u) {
+    uint64_t pa = 0;
+    if (!PE_parse_boot_argn("muyu-sensors-rpc-pa", &pa, sizeof pa)) pa = PS_ARENA_DEFAULT;
+    gSsrArenaPa = pa;
+    gSsrBank = adspBootArg("muyu-sensors-bank", PS_CONTEXT_BANK);
+    gSsrFrame = adspBootArg("muyu-sensors-rpc-frame", SSR_FRAME_DEFAULT) & 7u;
+    gSsrLadder = adspBootArg("muyu-sensors-rpc-ladder", 1u) ? 1u : 0u;
+    gSsrDeadlineS = adspBootArg("muyu-sensors-rpc-deadline", SSR_DEADLINE_MS / 1000u);
+    if (gSsrDeadlineS < 5u) gSsrDeadlineS = 5u;
+    if (gSsrDeadlineS > 45u) gSsrDeadlineS = 45u;
+    gSsrSmmuEnable = adspBootArg("muyu-sensors-smmu", 1u) ? 1u : 0u;
+    if (!gSsrLock) {
+      IOLock *l = IOLockAlloc();
+      if (!l) return -12;
+      __atomic_store_n(&gSsrLock, l, __ATOMIC_RELEASE);
+    }
+    if (!gSsrBounce) gSsrBounce = static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE));
+    if (!gSsrShadow) gSsrShadow = static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES));
+    if (!gSsrTableBuf) gSsrTableBuf = static_cast<uint8_t *>(IOMallocData(kSsrTableCap));
+    if (!gSsrBounce || !gSsrShadow || !gSsrTableBuf) {
+      strlcpy(gSsrPackText, "step1: buffer alloc failed", sizeof gSsrPackText);
+      return -12;
+    }
+    gSsrTableUsed = 0;
+    gSsrStepDone = 1u;
+    strlcpy(gSsrPackText, "step1: bufs ok", sizeof gSsrPackText);
+    say("FastRPC step1: bufs ok (pa=%#llx bank=%u)", static_cast<unsigned long long>(gSsrArenaPa), gSsrBank);
+  }
+  if (target >= 2 && gSsrStepDone < 2u) {
+    const bool p0 = pmap_valid_address(gSsrArenaPa) != 0;
+    const bool p1 = pmap_valid_address(gSsrArenaPa + SSR_ARENA_BYTES - 1u) != 0;
+    if (!gSsrArenaPa || (gSsrArenaPa & 0xfffu) || gSsrArenaPa >= 0x100000000ull ||
+        SSR_ARENA_BYTES > 0x100000000ull - gSsrArenaPa || p0 || p1) {
+      snprintf(gSsrPackText, sizeof gSsrPackText, "step2: rej pa=%#llx p0=%d p1=%d",
+               static_cast<unsigned long long>(gSsrArenaPa), int(p0), int(p1));
+      return -22;
+    }
+    IODeviceMemory *mem = IODeviceMemory::withRange(gSsrArenaPa, SSR_ARENA_BYTES);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    if (mem) mem->release();
+    if (!map) {
+      strlcpy(gSsrPackText, "step2: arena map failed", sizeof gSsrPackText);
+      return -12;
+    }
+    gSsrArenaMap = map;
+    gSsrArenaVa = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+    volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(gSsrArenaVa);
+    for (uint64_t i = 0; i < SSR_ARENA_BYTES / 8u; ++i) z[i] = 0;
+    __asm__ volatile("dsb sy" : : : "memory");
+    gSsrStepDone = 2u;
+    strlcpy(gSsrPackText, "step2: arena mapped+zeroed", sizeof gSsrPackText);
+    say("FastRPC step2: arena %#llx mapped WC & zeroed", static_cast<unsigned long long>(gSsrArenaPa));
+  }
+  if (target >= 3 && gSsrStepDone < 3u) {
+    const int prc = ssrLoadPackOnce();
+    if (prc != SsrPackOk) {
+      say("FastRPC step3: pack rc=%d (%s)", prc, gSsrPackText);
+    } else {
+      say("FastRPC step3: pack ok (%s)", gSsrPackText);
+    }
+    gSsrStepDone = 3u;
+  }
+  if (target >= 4 && gSsrStepDone < 4u) {
+    const int src = ssrPrepare(nullptr);
+    if (src) {
+      snprintf(gSsrPackText, sizeof gSsrPackText, "step4: smmu err %d", src);
+      return src;
+    }
+    gSsr.prepared = 1;
+    gSsrStepDone = 4u;
+    say("FastRPC step4: SMMU bypass ok");
+  }
+  if (target >= 5 && gSsrStepDone < 5u) {
+    SsrConfig cfg{};
+    cfg.arena = gSsrArenaVa;
+    cfg.arena_pa = gSsrArenaPa;
+    cfg.arena_size = SSR_ARENA_BYTES;
+    cfg.bounce = gSsrBounce;
+    cfg.process = 5u;
+    cfg.bank = gSsrBank;
+    cfg.log = 1u;
+    cfg.frame = gSsrFrame;
+    cfg.no_ladder = gSsrLadder ? 0u : 1u;
+    cfg.deadline_ms = gSsrDeadlineS * 1000u;
+    cfg.shadow = gSsrShadow;
+    ssr_core_init(&gSsr, &gSsrOps, &cfg);
+    gSsr.prepared = 1;
+    __atomic_store_n(&gSsrInitOk, 1u, __ATOMIC_RELEASE);
+    thread_t t = nullptr;
+    if (kernel_thread_start(ssrThread, nullptr, &t) != KERN_SUCCESS) {
+      strlcpy(gSsrPackText, "step5: thread start failed", sizeof gSsrPackText);
+      return -12;
+    }
+    __atomic_store_n(&gSsrStarted, 1u, __ATOMIC_RELEASE);
+    thread_deallocate(t);
+    gSsrStepDone = 5u;
+    say("FastRPC step5: listener thread started");
+  }
+  return 0;
+}
+
+void ssrStartIfEnabled()
+{
+  // Auto-start FastRPC listener when muyu-sensors=1 (override with muyu-sensors-rpc=0 to step manually).
+  if (adspBootArg("muyu-sensors-rpc", 1u) != 0u) {
+    (void)ssrDoStep(5);
+  } else {
+    strlcpy(gSsrPackText, "idle: set kern.muyu_fastrpc_go=1..5", sizeof gSsrPackText);
+  }
+}
+
 void updateQrtrStatsLocked()
 {
   gQrtrStats[1] = static_cast<int32_t>(gQrtr.rx_packets);
@@ -1019,8 +1480,12 @@ void fastrpcGlinkState(void *, QcomGlinkChannel *, int up)
     gFastrpc.stage = QcomFastrpcIdle;
     say("FastRPC: fastrpcglink-apps-dsp down");
   } else {
-    say("FastRPC: fastrpcglink-apps-dsp up (compute_cb%u pd=%u sid=0x%x/0x%x)",
-        gFastrpc.cb, gFastrpc.pd_type, gFastrpc.sid_a, gFastrpc.sid_b);
+    say("FastRPC: fastrpcglink-apps-dsp up (compute_cb%u pd=%u sid=0x%x/0x%x bank=%u)",
+        gFastrpc.cb, gFastrpc.pd_type, gFastrpc.sid_a, gFastrpc.sid_b, gSsrBank);
+  }
+  if (__atomic_load_n(&gSsrInitOk, __ATOMIC_ACQUIRE)) {
+    ssr_core_channel(&gSsr, up);
+    ssrWake();
   }
 }
 
@@ -1032,6 +1497,10 @@ void fastrpcGlinkReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32
   if (qcom_fastrpc_parse_rsp(data, length, &rctx, &rv) == 0) {
     gFastrpc.last_rv = rv;
     if (rv != 0) gFastrpc.stage = QcomFastrpcFault;
+  }
+  if (__atomic_load_n(&gSsrInitOk, __ATOMIC_ACQUIRE)) {
+    ssr_core_receive(&gSsr, data, length);
+    ssrWake();
   }
 }
 
@@ -1638,9 +2107,10 @@ void muyu_adsp_start()
   gScmLock = scmLock;
   __atomic_store_n(&gExtCbLock, cbLock, __ATOMIC_RELEASE);
   __atomic_store_n(&gStateLock, stateLock, __ATOMIC_RELEASE);
-  const uint32_t sensOn = (adspBootArg("muyu-sensors", 0) != 0) ? 1u : 0u;
+  const uint32_t sensOn = (adspBootArg("muyu-sensors", MUYU_SENSORS_DEFAULT) != 0) ? 1u : 0u;
   if (sensOn) {
     qcom_fastrpc_state_init(&gFastrpc);
+    ssrStartIfEnabled();
   }
   __atomic_store_n(&gSensorsEnabled, sensOn, __ATOMIC_RELEASE);
   Sm8750ScmInit(&gScm, &gScmOps);
@@ -1661,6 +2131,7 @@ void muyu_adsp_request_stop(void)
 {
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
   wake(kEvStop);
+  ssrWake();
 }
 
 extern "C" int muyu_adsp_register_pmic(const MuyuPmicClient *client)
@@ -1854,6 +2325,13 @@ extern "C" void muyu_adsp_sensors_set_power_paused(int paused)
     muyuadsp::updateQrtrStatsLocked();
   }
   IOLockUnlock(lock);
+  muyuadsp::ssrWake();
+}
+
+extern "C" int muyu_adsp_fastrpc_step(int step)
+{
+  if (!muyuadsp::sensorsEnabled()) return -19;
+  return muyuadsp::ssrDoStep(step);
 }
 
 extern "C" void muyu_adsp_sensors_get_status(muyuadsp::MuyuAdspSensorsStatus *out)
@@ -1865,7 +2343,7 @@ extern "C" void muyu_adsp_sensors_get_status(muyuadsp::MuyuAdspSensorsStatus *ou
   out->fastrpcSidA = MUYU_FASTRPC_SID_A;
   out->fastrpcSidB = MUYU_FASTRPC_SID_B;
   out->fastrpcPdType = MUYU_FASTRPC_PD_SENSORS;
-  out->fastrpcStats[2] = static_cast<int32_t>(MUYU_FASTRPC_COMPUTE_CB);
+  out->fastrpcStats[2] = static_cast<int32_t>(muyuadsp::gSsrBank);
   if (!muyuadsp::sensorsEnabled()) return;
   IOLock *lock = __atomic_load_n(&muyuadsp::gStateLock, __ATOMIC_ACQUIRE);
   if (!lock) return;
@@ -1874,14 +2352,35 @@ extern "C" void muyu_adsp_sensors_get_status(muyuadsp::MuyuAdspSensorsStatus *ou
   for (size_t i = 0; i < 16; ++i) out->qrtrStats[i] = muyuadsp::gQrtrStats[i];
   strlcpy(out->qrtrText, muyuadsp::gQrtrText, sizeof out->qrtrText);
   out->servlocAnswered = muyuadsp::gServlocAnswered;
-  out->fastrpcStats[0] = muyuadsp::gFastrpc.stage;
-  out->fastrpcStats[1] = muyuadsp::gFastrpc.last_rv;
-  out->fastrpcStats[2] = static_cast<int32_t>(muyuadsp::gFastrpc.cb);
-  out->fastrpcStats[3] = static_cast<int32_t>(muyuadsp::gFastrpc.rx_count);
   out->fastrpcStats[10] = static_cast<int32_t>(muyuadsp::gFastrpc.ch_up);
-  out->fastrpcStats[12] = static_cast<int32_t>(muyuadsp::gFastrpc.tx_count);
-  out->fastrpcStats[13] = static_cast<int32_t>(muyuadsp::gFastrpc.last_sc);
-  out->fastrpcStats[14] = static_cast<int32_t>(muyuadsp::gFastrpc.last_handle);
-  out->fastrpcStats[15] = 1;
   IOLockUnlock(lock);
+  if (__atomic_load_n(&muyuadsp::gSsrInitOk, __ATOMIC_ACQUIRE)) {
+    const SsrStatus &st = muyuadsp::gSsr.status;
+    out->fastrpcStats[0] = st.stage;
+    out->fastrpcStats[1] = st.error;
+    out->fastrpcStats[2] = static_cast<int32_t>(muyuadsp::gSsrBank);
+    out->fastrpcStats[3] = static_cast<int32_t>(st.attaches);
+    out->fastrpcStats[4] = static_cast<int32_t>(st.calls);
+    out->fastrpcStats[5] = static_cast<int32_t>(st.opens);
+    out->fastrpcStats[6] = static_cast<int32_t>(st.missing);
+    out->fastrpcStats[7] = static_cast<int32_t>(st.reads);
+    out->fastrpcStats[8] = static_cast<int32_t>(st.bytes / 1024u);
+    out->fastrpcStats[9] = static_cast<int32_t>(st.heap_used);
+    out->fastrpcStats[11] = static_cast<int32_t>(st.frame);
+    out->fastrpcStats[12] = static_cast<int32_t>(st.inits);
+    out->fastrpcStats[13] = st.release;
+    out->fastrpcStats[14] = muyuadsp::gSsrPackState;
+    out->fastrpcStats[15] = __atomic_load_n(&muyuadsp::gSsrStarted, __ATOMIC_ACQUIRE) ? 1 : 0;
+    strlcpy(out->fastrpcNote, st.note, sizeof out->fastrpcNote);
+    IOLock *sl = __atomic_load_n(&muyuadsp::gSsrLock, __ATOMIC_ACQUIRE);
+    if (sl) {
+      IOLockLock(sl);
+      strlcpy(out->fastrpcPack, muyuadsp::gSsrPackText, sizeof out->fastrpcPack);
+      strlcpy(out->fastrpcLastLine, muyuadsp::gSsrLastLine, sizeof out->fastrpcLastLine);
+      strlcpy(out->fastrpcLog, muyuadsp::gSsrLog, sizeof out->fastrpcLog);
+      IOLockUnlock(sl);
+    }
+  } else {
+    strlcpy(out->fastrpcPack, muyuadsp::gSsrPackText, sizeof out->fastrpcPack);
+  }
 }

@@ -423,11 +423,12 @@ def keyboard_driver():
 
 def sensors_driver():
     sn = DRIVERS / 'board/muyu/sensors'
+    sensors_default = 1 if PAGE_PROFILE == 'mixed16k' else 0
     compile_driver(
         'MuyuSensors',
         [sn / 'MuyuSensors.cpp', sn / 'SensorsCore.c'],
         [sn, INCLUDE, OUTPUT / 'include-shim'],
-        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', f'MUYU_SENSORS_DEFAULT={sensors_default}'],
         descriptor=sn / 'MuyuSensors.json',
     )
 
@@ -673,9 +674,14 @@ def adsp_driver():
             adsp / 'QcomGlink.c',
             adsp / 'Sm8750Scm.c',
             adsp / 'FatVolume.c',
+            adsp / 'SensorsArena.c',
+            adsp / 'SensorsPack.c',
+            adsp / 'SensorsLoad.c',
+            adsp / 'SensorsRpc.c',
         ],
-        [adsp, INCLUDE],
-        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        [adsp, INCLUDE, DRIVERS / 'common/smmu', DRIVERS / 'soc/wifi/PianoWifi'],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1',
+                 f'MUYU_SENSORS_DEFAULT={1 if PAGE_PROFILE == "mixed16k" else 0}'],
         descriptor=adsp / 'MuyuAdspCore.json',
         extra_flags=['-Wno-unused-variable'],
     )

@@ -20,12 +20,16 @@
 //   (compute_cb12, pd-type=2, SIDs 0x1005/0x1045).
 //
 // Boot arguments:
-//   muyu-sensors=0 (default): completely inert — no hardware access, no worker
-//                             thread, no QRTR ports, no HID service, zero wakeups.
-//                             Only registers read-only `kern.unixnu_als_diag`.
-//   muyu-sensors=1:           activates IPCRTR/QRTR sensor ports (ALS + accel),
-//                             publishes 0xFF00/0x04 IOHIDEventService, and manages
-//                             s2idle pause/resume cleanly.
+//   muyu-sensors=0: completely inert — no hardware access, no worker
+//                   thread, no QRTR ports, no HID service, zero wakeups.
+//                   Only registers read-only `kern.unixnu_als_diag`.
+//                   (Default 0 on 4K builds; 1 on mixed16k builds via MUYU_SENSORS_DEFAULT.)
+//   muyu-sensors=1: activates IPCRTR/QRTR sensor ports (ALS + accel),
+//                   publishes 0xFF00/0x04 IOHIDEventService, and manages
+//                   s2idle pause/resume cleanly.
+#ifndef MUYU_SENSORS_DEFAULT
+#define MUYU_SENSORS_DEFAULT 0
+#endif
 #include "MuyuAlsHidCore.h"
 #include "QcomQshAls.h"
 #include "SensorsBoardMuyu.h"
@@ -81,6 +85,10 @@ struct MuyuAdspSensorsStatusAbi {
   uint16_t fastrpcSidA;
   uint16_t fastrpcSidB;
   uint32_t fastrpcPdType;
+  char fastrpcNote[80];
+  char fastrpcPack[128];
+  char fastrpcLastLine[160];
+  char fastrpcLog[1024];
 };
 
 typedef void (*MuyuAdspQrtrRxFn)(void *context, uint32_t port, uint32_t node, uint32_t from_port,
@@ -99,6 +107,7 @@ int muyu_adsp_qrtr_find_remote(uint32_t service, uint32_t *node_out, uint32_t *p
 void muyu_adsp_qrtr_set_service_hook(MuyuAdspQrtrSvcFn hook, void *context);
 void muyu_adsp_sensors_set_power_paused(int paused);
 void muyu_adsp_sensors_get_status(MuyuAdspSensorsStatusAbi *out);
+int muyu_adsp_fastrpc_step(int step);
 
 // Exported zero-poll telemetry symbols matching UniXNU-sheng 40f37b0.
 volatile int32_t native_als_stats[16] = {};
@@ -450,6 +459,9 @@ constexpr uint32_t kAlsClientPort = 0x4001u;
 constexpr uint32_t kAccelClientPort = 0x4002u;
 constexpr const char *kAlsDataType = "ambient_light";
 constexpr const char *kAccelDataType = "accel";
+constexpr const char *kRegistryDataType = "registry";
+
+static uint32_t gAccelRawRxCount = 0u;
 
 static uint32_t bootArgU32(const char *name, uint32_t fallback) {
   uint32_t v = fallback;
@@ -472,6 +484,11 @@ static uint64_t nowMsSys() {
   return ns / 1000000ULL;
 }
 
+static char gFastrpcNote[80] = {};
+static char gFastrpcPack[128] = {};
+static char gFastrpcLastLine[160] = {};
+static char gFastrpcLog[1024] = {};
+
 static void syncAdspTelemetry() {
   MuyuAdspSensorsStatusAbi st;
   memset(&st, 0, sizeof(st));
@@ -483,6 +500,14 @@ static void syncAdspTelemetry() {
   }
   memcpy(native_qrtr_text, st.qrtrText, sizeof(native_qrtr_text) - 1);
   native_qrtr_text[sizeof(native_qrtr_text) - 1] = '\0';
+  memcpy(gFastrpcNote, st.fastrpcNote, sizeof(gFastrpcNote) - 1);
+  gFastrpcNote[sizeof(gFastrpcNote) - 1] = '\0';
+  memcpy(gFastrpcPack, st.fastrpcPack, sizeof(gFastrpcPack) - 1);
+  gFastrpcPack[sizeof(gFastrpcPack) - 1] = '\0';
+  memcpy(gFastrpcLastLine, st.fastrpcLastLine, sizeof(gFastrpcLastLine) - 1);
+  gFastrpcLastLine[sizeof(gFastrpcLastLine) - 1] = '\0';
+  memcpy(gFastrpcLog, st.fastrpcLog, sizeof(gFastrpcLog) - 1);
+  gFastrpcLog[sizeof(gFastrpcLog) - 1] = '\0';
 }
 
 #ifdef KERNEL
@@ -502,10 +527,39 @@ static int unixnuAlsDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_r
   memcpy(snap.qrtr_text, native_qrtr_text, sizeof(snap.qrtr_text) - 1);
   snap.qrtr_text[sizeof(snap.qrtr_text) - 1] = '\0';
 
-  char text[1024];
-  const size_t len = muyu_als_diag_format(&snap, text, sizeof(text));
+  char text[2560];
+  size_t len = muyu_als_diag_format(&snap, text, sizeof(text));
   if (!len) return ENOTSUP;
+  const int extra = snprintf(text + len, sizeof(text) - len,
+                             "rpc_detail: st=%d err=%d bank=%d att=%d calls=%d opens=%d miss=%d rd=%d kib=%d heap=%d up=%d fr=%d inits=%d rel=%d pack=%d on=%d\n"
+                             "rpc_pack: %s\nrpc_note: %s\nrpc_last: %s\nrpc_log:\n%s",
+                             snap.fastrpc[0], snap.fastrpc[1], snap.fastrpc[2], snap.fastrpc[3],
+                             snap.fastrpc[4], snap.fastrpc[5], snap.fastrpc[6], snap.fastrpc[7],
+                             snap.fastrpc[8], snap.fastrpc[9], snap.fastrpc[10], snap.fastrpc[11],
+                             snap.fastrpc[12], snap.fastrpc[13], snap.fastrpc[14], snap.fastrpc[15],
+                             gFastrpcPack, gFastrpcNote, gFastrpcLastLine, gFastrpcLog);
+  if (extra > 0 && static_cast<size_t>(extra) < sizeof(text) - len) {
+    len += static_cast<size_t>(extra);
+  }
   return SYSCTL_OUT(req, text, len + 1);
+}
+
+static volatile uint32_t gRequerySeq = 0;
+
+static int gFastrpcGoVal = 0;
+static int muyuFastrpcGoSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+  int val = gFastrpcGoVal;
+  const int err = sysctl_handle_int(oidp, &val, 0, req);
+  if (err || !req->newptr) return err;
+  if (val < 1 || val > 6) return EINVAL;
+  if (val == 6) {
+    __atomic_fetch_add(&gRequerySeq, 1u, __ATOMIC_RELEASE);
+    gFastrpcGoVal = 6;
+    return 0;
+  }
+  const int rc = muyu_adsp_fastrpc_step(val);
+  gFastrpcGoVal = (rc == 0) ? val : rc;
+  return rc == 0 ? 0 : EIO;
 }
 #endif
 
@@ -536,6 +590,7 @@ class MuyuSensors : public IOService {
                 const uint8_t *pb, size_t pbLen, bool allowWhileSleeping = false);
   bool waitForAdspSensors();
   void sendSuidLookup(uint32_t fromPort, const char *dataType);
+  void requeryAll();
   void sendAlsEnable();
   void sendAccelEnable();
   void sendDisableAll();
@@ -573,6 +628,7 @@ class MuyuSensors : public IOService {
   uint32_t fOrientSeq = 0u;
 #ifdef KERNEL
   struct sysctl_oid fOidAlsDiag{};
+  struct sysctl_oid fOidFastrpcGo{};
   bool fSysctlRegistered = false;
 #endif
 };
@@ -593,6 +649,17 @@ void MuyuSensors::registerSysctl() {
   fOidAlsDiag.oid_descr = "Read-only QSH ALS, QRTR, TFTP and FastRPC sensorspd telemetry";
   fOidAlsDiag.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&fOidAlsDiag);
+  bzero(&fOidFastrpcGo, sizeof(fOidFastrpcGo));
+  fOidFastrpcGo.oid_parent = &sysctl__kern_children;
+  fOidFastrpcGo.oid_number = OID_AUTO;
+  fOidFastrpcGo.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  fOidFastrpcGo.oid_arg1 = this;
+  fOidFastrpcGo.oid_name = "muyu_fastrpc_go";
+  fOidFastrpcGo.oid_handler = muyuFastrpcGoSysctl;
+  fOidFastrpcGo.oid_fmt = "I";
+  fOidFastrpcGo.oid_descr = "Step FastRPC listener bring-up (1=bufs 2=arena 3=pack 4=smmu 5=run)";
+  fOidFastrpcGo.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&fOidFastrpcGo);
   fSysctlRegistered = true;
 #endif
 }
@@ -600,6 +667,7 @@ void MuyuSensors::registerSysctl() {
 void MuyuSensors::unregisterSysctl() {
 #ifdef KERNEL
   if (!fSysctlRegistered) return;
+  sysctl_unregister_oid(&fOidFastrpcGo);
   sysctl_unregister_oid(&fOidAlsDiag);
   fSysctlRegistered = false;
 #endif
@@ -774,12 +842,25 @@ void MuyuSensors::handleServiceEvent(uint32_t service, uint32_t node, uint32_t p
   __atomic_store_n(&native_als_stats[3], static_cast<int32_t>(port), __ATOMIC_RELAXED);
   if (query) {
     sendSuidLookup(kAlsClientPort, kAlsDataType);
+    sendSuidLookup(kAlsClientPort, kRegistryDataType);
     sendSuidLookup(kAccelClientPort, kAccelDataType);
   }
 }
 
+void MuyuSensors::requeryAll() {
+  if (!fLock) return;
+  IOLockLock(fLock);
+  const bool up = fSvcUp;
+  IOLockUnlock(fLock);
+  if (!up) return;
+  sendSuidLookup(kAlsClientPort, kAlsDataType);
+  sendSuidLookup(kAlsClientPort, kRegistryDataType);
+  sendSuidLookup(kAccelClientPort, kAccelDataType);
+}
+
 void MuyuSensors::handleAlsRx(const uint8_t *data, uint32_t length) {
-  if (!fLock || !data || !length || data[0] != QSH_QMI_TYPE_IND) return;
+  if (!fLock || !data || !length) return;
+  if (data[0] != QSH_QMI_TYPE_IND) return;
   const uint8_t *pb = nullptr;
   size_t pbLen = 0u;
   uint64_t clientId = 0u;
@@ -790,8 +871,20 @@ void MuyuSensors::handleAlsRx(const uint8_t *data, uint32_t length) {
   __atomic_fetch_add(&native_als_stats[4], 1, __ATOMIC_RELAXED);
 
   QshEventParsed ev;
-  if (qsh_pb_parse_client_event(pb, pbLen, &ev) != 0) {
+  const int parseRc = qsh_pb_parse_client_event(pb, pbLen, &ev);
+  if (parseRc != 0) {
     __atomic_fetch_add(&native_als_stats[5], 1, __ATOMIC_RELAXED);
+    return;
+  }
+
+  if (ev.has_suid_resp && strEq(ev.suid_data_type, kRegistryDataType)) {
+    char regBuf[96];
+    snprintf(regBuf, sizeof(regBuf), "suid=%016llx:%016llx ready=%d",
+             (unsigned long long)ev.found_suid.high,
+             (unsigned long long)ev.found_suid.low,
+             (ev.found_suid.low != 0u || ev.found_suid.high != 0u) ? 1 : 0);
+    setProperty("diag-registry-suid", regBuf);
+    IOLog("MuyuSensors: diag registry-%s\n", regBuf);
     return;
   }
 
@@ -864,7 +957,9 @@ void MuyuSensors::handleAlsRx(const uint8_t *data, uint32_t length) {
 }
 
 void MuyuSensors::handleAccelRx(const uint8_t *data, uint32_t length) {
-  if (!fLock || !data || !length || data[0] != QSH_QMI_TYPE_IND) return;
+  if (!fLock || !data || !length) return;
+  const uint32_t rawSeq = __atomic_add_fetch(&gAccelRawRxCount, 1u, __ATOMIC_RELAXED);
+  if (data[0] != QSH_QMI_TYPE_IND) return;
   const uint8_t *pb = nullptr;
   size_t pbLen = 0u;
   uint64_t clientId = 0u;
@@ -902,7 +997,18 @@ void MuyuSensors::handleAccelRx(const uint8_t *data, uint32_t length) {
   IOLockLock(fLock);
   match = fAccelHasSuid && qsh_suid_eq(ev.src_suid, fAccelSuid);
   if (match) {
-    orientChanged = (muyu_orient_update(&fOrient, ax, ay, az, now, 0) != 0);
+    // SM8635 muyu lsm6dso (.orient = -x, -y, +z) verified live on Z63l:
+    //   flat face-up:            (28, 19, +1002) -> +Z out of screen
+    //   landscape (camera top):  (+751, +6, +666) -> +X is camera/top edge
+    //   right-handed frame => +Y is left short edge, -Y is right short edge.
+    // SensorsCore classify_pose() maps (+Y->TOP/0, +X->RIGHT/90, -Y->BOTTOM/180, -X->LEFT/270),
+    // and live Z63l confirmed display_rot=90 rotates 90 deg CCW.
+    // Swap (ax, ay) -> (ay, ax) so:
+    //   +X (camera top)    -> TOP    (1 -> 0 deg)
+    //   +Y (camera right)  -> RIGHT  (2 -> 90 deg CCW)
+    //   -X (camera bottom) -> BOTTOM (3 -> 180 deg)
+    //   -Y (camera left)   -> LEFT   (4 -> 270 deg CW)
+    orientChanged = (muyu_orient_update(&fOrient, ay, ax, az, now, 0) != 0);
     orient = fOrient.current;
     if (orientChanged) orientSeq = ++fOrientSeq;
   }
@@ -914,9 +1020,12 @@ void MuyuSensors::handleAccelRx(const uint8_t *data, uint32_t length) {
     setProperty("muyu-sensors-orient", static_cast<unsigned long long>(orient), 32);
     setProperty("muyu-sensors-orient-seq", static_cast<unsigned long long>(orientSeq), 32);
   }
-  char mgBuf[48];
-  snprintf(mgBuf, sizeof(mgBuf), "%d,%d,%d", ax, ay, az);
-  setProperty("muyu-sensors-accel-mg", mgBuf);
+  if (orientChanged || (rawSeq % 20u) == 1u) {
+    setProperty("muyu-sensors-accel-rx", static_cast<unsigned long long>(rawSeq), 32);
+    char mgBuf[48];
+    snprintf(mgBuf, sizeof(mgBuf), "%d,%d,%d", ax, ay, az);
+    setProperty("muyu-sensors-accel-mg", mgBuf);
+  }
 }
 
 void MuyuSensors::qrtrServiceCb(void *ctx, uint32_t service, uint32_t,
@@ -1013,7 +1122,7 @@ bool MuyuSensors::start(IOService *provider) {
     return false;
   }
 
-  fMode = bootArgU32("muyu-sensors", 0);
+  fMode = bootArgU32("muyu-sensors", MUYU_SENSORS_DEFAULT);
   __atomic_store_n(&native_als_stats[0], static_cast<int32_t>(fMode), __ATOMIC_RELAXED);
   __atomic_store_n(&native_als_stats[2], -1, __ATOMIC_RELAXED);
   __atomic_store_n(&native_als_stats[3], -1, __ATOMIC_RELAXED);
@@ -1224,6 +1333,35 @@ void MuyuSensors::worker() {
   IOLog("MuyuSensors: mode=%u active (ALS 0xFF00/0x04 HID=%d, IMU accel port=0x%x, cb12 pd=%u sid=0x%x/0x%x)\n",
         fMode, hasHid ? 1 : 0, kAccelClientPort,
         MUYU_SENSORS_PD_TYPE, MUYU_SENSORS_SMMU_SID_A, MUYU_SENSORS_SMMU_SID_B);
+
+  // Bounded post-FastRPC re-query loop (zero idle wakeups once SUIDs arrive or retries finish).
+  uint32_t seenReq = __atomic_load_n(&gRequerySeq, __ATOMIC_ACQUIRE);
+  uint32_t rpcRetries = 0u;
+  bool rpcSawServing = false;
+  for (uint32_t tick = 0u; tick < 60u && __atomic_load_n(&fQuit, __ATOMIC_ACQUIRE) == 0u; ++tick) {
+    IOSleep(1000);
+    syncAdspTelemetry();
+    const bool serving = (__atomic_load_n(&native_fastrpc_stats[0], __ATOMIC_RELAXED) == 7);
+    IOLockLock(fLock);
+    const bool gotBoth = fAlsHasSuid && fAccelHasSuid;
+    const bool svcUp = fSvcUp;
+    IOLockUnlock(fLock);
+    if (gotBoth) break;
+    const uint32_t curReq = __atomic_load_n(&gRequerySeq, __ATOMIC_ACQUIRE);
+    if (curReq != seenReq) {
+      seenReq = curReq;
+      requeryAll();
+      continue;
+    }
+    if (serving && svcUp && rpcRetries < 5u) {
+      if (!rpcSawServing) {
+        rpcSawServing = true;
+        IOSleep(1500);
+      }
+      rpcRetries++;
+      requeryAll();
+    }
+  }
 }
 
 extern "C" kern_return_t native_kext_start(kmod_info_t *, void *) {

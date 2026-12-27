@@ -77,10 +77,14 @@ struct MuyuAdspSensorsStatus {
   int32_t qrtrStats[16] = {};     // mirrors UniXNU-sheng native_qrtr_stats layout
   char qrtrText[96] = {};         // announced remote services ("svc:inst ...")
   uint32_t servlocAnswered = 0;
-  int32_t fastrpcStats[16] = {};  // [2]=compute_cb12, [10]=ch_up, [15]=ro/sid_ready
+  int32_t fastrpcStats[16] = {};  // [0]=st [1]=err [2]=bank [3]=att [4]=calls [5]=opens [6]=miss [7]=reads [8]=KiB [9]=heap [10]=ch_up [11]=frame [12]=inits [13]=rel [14]=pack [15]=on
   uint16_t fastrpcSidA = 0x1005u;
   uint16_t fastrpcSidB = 0x1045u;
   uint32_t fastrpcPdType = 2u;
+  char fastrpcNote[80] = {};
+  char fastrpcPack[128] = {};
+  char fastrpcLastLine[160] = {};
+  char fastrpcLog[1024] = {};
 };
 
 struct VrmBatch {
