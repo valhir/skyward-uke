@@ -18,10 +18,14 @@ EXEMPT_IPV4 = re.compile(
     rb"^(?:127\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|169\.254\.77\.[12]$|192\.168\.1\.1$)"
 )
 EXEMPT_FE80 = re.compile(rb"^fe80::(?:$|/10\b|1\b|0\b|xxxx\b)", re.I)
+HEX8_TOKEN = re.compile(rb"\b[0-9a-f]{8}\b", re.I)
+BLOCKED_SERIAL_SHA256 = frozenset({
+    "618bd8e45225f0d0ac40ff39b2b5422eaa17f21025c633794a6bb4538c0ffaf9",
+})
 PATTERNS = {
     "home": re.compile(rb"(?:/(?:Users|home)/[\w.-]+(?:/|$)|[A-Z]:\\Users\\[\w.-]+\\|~/" + rb"muyu-private-dump\b)", re.I),
     "mac": re.compile(rb"(?<![\da-f])(?:[\da-f]{2}[:-]){5}[\da-f]{2}(?![\da-f])", re.I),
-    "serial": re.compile(r"""(?i)(?:\b(?:serial(?:no|number|_number)?|device_id|imei|androidboot\.serialno|s/n|序列号)\b["']?\s*[:=]\s*["']?[a-z0-9_-]{6,}|(?:adb|fastboot)\s+-s\s+[a-z0-9_-]{6,}|\b117cdd7a\b)""".encode()),
+    "serial": re.compile(r"""(?i)(?:\b(?:serial(?:no|number|_number)?|device_id|imei|androidboot\.serialno|s/n|序列号)\b["']?\s*[:=]\s*["']?[a-z0-9_-]{6,}|(?:adb|fastboot)\s+-s\s+[a-z0-9_-]{6,})""".encode()),
     "device-id": re.compile(rb"\b[0-9a-f]{8}(?=\s+(?:fastboot|device)\b)", re.I),
     "log": re.compile(rb"(?:^|\s)(?:<\d+>)?\[\s*\d+\.\d{4,}\]\s+|^panic\(cpu ", re.M),
     "private-ip": re.compile(rb"(?<![\d.])(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|169\.254\.77\.[12])(?![\d.])"),
@@ -36,7 +40,7 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT)
 
 
-def inspect(path, data):
+def inspect(path, data, blocked_serials=BLOCKED_SERIAL_SHA256):
     if path == b"tools/privacy-scan.py":
         return
     if BLOCKED.search(path) or data.startswith((b"ANDROID!", b"\x7fELF", b"\xd0\r\xfe\xed", b"PK\x03\x04")):
@@ -47,6 +51,7 @@ def inspect(path, data):
         if path != b"change": return
         data = b"\n".join(line for line in data.splitlines() if b"\0" not in line)
     for n, line in enumerate([path, *data.splitlines()], 1):
+        matched_serial = False
         for kind, pattern in PATTERNS.items():
             for match in pattern.finditer(line):
                 val = match.group(0)
@@ -57,7 +62,14 @@ def inspect(path, data):
                 if kind == "fe80" and EXEMPT_FE80.match(val):
                     continue
                 yield kind, n, line
+                if kind == "serial":
+                    matched_serial = True
                 break
+        if not matched_serial and blocked_serials:
+            for match in HEX8_TOKEN.finditer(line):
+                if sha256(match.group(0).lower()).hexdigest() in blocked_serials:
+                    yield "serial", n, line
+                    break
 
 
 def tree():
@@ -99,6 +111,10 @@ def main():
         assert list(inspect(b"docs/test.md", mac))[0][0] == "mac"
         serial = b"fastboot -s " + b"abc12345 boot image"
         assert list(inspect(b"docs/test.md", serial))[0][0] == "serial"
+        fake_serial_hash = frozenset({sha256(b"deadc0de").hexdigest()})
+        assert list(inspect(b"docs/test.md", b"unit DEADC0DE noted", fake_serial_hash))[0][0] == "serial"
+        assert list(inspect(b"docs/test.md", b"unit deadc0de noted", fake_serial_hash))[0][0] == "serial"
+        assert list(inspect(b"docs/test.md", b"token cafebabe benign", fake_serial_hash)) == []
         log = b"[" + b"123.456789] private output"
         assert list(inspect(b"docs/test.md", log))[0][0] == "log"
         assert list(inspect(b"safe.md", b"fixed firmware defaults")) == []
