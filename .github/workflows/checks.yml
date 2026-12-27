@@ -29,13 +29,13 @@ jobs:
       - name: Scanner self-test
         run: python3 tools/privacy-scan.py --self-test
       - name: License and provenance self-test
-        run: python3 tools/check-licenses.py --self-test
+        run: python3 tools/checks/check-licenses.py --self-test
       - name: License and provenance index
-        run: python3 tools/check-licenses.py
+        run: python3 tools/checks/check-licenses.py
       - name: Offline page and persistence safety self-tests
         run: |
-          python3 tools/check-page-assumptions.py --self-test
-          python3 tools/check-persist-plan.py --self-test
+          python3 tools/checks/check-page-assumptions.py --self-test
+          python3 tools/checks/check-persist-plan.py --self-test
           python3 tools/repro.py --self-test
           python3 tools/muyu-audio-acf.py --self-test
           python3 -m unittest discover -s tools/offline_models -v
@@ -54,7 +54,7 @@ jobs:
           fi
       - name: Offline pin, series and argument checks
         run: |
-          for check in tools/check-{pins,patch-series,boot-args}.py; do
+          for check in tools/checks/check-{pins,patch-series,boot-args}.py; do
             python3 "$check" --self-test
             python3 "$check"
           done
@@ -63,20 +63,20 @@ jobs:
           python3 tools/gen-status.py --check
       - name: Porting ledger
         run: |
-          python3 tools/check-porting.py --self-test
-          python3 tools/check-porting.py
+          python3 tools/checks/check-porting.py --self-test
+          python3 tools/checks/check-porting.py
       - name: Repository integrity self-test
-        run: python3 tools/check-repo-integrity.py --self-test
+        run: python3 tools/checks/check-repo-integrity.py --self-test
       - name: Repository integrity
-        run: python3 tools/check-repo-integrity.py
+        run: python3 tools/checks/check-repo-integrity.py
       - name: Documentation link self-test
-        run: python3 tools/check-doc-links.py --self-test
+        run: python3 tools/checks/check-doc-links.py --self-test
       - name: Documentation links
-        run: python3 tools/check-doc-links.py
+        run: python3 tools/checks/check-doc-links.py
       - name: Local path scanner self-test
-        run: python3 tools/check-local-paths.py --self-test
+        run: python3 tools/checks/check-local-paths.py --self-test
       - name: Local path scan
-        run: python3 tools/check-local-paths.py
+        run: python3 tools/checks/check-local-paths.py
 
   host-tests:
     runs-on: macos-26
@@ -121,7 +121,7 @@ jobs:
       - name: Validate pinned container and compile Sm8750Policy in isolation
         run: |
           set -eu
-          python3 tools/check-pins.py
+          python3 tools/checks/check-pins.py
           : "${MUYU_INPUTS:?runner requires private, read-only SDK inputs}"
           out=$(mktemp -d "$RUNNER_TEMP/muyu-t1.XXXXXXXX")
           export MUYU_COMPILE_CACHE_ROOT="$out/cache"

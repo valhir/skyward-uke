@@ -20,22 +20,22 @@ PR_CHECK_PATH = REPO_ROOT / "tools" / "pr-check"
 
 SCRIPT_NAMES = (
     "privacy-scan.py",
-    "check-doc-links.py",
+    "checks/check-doc-links.py",
     "gen-status.py",
-    "check-local-paths.py",
-    "check-licenses.py",
-    "check-repo-integrity.py",
-    "check-porting.py",
-    "check-patch-series.py",
-    "check-pins.py",
-    "check-layers.py",
-    "check-no-poll.py",
+    "checks/check-local-paths.py",
+    "checks/check-licenses.py",
+    "checks/check-repo-integrity.py",
+    "checks/check-porting.py",
+    "checks/check-patch-series.py",
+    "checks/check-pins.py",
+    "checks/check-layers.py",
+    "checks/check-no-poll.py",
     "muyu-validate",
-    "check-boot-args-golden.py",
-    "check-bootargs-len.py",
-    "check-memory-map-overlap.py",
-    "check-preflash-bundles.py",
-    "check-kext-compile.py",
+    "checks/check-boot-args-golden.py",
+    "checks/check-bootargs-len.py",
+    "checks/check-memory-map-overlap.py",
+    "checks/check-preflash-bundles.py",
+    "checks/check-kext-compile.py",
     "host-tests.py",
 )
 
@@ -75,10 +75,11 @@ def make_fake_repo(base: Path, *, log_file: Path, fail_map: dict[str, int] | Non
         if name in omit:
             continue
         code = fail_map.get(name, 0)
+        parent_idx = 2 if "/" in name else 1
         script = f"""#!/usr/bin/env python3
 import os, py_compile, sys
 from pathlib import Path
-root = Path(__file__).resolve().parents[1]
+root = Path(__file__).resolve().parents[{parent_idx}]
 py_compile.compile(str(root / "helper_mod.py"), doraise=True)
 assert os.environ.get("PYTHONDONTWRITEBYTECODE") == "1"
 assert os.environ.get("PYTHONPYCACHEPREFIX")
@@ -86,7 +87,9 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
     fh.write({name!r} + " " + " ".join(sys.argv[1:]) + "\\n")
 sys.exit({code})
 """
-        (tools / name).write_text(script, encoding="utf-8")
+        dest = tools / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(script, encoding="utf-8")
 
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
@@ -161,7 +164,7 @@ class PrCheckTests(unittest.TestCase):
     def test_failure_aggregation_continues_remaining_steps(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "calls.log"
-            repo = make_fake_repo(Path(tmp), log_file=log, fail_map={"check-doc-links.py": 2})
+            repo = make_fake_repo(Path(tmp), log_file=log, fail_map={"checks/check-doc-links.py": 2})
 
             proc = self._run_cli(repo, "--full")
             self.assertEqual(proc.returncode, 1)
@@ -172,18 +175,18 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("Summary: 16 passed, 1 failed, 0 skipped", proc.stdout)
 
             calls = log.read_text(encoding="utf-8").splitlines()
-            self.assertIn("check-pins.py ", calls)
+            self.assertIn("checks/check-pins.py ", calls)
             self.assertIn("host-tests.py --all", calls)
 
     def test_missing_script_fails_and_continues(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "calls.log"
-            repo = make_fake_repo(Path(tmp), log_file=log, omit={"check-licenses.py"})
+            repo = make_fake_repo(Path(tmp), log_file=log, omit={"checks/check-licenses.py"})
 
             proc = self._run_cli(repo, "--quick")
             self.assertEqual(proc.returncode, 1)
             self.assertIn("FAIL    licenses", proc.stdout)
-            self.assertIn("missing script: tools/check-licenses.py", proc.stdout)
+            self.assertIn("missing script: tools/checks/check-licenses.py", proc.stdout)
             self.assertIn("PASS    pins", proc.stdout)
             self.assertIn("SKIP    host-tests", proc.stdout)
             self.assertIn("Summary: 15 passed, 1 failed, 1 skipped", proc.stdout)
@@ -260,11 +263,11 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("Summary: 17 passed, 0 failed, 1 skipped", proc.stdout)
             calls = log.read_text(encoding="utf-8").splitlines()
             self.assertIn(
-                f"check-boot-args-golden.py --require-external --external-dir {ext_dir}",
+                f"checks/check-boot-args-golden.py --require-external --external-dir {ext_dir}",
                 calls,
             )
             self.assertIn(
-                f"check-preflash-bundles.py --require-external --external-dir {ext_dir}",
+                f"checks/check-preflash-bundles.py --require-external --external-dir {ext_dir}",
                 calls,
             )
 
@@ -274,7 +277,7 @@ class PrCheckTests(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "tools/check-preflash-bundles.py"),
+                    str(REPO_ROOT / "tools/checks/check-preflash-bundles.py"),
                     "--require-external",
                     "--external-dir",
                     str(missing_dir),
@@ -290,7 +293,7 @@ class PrCheckTests(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "tools/check-boot-args-golden.py"),
+                    str(REPO_ROOT / "tools/checks/check-boot-args-golden.py"),
                     "--require-external",
                     "--external-dir",
                     str(missing_dir),
@@ -309,8 +312,8 @@ class PrCheckTests(unittest.TestCase):
                 repo2_base,
                 log_file=log2,
                 fail_map={
-                    "check-boot-args-golden.py": 1,
-                    "check-preflash-bundles.py": 1,
+                    "checks/check-boot-args-golden.py": 1,
+                    "checks/check-preflash-bundles.py": 1,
                 },
             )
             fail_run = self._run_cli(repo2, "--preflash")
@@ -323,13 +326,13 @@ class PrCheckTests(unittest.TestCase):
     def test_single_bundle_mode_boot_args_and_preflash_bundles(self):
         from unittest.mock import patch
 
-        bag_loader = SourceFileLoader("check_boot_args_golden_mod", str(REPO_ROOT / "tools/check-boot-args-golden.py"))
+        bag_loader = SourceFileLoader("check_boot_args_golden_mod", str(REPO_ROOT / "tools/checks/check-boot-args-golden.py"))
         bag_spec = spec_from_loader(bag_loader.name, bag_loader)
         assert bag_spec is not None
         bag = module_from_spec(bag_spec)
         bag_loader.exec_module(bag)
 
-        cpb_loader = SourceFileLoader("check_preflash_bundles_mod", str(REPO_ROOT / "tools/check-preflash-bundles.py"))
+        cpb_loader = SourceFileLoader("check_preflash_bundles_mod", str(REPO_ROOT / "tools/checks/check-preflash-bundles.py"))
         cpb_spec = spec_from_loader(cpb_loader.name, cpb_loader)
         assert cpb_spec is not None
         cpb = module_from_spec(cpb_spec)
@@ -393,13 +396,13 @@ class PrCheckTests(unittest.TestCase):
         import json
         from unittest.mock import patch
 
-        bag_loader = SourceFileLoader("check_boot_args_golden_mod2", str(REPO_ROOT / "tools/check-boot-args-golden.py"))
+        bag_loader = SourceFileLoader("check_boot_args_golden_mod2", str(REPO_ROOT / "tools/checks/check-boot-args-golden.py"))
         bag_spec = spec_from_loader(bag_loader.name, bag_loader)
         assert bag_spec is not None
         bag = module_from_spec(bag_spec)
         bag_loader.exec_module(bag)
 
-        cpb_loader = SourceFileLoader("check_preflash_bundles_mod2", str(REPO_ROOT / "tools/check-preflash-bundles.py"))
+        cpb_loader = SourceFileLoader("check_preflash_bundles_mod2", str(REPO_ROOT / "tools/checks/check-preflash-bundles.py"))
         cpb_spec = spec_from_loader(cpb_loader.name, cpb_loader)
         assert cpb_spec is not None
         cpb = module_from_spec(cpb_spec)
@@ -508,13 +511,13 @@ class PrCheckTests(unittest.TestCase):
         import json
         from unittest.mock import patch
 
-        bag_loader = SourceFileLoader("check_boot_args_golden_sku", str(REPO_ROOT / "tools/check-boot-args-golden.py"))
+        bag_loader = SourceFileLoader("check_boot_args_golden_sku", str(REPO_ROOT / "tools/checks/check-boot-args-golden.py"))
         bag_spec = spec_from_loader(bag_loader.name, bag_loader)
         assert bag_spec is not None
         bag = module_from_spec(bag_spec)
         bag_loader.exec_module(bag)
 
-        cpb_loader = SourceFileLoader("check_preflash_bundles_sku", str(REPO_ROOT / "tools/check-preflash-bundles.py"))
+        cpb_loader = SourceFileLoader("check_preflash_bundles_sku", str(REPO_ROOT / "tools/checks/check-preflash-bundles.py"))
         cpb_spec = spec_from_loader(cpb_loader.name, cpb_loader)
         assert cpb_spec is not None
         cpb = module_from_spec(cpb_spec)
@@ -660,7 +663,7 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("memory-mode=universal-staging", dry.stdout)
 
     def test_kext_compile_mapping_and_cli_passthrough(self):
-        ckc_loader = SourceFileLoader("check_kext_compile_mod", str(REPO_ROOT / "tools/check-kext-compile.py"))
+        ckc_loader = SourceFileLoader("check_kext_compile_mod", str(REPO_ROOT / "tools/checks/check-kext-compile.py"))
         ckc_spec = spec_from_loader(ckc_loader.name, ckc_loader)
         assert ckc_spec is not None
         ckc = module_from_spec(ckc_spec)
@@ -735,7 +738,7 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("Summary: 1 passed, 0 failed, 0 skipped", proc.stdout)
             calls = log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(calls), 1)
-            self.assertIn("check-kext-compile.py --repo", calls[0])
+            self.assertIn("checks/check-kext-compile.py --repo", calls[0])
             self.assertIn("--kext-ref HEAD", calls[0])
             self.assertIn("--kext-name MuyuGpu", calls[0])
             self.assertIn(f"--build-dir {ext_build}", calls[0])
@@ -755,7 +758,7 @@ class PrCheckTests(unittest.TestCase):
 
             # Real script exits 0 with SKIP when repo has no driver source changes.
             skip_proc = subprocess.run(
-                [sys.executable, "-B", str(REPO_ROOT / "tools/check-kext-compile.py"), "--repo", str(repo)],
+                [sys.executable, "-B", str(REPO_ROOT / "tools/checks/check-kext-compile.py"), "--repo", str(repo)],
                 capture_output=True,
                 text=True,
             )

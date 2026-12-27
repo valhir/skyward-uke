@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host unit tests for tools/retire-legacy-gpubundles.sh."""
+"""Host unit tests for tools/migrations/retire-legacy-gpubundles.sh."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = REPO_ROOT / "tools" / "retire-legacy-gpubundles.sh"
+SCRIPT = REPO_ROOT / "tools" / "migrations" / "retire-legacy-gpubundles.sh"
 
 
 class RetireLegacyGpuBundlesTests(unittest.TestCase):

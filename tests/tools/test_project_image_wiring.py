@@ -152,7 +152,7 @@ class SyntheticBootBuildMixin:
         out = io.StringIO()
         err = io.StringIO()
         code = 0
-        kc_mod = orig_run_path(str(TOOLS_DIR / "boot-build-kc.py"))
+        kc_mod = orig_run_path(str(TOOLS_DIR / "boot/boot-build-kc.py"))
         with (
             mock.patch.object(runpy, "run_path", side_effect=patched_run_path),
             mock.patch.object(sys, "argv", ["boot-build-kc.py", *argv]),
@@ -267,7 +267,7 @@ class FirmwareStagingSyncTest(unittest.TestCase):
             fw = make_synthetic_firmware_tree(root / "fw")
             mem = make_memory_map(root / "muyu-memory.json")
             proc = subprocess.run(
-                [sys.executable, "-B", str(TOOLS_DIR / "boot-stage-darwin.py"), str(fw), "--memory-map", str(mem)],
+                [sys.executable, "-B", str(TOOLS_DIR / "boot/boot-stage-darwin.py"), str(fw), "--memory-map", str(mem)],
                 capture_output=True,
                 text=True,
             )
@@ -535,7 +535,7 @@ class ProjectImageWiringTest(SyntheticBootBuildMixin, unittest.TestCase):
             self.assertIn("expected exactly 1 DBRDISK1 image", err)
 
     def test_project_image_rejects_oversize_256mib_and_240mib_boot_img(self):
-        kc_mod = runpy.run_path(str(TOOLS_DIR / "boot-build-kc.py"))
+        kc_mod = runpy.run_path(str(TOOLS_DIR / "boot/boot-build-kc.py"))
         self.assertEqual(kc_mod["MAX_RAMDISK_FIELD_BYTES"], 256 * 1024 * 1024)
         self.assertEqual(kc_mod["MAX_RAMDISK_FIELD_BYTES"], packed_ramdisk.MAX_INPUT)
 
@@ -547,7 +547,7 @@ class ProjectImageWiringTest(SyntheticBootBuildMixin, unittest.TestCase):
             # Patch load_project_image_pair's bound via module globals to verify exact > 256 MiB boundary quickly.
             out_img = root / "out.img"
             orig_run_path = runpy.run_path
-            mod = orig_run_path(str(TOOLS_DIR / "boot-build-kc.py"))
+            mod = orig_run_path(str(TOOLS_DIR / "boot/boot-build-kc.py"))
             mod["load_project_image_pair"].__globals__["MAX_RAMDISK_FIELD_BYTES"] = combined - 1
             with self.assertRaisesRegex(ValueError, "exceed the 256 MiB RAM disk field"):
                 mod["load_project_image_pair"](fx["seed_path"], fx["proj_path"])

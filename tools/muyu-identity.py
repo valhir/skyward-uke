@@ -4,7 +4,7 @@
 
 Inspired by Snapdragon-Hackintosh's build_x1e_adt.py identity presets and
 tools/gen-identity.py, adapted to Xiaomi Pad 7 Pro's board.toml + ADT pipeline.
-Never modifies tools/boot-build-kc.py or commits generated per-machine secrets.
+Never modifies tools/boot/boot-build-kc.py or commits generated per-machine secrets.
 """
 from __future__ import annotations
 

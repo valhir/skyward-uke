@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Both modules guard main(). Use only the pure argument helpers and preview
 # console addresses from tools/build --dry-run, never the build entry points.
 BUILD = runpy.run_path(str(ROOT / "tools/build"))
-SPLIT = runpy.run_path(str(ROOT / "tools/boot-build-kc.py"))["split_boot_args"]
+SPLIT = runpy.run_path(str(ROOT / "tools/boot/boot-build-kc.py"))["split_boot_args"]
 STAGES = ("check-host", "fetch-inputs", "build", "verify")
 RAM = {"data-persist": "0", "piano-nvram-log": "0"}
 # Keep the planner's override surface narrow. In particular, never forward
@@ -66,9 +66,9 @@ def manifest(overrides, stage=None, dry_run=False):
              for p in sorted((ROOT / "pins").glob("*.lock.toml"))}
     if not locks:
         raise ValueError("no input locks found")
-    checks = [["tools/check-pins.py"], ["tools/check-patch-series.py"],
-              ["tools/check-page-assumptions.py"], ["tools/check-persist-plan.py", "--self-test"],
-              ["tools/check-porting.py"], ["tools/check-boot-args.py", "--boot-args", preview["boot_args"]]]
+    checks = [["tools/checks/check-pins.py"], ["tools/checks/check-patch-series.py"],
+              ["tools/checks/check-page-assumptions.py"], ["tools/checks/check-persist-plan.py", "--self-test"],
+              ["tools/checks/check-porting.py"], ["tools/checks/check-boot-args.py", "--boot-args", preview["boot_args"]]]
     run_checks = stage == "verify" and not dry_run
     result = {
         "evidence": "host-only", "dry_run": not run_checks,

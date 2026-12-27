@@ -30,7 +30,7 @@ import tempfile
 import tomllib
 import zlib
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 DEFAULT_BOARD = REPO / 'boards/muyu/board.toml'
 DEFAULT_AVBTOOL = REPO / 'tools/build-support/avbtool.py'
 

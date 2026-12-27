@@ -6,7 +6,7 @@ from pathlib import Path
 import runpy
 import sys
 
-packer = runpy.run_path(str(Path(__file__).with_name("boot-build-kc.py")))
+packer = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tools/boot/boot-build-kc.py"))
 split = packer["split_boot_args"]
 
 

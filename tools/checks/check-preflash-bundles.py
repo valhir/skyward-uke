@@ -12,7 +12,7 @@ import re
 import runpy
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EXTERNAL_DIR = Path.home() / "muyu-build/winF-phase1-12g"
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 DRAM_GIB_CHOICES = (8, 12, 16)

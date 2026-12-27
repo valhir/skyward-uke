@@ -22,7 +22,7 @@ import sys
 import tempfile
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PAGE_SIZE = 4096
 MAX_DESCRIPTORS = 128
 

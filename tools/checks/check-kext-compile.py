@@ -19,7 +19,7 @@ import time
 import tomllib
 from typing import Iterable, Sequence
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DRIVER_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx", ".h", ".hh", ".hpp", ".inc", ".s", ".S"})
 HEADER_EXTS = frozenset({".h", ".hh", ".hpp", ".inc"})
 SOURCE_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})

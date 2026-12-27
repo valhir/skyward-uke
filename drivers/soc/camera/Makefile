@@ -9,4 +9,4 @@ test:
 	./tests/run-host-tests.sh
 
 check-licenses:
-	python3 -B $(ROOT)/tools/check-licenses.py
+	python3 -B $(ROOT)/tools/checks/check-licenses.py

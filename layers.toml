@@ -6,7 +6,7 @@
 #   L2: muyu (Xiaomi Pad 7 Pro) device-specific layer, board config, firmware packaging, docs, and CI tools.
 #
 # Every git-tracked file must match exactly one rule (first matching [[rules]] entry wins).
-# Validate coverage with: python3 tools/check-layers.py [--info | --strict] [--refs-dir DIR]
+# Validate coverage with: python3 tools/checks/check-layers.py [--info | --strict] [--refs-dir DIR]
 
 schema_version = 1
 
@@ -246,6 +246,12 @@ id = "l1-common-hid"
 layer = "L1"
 globs = ["drivers/common/hid/**"]
 notes = "Shared SM8635 HID event and sensor contract headers + host tests."
+
+[[rules]]
+id = "l1-common-irq"
+layer = "L1"
+globs = ["drivers/common/irq/**"]
+notes = "Shared SM8635 interrupt, TLMM, PDC, and adaptive-poll helpers (canonical PianoIrq.h)."
 
 [[rules]]
 id = "l1-common-power"

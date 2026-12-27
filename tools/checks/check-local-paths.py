@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 SOURCE = set("""
 .c .cc .cpp .cxx .h .hh .hpp .m .mm .s .asm .inc .rs .go .swift .dts .dtsi
 .ld .inf .dsc .dec .fdf .py .sh .bash .zsh .pl .rb .ps1 .cmd .bat .js .ts

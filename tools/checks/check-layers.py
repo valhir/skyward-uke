@@ -3,7 +3,7 @@
 """Validate layers.toml classification coverage and optionally check L0 drift against upstream clones.
 
 Usage:
-  python3 tools/check-layers.py [--info | --strict] [--refs-dir DIR] [--json]
+  python3 tools/checks/check-layers.py [--info | --strict] [--refs-dir DIR] [--json]
 
 By default (--info), reports layer counts and L0 upstream-vs-local drift without failing on drift
 (allowing incremental migration while W2 renames L0 paths back). Unclassified tracked files always fail
@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def git_ls_files(root: Path) -> list[str]:

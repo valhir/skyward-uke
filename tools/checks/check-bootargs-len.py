@@ -15,7 +15,7 @@ import sys
 import tempfile
 from typing import Iterable
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 APPLE_COMMON_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 MAX_BOOTARGS_BYTES = 1023  # XNU BOOT_LINE_LENGTH (1024) minus trailing NUL
 

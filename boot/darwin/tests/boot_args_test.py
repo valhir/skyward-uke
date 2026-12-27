@@ -18,8 +18,8 @@ class BootArgsBudgetTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.build_mod = runpy.run_path(str(ROOT / "tools/build"))
-        cls.kc_mod = runpy.run_path(str(ROOT / "tools/boot-build-kc.py"))
-        cls.check_mod = runpy.run_path(str(ROOT / "tools/check-boot-args.py"))
+        cls.kc_mod = runpy.run_path(str(ROOT / "tools/boot/boot-build-kc.py"))
+        cls.check_mod = runpy.run_path(str(ROOT / "tools/checks/check-boot-args.py"))
         sys.path.insert(0, str(ROOT / "boot/adt"))
         from unixnu.devicetree import typed_properties
         cls.typed_properties = staticmethod(typed_properties)

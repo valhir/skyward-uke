@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def require(ok, field):
@@ -138,7 +138,7 @@ def validate(data):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("path", nargs="?", type=Path, default=Path(__file__).resolve().parents[1] / "porting.toml")
+    parser.add_argument("path", nargs="?", type=Path, default=Path(__file__).resolve().parents[2] / "porting.toml")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -146,7 +146,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     try:
         count = validate(tomllib.loads(args.path.read_text()))
-        history = Path(__file__).resolve().parents[1] / "docs/wifi/wifi-history.toml"
+        history = Path(__file__).resolve().parents[2] / "docs/wifi/wifi-history.toml"
         archive = tomllib.loads(history.read_text()).get("area", [])
         ids = {item.get("id") for item in archive}
         require(len(archive) == len(ids) == 128 and all(isinstance(k, str) and k.startswith("wifi_") for k in ids),

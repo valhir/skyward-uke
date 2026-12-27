@@ -15,7 +15,7 @@ import tomllib
 import unittest
 from typing import Iterable
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BASELINE = ROOT / "boards/muyu/Sample.plist"
 APPLE_COMMON_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 DEFAULT_DRIVER_DEFAULTS = {
@@ -29,7 +29,7 @@ MERGED_BOOT_ARGS_CAP = 4095
 
 
 def _load_packer() -> dict:
-    return runpy.run_path(str(ROOT / "tools/boot-build-kc.py"))
+    return runpy.run_path(str(ROOT / "tools/boot/boot-build-kc.py"))
 
 
 def _load_adt_node_builder():

@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = REPO_ROOT / "tools" / "check-no-poll.py"
+SCRIPT = REPO_ROOT / "tools" / "checks" / "check-no-poll.py"
 
 
 def load_mod():

@@ -25,7 +25,7 @@ BOOT_HEALTHY_PLIST = REPO / "image/bringup/org.muyu.boot-healthy.plist"
 
 def board_defines(board_path: Path) -> list[str]:
     cfg = tomllib.loads(board_path.read_text(encoding="utf-8"))
-    hook = runpy.run_path(str(REPO / "tools/boot-hook.py"))
+    hook = runpy.run_path(str(REPO / "tools/boot/boot-hook.py"))
     stage0 = hook["load_board_config"](board_path)
     layout_py = REPO / "tools/installer/layout.py"
     esp = cfg.get("boot", {}).get("menu", {}).get("esp_label") or (

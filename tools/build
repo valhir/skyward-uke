@@ -202,8 +202,8 @@ def firmware_version(memory_map, board_config, esp=False):
     size = digest(memory_map)
     version = hashlib.sha256(json.dumps([size, esp, PIN['container'], fw_board], sort_keys=True).encode())
     files = ['pins/firmware.lock.toml', 'boards/muyu/muyu.dts',
-             'tools/fw-prepare-diagnostic.py', 'tools/fw-stage-profile.py', 'tools/boot-stage-darwin.py',
-             'tools/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
+             'tools/firmware/fw-prepare-diagnostic.py', 'tools/firmware/fw-stage-profile.py', 'tools/boot/boot-stage-darwin.py',
+             'tools/firmware/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
              'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/muyu-memory.py',
              'tools/muyu_memory_dynamic.py']
     files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/muyu').iterdir()
@@ -259,9 +259,9 @@ def firmware(output, inputs, board_config=REPO / 'boards/muyu/board.toml', memor
         if not build.exists():
             with tempfile.TemporaryDirectory(dir=output) as preparation:
                 staged = Path(preparation) / 'source'
-                run(sys.executable, REPO / 'tools/fw-prepare-diagnostic.py', '--uefi', uefi,
+                run(sys.executable, REPO / 'tools/firmware/fw-prepare-diagnostic.py', '--uefi', uefi,
                     '--unixnu', unixnu, '--output', staged)
-                run(sys.executable, REPO / 'tools/boot-stage-darwin.py', staged,
+                run(sys.executable, REPO / 'tools/boot/boot-stage-darwin.py', staged,
                     '--board-config', board_config, '--memory-map', memory_map, '--esp-name', 'macos_esp')
                 if esp:
                     run(sys.executable, REPO / 'tools/uefi-ufs-stage.py', '--tree', staged,
@@ -273,7 +273,7 @@ def firmware(output, inputs, board_config=REPO / 'boards/muyu/board.toml', memor
             '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '16g', '--cpus', jobs,
             '-v', f'{build}:/build', '-v', f'{REPO}:/project:ro', '-w', '/build',
             '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
-            'bash', '/project/tools/fw-compile-diagnostic.sh')
+            'bash', '/project/tools/firmware/fw-compile-diagnostic.sh')
         with tempfile.TemporaryDirectory(dir=output) as pub:
             shutil.copyfile(build / 'Build/muyuPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd', Path(pub) / fd.name)
             (Path(pub) / stamp.name).write_text(version)
@@ -572,7 +572,7 @@ def detect_kext_fast_targets(*, kext_base=None, kext_names=None):
     if explicit:
         return explicit, f'explicit kext(s): {", ".join(explicit)}'
 
-    checker = runpy.run_path(str(REPO / 'tools/check-kext-compile.py'))
+    checker = runpy.run_path(str(REPO / 'tools/checks/check-kext-compile.py'))
     changed_files, scope_desc = checker['collect_changed_paths'](REPO, kext_base=kext_base, kext_ref=None)
     affected = set(checker['map_paths_to_kexts'](changed_files))
 
@@ -1103,7 +1103,7 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
     filename = f'boot{variant}{page_suffix}{suffix}.img'
     bundle_name = f'BOOT{page_suffix}.BIN'
 
-    command = ['python3', '/project/tools/boot-build-kc.py',
+    command = ['python3', '/project/tools/boot/boot-build-kc.py',
                '--kc', f'/build/kernelcollection{page_suffix}{suffix}.bin',
                '--fd', f'/build/muyu{variant}.fd',
                '--dtb', '/build/boot-inputs/muyu-abl.dtb',

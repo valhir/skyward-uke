@@ -885,7 +885,7 @@ class ProjectOverlayDbdiskTests(unittest.TestCase):
             proj_path.write_bytes(result.dbdisk_bytes)
             proj_tc_path.write_bytes(result.trustcache_bytes)
 
-            kc_mod = runpy.run_path(str(REPO_ROOT / "tools/boot-build-kc.py"))
+            kc_mod = runpy.run_path(str(REPO_ROOT / "tools/boot/boot-build-kc.py"))
             self.assertEqual(kc_mod["classify_project_image"](result.dbdisk_bytes), "dbrdisk1")
             s_out, p_out = kc_mod["load_project_image_pair"](seed_path, proj_path)
             self.assertEqual(s_out, seed_blob)

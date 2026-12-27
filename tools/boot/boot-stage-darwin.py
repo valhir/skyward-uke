@@ -60,7 +60,7 @@ def check_mailbox_mapping(memory_map_c, base):
 
 
 def main():
-    repo = Path(__file__).resolve().parents[1]
+    repo = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("firmware", type=Path)
     parser.add_argument("--board-config", type=Path, default=repo / "boards/muyu/board.toml")
@@ -72,7 +72,7 @@ def main():
 
     firmware = args.firmware
     board_cfg = tomllib.loads(args.board_config.read_text())
-    board_memory = runpy.run_path(str(repo / "tools/fw-prepare-diagnostic.py"))["board_memory"]
+    board_memory = runpy.run_path(str(repo / "tools/firmware/fw-prepare-diagnostic.py"))["board_memory"]
     mem = runpy.run_path(str(repo / "tools/muyu-memory.py"))
     # Apply the SM8635 12 GiB top-of-DRAM guard only on 12 GiB DDR geometry (8 GiB unaffected).
     layout = mem["load"](args.memory_map, sku_top_reserve="auto")

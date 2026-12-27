@@ -9,7 +9,7 @@ case "${1:-}" in
     --self-test)
         require sh
         if require muyu-nonexistent-command-test 2>/dev/null; then exit 1; fi
-        python3 tools/check-pins.py --self-test
+        python3 tools/checks/check-pins.py --self-test
         echo "host dependency tests passed"
         exit 0 ;;
     "") ;;
@@ -18,7 +18,7 @@ case "${1:-}" in
 esac
 for tool in python3 git patch docker; do require "$tool"; done
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo 'Need Python 3.11+' >&2; exit 1; }
-python3 tools/check-pins.py
+python3 tools/checks/check-pins.py
 docker info >/dev/null
 python3 - "${2:-$HOME/muyu-inputs}" <<'PY'
 import hashlib

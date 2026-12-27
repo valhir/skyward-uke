@@ -28,7 +28,7 @@ Exemptions:
   An empty reason is ignored and still reported as unexempted.
 
 Usage:
-  python3 tools/check-no-poll.py [--info | --strict] [--diff BASE] [--json]
+  python3 tools/checks/check-no-poll.py [--info | --strict] [--diff BASE] [--json]
                                  [--show-exempt] [--include-tests] [PATH ...]
 """
 from __future__ import annotations
@@ -42,7 +42,7 @@ import subprocess
 import sys
 from typing import Iterable, Sequence
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 SOURCE_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".m", ".mm", ".inc"}
 TEST_DIR_NAMES = {"tests", "test", "stubs", "stubs_mem"}
 EXEMPT_RE = re.compile(r"\bno-poll-exempt\s*:\s*(\S[^\n*]*)")

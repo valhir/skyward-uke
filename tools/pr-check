@@ -55,7 +55,7 @@ def build_steps(
     py = sys.executable
     tools = root / "tools"
     if kext_compile:
-        kext_cmd: list[str] = [py, "-B", str(tools / "check-kext-compile.py"), "--repo", str(root)]
+        kext_cmd: list[str] = [py, "-B", str(tools / "checks/check-kext-compile.py"), "--repo", str(root)]
         effective_base = kext_base if kext_base is not None else diff_base
         if effective_base is not None:
             kext_cmd += ["--kext-base", effective_base]
@@ -72,7 +72,7 @@ def build_steps(
                 name="kext-compile",
                 description="Compile-only (-c) arm64e smoke check for affected driver kexts in Docker",
                 cmd=tuple(kext_cmd),
-                required_path=tools / "check-kext-compile.py",
+                required_path=tools / "checks/check-kext-compile.py",
             )
         ]
     if diff_base is not None:
@@ -103,13 +103,13 @@ def build_steps(
         (
             py,
             "-B",
-            str(tools / "check-boot-args-golden.py"),
+            str(tools / "checks/check-boot-args-golden.py"),
             "--require-external",
             "--external-dir",
             str(target_preflash_dir),
         )
         if preflash
-        else (py, "-B", str(tools / "check-boot-args-golden.py"))
+        else (py, "-B", str(tools / "checks/check-boot-args-golden.py"))
     )
     steps = [
         CheckStep(
@@ -126,8 +126,8 @@ def build_steps(
         CheckStep(
             name="doc-links",
             description="Local Markdown destination and image link check",
-            cmd=(py, "-B", str(tools / "check-doc-links.py")),
-            required_path=tools / "check-doc-links.py",
+            cmd=(py, "-B", str(tools / "checks/check-doc-links.py")),
+            required_path=tools / "checks/check-doc-links.py",
         ),
         CheckStep(
             name="status-table",
@@ -138,50 +138,50 @@ def build_steps(
         CheckStep(
             name="local-paths",
             description="Reject personal absolute paths in tracked source/build files",
-            cmd=(py, "-B", str(tools / "check-local-paths.py")),
-            required_path=tools / "check-local-paths.py",
+            cmd=(py, "-B", str(tools / "checks/check-local-paths.py")),
+            required_path=tools / "checks/check-local-paths.py",
         ),
         CheckStep(
             name="licenses",
             description="Check NOTICE, LICENSE files, and ORIGIN.toml metadata",
-            cmd=(py, "-B", str(tools / "check-licenses.py")),
-            required_path=tools / "check-licenses.py",
+            cmd=(py, "-B", str(tools / "checks/check-licenses.py")),
+            required_path=tools / "checks/check-licenses.py",
         ),
         CheckStep(
             name="repo-integrity",
             description="Check tracked Python syntax and TOML contracts",
-            cmd=(py, "-B", str(tools / "check-repo-integrity.py")),
-            required_path=tools / "check-repo-integrity.py",
+            cmd=(py, "-B", str(tools / "checks/check-repo-integrity.py")),
+            required_path=tools / "checks/check-repo-integrity.py",
         ),
         CheckStep(
             name="porting-ledger",
             description="Validate porting.toml schema, Wi-Fi archive, and RAM reports",
-            cmd=(py, "-B", str(tools / "check-porting.py")),
-            required_path=tools / "check-porting.py",
+            cmd=(py, "-B", str(tools / "checks/check-porting.py")),
+            required_path=tools / "checks/check-porting.py",
         ),
         CheckStep(
             name="patch-series",
             description="Verify patch series inventories, order, and pin alignment",
-            cmd=(py, "-B", str(tools / "check-patch-series.py")),
-            required_path=tools / "check-patch-series.py",
+            cmd=(py, "-B", str(tools / "checks/check-patch-series.py")),
+            required_path=tools / "checks/check-patch-series.py",
         ),
         CheckStep(
             name="pins",
             description="Validate pin structure and local reproducible SHA-256 digests",
-            cmd=(py, "-B", str(tools / "check-pins.py")),
-            required_path=tools / "check-pins.py",
+            cmd=(py, "-B", str(tools / "checks/check-pins.py")),
+            required_path=tools / "checks/check-pins.py",
         ),
         CheckStep(
             name="layers",
             description="Verify layers.toml covers every tracked file (info mode; non-blocking on L0 drift)",
-            cmd=(py, "-B", str(tools / "check-layers.py"), "--info"),
-            required_path=tools / "check-layers.py",
+            cmd=(py, "-B", str(tools / "checks/check-layers.py"), "--info"),
+            required_path=tools / "checks/check-layers.py",
         ),
         CheckStep(
             name="no-poll",
             description="Check drivers/ for IOSleep loops and <100 ms timers (info mode; non-blocking on pre-existing debt)",
-            cmd=(py, "-B", str(tools / "check-no-poll.py"), "--info"),
-            required_path=tools / "check-no-poll.py",
+            cmd=(py, "-B", str(tools / "checks/check-no-poll.py"), "--info"),
+            required_path=tools / "checks/check-no-poll.py",
         ),
         CheckStep(
             name="muyu-validate",
@@ -197,19 +197,19 @@ def build_steps(
                 else "Verify golden boot-args recipe and BOOT.BIN baseline lint"
             ),
             cmd=boot_args_cmd,
-            required_path=tools / "check-boot-args-golden.py",
+            required_path=tools / "checks/check-boot-args-golden.py",
         ),
         CheckStep(
             name="bootargs-len",
             description="Validate active winZ29/winZ39/winZ40 boot-args ASCII and <= 1023 B merged length limit",
-            cmd=(py, "-B", str(tools / "check-bootargs-len.py")),
-            required_path=tools / "check-bootargs-len.py",
+            cmd=(py, "-B", str(tools / "checks/check-bootargs-len.py")),
+            required_path=tools / "checks/check-bootargs-len.py",
         ),
         CheckStep(
             name="memory-map-overlap",
             description="Check reserved-memory, mailbox, and optional uefiplat.cfg vs MemoryMapLib.c overlaps",
-            cmd=(py, "-B", str(tools / "check-memory-map-overlap.py")),
-            required_path=tools / "check-memory-map-overlap.py",
+            cmd=(py, "-B", str(tools / "checks/check-memory-map-overlap.py")),
+            required_path=tools / "checks/check-memory-map-overlap.py",
         ),
         CheckStep(
             name="host-tests",
@@ -223,7 +223,7 @@ def build_steps(
         verify_cmd = [
             py,
             "-B",
-            str(tools / "check-preflash-bundles.py"),
+            str(tools / "checks/check-preflash-bundles.py"),
             "--require-external",
             "--external-dir",
             str(target_preflash_dir),
@@ -233,7 +233,7 @@ def build_steps(
                 name="verify-bundle",
                 description="Require external BOOT.BIN verification via bundle-manifest.json or memory/DTB fallback",
                 cmd=tuple(verify_cmd),
-                required_path=tools / "check-preflash-bundles.py",
+                required_path=tools / "checks/check-preflash-bundles.py",
             )
         )
     return steps

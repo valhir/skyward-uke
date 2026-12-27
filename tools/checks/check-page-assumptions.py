@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 TREES = ("soc/ufs", "soc/display", "soc/gpu", "soc/video", "soc/wifi", "common/ramblock",
          "common/smmu", "soc/usb")
 METAL = "userland/native-metal-v2/patches"
@@ -127,7 +127,7 @@ def check_budget(build, packer):
         raise ValueError(f"vm_compression_limit: expected 2.5 GiB, got {pages4}@4K, {pages16}@16K")
     prefix = "vm_compression_limit="
     if not isinstance(base, str) or [s for s in base.split() if s.startswith(prefix)] != [prefix + str(pages4)]:
-        raise ValueError("tools/boot-build-kc.py BASE_ARGS disagrees with tools/build")
+        raise ValueError("tools/boot/boot-build-kc.py BASE_ARGS disagrees with tools/build")
     # Check the live page-profile selector and default assignments, not dead f-strings.
     functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_boot_args"]
     if len(functions) != 1:
@@ -175,7 +175,7 @@ def check_budget(build, packer):
 
 def audit(details):
     print(check_budget(*(p.read_text(encoding="utf-8") for p in
-                         (ROOT / "tools/build", ROOT / "tools/boot-build-kc.py"))))
+                         (ROOT / "tools/build", ROOT / "tools/boot/boot-build-kc.py"))))
     totals = Counter()
     print("Heuristic occurrences (including tests). SM8635 待对照 muyu 实时 FDT/厂商模块核实")
     all_tests = 0

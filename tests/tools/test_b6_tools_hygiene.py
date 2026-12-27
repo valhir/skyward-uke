@@ -66,7 +66,7 @@ class B6ToolsHygieneTest(unittest.TestCase):
         self.assertNotIn("vm_compressor=2", tokens)
 
     def test_check_boot_args_golden_b5_fixture_and_boot16k(self) -> None:
-        chk = _load("check_boot_args_golden", "tools/check-boot-args-golden.py")
+        chk = _load("check_boot_args_golden", "tools/checks/check-boot-args-golden.py")
         b5_tokens = [
             "sheng-smp=1",
             "armcpu-spi-ipi=1",

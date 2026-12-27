@@ -20,7 +20,7 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
-BOOT_HOOK = REPO / "tools/boot-hook.py"
+BOOT_HOOK = REPO / "tools/boot/boot-hook.py"
 
 # Minimal self-contained avbtool stub implementing add_hash_footer with
 # --algorithm NONE --hash_algorithm sha256 so tests run fully offline without
@@ -320,7 +320,7 @@ class BootHookTests(unittest.TestCase):
             )
 
     def test_v2_dtb_addr_avoids_unmapped_adsp_mhi_gap(self):
-        diag = runpy.run_path(str(REPO / "tools/boot-build-diagnostics.py"))
+        diag = runpy.run_path(str(REPO / "tools/boot/boot-build-diagnostics.py"))
         self.assertEqual(diag["V2_DTB_ADDR"], 0x2000000)
         dtb = b"\xd0\x0d\xfe\xed" + struct.pack(">I", 64) + bytes(56)
         with tempfile.TemporaryDirectory() as tmp:

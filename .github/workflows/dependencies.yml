@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 tools/check-pins.py
+      - run: python3 tools/checks/check-pins.py
       - name: Check public commit availability and report HEAD drift
         run: |
           python3 - <<'PY'

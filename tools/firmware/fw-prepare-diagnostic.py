@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def board_memory(config, layout=None):
@@ -75,7 +75,7 @@ def main():
                   for p in sorted(staged_dir.iterdir()) if p.is_file()}
         if actual != ext4["sha256"]:
             sys.exit(f'Staged {ext4["directory"]} files do not match pins/firmware.lock.toml')
-    subprocess.run([sys.executable, ROOT / "tools/fw-stage-profile.py", args.output, ROOT / "firmware/diagnostic"],
+    subprocess.run([sys.executable, ROOT / "tools/firmware/fw-stage-profile.py", args.output, ROOT / "firmware/diagnostic"],
                    check=True)
 
 

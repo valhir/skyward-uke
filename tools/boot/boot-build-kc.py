@@ -16,7 +16,7 @@ import tempfile
 import tomllib
 from types import SimpleNamespace
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 BOARD = ROOT / "boards/muyu"
 ADT = ROOT / "boot/adt"
 BASE_ARGS = "-v pstore-console=0xa7000000 pstore-console-size=0x100000 vm_compression_limit=655360"
@@ -27,7 +27,7 @@ def abl_dtb(path, work, splash_region):
     if not splash_region:
         return path.read_bytes()
     gop = tomllib.loads((BOARD / "gop.toml").read_text())["arm-io"]["gop-display"]["u64"]
-    hook = runpy.run_path(str(ROOT / "tools/boot-hook.py"))
+    hook = runpy.run_path(str(ROOT / "tools/boot/boot-hook.py"))
     return hook["ensure_splash_dtb"](path.read_bytes(), gop["framebuffer-base"], gop["framebuffer-size"])
 
 
@@ -308,7 +308,7 @@ def main():
 
     config_path = args.board_config.resolve()
     board = tomllib.loads(config_path.read_text())
-    board_memory = runpy.run_path(str(ROOT / "tools/fw-prepare-diagnostic.py"))["board_memory"]
+    board_memory = runpy.run_path(str(ROOT / "tools/firmware/fw-prepare-diagnostic.py"))["board_memory"]
     memory = runpy.run_path(str(ROOT / "tools/muyu-memory.py"))
     layout = memory['load'](args.memory_map)
     _, _, dts = board_memory(board, layout)
@@ -325,7 +325,7 @@ def main():
     if args.project_image:
         args.boot_args = merge_boot_args(args.boot_args, ("project-image=1",))
 
-    tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
+    tools = runpy.run_path(str(ROOT / "tools/boot/boot-build-diagnostics.py"))
     config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())["muyu"]
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
