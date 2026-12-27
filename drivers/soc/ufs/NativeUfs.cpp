@@ -68,6 +68,7 @@ extern "C" {
 #include "UfsAsyncQueue.h"
 #include "UfsCpuQos.h"
 #include "UfsLinkPolicy.h"
+#include "UfsBusVote.h"
 #include "UfsReset.h"
 #include "UfsRetryQueue.h"
 #include "SmmuTakeover.h"
@@ -113,6 +114,7 @@ static bool gCoherentDma = false;
 static uint32_t gEspArg = 0;
 static uint32_t gGear5Arg = 0;
 static uint32_t gWbArg = 0;
+static uint32_t gBusKbpsArg = 0;
 static ufs_link::UfsLinkState gNegotiatedLink;
 static ufs_link::UfsWbState gNegotiatedWb;
 static char gLinkSummary[192] = {};
@@ -632,6 +634,51 @@ static UfsDirectWait gDirectWait[kSlots];
 static UfsCpuQos gCpuQos;
 static IOSimpleLock *gCpuQosLock = nullptr;
 static thread_call_t gCpuQosCall = nullptr;
+static ufs_bus::VoteState gUfsBusVote;
+static IOLock *gBusVoteLookupLock = nullptr;
+static IOService *gThermalBusSvc = nullptr;
+static const OSSymbol *gSymBusVote = nullptr;
+
+struct XnuUfsBusPort {
+  uint64_t now () { return mach_absolute_time (); }
+  uint64_t retryCooldownTicks () {
+    uint64_t abs = 0;
+    clock_interval_to_absolutetime_interval (1000U, kMillisecondScale, &abs);
+    return abs;
+  }
+  bool sendVote (uint32_t client, uint64_t avgKbps, uint64_t peakKbps, bool llccNeeded, bool active) {
+    if (!gBusVoteLookupLock) return false;
+    IOService *svc = nullptr;
+    const OSSymbol *sym = nullptr;
+    IOLockLock (gBusVoteLookupLock);
+    if (!gSymBusVote) gSymBusVote = OSSymbol::withCStringNoCopy ("muyu-bus-vote");
+    if (!gThermalBusSvc || gThermalBusSvc->isInactive ()) {
+      if (gThermalBusSvc) { gThermalBusSvc->release (); gThermalBusSvc = nullptr; }
+      if (OSDictionary *match = IOService::serviceMatching ("MuyuThermal")) {
+        gThermalBusSvc = IOService::copyMatchingService (match);
+        match->release ();
+      }
+    }
+    if (gThermalBusSvc && !gThermalBusSvc->isInactive () && gSymBusVote) {
+      svc = gThermalBusSvc;
+      sym = gSymBusVote;
+      svc->retain ();
+      sym->retain ();
+    }
+    IOLockUnlock (gBusVoteLookupLock);
+    if (!svc) return false;
+    const uintptr_t flags = (active ? 1u : 0u) | (llccNeeded ? 2u : 0u);
+    const IOReturn kr = svc->callPlatformFunction (sym, false,
+                                                   reinterpret_cast<void *> (uintptr_t (client)),
+                                                   reinterpret_cast<void *> (uintptr_t (avgKbps)),
+                                                   reinterpret_cast<void *> (uintptr_t (peakKbps)),
+                                                   reinterpret_cast<void *> (flags));
+    sym->release ();
+    svc->release ();
+    return kr == kIOReturnSuccess;
+  }
+};
+static XnuUfsBusPort gUfsBusPort;
 
 struct XnuCpuQosPort {
   uint64_t now () { return mach_absolute_time (); }
@@ -654,25 +701,48 @@ struct XnuCpuQosPort {
 };
 static XnuCpuQosPort gCpuQosPort;
 
+static bool hostCpuQosBusActive (void)
+{
+  if (!gCpuQosLock) return false;
+  IOSimpleLockLock (gCpuQosLock);
+  const bool active = !gCpuQos.quiesced &&
+                      (__atomic_load_n (&gCpuQos.handle, __ATOMIC_SEQ_CST) >= 0 ||
+                       __atomic_load_n (&gCpuQos.inflight, __ATOMIC_SEQ_CST) > 0);
+  IOSimpleLockUnlock (gCpuQosLock);
+  return active;
+}
 static void hostCpuQosTimerFn (thread_call_param_t, thread_call_param_t)
 {
-  if (gCpuQosLock) ufsCpuQosTimer (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) {
+    ufsCpuQosTimer (gCpuQosPort, gCpuQos);
+    ufs_bus::sync (gUfsBusPort, gUfsBusVote, hostCpuQosBusActive ());
+  }
 }
 static void hostCpuQosBegin (void)
 {
-  if (gCpuQosLock) ufsCpuQosBegin (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) {
+    ufsCpuQosBegin (gCpuQosPort, gCpuQos);
+    ufs_bus::sync (gUfsBusPort, gUfsBusVote, hostCpuQosBusActive ());
+  }
 }
 static void hostCpuQosEnd (void)
 {
-  if (gCpuQosLock) ufsCpuQosEnd (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) {
+    ufsCpuQosEnd (gCpuQosPort, gCpuQos);
+    if (!hostCpuQosBusActive ()) ufs_bus::sync (gUfsBusPort, gUfsBusVote, false);
+  }
 }
 static void hostCpuQosQuiesce (void)
 {
   if (gCpuQosLock) ufsCpuQosQuiesce (gCpuQosPort, gCpuQos);
+  ufs_bus::sync (gUfsBusPort, gUfsBusVote, false, true);
 }
 static void hostCpuQosResume (void)
 {
-  if (gCpuQosLock) ufsCpuQosResume (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) {
+    ufsCpuQosResume (gCpuQosPort, gCpuQos);
+    ufs_bus::sync (gUfsBusPort, gUfsBusVote, hostCpuQosBusActive ());
+  }
 }
 
 struct XnuUfsMmio {
@@ -1567,6 +1637,11 @@ static void hostProbeAndTuneLinkAndWb (void)
   const char *wbWhy = "";
   ufs_link::probeAndEnableWb (wp, gWbArg == 1, gNegotiatedWb, &wbChanged, &wbWhy);
   ufs_link::formatLinkSummary (gLinkSummary, sizeof (gLinkSummary), gNegotiatedLink, gNegotiatedWb);
+  const uint64_t busKbps = ufs_bus::clampOverrideKbps (gBusKbpsArg, gNegotiatedLink);
+  __atomic_store_n (&gUfsBusVote.activeKbps, busKbps, __ATOMIC_RELEASE);
+  IOLog ("NativeUfs: bus-vote: enabled=%u target_kbps=%llu override_kbps=%u (client=%u; 待对照 muyu 实时 FDT/厂商模块核实)\n",
+         __atomic_load_n (&gUfsBusVote.enabled, __ATOMIC_RELAXED) ? 1U : 0U,
+         (unsigned long long) busKbps, gBusKbpsArg, unsigned (MUYU_BUS_CLIENT_UFS));
   IOLog ("NativeUfs: link: %s (txTerm=%u rxTerm=%u adapt=%u ahit=%08x slots=%u listMode=%u coherent=%u zc=%u)\n",
          gLinkSummary, gNegotiatedLink.txTerm, gNegotiatedLink.rxTerm, gNegotiatedLink.adaptType,
          read32 (gHost.hc, 0x18), native_ufs_slots, native_ufs_list_mode,
@@ -4279,13 +4354,18 @@ bool NativeUfs::start (IOService *provider)
   gEspArg = MuyuConfig::get ("native-ufs-esp", uint32_t(1), ufsOpts) == 1 ? 1 : 0;
   gGear5Arg = MuyuConfig::get ("native-ufs-gear5", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gWbArg = MuyuConfig::get ("native-ufs-wb", uint32_t(1), ufsOpts) == 1 ? 1 : 0;
+  const uint32_t busVoteArg = MuyuConfig::get ("native-ufs-bus-vote", uint32_t(1), ufsOpts);
+  gBusKbpsArg = MuyuConfig::get ("native-ufs-bus-kbps", uint32_t(0), ufsOpts);
+  __atomic_store_n (&gUfsBusVote.enabled, busVoteArg == 1, __ATOMIC_RELEASE);
+  if (!gBusVoteLookupLock) gBusVoteLookupLock = IOLockAlloc ();
   gWaitMode = ufsWaitModeNorm (MuyuConfig::get ("native-ufs-wait", kUfsWaitSpin, ufsOpts));
   gSpinUs = ufsClampSpinUs (MuyuConfig::get ("native-ufs-spin-us", kUfsDefaultSpinUs, ufsOpts));
   if (!gPowerArg) gPowerJoin = -1;
-  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u gdsc-mask=%u phy-cold=%u phy-probe=%u esp=%u gear5=%u wb=%u wait=%u spin-us=%u\n",
+  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u gdsc-mask=%u phy-cold=%u phy-probe=%u esp=%u gear5=%u wb=%u bus-vote=%u bus-kbps=%u wait=%u spin-us=%u\n",
          provider ? provider->getName () : "?", rootMode, kRootName,
          gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gGdscSleepArg, gGdscMaskArg,
          gPhyColdArg, gPhyProbeArg, gEspArg, gGear5Arg, gWbArg,
+         busVoteArg == 1 ? 1U : 0U, gBusKbpsArg,
          gWaitMode, gSpinUs);
   // Default: active for root mount (native-ufs-root=0 reverts to observation-only). Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
@@ -4532,6 +4612,12 @@ void NativeUfs::systemWillShutdown (IOOptionBits specifier)
 void NativeUfs::stop (IOService *provider)
 {
   hostCpuQosQuiesce ();
+  if (gBusVoteLookupLock) {
+    IOLockLock (gBusVoteLookupLock);
+    if (gThermalBusSvc) { gThermalBusSvc->release (); gThermalBusSvc = nullptr; }
+    if (gSymBusVote) { gSymBusVote->release (); gSymBusVote = nullptr; }
+    IOLockUnlock (gBusVoteLookupLock);
+  }
   hostAsyncDisarmTimeout ();
   if (fPowerJoined) {
     PMstop ();

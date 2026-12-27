@@ -553,6 +553,64 @@ static void testBatchPolledFallbackWhenIrqModeDrops ()
   assert (gSlotPool.isIdle ());
 }
 
+// Verify live DMA ownership propagation (erhai a00ceed1) from polling fallback to prevent post-timeout UAF.
+static void testPollFallbackPropagatesLiveDma ()
+{
+  alignas (4096) static uint8_t alignedBuf[4096];
+  std::memset (alignedBuf, 0, sizeof (alignedBuf));
+  gZeroCopyBaseVa = reinterpret_cast<uintptr_t> (alignedBuf);
+  gZeroCopyBasePa = 0x900000000ULL;
+  gZeroCopy = true;
+  gMockIrqMode = false;
+
+  struct Outcome {
+    bool called = false;
+    int ok = -1;
+    bool live = false;
+  };
+  auto cb = [] (void *ctx, int ok, bool live) {
+    auto *o = static_cast<Outcome *> (ctx);
+    o->called = true;
+    o->ok = ok;
+    o->live = live;
+  };
+
+  // 1) Aligned zero-copy READ timeout in polling fallback -> live=true.
+  resetModel (Fault::Timeout);
+  gMockIrqMode = false;
+  Outcome rOut;
+  assert (hostStoreSubmitAsync (false, false, 16, 1, alignedBuf, cb, &rOut) == kIOReturnSuccess);
+  assert (rOut.called && rOut.ok == 0 && rOut.live);
+
+  // 2) Aligned zero-copy WRITE timeout in polling fallback -> live=true.
+  resetModel (Fault::Timeout);
+  gMockIrqMode = false;
+  Outcome wOut;
+  assert (hostStoreSubmitAsync (true, true, 16, 1, alignedBuf, cb, &wOut) == kIOReturnSuccess);
+  assert (wOut.called && wOut.ok == 0 && wOut.live);
+
+  // 3) Unaligned (bounce-buffered via slot.data) READ timeout -> live=false (slot quarantined instead).
+  alignas (4096) static uint8_t unalignedBacking[8192];
+  resetModel (Fault::Timeout);
+  gMockIrqMode = false;
+  Outcome bOut;
+  assert (hostStoreSubmitAsync (false, false, 16, 1, unalignedBacking + 128, cb, &bOut) == kIOReturnSuccess);
+  assert (bOut.called && bOut.ok == 0 && !bOut.live);
+
+  // 4) Clean READ in polling fallback -> ok=1, live=false; direct liveOut reset on success.
+  resetModel (Fault::None);
+  gMockIrqMode = false;
+  bool liveFlag = true;
+  assert (hostRead4k (0, 16, 1, alignedBuf, &liveFlag) == kIOReturnSuccess && !liveFlag);
+  liveFlag = true;
+  assert (hostWrite4k (0, 16, 1, alignedBuf, true, &liveFlag) == kIOReturnSuccess && !liveFlag);
+  Outcome okOut;
+  assert (hostStoreSubmitAsync (false, false, 16, 1, alignedBuf, cb, &okOut) == kIOReturnSuccess);
+  assert (okOut.called && okOut.ok == 1 && !okOut.live);
+
+  gZeroCopyBaseVa = 0;
+}
+
 }  // namespace
 
 int main ()
@@ -562,6 +620,7 @@ int main ()
   testLiveSlotQuarantine ();
   testPostSlotTakePolledFallbackAndFailClosedAsync ();
   testBatchPolledFallbackWhenIrqModeDrops ();
+  testPollFallbackPropagatesLiveDma ();
   std::puts ("root-commands: all host tests passed");
   return 0;
 }

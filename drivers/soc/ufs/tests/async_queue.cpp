@@ -74,6 +74,7 @@ struct FakePort {
   unsigned ocsReads[kUfsMaxSlots] = {};
   unsigned deliveryScheduled = 0;
   unsigned lastDeliveryCount = 0;
+  unsigned recoveryScheduled = 0;
   std::atomic<uint64_t> armedDeadline {0};
   std::atomic<unsigned> armCalls {0};
   std::atomic<unsigned> cancelCalls {0};
@@ -130,6 +131,11 @@ struct FakePort {
     assert (irqOwner.load (std::memory_order_acquire) != std::this_thread::get_id ());
     ++deliveryScheduled;
     lastDeliveryCount = count;
+  }
+  void scheduleRecovery ()
+  {
+    assert (irqOwner.load (std::memory_order_acquire) != std::this_thread::get_id ());
+    ++recoveryScheduled;
   }
   void armTimeout (uint64_t deadline)
   {
@@ -972,6 +978,109 @@ void testTimeoutSkippedSpuriousIrqAndMaskedFinishRecovery ()
   assert (mmio.ie.load () == 0U);
 }
 
+// Timeout reap-before-recover (erhai 30c03c07) + compact IRQ/timeout stack check (b2f0c9d4).
+static void testTimeoutReapBeforeRecover ()
+{
+  // 1) Single completed callback doorbell past deadline + delayed IRQ delivers exactly once.
+  {
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    queue.enableInterrupts ();
+    CompletionRecord rec { 0 };
+    port.ocs[0] = 0;
+    port.clockTick = 100;
+    assert (engine.submit (0, 0, 150, recordCb, &rec));
+    mmio.db.fetch_and (~1U, std::memory_order_acq_rel);
+    assert (engine.checkTimeouts (200) == 1);
+    assert (port.recoveryScheduled == 0 && engine.timeouts == 0 && !engine.isRecovering () && !engine.isPoisoned ());
+    assert (engine.drainCompletions () == 1 && rec.called && rec.status == kUfsAsyncOk && rec.ocs == 0);
+    mmio.is |= kUfsIrqUtrcs;
+    assert (engine.handleInterrupt () == 0);
+    assert ((mmio.is & kUfsIrqUtrcs) == 0 && engine.drainCompletions () == 0);
+  }
+  // 2) Single completed direct-wait doorbell past deadline wakes inline with Ok and no timeout.
+  {
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    queue.enableInterrupts ();
+    port.ocs[0] = 0;
+    port.clockTick = 100;
+    assert (engine.submitDirect (0, 0, 150));
+    mmio.db.fetch_and (~1U, std::memory_order_acq_rel);
+    assert (engine.checkTimeouts (200) == 1);
+    assert (engine.timeouts == 0 && !engine.isPoisoned ());
+    assert (port.directWakes[0].woken && port.directWakes[0].status == kUfsAsyncOk && !port.directWakes[0].live);
+  }
+  // 3) Mixed completed + expired in recovery mode: completed slot reaped Ok, expired slot recovered.
+  {
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    engine.setRecoveryEnabled (true);
+    queue.enableInterrupts ();
+    CompletionRecord doneRec { 0 }, expRec { 0 };
+    port.ocs[0] = 0;
+    port.clockTick = 100;
+    assert (engine.submit (0, 0, 150, recordCb, &doneRec));
+    assert (engine.submit (1, 1, 160, recordCb, &expRec));
+    mmio.db.fetch_and (~1U, std::memory_order_acq_rel);
+    assert (engine.checkTimeouts (200) == 1);
+    assert (port.recoveryScheduled == 1 && engine.timeouts == 1 && engine.isRecovering ());
+    assert (engine.drainCompletions () == 1);
+    assert (doneRec.called && doneRec.status == kUfsAsyncOk && !doneRec.live);
+    assert (!expRec.called);
+    assert (engine.finishRecovery (false, true) == 0);
+    assert (expRec.called && expRec.status == kUfsAsyncTimeout);
+  }
+  // 4) Mixed completed + expired in quarantine-only mode: completed reaped Ok, expired quarantined live=true.
+  {
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    queue.enableInterrupts ();
+    CompletionRecord doneRec { 0 }, expRec { 0 };
+    port.ocs[0] = 0;
+    port.clockTick = 100;
+    assert (engine.submit (0, 0, 150, recordCb, &doneRec));
+    assert (engine.submit (1, 1, 160, recordCb, &expRec));
+    mmio.db.fetch_and (~1U, std::memory_order_acq_rel);
+    assert (engine.checkTimeouts (200) == 2);
+    assert (engine.isPoisoned () && engine.timeouts == 1);
+    assert (expRec.called && expRec.status == kUfsAsyncTimeout && expRec.live);
+    assert (engine.drainCompletions () == 1 && doneRec.called && doneRec.status == kUfsAsyncOk && !doneRec.live);
+  }
+  // 5) Completed expired slot alongside a later non-expired slot: no recovery, rearm to remaining deadline.
+  {
+    FakeMmio mmio;
+    FakePort port { mmio };
+    UfsSdbQueue<FakeMmio> queue { mmio };
+    UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+    engine.reset (32);
+    queue.enableInterrupts ();
+    CompletionRecord doneRec { 0 }, liveRec { 0 };
+    port.ocs[0] = 0;
+    port.clockTick = 100;
+    assert (engine.submit (0, 0, 150, recordCb, &doneRec));
+    assert (engine.submit (1, 1, 500, recordCb, &liveRec));
+    mmio.db.fetch_and (~1U, std::memory_order_acq_rel);
+    assert (engine.checkTimeouts (200) == 1);
+    assert (engine.timeouts == 0 && !engine.isRecovering () && !engine.isPoisoned ());
+    assert (port.armedDeadline == 500);
+    assert (engine.drainCompletions () == 1 && doneRec.called && doneRec.status == kUfsAsyncOk);
+    assert (!liveRec.called);
+  }
+}
+
 } // namespace
 
 int main ()
@@ -991,6 +1100,7 @@ int main ()
   testSubmitBatchAtomicAndSingleDoorbell ();
   testForcedStartRecoveryWithRecoveryDisabled ();
   testTimeoutSkippedSpuriousIrqAndMaskedFinishRecovery ();
+  testTimeoutReapBeforeRecover ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;
 }

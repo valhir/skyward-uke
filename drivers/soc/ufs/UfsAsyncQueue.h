@@ -191,6 +191,18 @@ class UfsAsyncEngine {
     bool live = false;
   };
 
+  // Compact direct-wake delivery list safe for IRQ/timeout stacks.
+  struct Deliveries {
+    DirectWakeItem wakes[kUfsMaxSlots];
+    unsigned wakeCount = 0;
+  };
+  // Quarantine/recovery failure callback buffer kept off IRQ/timeout stacks.
+  struct FailedCalls {
+    UfsAsyncCompletion items[kUfsMaxSlots];
+    unsigned count = 0;
+  };
+  static_assert (sizeof (Deliveries) < 1024, "Deliveries must stay compact on the IRQ/timeout stack");
+
   static constexpr unsigned kReadyCap = 64;
 
   // Freestanding C++14/17/20 optional hook dispatch so legacy fake ports without recovery hooks still compile.
@@ -240,6 +252,42 @@ class UfsAsyncEngine {
   SlotState slots[kUfsMaxSlots];
   UfsAsyncCompletion ready[kReadyCap];
   unsigned readyHead = 0, readyTail = 0;
+  // Owned exclusively by the single checkTimeouts() quarantine transition (poisoned false->true).
+  FailedCalls timeoutFailedCbs;
+  DirectWakeItem timeoutFailedDirect[kUfsMaxSlots];
+
+  unsigned reapLocked (uint32_t done, uint64_t reapTick, DirectWakeItem *wakes, unsigned *wakeCount, unsigned *cbCount)
+  {
+    unsigned reaped = 0;
+    __atomic_store_n (&outstanding, outstanding & ~done, __ATOMIC_RELEASE);
+    while (done) {
+      const unsigned entry = static_cast<unsigned> (__builtin_ctz (done));
+      done &= done - 1U;
+      const int s = entryToSlot[entry];
+      if (s < 0 || !slots[s].active) continue;
+      SlotState st = slots[s];
+      slots[s].active = false;
+      entryToSlot[entry] = -1;
+      uint32_t ocs = port.readOcs (static_cast<unsigned> (s));
+      if (ocs == kUfsOcsInvalid) {
+        // Re-read after barrier before declaring an I/O error on a write-combined UTRD page.
+        ocs = port.readOcs (static_cast<unsigned> (s));
+      }
+      const int status = ocs == 0 ? kUfsAsyncOk : kUfsAsyncIoError;
+      if (reapTick > st.submitTick) {
+        __atomic_fetch_add (&devTicks, reapTick - st.submitTick, __ATOMIC_RELAXED);
+      }
+      if (st.directWait) {
+        wakes[(*wakeCount)++] = { static_cast<unsigned> (s), status, ocs, false };
+      } else {
+        pushReadyLocked ({ static_cast<unsigned> (s), ocs, status, false, reapTick, st.callback, st.ctx });
+        ++(*cbCount);
+      }
+      __atomic_fetch_add (&completions, 1ULL, __ATOMIC_RELAXED);
+      ++reaped;
+    }
+    return reaped;
+  }
 
   uint32_t activeIrqMaskLocked () const
   {
@@ -380,6 +428,7 @@ public:
     __atomic_store_n (&manualHibern8, false, __ATOMIC_RELEASE);
     readyHead = 0;
     readyTail = 0;
+    timeoutFailedCbs.count = 0;
     for (unsigned i = 0; i < 32; ++i) entryToSlot[i] = -1;
     for (unsigned s = 0; s < kUfsMaxSlots; ++s) slots[s] = {};
     irqCount = spuriousIrqs = completions = timeouts = fatalCount = recovered = requeued = 0;
@@ -564,34 +613,8 @@ public:
       }
       if (is & kUfsIrqUtrcs) {
         queue.ackTransferCompletion ();
-        uint32_t done = queue.completedMask (outstanding);
-        __atomic_store_n (&outstanding, outstanding & ~done, __ATOMIC_RELEASE);
-        while (done) {
-          const unsigned entry = static_cast<unsigned> (__builtin_ctz (done));
-          done &= done - 1U;
-          const int s = entryToSlot[entry];
-          if (s < 0 || !slots[s].active) continue;
-          SlotState st = slots[s];
-          slots[s].active = false;
-          entryToSlot[entry] = -1;
-          uint32_t ocs = port.readOcs (static_cast<unsigned> (s));
-          if (ocs == kUfsOcsInvalid) {
-            // Re-read after barrier before declaring an I/O error on a write-combined UTRD page.
-            ocs = port.readOcs (static_cast<unsigned> (s));
-          }
-          const int status = ocs == 0 ? kUfsAsyncOk : kUfsAsyncIoError;
-          if (reapTick > st.submitTick) {
-            __atomic_fetch_add (&devTicks, reapTick - st.submitTick, __ATOMIC_RELAXED);
-          }
-          if (st.directWait) {
-            wakes[wakeCount++] = { static_cast<unsigned> (s), status, ocs, false };
-          } else {
-            pushReadyLocked ({ static_cast<unsigned> (s), ocs, status, false, reapTick, st.callback, st.ctx });
-            ++cbCount;
-          }
-          __atomic_fetch_add (&completions, 1ULL, __ATOMIC_RELAXED);
-          ++reaped;
-        }
+        const uint32_t done = queue.completedMask (outstanding);
+        reaped += reapLocked (done, reapTick, wakes, &wakeCount, &cbCount);
       }
     }
     port.unlockIrq ();
@@ -636,10 +659,10 @@ public:
   // and fail all in-flight commands immediately with live=true so no tag or DMA buffer is reused.
   unsigned checkTimeouts (uint64_t now)
   {
-    UfsAsyncCompletion failedCbs[kUfsMaxSlots];
-    DirectWakeItem failedDirect[kUfsMaxSlots];
+    Deliveries d;
     unsigned cbCount = 0;
-    unsigned directCount = 0;
+    unsigned failCbCount = 0;
+    unsigned failDirectCount = 0;
     uint64_t rearmDeadline = 0;
     bool needCancel = false;
 
@@ -658,20 +681,28 @@ public:
         break;
       }
     }
+    if (anyExpired) {
+      // Reap commands the controller already completed before declaring timeout/recovery.
+      const uint32_t done = queue.completedMask (outstanding);
+      if (done) reapLocked (done, now, d.wakes, &d.wakeCount, &cbCount);
+      const uint64_t next = nextEarliestLocked ();
+      anyExpired = next != 0 && now >= next;
+    }
     if (!anyExpired) {
       armedDeadline = nextEarliestLocked ();
       rearmDeadline = armedDeadline;
       port.unlockIrq ();
       if (rearmDeadline) port.armTimeout (rearmDeadline);
       port.unlockTimeout ();
-      return 0;
+      for (unsigned i = 0; i < d.wakeCount; ++i) {
+        port.wakeDirect (d.wakes[i].slot, d.wakes[i].status, d.wakes[i].ocs, d.wakes[i].live);
+      }
+      if (cbCount) port.scheduleDelivery (cbCount);
+      return d.wakeCount + cbCount;
     }
 
     if (recoveryEnabled) {
-      unsigned dummyCb = 0;
-      unsigned dummyWake = 0;
-      DirectWakeItem dummyWakes[1];
-      beginRecoveryLocked (kUfsAsyncTimeout, now, dummyWakes, &dummyWake, &dummyCb);
+      beginRecoveryLocked (kUfsAsyncTimeout, now, d.wakes, &d.wakeCount, &cbCount);
       if (armedDeadline) {
         armedDeadline = 0;
         needCancel = true;
@@ -679,8 +710,12 @@ public:
       port.unlockIrq ();
       if (needCancel) port.cancelTimeout ();
       port.unlockTimeout ();
+      for (unsigned i = 0; i < d.wakeCount; ++i) {
+        port.wakeDirect (d.wakes[i].slot, d.wakes[i].status, d.wakes[i].ocs, d.wakes[i].live);
+      }
+      if (cbCount) port.scheduleDelivery (cbCount);
       callScheduleRecoveryImpl (port, 0);
-      return 0;
+      return d.wakeCount + cbCount;
     }
 
     queue.maskInterrupts ();
@@ -691,6 +726,7 @@ public:
       armedDeadline = 0;
       needCancel = true;
     }
+    timeoutFailedCbs.count = 0;
     for (unsigned s = 0; s < maxSlots; ++s) {
       if (!slots[s].active) continue;
       SlotState st = slots[s];
@@ -698,22 +734,31 @@ public:
       if (st.entry < 32) entryToSlot[st.entry] = -1;
       const int status = now >= st.deadline ? kUfsAsyncTimeout : kUfsAsyncFatal;
       if (st.directWait) {
-        failedDirect[directCount++] = { s, status, kUfsOcsInvalid, true };
+        timeoutFailedDirect[failDirectCount++] = { s, status, kUfsOcsInvalid, true };
       } else {
-        failedCbs[cbCount++] = { s, kUfsOcsInvalid, status, true, 0, st.callback, st.ctx };
+        timeoutFailedCbs.items[failCbCount++] = { s, kUfsOcsInvalid, status, true, 0, st.callback, st.ctx };
       }
     }
+    timeoutFailedCbs.count = failCbCount;
     port.unlockIrq ();
 
     if (needCancel) port.cancelTimeout ();
     port.unlockTimeout ();
-    for (unsigned i = 0; i < directCount; ++i) {
-      port.wakeDirect (failedDirect[i].slot, failedDirect[i].status, failedDirect[i].ocs, failedDirect[i].live);
+    for (unsigned i = 0; i < d.wakeCount; ++i) {
+      port.wakeDirect (d.wakes[i].slot, d.wakes[i].status, d.wakes[i].ocs, d.wakes[i].live);
     }
-    for (unsigned i = 0; i < cbCount; ++i) {
-      if (failedCbs[i].callback) failedCbs[i].callback (failedCbs[i].ctx, failedCbs[i].status, failedCbs[i].ocs, failedCbs[i].live);
+    if (cbCount) port.scheduleDelivery (cbCount);
+    for (unsigned i = 0; i < failDirectCount; ++i) {
+      port.wakeDirect (timeoutFailedDirect[i].slot, timeoutFailedDirect[i].status,
+                       timeoutFailedDirect[i].ocs, timeoutFailedDirect[i].live);
     }
-    return directCount + cbCount;
+    for (unsigned i = 0; i < failCbCount; ++i) {
+      if (timeoutFailedCbs.items[i].callback) {
+        timeoutFailedCbs.items[i].callback (timeoutFailedCbs.items[i].ctx, timeoutFailedCbs.items[i].status,
+                                            timeoutFailedCbs.items[i].ocs, timeoutFailedCbs.items[i].live);
+      }
+    }
+    return d.wakeCount + cbCount + failDirectCount + failCbCount;
   }
 
   // Start recovery for a fault detected outside primary IRQ (effective when recoveryEnabled or force=true,
@@ -749,6 +794,7 @@ public:
     __atomic_store_n (&recovering, false, __ATOMIC_RELEASE);
     readyHead = 0;
     readyTail = 0;
+    timeoutFailedCbs.count = 0;
     for (unsigned i = 0; i < 32; ++i) entryToSlot[i] = -1;
     for (unsigned s = 0; s < kUfsMaxSlots; ++s) slots[s] = {};
     port.unlockIrq ();

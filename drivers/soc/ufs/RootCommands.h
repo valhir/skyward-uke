@@ -831,8 +831,9 @@ static unsigned hostBuildPrdsToTable (const void *buffer, uint64_t bytes, uint32
 
 // Read `blocks` 4096-byte blocks of LUN `lun` starting at `lba` into dst: iterative (no staging PRD array or recursion)
 // so deep APFS/VFS call chains stay well inside the 16 KiB kernel stack.
-static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst, bool *liveOut = nullptr)
 {
+  if (liveOut) *liveOut = false;
   if (!gHost.ready || !dst || !ufsRangeFitsRead10 (lba, blocks)) {
     return kIOReturnBadArgument;
   }
@@ -868,6 +869,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
       hostPerfSpan (kUfsPerfSlotCopy, copyStart, chunk * 4096U);
     }
     hostSlotGive (slot, pooled, cmdLive);
+    if (cmdLive && prds && liveOut) *liveOut = true;
     hostPerfSpan (prds ? kUfsPerfCommandZc : kUfsPerfCommand, commandStart, chunk * 4096U);
     if (status != kIOReturnSuccess) return status;
     done += chunk;
@@ -1158,8 +1160,9 @@ static IOReturn hostWriteSegments (uint8_t lun, uint64_t lba, uint32_t blocks, S
 
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
 // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; iterative (no staging PRD array or recursion).
-static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = true)
+static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = true, bool *liveOut = nullptr)
 {
+  if (liveOut) *liveOut = false;
 #if !NATIVE_UFS_DATA_WRITES
   (void) lun; (void) lba; (void) blocks; (void) src; (void) fua;
   return kIOReturnNotWritable;
@@ -1194,6 +1197,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
       if (cmdLive || !hostRetryable (status, scsi, attempt)) break;
     }
     hostSlotGive (slot, pooled, cmdLive);
+    if (cmdLive && prds && liveOut) *liveOut = true;
     if (status != kIOReturnSuccess) return status;
     done += chunk;
   }
@@ -1481,9 +1485,10 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
   const uint32_t dataBytes = blocks * 4096U;
   auto runPolledFallback = [&] () -> IOReturn {
     const uint64_t t0 = mach_absolute_time ();
-    IOReturn status = write ? hostWrite4k (0, lba, blocks, buf, fua) : hostRead4k (0, lba, blocks, buf);
+    bool live = false;
+    IOReturn status = write ? hostWrite4k (0, lba, blocks, buf, fua, &live) : hostRead4k (0, lba, blocks, buf, &live);
     hostAccountStoreOp (write, t0);
-    cb (ctx, status == kIOReturnSuccess ? 1 : 0, false);
+    cb (ctx, status == kIOReturnSuccess ? 1 : 0, live);
     return kIOReturnSuccess;
   };
   if (!hostInterruptMode ()) return runPolledFallback ();
