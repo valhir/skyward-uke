@@ -9344,7 +9344,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
   const bool pendingOnDemand = onDemand || gScanReqActiveSeq != 0;
   const bool mayScan = !stopping && (idle || (policyMayScan && (pendingOnDemand || stationMayScan(gSta, gL8.linkUpTold, gL8.authorizedAt, now))));
   if (gBgScan == kBgScanArmed && mayScan) {
-    static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
+    static WmiScanRequest request{};   // a few hundred bytes: not on the ladder's stack; {} keeps init constant (no kernel guard)
     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
     gBgScanIdNow = kBgScanId + (gBgScanCount & 1u);   // the two ids in turn: a late event of the last one ends nothing
     request.scanId = gBgScanIdNow;
@@ -10929,7 +10929,7 @@ __attribute__((noinline)) bool PianoWifi::runSurvey()
   }
   stage(1, "GCC, TCSR and TLMM (read only)");
   // The surveys live in static storage, not on the ladder's 16 KiB stack (boots 10c-10d-ctl overflowed it).
-  static Survey gSurveyFirst, gSurveyAgain;
+  static Survey gSurveyFirst{}, gSurveyAgain{};   // value-init: constant init, no kernel static-init guard
   Survey &s = gSurveyFirst;
   renew(s);
   surveyClocks(s, load, gArgs.hwcg != 0);
@@ -11083,7 +11083,7 @@ bool PianoWifi::runCalPass(PowerState &power, const Options &opt)
   };
 
   nocVote(true);
-  static LinkState gCalLinkState;
+  static LinkState gCalLinkState{};   // value-init: constant init, no kernel static-init guard
   LinkState &link = gCalLinkState;
   renew(link);
   rc = linkUp(link, power, gHw, opt);
@@ -11229,7 +11229,7 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   // The DMA path's bandwidth before the controller's clocks, as pcie-qcom does (WifiHw.h: the PCIe NoC's bus clock manager).
   reportStack("level 3 begins");
   nocVote(true);
-  static LinkState gLadderLinkState;   // static, as the surveys: the ladder's stack stays small
+  static LinkState gLadderLinkState{};   // static, as the surveys: the ladder's stack stays small; {} keeps init constant (no kernel guard)
   LinkState &link = gLadderLinkState;
   renew(link);
   rc = linkUp(link, power, gHw, opt);

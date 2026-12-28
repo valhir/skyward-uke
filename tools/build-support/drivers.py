@@ -70,6 +70,17 @@ def run(*args, **kwargs):
     subprocess.run([str(a) for a in args], check=True, **kwargs)
 
 
+# CI diagnostic mode: keep compiling the remaining kexts after a failure so
+# every failing kext is reported in one run.  A clean build still exits 0;
+# any recorded failure makes main() exit non-zero.
+FAILURES = []
+
+
+def record_failure(name, message):
+    FAILURES.append((name, message))
+    print(f'\n===== BUILD FAILED: {name} =====\n{message}\n===== END {name} =====\n', flush=True)
+
+
 def stage_common_headers():
     INCLUDE.mkdir(parents=True, exist_ok=True)
     for src in (DRIVERS / 'common/smmu/Sm8750SmmuLock.h', DRIVERS / 'common/smmu/DramStage1.h',
@@ -138,16 +149,38 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
             raise SystemExit(result.stdout + result.stderr)
         return str(destination)
 
+    errors = []
+    objects = []
     if len(sources) > 1 and jobs > 1:
         with ThreadPoolExecutor(max_workers=min(jobs, len(sources))) as pool:
-            objects = list(pool.map(build_one, sources))
+            futures = [pool.submit(build_one, s) for s in sources]
+            for future in futures:
+                try:
+                    objects.append(future.result())
+                except SystemExit as error:
+                    errors.append(str(error))
     else:
-        objects = [build_one(s) for s in sources]
+        for source in sources:
+            try:
+                objects.append(build_one(source))
+            except SystemExit as error:
+                errors.append(str(error))
+    if errors:
+        raise SystemExit('\n'.join(errors))
     (target / 'objects.json').write_text(json.dumps(objects, indent=1) + '\n')
     print(f'{name}: {len(objects)} object(s) in {target}')
 
 
 def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=None, extra_flags=()):
+    try:
+        return _compile_driver(name, sources, includes=includes, defines=defines, descriptor=descriptor,
+                               destination=destination, extra_flags=extra_flags)
+    except (SystemExit, subprocess.CalledProcessError) as error:
+        record_failure(name, str(error))
+        return False
+
+
+def _compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=None, extra_flags=()):
     destination = OUTPUT if destination is None else Path(destination)
     stage_common_headers()
     if (INPUTS / PIN['mac_sdk']['directory']).is_dir():
@@ -164,6 +197,7 @@ def compile_driver(name, sources, includes=(), defines=(), descriptor=None, dest
         spec.setdefault('libraries', {})['com.unixnu.driver.ARMPlatformStandIn'] = '1.0.0'
     spec['objects'] = str(objects)
     (destination / (name + '.json')).write_text(json.dumps(spec, indent=2) + '\n')
+    return True
 
 
 def _ensure_link(dst, src):
@@ -234,7 +268,7 @@ def display_abi():
 
 def platform_standin():
     platform = DRIVERS / 'common/platform'
-    compile_driver(
+    if not compile_driver(
         'ARMPlatformStandIn',
         [
             platform / 'ARMPlatformStandIn.cpp',
@@ -257,7 +291,8 @@ def platform_standin():
         ],
         includes=[INCLUDE, platform],
         defines=['MINIMAL_SEP_HAVE_PLATFORM_BRIDGE=1', 'MINIMAL_SEP_HAVE_QTEE_BRIDGE=1'],
-    )
+    ):
+        return
     target = OUTPUT / 'ARMPlatformStandIn'
     objects_json = target / 'objects.json'
     objects = json.loads(objects_json.read_text())
@@ -595,13 +630,17 @@ def video_driver(persistent):
         INCLUDE,
         OUTPUT / 'include-shim',
     ]
-    _compile_objects(
-        'PianoVideo',
-        sources,
-        target,
-        includes=includes,
-        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'] + (['MUYU_VIDEO_RAM_ADDON=1'] if ram_addon else []),
-    )
+    try:
+        _compile_objects(
+            'PianoVideo',
+            sources,
+            target,
+            includes=includes,
+            defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'] + (['MUYU_VIDEO_RAM_ADDON=1'] if ram_addon else []),
+        )
+    except SystemExit as error:
+        record_failure('PianoVideo', str(error))
+        return
     vt_obj = target / 'PianoVideoVTParavirt.o'
     vt_late = target / 'PianoVideoVTParavirt.late.o'
     run(
@@ -654,13 +693,14 @@ def wifi_drivers(selected=None):
         run(sys.executable, awdl_abi, 'check-kc', base_kc)
         run(sys.executable, awdl_abi, 'header', '--out', airlink_gen)
         airlink_includes = [airlink_gen, airlink, wifi_root / 'include', INCLUDE]
-        compile_driver(
+        if not compile_driver(
             'PianoAirLink',
             [airlink / 'PianoAirLinkController.cpp', airlink / 'PianoAirLinkInterface.cpp',
              airlink / 'PianoAirLinkInfra.cpp', airlink / 'PianoSkywalkQueues.cpp'],
             airlink_includes,
             descriptor=wifi_root / 'PianoAirLink.json',
-        )
+        ):
+            return
         airlink_objs = OUTPUT / 'PianoAirLink'
         for name in ('PianoAirLinkController.o', 'PianoAirLinkInterface.o',
                      'PianoAirLinkInfra.o', 'PianoSkywalkQueues.o'):
@@ -810,16 +850,20 @@ def usb_host_drivers(selected=None):
         thunks = out / 'xhci-thunks.o'
         run(sys.executable, abi, 'check-kc', base)
         run(sys.executable, abi, 'header', '--out', out)
-        _compile_objects('PianoXhciHost', [host / 'PianoXhciHost/PianoXhciHost.cpp'], out, includes=[out, INCLUDE])
-        run(sys.executable, abi, 'thunks', obj, '--out', out)
-        run('/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios', '-c',
-            out / 'xhci-thunks.S', '-o', thunks)
-        run(sys.executable, abi, 'check-object', obj, '--thunks', thunks)
-        run(sys.executable, abi, 'check-imports', base, '--objects', obj, thunks, '--descriptor', host / 'PianoXhciHost.json')
-        (out / 'objects.json').write_text(json.dumps([str(obj), str(thunks)]))
-        spec = json.loads((host / 'PianoXhciHost.json').read_text())
-        spec['objects'] = str(out / 'objects.json')
-        (OUTPUT / 'PianoXhciHost.json').write_text(json.dumps(spec, indent=2))
+        try:
+            _compile_objects('PianoXhciHost', [host / 'PianoXhciHost/PianoXhciHost.cpp'], out, includes=[out, INCLUDE])
+        except SystemExit as error:
+            record_failure('PianoXhciHost', str(error))
+        else:
+            run(sys.executable, abi, 'thunks', obj, '--out', out)
+            run('/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios', '-c',
+                out / 'xhci-thunks.S', '-o', thunks)
+            run(sys.executable, abi, 'check-object', obj, '--thunks', thunks)
+            run(sys.executable, abi, 'check-imports', base, '--objects', obj, thunks, '--descriptor', host / 'PianoXhciHost.json')
+            (out / 'objects.json').write_text(json.dumps([str(obj), str(thunks)]))
+            spec = json.loads((host / 'PianoXhciHost.json').read_text())
+            spec['objects'] = str(out / 'objects.json')
+            (OUTPUT / 'PianoXhciHost.json').write_text(json.dumps(spec, indent=2))
     if selected is None or 'PianoUsbHostStackA2' in selected:
         shutil.copyfile(host / 'tooling/k27/kext/PianoUsbHostStackA2.json', OUTPUT / 'PianoUsbHostStackA2.json')
 
@@ -897,21 +941,27 @@ def mvp_group(persistent=False, kexts=None):
         ('PianoVideo', lambda: video_driver(persistent)),
         ('MuyuAdspCore', adsp_driver),
     )
+    def guarded(label, fn):
+        try:
+            fn()
+        except (SystemExit, Exception) as error:
+            record_failure(label, str(error))
+
     for name, fn in builders:
         if selected is None or name in selected:
-            fn()
+            guarded(name, fn)
     if selected is None or 'ErhaiBootMailbox' in selected:
-        boot_mailbox_driver()
+        guarded('ErhaiBootMailbox', boot_mailbox_driver)
     if selected is None or 'MuyuAudioBackend' in selected or 'MuyuAudioOutput' in selected:
-        audio_drivers(selected)
+        guarded('MuyuAudio', lambda: audio_drivers(selected))
     if selected is None or 'MuyuPower' in selected:
-        power_driver()
+        guarded('MuyuPower', power_driver)
     if selected is None or any(k in selected for k in ('PianoDwc3', 'PianoUsbHost', 'PianoXhciHost', 'PianoUsbHostStackA2')):
-        usb_host_drivers(selected)
+        guarded('PianoUsbHostGroup', lambda: usb_host_drivers(selected))
     if selected is None or 'PianoWifi' in selected or 'PianoWifiEthernet' in selected or 'PianoAirLink' in selected:
-        wifi_drivers(selected)
+        guarded('PianoWifiGroup', lambda: wifi_drivers(selected))
     if selected is None or 'Sm8750Bluetooth' in selected:
-        bluetooth_driver()
+        guarded('Sm8750Bluetooth', bluetooth_driver)
 
 
 def main(argv=None):
@@ -946,6 +996,11 @@ def main(argv=None):
             mvp_group(persistent=True, kexts=selected_kexts)
         else:
             mvp_group(persistent=True)
+    if FAILURES:
+        print('\n===== KEXT BUILD FAILURE SUMMARY =====', flush=True)
+        for name, _ in FAILURES:
+            print('FAILED:', name, flush=True)
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':

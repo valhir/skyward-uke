@@ -781,7 +781,7 @@ struct Shared {
 struct Owner {
   uintptr_t va;   // the whole TLMM block
   SpiLine line;
-  OSData *resource = nullptr; // retained for the lifetime of every Shared pointer we hand out
+  OSData *resource; // zero-initialized; no default member initializer (it would require a static-init guard in the kernel)
 };
 inline Owner &owner()
 {

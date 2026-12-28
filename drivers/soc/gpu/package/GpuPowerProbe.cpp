@@ -2693,7 +2693,7 @@ extern "C" void muyu_gpu_limit_fixed_performance(unsigned cap) {
 }
 
 void gpuPerfTick(uint64_t busyTicks) {
- static NativeGpuPerfCounters counters;
+ static NativeGpuPerfCounters counters{};   // value-init: constant init, no kernel static-init guard
  static uint64_t sample=0,lastBusy=0;
  if(!boot_latency_enabled())return;
  if(!__atomic_load_n(&gGpuPerfConfigured,__ATOMIC_ACQUIRE)) {
