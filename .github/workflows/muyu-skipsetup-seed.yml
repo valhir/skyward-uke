@@ -47,7 +47,7 @@ jobs:
           set -euo pipefail
           OS_IMG=$(ls "$RUNNER_TEMP/seed"/* | head -n1)
           mkdir -p "$RUNNER_TEMP/out"
-          sudo python3 scripts/make-macos-data-seed.py \
+          sudo python3 .github/scripts/make-macos-data-seed.py \
             "$OS_IMG" "$RUNNER_TEMP/out/data.dbr" --gib "${{ inputs.data_gib }}" \
             --skip-setup --interactive-user --auto-login
           ls -lh "$RUNNER_TEMP/out/"
