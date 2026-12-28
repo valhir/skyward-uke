@@ -1,0 +1,61 @@
+﻿# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Build a macOS Data seed with Setup Assistant skipped (--skip-setup).
+# Runs on macOS because make-macos-data-seed.py requires hdiutil/diskutil.
+name: make skip-setup data seed
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_image_asset:
+        description: 'Release asset name of the macOS OS image/DMG to use as source'
+        required: true
+        type: string
+      source_release:
+        description: 'Release tag containing the OS image asset'
+        required: true
+        type: string
+      data_gib:
+        description: 'Data volume size in GiB'
+        required: false
+        default: '8'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  make-seed:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: muyu-8gb-boot-build
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download OS image
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/seed"
+          gh release download "${{ inputs.source_release }}" --repo "$GITHUB_REPOSITORY" \
+            --pattern "${{ inputs.os_image_asset }}" -D "$RUNNER_TEMP/seed"
+
+      - name: Make skip-setup seed
+        run: |
+          set -euo pipefail
+          OS_IMG=$(ls "$RUNNER_TEMP/seed"/* | head -n1)
+          mkdir -p "$RUNNER_TEMP/out"
+          sudo python3 scripts/make-macos-data-seed.py \
+            "$OS_IMG" "$RUNNER_TEMP/out/data.dbr" --gib "${{ inputs.data_gib }}" \
+            --skip-setup --interactive-user --auto-login
+          ls -lh "$RUNNER_TEMP/out/"
+
+      - name: Publish seed
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "muyu 8GB boot build" --notes "seed assets"
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP/out"/*
