@@ -50,8 +50,8 @@ import uuid
 
 from macos_account import add_account_arguments, read_account
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'drivers/DarwinBoot/Test'))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'image'))
 import packed_ramdisk  # noqa: E402
 
 TEMPLATE = 'System/Library/Templates/Data'
