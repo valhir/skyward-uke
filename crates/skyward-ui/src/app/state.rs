@@ -46,6 +46,8 @@ pub struct State {
     /// The time, in Unix seconds and to the minute, at which the time zone
     /// pages tell how far each zone is from UTC.
     pub now: i64,
+    /// A motor is available to this recovery session.
+    pub haptics_available: bool,
     pub vibrate: bool,
     /// How strongly the motor taps, from 0 at the slider's left end to 1
     /// at its right.
@@ -279,6 +281,7 @@ impl Default for State {
             time_zone: listed(FIRST_ZONE).expect("the first zone is one listed"),
             system_zone: None,
             now: 0,
+            haptics_available: true,
             vibrate: true,
             vibration: SLIDER_START,
             file_transfer: true,

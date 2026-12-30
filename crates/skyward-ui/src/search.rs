@@ -15,10 +15,11 @@ pub struct Entry {
     /// other letters how it writes its words in Latin ones, and English
     /// the names every language borrows.
     pub keys: Text,
+    requires_haptics: bool,
 }
 
 const fn entry(title: Text, place: Text, screen: Screen, keys: Text) -> Entry {
-    Entry { title, place, screen, keys }
+    Entry { title, place, screen, keys, requires_haptics: false }
 }
 
 /// A title as the keyboard can type it: in small letters, each Latin
@@ -36,7 +37,7 @@ fn typed(title: &str) -> String {
 
 /// A partition, named the same in every language.
 const fn partition(name: &'static str, place: Text, screen: Screen) -> Entry {
-    Entry { title: same(name), place, screen, keys: same("") }
+    entry(same(name), place, screen, same(""))
 }
 
 const HOME: Text = page::HOME;
@@ -44,6 +45,10 @@ const INSTALL: Text = page::INSTALL;
 const ADVANCED: Text = page::ADVANCED;
 const SETTINGS: Text = page::SETTINGS;
 const MOUNT: Text = page::MOUNT;
+
+const fn haptics_setting(title: Text, keys: Text) -> Entry {
+    Entry { requires_haptics: true, ..entry(title, SETTINGS, Screen::Settings, keys) }
+}
 
 pub const ENTRIES: &[Entry] = &[
     entry(page::WLAN, HOME, Screen::Wlan, keys::WLAN),
@@ -67,8 +72,8 @@ pub const ENTRIES: &[Entry] = &[
     entry(texts::settings::DARK_MODE, SETTINGS, Screen::Settings, keys::DARK_MODE),
     entry(texts::settings::SCREEN_BRIGHTNESS, SETTINGS, Screen::Settings, keys::BRIGHTNESS),
     entry(page::SCREEN_TIMEOUT, SETTINGS, Screen::ScreenOff, keys::SCREEN_TIMEOUT),
-    entry(texts::settings::VIBRATION_INTENSITY, SETTINGS, Screen::Settings, keys::VIBRATION_INTENSITY),
-    entry(texts::settings::TOUCH_VIBRATION, SETTINGS, Screen::Settings, keys::TOUCH_VIBRATION),
+    haptics_setting(texts::settings::VIBRATION_INTENSITY, keys::VIBRATION_INTENSITY),
+    haptics_setting(texts::settings::TOUCH_VIBRATION, keys::TOUCH_VIBRATION),
     entry(texts::settings::FILE_TRANSFER, SETTINGS, Screen::Settings, keys::FILE_TRANSFER),
     entry(texts::settings::ADB, SETTINGS, Screen::Settings, keys::ADB),
     entry(page::LANGUAGE, SETTINGS, Screen::Language, keys::LANGUAGE),
@@ -126,8 +131,8 @@ pub fn find(query: &str, l: Lang) -> Vec<&'static Entry> {
 
 /// What [`find`] finds that the phone has, as `offers` tells of each page:
 /// a phone whose WLAN the recovery does not bring up has no WLAN page.
-pub fn find_on(query: &str, l: Lang, offers: impl Fn(Screen) -> bool) -> Vec<&'static Entry> {
-    find(query, l).into_iter().filter(|e| offers(e.screen)).collect()
+pub fn find_on(query: &str, l: Lang, offers: impl Fn(Screen) -> bool, haptics_available: bool) -> Vec<&'static Entry> {
+    find(query, l).into_iter().filter(|e| offers(e.screen) && (!e.requires_haptics || haptics_available)).collect()
 }
 
 #[cfg(test)]
@@ -169,9 +174,15 @@ mod tests {
     #[test]
     fn the_wlan_is_found_where_the_phone_has_it() {
         assert_eq!(titles("wifi"), ["WLAN"]);
-        assert_eq!(find_on("wlan", Lang::Hans, |_| true).iter().map(|e| Lang::Hans.pick(e.title)).collect::<Vec<_>>(), ["WLAN"]);
-        assert!(find_on("wlan", Lang::Hans, |s| s != Screen::Wlan).is_empty());
+        assert_eq!(find_on("wlan", Lang::Hans, |_| true, true).iter().map(|e| Lang::Hans.pick(e.title)).collect::<Vec<_>>(), ["WLAN"]);
+        assert!(find_on("wlan", Lang::Hans, |s| s != Screen::Wlan, true).is_empty());
         assert_eq!(titles("xiazai"), ["系统更新", "Skyward 更新"]);
+    }
+
+    #[test]
+    fn vibration_settings_are_found_only_with_a_motor() {
+        assert_eq!(find_on("vibration", Lang::En, |_| true, true).len(), 2);
+        assert!(find_on("vibration", Lang::En, |_| true, false).is_empty());
     }
 
     #[test]
@@ -179,7 +190,7 @@ mod tests {
         assert_eq!(titles("sxt"), ["双系统"]);
         assert_eq!(titles("qiehuan"), ["双系统"]);
         assert_eq!(find("dual", Lang::En).iter().map(|e| Lang::En.pick(e.title)).collect::<Vec<_>>(), ["Dual boot"]);
-        assert!(find_on("shuangxitong", Lang::Hans, |s| s != Screen::Systems).is_empty());
+        assert!(find_on("shuangxitong", Lang::Hans, |s| s != Screen::Systems, true).is_empty());
     }
 
     #[test]
@@ -188,7 +199,7 @@ mod tests {
         assert_eq!(titles("gengxin"), ["系统更新", "Skyward 更新"]);
         assert_eq!(titles("hfccsz"), ["恢复出厂设置"]);
         assert_eq!(titles("设置"), ["设置", "恢复出厂设置"], "the settings come before a title that holds their name");
-        assert!(find_on("skyward", Lang::Hans, |s| s != Screen::SkywardUpdate).is_empty());
+        assert!(find_on("skyward", Lang::Hans, |s| s != Screen::SkywardUpdate, true).is_empty());
     }
 
     #[test]

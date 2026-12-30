@@ -753,7 +753,7 @@ impl App {
             Cap::Show(layer) => self.state.layer = layer,
             Cap::Enter => match self.screen() {
                 Screen::Search => {
-                    if let Some(first) = search::find_on(&self.state.search, l, |screen| self.state.offers(screen)).first() {
+                    if let Some(first) = search::find_on(&self.state.search, l, |screen| self.state.offers(screen), self.state.haptics_available).first() {
                         return self.act(Action::Open(first.screen), now);
                     }
                 }

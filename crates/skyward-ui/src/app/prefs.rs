@@ -544,6 +544,19 @@ mod tests {
     }
 
     #[test]
+    fn settings_hide_vibration_controls_without_a_motor() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Settings, W, H, PPD);
+        app.state.haptics_available = false;
+
+        let frame = app.frame(&f, &i);
+        assert!(frame.hits.iter().any(|h| h.action == Action::Slider(Slider::Brightness)));
+        assert!(!frame.hits.iter().any(|h| matches!(h.action,
+            Action::Slider(Slider::Vibration) | Action::Toggle(Switch::Vibrate)
+        )));
+    }
+
+    #[test]
     fn the_strength_slider_taps_the_motor_as_strongly_as_it_is_let_go() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Settings, W, H, PPD);
