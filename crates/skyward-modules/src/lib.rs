@@ -265,7 +265,7 @@ mod tests {
         fs::write(vendor.join("modules.dep"), "wlan.ko: rfkill.ko\n").unwrap();
 
         let dirs = [vendor.clone(), system];
-        assert_eq!(load_paths(&dirs, &["rfkill".into()]).unwrap(), [rfkill.clone()]);
+        assert_eq!(load_paths(&dirs, &["rfkill".into()]).unwrap(), std::slice::from_ref(&rfkill));
         assert_eq!(load_paths(&dirs, &["wlan".into()]).unwrap(), [rfkill, vendor.join("wlan.ko")]);
     }
 
