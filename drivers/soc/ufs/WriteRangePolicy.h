@@ -58,6 +58,7 @@ struct UfsWritePolicy {
   uint64_t logRegionBlocks;
   PartitionRange esp;
   bool espWriteEnabled;
+  bool dataMediaWriteEnabled;
 };
 
 static inline bool ufsWriteFitsRead10 (uint64_t lba, uint32_t blocks)
@@ -85,6 +86,9 @@ static inline bool ufsWriteRangeAllowed (const UfsWritePolicy &p, uint64_t lba, 
   if (p.espWriteEnabled && p.esp.valid () && p.esp.last <= 0xffffffffULL &&
       (p.esp.last - p.esp.first) < kUfsEspMaxBlocks &&
       p.esp.contains (lba, blocks)) return true;
+  // native-ufs-data-media=1 with data-persist=0: the whole macos_data partition is a plain volume; writable only when the
+  // caller verified the GPT is unchanged and the store is not in use (gDataMediaWriteEnabled).
+  if (p.dataMediaWriteEnabled && p.data.contains (lba, blocks)) return true;
   return false;
 }
 

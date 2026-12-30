@@ -107,11 +107,19 @@ static void rootDiagnosticFailure (const char *reason);
 //   native-ufs-recover=1       enable UfsReset.h host reset/restore recovery engine (default 0: quarantine-only)
 //   native-ufs-ah8=1           enable 150 ms runtime Auto-Hibern8 (AHIT 0xc96) + UHES/UHXS recovery (requires native-ufs-recover=1)
 //   native-ufs-coherent-dma=1  upgrade SMMU CBAR to 0x1f300 and replace per-I/O cache maintenance with dmb oshst/oshld
-//   native-ufs-esp=1           publish bounded macos_esp ("Native ESP Media") and read-only macos_nvram DBGC log ("Native NVRAM Log Media")
+//   native-ufs-esp=1           publish bounded macos_esp ("Native ESP Media")
+//   native-ufs-nvram-log-media=1  also publish the read-only macos_nvram DBGC log as a raw block device
+//                              ("Native NVRAM Log Media", 4 MiB, no filesystem). Default 0: macOS
+//                              DiskArbitration raises an "unreadable disk" alert for it on every boot.
+//   native-ufs-data-media=1    publish the whole macos_data partition as a writable raw block device
+//                              ("Native Data Media") so macOS can format/mount it as a volume. Only when
+//                              data-persist=0 (the persistent store and the volume cannot share the partition).
 static bool gRecoverEnabled = false;
 static bool gAh8Enabled = false;
 static bool gCoherentDma = false;
 static uint32_t gEspArg = 0;
+static uint32_t gNvramLogMediaArg = 0;
+static uint32_t gDataMediaArg = 0;
 static uint32_t gGear5Arg = 0;
 static uint32_t gWbArg = 0;
 static uint32_t gBusKbpsArg = 0;
@@ -3625,7 +3633,7 @@ static void publishThread (void *, wait_result_t)
     // Start failures have already released their unpublished object; do not
     // dereference it here. The media-failure object is deliberately retained.
     rootDiagnosticFailure (reason);
-  } else if (gEspArg == 1) {
+  } else {
     auto publishAux = [] (const char *product, const char *info, const char *label, const char *kind,
                           uint64_t first, uint64_t last, bool allowWrite) {
       NativeUfsAuxBlock *aux = OSTypeAlloc (NativeUfsAuxBlock);
@@ -3651,31 +3659,58 @@ static void publishThread (void *, wait_result_t)
              product, label, first, last, allowWrite ? "rw-fua" : "ro");
       return true;
     };
-    if (gAllowedEsp.valid ()) {
-      const unsigned gptStatus = native_ufs_store_gpt_check ();
-      bool espWritable = false;
-#if NATIVE_UFS_DATA_WRITES
-      if (gptStatus == 0) {
-        gEspWriteEnabled = true;
-        espWritable = true;
+    if (gEspArg == 1) {
+      if (gAllowedEsp.valid ()) {
+        const unsigned gptStatus = native_ufs_store_gpt_check ();
+        bool espWritable = false;
+  #if NATIVE_UFS_DATA_WRITES
+        if (gptStatus == 0) {
+          gEspWriteEnabled = true;
+          espWritable = true;
+        } else {
+          IOLog ("NativeUfs: ESP GPT check failed (status=%u); publishing Native ESP Media read-only\n", gptStatus);
+        }
+  #else
+        (void) gptStatus;
+  #endif
+        if (!publishAux ("Native ESP Media", "UFS macos_esp bounded partition",
+                         kEspName, "esp", gAllowedEsp.first, gAllowedEsp.last, espWritable)) {
+          gEspWriteEnabled = false;
+        }
       } else {
-        IOLog ("NativeUfs: ESP GPT check failed (status=%u); publishing Native ESP Media read-only\n", gptStatus);
+        IOLog ("NativeUfs: native-ufs-esp=1 set, but no valid EFI macos_esp GPT entry found\n");
       }
-#else
-      (void) gptStatus;
-#endif
-      if (!publishAux ("Native ESP Media", "UFS macos_esp bounded partition",
-                       kEspName, "esp", gAllowedEsp.first, gAllowedEsp.last, espWritable)) {
-        gEspWriteEnabled = false;
+      if (gNvramLogMediaArg == 1 && gAllowedLog.fits (NVRAM_LAYOUT_DBGC_LBA_END)) {
+        const uint64_t dbgcFirst = gAllowedLog.first + NVRAM_LAYOUT_DBGC_LBA_START;
+        const uint64_t dbgcLast = gAllowedLog.first + NVRAM_LAYOUT_DBGC_LBA_END - 1;
+        publishAux ("Native NVRAM Log Media", "UFS macos_nvram DBGC log, read-only",
+                    kNvramName, "nvram-log", dbgcFirst, dbgcLast, false);
       }
-    } else {
-      IOLog ("NativeUfs: native-ufs-esp=1 set, but no valid EFI macos_esp GPT entry found\n");
     }
-    if (gAllowedLog.fits (NVRAM_LAYOUT_DBGC_LBA_END)) {
-      const uint64_t dbgcFirst = gAllowedLog.first + NVRAM_LAYOUT_DBGC_LBA_START;
-      const uint64_t dbgcLast = gAllowedLog.first + NVRAM_LAYOUT_DBGC_LBA_END - 1;
-      publishAux ("Native NVRAM Log Media", "UFS macos_nvram DBGC log, read-only",
-                  kNvramName, "nvram-log", dbgcFirst, dbgcLast, false);
+    if (gDataMediaArg == 1) {
+      const unsigned mode = native_ufs_store_mode ();
+      if (mode != 0) {
+        IOLog ("NativeUfs: native-ufs-data-media=1 ignored: data-persist=%u owns macos_data (use data-persist=0)\n", mode);
+      } else if (!gAllowedData.valid ()) {
+        IOLog ("NativeUfs: native-ufs-data-media=1 set, but no valid macos_data GPT entry found\n");
+      } else {
+        const unsigned gptStatus = native_ufs_store_gpt_check ();
+        bool dataWritable = false;
+#if NATIVE_UFS_DATA_WRITES
+        if (gptStatus == 0) {
+          gDataMediaWriteEnabled = true;
+          dataWritable = true;
+        } else {
+          IOLog ("NativeUfs: data media GPT check failed (status=%u); publishing Native Data Media read-only\n", gptStatus);
+        }
+#else
+        (void) gptStatus;
+#endif
+        if (!publishAux ("Native Data Media", "UFS macos_data partition, writable volume",
+                         kDataName, "data", gAllowedData.first, gAllowedData.last, dataWritable)) {
+          gDataMediaWriteEnabled = false;
+        }
+      }
     }
   }
   gPendingProvider->release ();  // Balanced with successful thread dispatch.
@@ -4386,6 +4421,8 @@ bool NativeUfs::start (IOService *provider)
   gAh8Enabled = MuyuConfig::get ("native-ufs-ah8", uint32_t(0), ufsOpts) == 1;
   gCoherentDma = MuyuConfig::get ("native-ufs-coherent-dma", uint32_t(1), ufsOpts) == 1;
   gEspArg = MuyuConfig::get ("native-ufs-esp", uint32_t(1), ufsOpts) == 1 ? 1 : 0;
+  gNvramLogMediaArg = MuyuConfig::get ("native-ufs-nvram-log-media", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gDataMediaArg = MuyuConfig::get ("native-ufs-data-media", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gGear5Arg = MuyuConfig::get ("native-ufs-gear5", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gWbArg = MuyuConfig::get ("native-ufs-wb", uint32_t(1), ufsOpts) == 1 ? 1 : 0;
   const uint32_t busVoteArg = MuyuConfig::get ("native-ufs-bus-vote", uint32_t(1), ufsOpts);
@@ -4527,6 +4564,7 @@ bool NativeUfs::startRoot (IOService *provider)
   gAllowedLog = layout->nvram;
   gAllowedEsp = (gEspArg == 1 && layout->esp.valid ()) ? layout->esp : PartitionRange {};
   gEspWriteEnabled = false;
+  gDataMediaWriteEnabled = false;
   gStoreGeometry = { layout->gptEntriesLba,
                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
   __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
