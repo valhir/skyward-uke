@@ -96,7 +96,7 @@ firmware = [
     { name = "wlan/qca_cld/qca6750/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/qca6750/WCNSS_qcom_cfg.ini" },
     # The factory address the installed system's own host driver uses, kept
     # in the persist partition; without it the driver makes one of its own.
-    { name = "wlan/qca_cld/qca6750/wlan_mac.bin", path = "/mnt/vendor/persist/wlan/wlan_mac.bin", optional = true },
+    { name = "wlan/qca_cld/qca6750/wlan_mac.bin", partition = "persist", path = "wlan/wlan_mac.bin", optional = true },
 ]
 # icnss2 leaves the WLAN's own processor (WPSS) off until the host says to
 # start it; the installed system's WLAN wakeup does, and nothing else does.
