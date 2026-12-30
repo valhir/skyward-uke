@@ -115,7 +115,6 @@ static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 static PartitionRange gAllowedLog;
 static PartitionRange gAllowedEsp;
 static bool gEspWriteEnabled = false;
-static bool gDataMediaWriteEnabled = false;
 static unsigned storeMode ();
 #if NATIVE_UFS_DATA_WRITES
 static uint64_t gLogRegionFirst, gLogRegionBlocks;
@@ -126,7 +125,6 @@ static bool hostWriteRangeAllowed (uint64_t lba, uint32_t blocks)
     gAllowedData, gStoreRegionFirst, gStoreRegionBlocks,
     gAllowedLog, gLogRegionFirst, gLogRegionBlocks,
     gAllowedEsp, gEspWriteEnabled,
-    gDataMediaWriteEnabled,
   };
   return ufsWriteRangeAllowed (policy, lba, blocks);
 }
