@@ -31,14 +31,11 @@ reported on the kernel's direct-touch device once it runs.
 - `[[service]]` starts that service after the modules, as the stock recovery does: it must not be
   started before the touch nodes exist (`/sys/class/touch/touch_dev/abnormal_event`), or its THP
   daemon gives up for good (`TpThpInitFail`).
-- The service, its three libraries and its configuration are kept in the image (`/skyward/touch`,
-  put there with `--add`), not read from the vendor partition, so touch works even where that
-  partition's own folder is not there. The touch panel's own firmware goes in the loader's first
-  folder (`system/etc/firmware`), where the driver asks for it by name.
-- The service links `libxml2`, which links the ICU libraries. The recovery ramdisk has none of
-  them, and no partition keeps them outside an apex a recovery does not mount. They are put into
-  the image's `system/lib64` with `skyward-pack recovery --add`; take them from the phone's own
-  system, or from another recovery built for the same build.
+- The image carries the touch service and its matching dependencies in
+  `/skyward/touch`. Its private `lib64` directory is first on that service's
+  library path. The recovery's key services keep their existing libraries,
+  including the stock recovery's `libjsoncpp.so`. The panel firmware goes
+  under `system/etc/firmware`, where the driver asks for both panel variants.
 - `rotation = 270`: the controller reports portrait axes (X 0-21359, Y 0-31999) while the display
   scans landscape. 90 turns the picture out mirrored; 270 is right.
 - `device = "Xiaomi Touch"` is kept as a fallback for a recovery where only the service's injected
@@ -68,7 +65,7 @@ A QCA6750 on **icnss2** (not the PCIe `cnss2` path), with its own processor at
    handshake back, so any change here has to be checked across a reboot.
 
 The factory address the installed system uses is in the persist partition
-(`/mnt/vendor/persist/wlan/wlan_mac.bin`, `wlan0=684DB6A662C1` on this tablet); `[wlan] firmware`
+(`/mnt/vendor/persist/wlan/wlan_mac.bin`); `[wlan] firmware`
 places it in the loader's folder as well, so the recovery's `wlan0` carries the same address as
 Android's (whose per-network address is randomised). A mount name is not used for it: `persist` is
 already mounted, and naming it here makes the mount fail with EBUSY and takes the whole bring-up
@@ -78,6 +75,10 @@ down with it.
 the WLAN comes up anyway: this is the Wi-Fi-only tablet without a modem subsystem, and DMS is not
 there at all. It is not the reason a bring-up fails; a missing settings file (the host driver's
 probe returning -1) and a WPSS nobody started are.
+
+The running kernel's release directory on `system_dlkm` contains
+`kernel/net/rfkill/rfkill.ko`. The loader uses the path in `modules.dep`,
+and can find dependencies across partitions as in upstream PR #117.
 
 ## Windows in the other slot
 
@@ -93,19 +94,26 @@ side's own switch, or `fastboot set_active a`.
 
 ## Packing
 
-```
-skyward-pack recovery \
-  --stock recovery.img \
-  --binary skyward \
-  --system-init system-init \
-  --config devices/uke.toml \
-  --font MiSansVF.ttf --mono KirkMono-Regular.ttf --mono-license KirkMono-OFL.txt \
-  --add libandroidicu.so:system/lib64/libandroidicu.so \
-  --add libicui18n.so:system/lib64/libicui18n.so \
-  --add libicuuc.so:system/lib64/libicuuc.so \
-  --add libxml2.so:system/lib64/libxml2.so \
-  --out skyward-uke.img
+Build on Linux or inside WSL's Linux filesystem, with Rust (per
+`rust-toolchain.toml`), cargo-ndk, Android NDK r29, and `lz4` on PATH.
+Put the matching stock `recovery.img` and the touch files from the same
+device firmware in local storage. The expected touch filenames are listed
+in the build script. Use the file contents from the matching stock
+service, libraries and firmware. If extracting the touchscreen AIDL
+library under the name `vendor.xiaomi.hw.touchfeature-V1-ndk.so`, use the
+`_platform.so` filename in the input directory as required by the HAL.
+
+```sh
+export ANDROID_NDK_HOME=/path/to/android-ndk-r29
+SKYWARD_BUILDER="Your build attribution" scripts/build-uke.sh \
+  /path/to/recovery.img /path/to/touch-inputs /path/to/output
 ```
 
-Only `recovery_a` (and `recovery_b`, optionally) is written, so Android and a Windows install are
-untouched.
+The script checks the stock image, builds and packs recovery, then writes a
+checksum, ramdisk listing, and build manifest next to the image. The
+attribution appears on the recovery's About page. The standard CI build skips
+`uke` because this device requires stock touch files beyond `recovery.img`.
+
+Skyward is maintained upstream by [kirklin](https://github.com/kirklin/skyward).
+This port incorporates [wangmxy-design's Pad 7 work](https://github.com/bozibz/muyu)
+and follow-up compatibility work in this fork.
