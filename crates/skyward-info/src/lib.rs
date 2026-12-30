@@ -13,6 +13,8 @@ use std::sync::Mutex;
 
 /// Version of this build, shown on the About page.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The attribution supplied by the person or service building this binary.
+pub const BUILDER: Option<&str> = option_env!("SKYWARD_BUILDER");
 
 const CPU: &str = "/sys/devices/system/cpu";
 const POWER_SUPPLY: &str = "/sys/class/power_supply";
